@@ -601,7 +601,20 @@
     "resScopeToastRuleCleared": "Cleared automatic resolution rule on connect",
     "resScopePolicyAutoPill": "On connect: {res}",
     "resScopePolicyPermPill": "Permanent: {res}",
-    "resScopeClearRuleBtn": "Clear"
+    "resScopeClearRuleBtn": "Clear",
+    "topBarPinBtnTitle": "Pin top bar (docked above remote view so it never covers remote browser tabs)",
+    "topBarUnpinBtnTitle": "Collapse top bar (shrink to draggable narrow pull-tab to prevent tab-close misclicks)",
+    "topBarLockHideBtnTitle": "Lock and hide top bar (Ctrl+Alt+Shift+H) · auto-enables side floating ball",
+    "topBarPullTabHint": "Click or hover to expand top bar · drag horizontally to reposition",
+    "topBarModeLabel": "Top Toolbar Mode",
+    "topBarModeDesc": "Prevent accidental triggers when closing remote browser tabs, macOS menu bar, or top-left close buttons (Ctrl+Alt+Shift+H to lock/restore)",
+    "topBarModeAuto": "Smart",
+    "topBarModePinned": "Pinned",
+    "topBarModeAutoHide": "Pull-Tab",
+    "topBarModeLockedHidden": "Lock Hide",
+    "topBarLockedToast": "Top bar locked & hidden · restore via side floating ball or Ctrl+Alt+Shift+H",
+    "topBarLockedMobileToast": "Top HUD locked & hidden · restore anytime from Control Center",
+    "topBarRestoredToast": "Top bar restored"
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -1211,7 +1224,11 @@
     "guardBannerModeDesc": "Controls whether the top-right desktop security banner stays visible during incoming remote sessions.",
     "guardBannerModeLanSilent": "Auto-Silent on LAN (Show on Internet)",
     "guardBannerModeAlwaysShow": "Always Show Desktop Banner",
-    "guardBannerModeAlwaysSilent": "Always Silent to System Tray"
+    "guardBannerModeAlwaysSilent": "Always Silent to System Tray",
+    "collapseTopHudAria": "Collapse top-left HUD (prevent accidental taps when closing tabs or top buttons)",
+    "expandTopHudAria": "Expand top HUD (hold and drag vertically to reposition)",
+    "mobileTopHudModeTitle": "Top Status Bar Anti-Mistouch",
+    "mobileTopHudModeDesc": "Collapse to a draggable side tab or lock hidden to avoid accidentally exiting when closing top tabs"
   },
   "proHome": {
     "toolbarBack": "Back",
@@ -1361,7 +1378,9 @@
     "updUiHotReadyDesc": "Active remote session detected · reload now or later",
     "updUiHotReadyToast": "Hot-update v{version} is ready to reload when convenient",
     "updReloadLaterBtn": "Later",
-    "updReloadNowBtn": "Reload Now"
+    "updReloadNowBtn": "Reload Now",
+    "fbRestoreTopBar": "Show Bar",
+    "fbExpandTopBar": "Top Bar"
   },
   "terminal": {
     "toolRemoteTerminal": "Remote Terminal",

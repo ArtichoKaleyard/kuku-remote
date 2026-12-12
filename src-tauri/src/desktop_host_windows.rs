@@ -9625,23 +9625,41 @@ pub fn dispatch_input(
                     send_blocked = true;
                 }
             } else if (0xE0..=0xE7).contains(usb_hid_usage) {
-                let bit = 1u8 << (*usb_hid_usage - 0xE0);
-                if *pressed {
-                    state.held_modifier_mask |= bit;
-                } else {
-                    state.held_modifier_mask &= !bit;
+                let (stale_mods, _effective_mods) = super::reconcile_held_modifier_mask(
+                    &mut state.held_modifier_mask,
+                    *usb_hid_usage,
+                    *pressed,
+                    *modifiers,
+                );
+                let mut batch: Vec<INPUT> = Vec::with_capacity(stale_mods.len() + 1);
+                for stale_hid in stale_mods {
+                    if let Some(stale_vk) = hid_usage_to_windows_vk(stale_hid) {
+                        batch.push(make_vk_input(stale_vk, stale_hid, false));
+                    }
                 }
-                if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage)
-                    && !send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)])
-                {
+                if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
+                    batch.push(make_vk_input(vk, *usb_hid_usage, *pressed));
+                }
+                if !batch.is_empty() && !send_inputs(&batch) {
                     send_blocked = true;
                 }
             } else if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
+                let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
+                    &mut state.held_modifier_mask,
+                    *usb_hid_usage,
+                    *pressed,
+                    *modifiers,
+                );
                 let mut batch: Vec<INPUT> = Vec::with_capacity(8);
+                for stale_hid in stale_mods {
+                    if let Some(stale_vk) = hid_usage_to_windows_vk(stale_hid) {
+                        batch.push(make_vk_input(stale_vk, stale_hid, false));
+                    }
+                }
                 if *pressed && *lock_flags != 0 {
                     let now_ms = win_monotonic_ms();
                     if (0x04..=0x1D).contains(usb_hid_usage)
-                        && (*modifiers & 0xDD) == 0
+                        && (effective_mods & 0xDD) == 0
                         && (*lock_flags & kuku_proto::HID_LOCK_FLAG_CAPS_SYNC) != 0
                     {
                         reconcile_lock_key(
@@ -9666,7 +9684,7 @@ pub fn dispatch_input(
                         );
                     }
                 }
-                let ok = if *pressed && *modifiers != 0 {
+                let ok = if *pressed && effective_mods != 0 {
                     const MOD_TABLE: [(u8, u8, u16, u16); 8] = [
                         (0x01, 0x01 | 0x10, 0xA2, 0xE0), // LCtrl
                         (0x02, 0x02 | 0x20, 0xA0, 0xE1), // LShift
@@ -9679,7 +9697,7 @@ pub fn dispatch_input(
                     ];
                     let mut transient: Vec<(u16, u16)> = Vec::new();
                     for &(req_bit, sat_mask, mod_vk, mod_hid) in &MOD_TABLE {
-                        if (*modifiers & req_bit) != 0
+                        if (effective_mods & req_bit) != 0
                             && (state.held_modifier_mask & sat_mask) == 0
                         {
                             transient.push((mod_vk, mod_hid));

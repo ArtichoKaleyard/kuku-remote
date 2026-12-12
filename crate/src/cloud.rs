@@ -5499,6 +5499,10 @@ fn collect_local_known_public_wan_ipv4s(_cloud: Option<&CloudClient>) -> Vec<std
 }
 
 fn has_system_http_proxy_env() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if crate::discovery::has_apple_cfnetwork_system_proxy() {
+        return true;
+    }
     [
         "HTTPS_PROXY",
         "https_proxy",

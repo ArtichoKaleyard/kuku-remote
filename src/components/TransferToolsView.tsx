@@ -1343,11 +1343,21 @@ export function TransferToolsView(props: TransferToolsViewProps) {
 
   return (
     <div className="kr-transfer-scroll kr-scroll">
-      {/* Hidden pickers */}
+      {/* Hidden pickers (keep 1x1 in-viewport rect for iPad WKFileUploadPanel popover anchor) */}
       <input
         ref={quickUploadInputRef}
         type="file"
-        style={{ display: "none" }}
+        tabIndex={-1}
+        aria-hidden="true"
+        style={{
+          position: "fixed",
+          left: "50%",
+          top: "50%",
+          width: 1,
+          height: 1,
+          opacity: 0,
+          pointerEvents: "none",
+        }}
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = "";
@@ -1357,7 +1367,17 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       <input
         ref={genericFileInputRef}
         type="file"
-        style={{ display: "none" }}
+        tabIndex={-1}
+        aria-hidden="true"
+        style={{
+          position: "fixed",
+          left: "50%",
+          top: "50%",
+          width: 1,
+          height: 1,
+          opacity: 0,
+          pointerEvents: "none",
+        }}
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = "";
@@ -1806,7 +1826,17 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               ref={apkFileInputRef}
               type="file"
               accept=".apk,.apks"
-              style={{ display: "none" }}
+              tabIndex={-1}
+              aria-hidden="true"
+              style={{
+                position: "fixed",
+                left: "50%",
+                top: "50%",
+                width: 1,
+                height: 1,
+                opacity: 0,
+                pointerEvents: "none",
+              }}
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 e.target.value = "";

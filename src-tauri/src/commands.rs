@@ -258,6 +258,7 @@ pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInf
         supports_controller_ui: flavor.supports_controller_ui(),
         supports_agent_target: flavor.supports_agent_target(),
         os_platform: current_os_label().to_owned(),
+        cpu_arch: std::env::consts::ARCH.to_owned(),
         policy,
         is_community_build: crate::ota_updater::is_community_build(),
         supports_trackpad_gestures: true,

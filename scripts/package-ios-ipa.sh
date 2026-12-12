@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages KuKu Remote iOS ARM64 (`aarch64-apple-ios`) static library + main.mm + compiled
-# LaunchScreen.storyboardc + Assets.car + Info.plist + web assets into a valid unsigned Apple ARM64
+# Packages KuKu Remote Universal iOS/iPadOS ARM64 (`aarch64-apple-ios`) static library + main.mm +
+# native iOS 14+ UILaunchScreen + Assets.car + Info.plist + web assets into a valid unsigned Apple ARM64
 # `.ipa` bundle (for Sideloadly, AltStore, SideStore, Feather, ESign, 爱思助手, TrollStore, or Xcode).
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -d "$ROOT_DIR/src-tauri" ]; then
@@ -115,6 +115,10 @@ if [[ "${KUKU_COMMUNITY_BUILD:-0}" == "1" ]] || { [[ "${KUKU_OFFICIAL_RELEASE:-0
 fi
 
 cp "$APPLE_GEN/kuku-remote-app_iOS/Info.plist" "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :UIDeviceFamily" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :UIDeviceFamily array" "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :UIDeviceFamily:0 integer 1" "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :UIDeviceFamily:1 integer 2" "$APP_DIR/Info.plist"
 plist_set CFBundleDevelopmentRegion string "zh-CN"
 plist_set CFBundleAllowMixedLocalizations bool true
 plist_set CFBundleExecutable string "KuKu Remote"
@@ -206,6 +210,11 @@ EOF
   <string>group.com.kukuvm.remote</string>
   <key>MinimumOSVersion</key>
   <string>${MIN_IOS_VERSION}</string>
+  <key>UIDeviceFamily</key>
+  <array>
+    <integer>1</integer>
+    <integer>2</integer>
+  </array>
   <key>NSExtension</key>
   <dict>
     <key>NSExtensionPointIdentifier</key>
@@ -243,25 +252,14 @@ if [ -d "$APP_DIR/PlugIns/KukuReplayKitBroadcast.appex" ]; then
   /usr/bin/codesign --force --sign - --entitlements "$IOS_ENTITLEMENTS" --timestamp=none "$APP_DIR/PlugIns/KukuReplayKitBroadcast.appex"
 fi
 
-# Compile LaunchScreen.storyboard -> LaunchScreen.storyboardc when ibtool is initialized;
-# otherwise switch to Apple's official iOS 14+ UILaunchScreen dict (eliminates UIKit missing-NIB crash!).
-LAUNCH_COMPILED=0
-if [ -f "$APPLE_GEN/LaunchScreen.storyboard" ]; then
-  if xcrun ibtool \
-    --errors --warnings --notices \
-    --output-format human-readable-text \
-    --compile "$APP_DIR/LaunchScreen.storyboardc" \
-    "$APPLE_GEN/LaunchScreen.storyboard" >/dev/null 2>&1 && [ -d "$APP_DIR/LaunchScreen.storyboardc" ]; then
-    LAUNCH_COMPILED=1
-  fi
-fi
-if [ "$LAUNCH_COMPILED" -eq 0 ]; then
-  echo "    (ibtool unavailable — using native iOS 14+ UILaunchScreen + Dark appearance in Info.plist)"
-  rm -rf "$APP_DIR/LaunchScreen.storyboardc"
-  /usr/libexec/PlistBuddy -c "Delete :UILaunchStoryboardName" "$APP_DIR/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" "$APP_DIR/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :UILaunchScreen dict" "$APP_DIR/Info.plist"
-fi
+# Unconditionally enforce Apple's deterministic iOS 14+ `UILaunchScreen` dict (and strip any
+# `LaunchScreen.storyboardc` / `UILaunchStoryboardName`) so CI `ibtool` can never produce a
+# single-idiom storyboardc that drops iPadOS into 320x480 compatibility bounds, and iPad
+# Split View / Slide Over / Stage Manager multitasking is always enabled across all devices.
+rm -rf "$APP_DIR/LaunchScreen.storyboardc"
+/usr/libexec/PlistBuddy -c "Delete :UILaunchStoryboardName" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :UILaunchScreen dict" "$APP_DIR/Info.plist"
 
 # Always copy standard loose AppIcon PNGs into the .app bundle so iOS SpringBoard & sideload tools
 # (Sideloadly, AltStore, SideStore, Feather, ESign, TrollStore) always resolve the app icon.
@@ -318,6 +316,22 @@ if grep -q '\$(' "$APP_DIR/Info.plist"; then
   grep '\$(' "$APP_DIR/Info.plist" >&2
   exit 1
 fi
+# Verify Universal iPhone + iPad (`UIDeviceFamily = [1, 2]`) and iOS 14+ `UILaunchScreen`
+UIDEV_FAM_0="$(/usr/libexec/PlistBuddy -c "Print :UIDeviceFamily:0" "$APP_DIR/Info.plist" 2>/dev/null || true)"
+UIDEV_FAM_1="$(/usr/libexec/PlistBuddy -c "Print :UIDeviceFamily:1" "$APP_DIR/Info.plist" 2>/dev/null || true)"
+if [[ "$UIDEV_FAM_0" != "1" || "$UIDEV_FAM_1" != "2" ]]; then
+  echo "ERROR: $APP_DIR/Info.plist must contain UIDeviceFamily = [1, 2] (found [${UIDEV_FAM_0}, ${UIDEV_FAM_1}])!" >&2
+  exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c "Print :UILaunchScreen" "$APP_DIR/Info.plist" >/dev/null 2>&1; then
+  echo "ERROR: $APP_DIR/Info.plist is missing :UILaunchScreen dict!" >&2
+  exit 1
+fi
+if /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$APP_DIR/Info.plist" >/dev/null 2>&1; then
+  echo "ERROR: $APP_DIR/Info.plist must not retain :UILaunchStoryboardName alongside :UILaunchScreen!" >&2
+  exit 1
+fi
+
 plutil -lint "$APP_DIR/Info.plist"
 plutil -convert binary1 "$APP_DIR/Info.plist"
 

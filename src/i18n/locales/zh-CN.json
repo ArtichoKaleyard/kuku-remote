@@ -601,7 +601,20 @@
     "resScopeToastRuleCleared": "已清除每次连接自动调整分辨率规则",
     "resScopePolicyAutoPill": "每次连接自动调整：{res}",
     "resScopePolicyPermPill": "永久分辨率：{res}",
-    "resScopeClearRuleBtn": "清除"
+    "resScopeClearRuleBtn": "清除",
+    "topBarPinBtnTitle": "固定顶栏（常驻顶部独立行，全屏也不遮挡远端网页标签）",
+    "topBarUnpinBtnTitle": "收起顶栏（隐藏为顶部可左右拖拽窄拉手，防关闭网页误触）",
+    "topBarLockHideBtnTitle": "锁定并彻底隐藏顶栏 (Ctrl+Alt+Shift+H) · 自动开启侧边悬浮球",
+    "topBarPullTabHint": "点击或悬停展开顶栏 · 按住可左右拖动移位",
+    "topBarModeLabel": "顶部工具栏模式",
+    "topBarModeDesc": "防关闭远端网页标签、macOS 菜单栏或应用左上角关闭键时误触顶栏（快捷键 Ctrl+Alt+Shift+H 一键锁定/恢复）",
+    "topBarModeAuto": "智能默认",
+    "topBarModePinned": "始终固定",
+    "topBarModeAutoHide": "窄条收起",
+    "topBarModeLockedHidden": "锁定隐藏",
+    "topBarLockedToast": "顶栏已锁定隐藏 · 可点侧边悬浮球或按 Ctrl+Alt+Shift+H 恢复",
+    "topBarLockedMobileToast": "顶部状态栏已锁定隐藏 · 可从「操作」控制中心随时恢复",
+    "topBarRestoredToast": "顶栏已恢复显示"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -1211,7 +1224,11 @@
     "guardBannerModeDesc": "控制本机被远控时桌面右上角安全提示浮窗的显示策略（不影响手动审批弹窗）。",
     "guardBannerModeLanSilent": "局域网连接自动静默（公网连接显示提示）",
     "guardBannerModeAlwaysShow": "始终显示桌面悬浮窗",
-    "guardBannerModeAlwaysSilent": "始终静默至系统托盘"
+    "guardBannerModeAlwaysSilent": "始终静默至系统托盘",
+    "collapseTopHudAria": "收起左上角状态栏（防点击网页/应用顶部关闭按钮时误触）",
+    "expandTopHudAria": "展开顶部状态栏（按住可上下拖动避让）",
+    "mobileTopHudModeTitle": "顶部状态栏防误触",
+    "mobileTopHudModeDesc": "收起为侧边可拖动角标或彻底锁定隐藏，避免触控关闭网页标签或左上角返回键时误退远控"
   },
   "proHome": {
     "toolbarBack": "后退",
@@ -1361,7 +1378,9 @@
     "updUiHotReadyDesc": "检测到当前正在远控，可稍后或立即重载界面",
     "updUiHotReadyToast": "热更新 v{version} 已就绪，可在远控结束后重载生效",
     "updReloadLaterBtn": "稍后重载",
-    "updReloadNowBtn": "立即重载"
+    "updReloadNowBtn": "立即重载",
+    "fbRestoreTopBar": "恢复顶栏",
+    "fbExpandTopBar": "展开顶栏"
   },
   "terminal": {
     "toolRemoteTerminal": "远程终端",

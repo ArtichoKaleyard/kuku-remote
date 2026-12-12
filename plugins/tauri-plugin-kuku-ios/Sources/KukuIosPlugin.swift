@@ -32,6 +32,24 @@ import WidgetKit
     }
 
     #if canImport(UIKit)
+    private static func findActiveHostView() -> UIView? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let orderedScenes = scenes.sorted { lhs, rhs in
+            let lRank = (lhs.activationState == .foregroundActive) ? 0 : (lhs.activationState == .foregroundInactive ? 1 : 2)
+            let rRank = (rhs.activationState == .foregroundActive) ? 0 : (rhs.activationState == .foregroundInactive ? 1 : 2)
+            return lRank < rRank
+        }
+        for ws in orderedScenes {
+            if let keyWin = ws.windows.first(where: { $0.isKeyWindow }) {
+                return keyWin.rootViewController?.view ?? keyWin
+            }
+            if let firstWin = ws.windows.first {
+                return firstWin.rootViewController?.view ?? firstWin
+            }
+        }
+        return nil
+    }
+
     private static func findBroadcastButton(in root: UIView) -> UIButton? {
         for subview in root.subviews {
             if let button = subview as? UIButton {
@@ -50,10 +68,28 @@ import WidgetKit
     @objc public static func presentBroadcastPicker(preferredExtensionBundleId: String?) {
         #if canImport(UIKit) && canImport(ReplayKit)
         let presentBlock = {
-            let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+            (Self.activeBroadcastPicker as? UIView)?.removeFromSuperview()
+            let hostView = Self.findActiveHostView()
+            let pickerFrame: CGRect
+            if let host = hostView {
+                pickerFrame = CGRect(
+                    x: host.bounds.midX - 22.0,
+                    y: host.bounds.midY - 22.0,
+                    width: 44.0,
+                    height: 44.0
+                )
+            } else {
+                pickerFrame = CGRect(x: 0.0, y: 0.0, width: 44.0, height: 44.0)
+            }
+            let picker = RPSystemBroadcastPickerView(frame: pickerFrame)
             picker.showsMicrophoneButton = false
+            picker.alpha = 0.015
+            picker.isUserInteractionEnabled = false
             if let extId = preferredExtensionBundleId, !extId.isEmpty {
                 picker.preferredExtension = extId
+            }
+            if let host = hostView {
+                host.addSubview(picker)
             }
             picker.setNeedsLayout()
             picker.layoutIfNeeded()
@@ -67,6 +103,9 @@ import WidgetKit
                 } else {
                     button.sendActions(for: .primaryActionTriggered)
                 }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                picker.removeFromSuperview()
             }
         }
         // Always dispatch onto the next main-queue turn so presenting the ReplayKit picker never

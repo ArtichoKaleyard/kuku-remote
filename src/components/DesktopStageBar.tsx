@@ -25,6 +25,19 @@ import {
   STAGE_CUSTOM_SCALE_PRESETS,
   type StageScaleMode,
 } from "../utils/stageViewportEngine";
+import {
+  STAGE_PREFS_SYNC_EVENT,
+  clampDesktopPullTabLeftPx,
+  clampFloatingBallPosition,
+  clampNormalizedRatio,
+  computeNextPinToggleTopBarMode,
+  computeToggleLockHideTopBarPatch,
+  isDesktopTopBarEffectivelyPinned,
+  loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
+  type StageShortcutPreferences,
+  type StageTopBarMode,
+} from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -59,6 +72,7 @@ export interface DesktopStageBarProps {
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onRefreshHosts?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
+  onShowStageHudToast?: (msg: string, durationMs?: number) => void;
   onCloseTab: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onBackToDevices: () => void;
   streamStats: { fps: number; w: number; h: number };
@@ -363,6 +377,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onDisconnectSession,
     onRefreshHosts,
     onShowToast,
+    onShowStageHudToast,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
   } = props;
@@ -374,7 +389,27 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
-  const [hoverTopFullscreen, setHoverTopFullscreen] = useState(false);
+  const [hoverTopOverlay, setHoverTopOverlay] = useState(false);
+  const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
+    loadStageShortcutPreferences()
+  );
+  const [dragPullRatio, setDragPullRatio] = useState<number | null>(null);
+  const [isDraggingPullTab, setIsDraggingPullTab] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== "undefined" ? window.innerWidth || 1200 : 1200,
+    h: typeof window !== "undefined" ? window.innerHeight || 760 : 760,
+  }));
+  const hoverDwellTimerRef = useRef<number>(0);
+  const hoverLeaveTimerRef = useRef<number>(0);
+  const pullTabRef = useRef<HTMLButtonElement | null>(null);
+  const fbAnchorRef = useRef<HTMLDivElement | null>(null);
+  const pullDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    pointerId: number;
+    startX: number;
+    startLeftPx: number;
+  }>({ active: false, moved: false, pointerId: -1, startX: 0, startLeftPx: 0 });
   const rttHistoryRef = useRef<number[]>([]);
   const [copiedTelem, setCopiedTelem] = useState(false);
   const [viewBarHidden, setViewBarHidden] = useState(false);
@@ -384,9 +419,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     shouldAutoEnableHiDpi(isMacTarget)
   );
   const [virtualDispHiDpiTouched, setVirtualDispHiDpiTouched] = useState(false);
-  const [floatingBallEnabled, setFloatingBallEnabled] = useState(false);
   const [floatingBallExpanded, setFloatingBallExpanded] = useState(false);
-  const [fbPos, setFbPos] = useState<{ right: number; top: number }>({ right: 18, top: 88 });
+  const [fbPos, setFbPos] = useState<{ right: number; top: number }>(() => ({
+    right: isDesktopTarget ? 18 : 68,
+    top: 88,
+  }));
   const fbDragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -785,24 +822,93 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       .finally(() => setSwitchingDisplayRes(false));
   };
 
+  const clearHoverTimers = () => {
+    if (hoverDwellTimerRef.current) {
+      window.clearTimeout(hoverDwellTimerRef.current);
+      hoverDwellTimerRef.current = 0;
+    }
+    if (hoverLeaveTimerRef.current) {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = 0;
+    }
+  };
+
+  const notifyStageHud = (msg: string, durationMs = 2200) => {
+    if (onShowStageHudToast) {
+      onShowStageHudToast(msg, durationMs);
+    } else {
+      onShowToast?.(msg);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<StageShortcutPreferences>).detail;
+      setStagePrefs(detail ?? loadStageShortcutPreferences());
+    };
+    const onStorage = () => {
+      setStagePrefs(loadStageShortcutPreferences());
+    };
+    const onResize = () => {
+      setViewportSize({
+        w: window.innerWidth || 1200,
+        h: window.innerHeight || 760,
+      });
+    };
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("resize", onResize);
+      if (hoverDwellTimerRef.current) window.clearTimeout(hoverDwellTimerRef.current);
+      if (hoverLeaveTimerRef.current) window.clearTimeout(hoverLeaveTimerRef.current);
+    };
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    if (stagePrefs.stageTopBarMode === "locked_hidden") {
+      setHoverTopOverlay(false);
+      setOpenMenu("none");
+    }
+  }, [stagePrefs.stageTopBarMode]);
+
   useEffect(() => {
     if (relativeMouseLocked) {
+      clearHoverTimers();
       setOpenMenu("none");
-      setHoverTopFullscreen(false);
+      setHoverTopOverlay(false);
       setFloatingBallExpanded(false);
     }
   }, [relativeMouseLocked]);
 
+  const topBarMode = stagePrefs.stageTopBarMode;
+  const isLockedHidden = topBarMode === "locked_hidden";
+  const isEffectivelyPinned = isDesktopTopBarEffectivelyPinned(topBarMode, isFullscreen);
+  const isOverlayMode = !isEffectivelyPinned;
+  const floatingBallEnabled = stagePrefs.stageFloatingBallEnabled;
+
   useEffect(() => {
-    if (openMenu === "none") return;
+    if (openMenu === "none" && (!isOverlayMode || !hoverTopOverlay)) return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
-      if (rootRef.current && target && !rootRef.current.contains(target)) {
-        setOpenMenu("none");
+      if (!target) return;
+      const insideBar = Boolean(rootRef.current?.contains(target));
+      const insidePullTab = Boolean(pullTabRef.current?.contains(target));
+      const insideFb = Boolean(fbAnchorRef.current?.contains(target));
+      if (!insideBar && !insidePullTab && !insideFb) {
+        if (openMenu !== "none") {
+          setOpenMenu("none");
+        }
+        if (isOverlayMode) {
+          setHoverTopOverlay(false);
+        }
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !relativeMouseLocked) {
+      if (ev.key === "Escape" && !relativeMouseLocked && openMenu !== "none") {
         setOpenMenu("none");
       }
     };
@@ -812,7 +918,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openMenu, relativeMouseLocked]);
+  }, [openMenu, isOverlayMode, hoverTopOverlay, relativeMouseLocked]);
 
   const tabs: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = (() => {
     if (!activeHost) return [];
@@ -864,11 +970,86 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? `${(speedBytesKB / 1024).toFixed(2)} MB/s`
       : `${Math.max(1, Math.round(speedBytesKB))} KB/s`;
 
-  const barVisibleInFullscreen =
-    !isFullscreen ||
-    hoverTopFullscreen ||
+  const overlayBarVisible =
+    !isOverlayMode ||
+    hoverTopOverlay ||
     openMenu !== "none" ||
     Boolean(toolbarForceRevealed);
+
+  const effectivePullTabRatio = dragPullRatio ?? stagePrefs.stageTopBarPullTabRatio;
+  const pullTabLeftPx = clampDesktopPullTabLeftPx({
+    ratio: effectivePullTabRatio,
+    viewportWidth: viewportSize.w,
+    pillWidth: 64,
+    macTrafficLightInset,
+    hasRightAndroidDockRail: !isDesktopTarget,
+  });
+
+  const clampedFb = clampFloatingBallPosition({
+    rightPx: fbPos.right,
+    topPx: fbPos.top,
+    viewportWidth: viewportSize.w,
+    viewportHeight: viewportSize.h,
+    hasRightAndroidDockRail: !isDesktopTarget,
+  });
+
+  const handleToggleTopBarPin = () => {
+    const nextMode = computeNextPinToggleTopBarMode(topBarMode, isFullscreen);
+    clearHoverTimers();
+    setHoverTopOverlay(false);
+    setOpenMenu("none");
+    const saved = saveStageShortcutPreferences({ stageTopBarMode: nextMode });
+    setStagePrefs(saved);
+  };
+
+  const handleSelectTopBarMode = (nextMode: StageTopBarMode) => {
+    clearHoverTimers();
+    if (nextMode === "locked_hidden") {
+      setHoverTopOverlay(false);
+      setOpenMenu("none");
+      const { patch } = computeToggleLockHideTopBarPatch(stagePrefs, true);
+      const saved = saveStageShortcutPreferences(patch);
+      setStagePrefs(saved);
+      notifyStageHud(t("stage.topBarLockedToast"), 2400);
+      return;
+    }
+    const wasLocked = topBarMode === "locked_hidden";
+    const nextPinned = isDesktopTopBarEffectivelyPinned(nextMode, isFullscreen);
+    if (!nextPinned) {
+      setHoverTopOverlay(false);
+      setOpenMenu("none");
+    }
+    const saved = saveStageShortcutPreferences({ stageTopBarMode: nextMode });
+    setStagePrefs(saved);
+    if (wasLocked) {
+      notifyStageHud(t("stage.topBarRestoredToast"), 1500);
+    }
+  };
+
+  const handleToggleTopBarLockHide = () => {
+    clearHoverTimers();
+    const { patch, locked } = computeToggleLockHideTopBarPatch(stagePrefs, true);
+    setOpenMenu("none");
+    const saved = saveStageShortcutPreferences(patch);
+    setStagePrefs(saved);
+    if (locked) {
+      setHoverTopOverlay(false);
+      notifyStageHud(t("stage.topBarLockedToast"), 2400);
+    } else {
+      const restoredPinned = isDesktopTopBarEffectivelyPinned(saved.stageTopBarMode, isFullscreen);
+      setHoverTopOverlay(!restoredPinned);
+      notifyStageHud(t("stage.topBarRestoredToast"), 1500);
+    }
+  };
+
+  const handleToggleFloatingBall = () => {
+    const next = !floatingBallEnabled;
+    const saved = saveStageShortcutPreferences({ stageFloatingBallEnabled: next });
+    setStagePrefs(saved);
+    if (!next) {
+      setFloatingBallExpanded(false);
+    }
+  };
 
   const applyPreset = (preset: StreamQualityPreset) => {
     if (onApplyStreamQuality) {
@@ -1035,26 +1216,122 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   return (
     <>
-      {isFullscreen && !relativeMouseLocked && !barVisibleInFullscreen && (
-        <div
-          onMouseEnter={() => setHoverTopFullscreen(true)}
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            right: 0,
-            height: 7,
-            zIndex: 74,
-            background: "transparent",
+      {isOverlayMode && !isLockedHidden && !relativeMouseLocked && !overlayBarVisible && (
+        <button
+          ref={pullTabRef}
+          type="button"
+          className={`kr-pro-topbar-pull-tab${isDraggingPullTab ? " is-dragging" : ""}`}
+          style={{ left: pullTabLeftPx }}
+          title={t("stage.topBarPullTabHint")}
+          aria-label={t("stage.topBarPullTabHint")}
+          onPointerEnter={(e) => {
+            if (e.pointerType !== "mouse" || pullDragRef.current.active) return;
+            if (hoverDwellTimerRef.current) {
+              window.clearTimeout(hoverDwellTimerRef.current);
+            }
+            hoverDwellTimerRef.current = window.setTimeout(() => {
+              hoverDwellTimerRef.current = 0;
+              if (!pullDragRef.current.active) {
+                setHoverTopOverlay(true);
+              }
+            }, 250);
           }}
-        />
+          onPointerLeave={() => {
+            if (hoverDwellTimerRef.current) {
+              window.clearTimeout(hoverDwellTimerRef.current);
+              hoverDwellTimerRef.current = 0;
+            }
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (hoverDwellTimerRef.current) {
+              window.clearTimeout(hoverDwellTimerRef.current);
+              hoverDwellTimerRef.current = 0;
+            }
+            capturePointerSafe(e.currentTarget, e.pointerId);
+            pullDragRef.current = {
+              active: true,
+              moved: false,
+              pointerId: e.pointerId,
+              startX: e.clientX,
+              startLeftPx: pullTabLeftPx,
+            };
+          }}
+          onPointerMove={(e) => {
+            const g = pullDragRef.current;
+            if (!g.active || g.pointerId !== e.pointerId) return;
+            const dx = e.clientX - g.startX;
+            if (!g.moved && Math.abs(dx) > 4) {
+              g.moved = true;
+              setIsDraggingPullTab(true);
+              if (hoverDwellTimerRef.current) {
+                window.clearTimeout(hoverDwellTimerRef.current);
+                hoverDwellTimerRef.current = 0;
+              }
+            }
+            if (!g.moved) return;
+            const vw = Math.max(240, window.innerWidth || viewportSize.w);
+            const nextLeft = clampDesktopPullTabLeftPx({
+              ratio: (g.startLeftPx + 32 + dx) / vw,
+              viewportWidth: vw,
+              pillWidth: 64,
+              macTrafficLightInset,
+              hasRightAndroidDockRail: !isDesktopTarget,
+            });
+            setDragPullRatio(clampNormalizedRatio((nextLeft + 32) / vw, 0.06, 0.94, 0.5));
+          }}
+          onPointerUp={(e) => {
+            const g = pullDragRef.current;
+            if (!g.active || g.pointerId !== e.pointerId) return;
+            g.active = false;
+            setIsDraggingPullTab(false);
+            if (g.moved) {
+              const finalRatio = dragPullRatio ?? stagePrefs.stageTopBarPullTabRatio;
+              setDragPullRatio(null);
+              const saved = saveStageShortcutPreferences({ stageTopBarPullTabRatio: finalRatio });
+              setStagePrefs(saved);
+            } else {
+              clearHoverTimers();
+              setHoverTopOverlay(true);
+            }
+          }}
+          onPointerCancel={() => {
+            pullDragRef.current.active = false;
+            setIsDraggingPullTab(false);
+            setDragPullRatio(null);
+          }}
+        >
+          <span
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: 999,
+              background: signalColor,
+              flexShrink: 0,
+            }}
+          />
+          <span className="kr-pro-topbar-pull-grip" />
+          <svg
+            width="9"
+            height="9"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{ flexShrink: 0, opacity: 0.8 }}
+          >
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </button>
       )}
 
       <div
         ref={rootRef}
         className={`kr-pro-stage-bar-wrap${isFullscreen ? " is-fullscreen" : ""}${
-          barVisibleInFullscreen ? " is-visible" : ""
-        }`}
+          isEffectivelyPinned ? " is-pinned" : " is-floating-overlay"
+        }${overlayBarVisible ? " is-visible" : ""}`}
         style={
           relativeMouseLocked
             ? { pointerEvents: "none", cursor: "none" }
@@ -1062,11 +1339,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         }
         onClickCapture={blurToolbarButtonOnMouseClick}
         onMouseEnter={() => {
-          if (isFullscreen && !relativeMouseLocked) setHoverTopFullscreen(true);
+          if (hoverLeaveTimerRef.current) {
+            window.clearTimeout(hoverLeaveTimerRef.current);
+            hoverLeaveTimerRef.current = 0;
+          }
+          if (isOverlayMode && !isLockedHidden && !relativeMouseLocked && overlayBarVisible) {
+            setHoverTopOverlay(true);
+          }
         }}
         onMouseLeave={() => {
-          if (isFullscreen && openMenu === "none") {
-            setHoverTopFullscreen(false);
+          if (isOverlayMode && openMenu === "none") {
+            if (hoverLeaveTimerRef.current) {
+              window.clearTimeout(hoverLeaveTimerRef.current);
+            }
+            hoverLeaveTimerRef.current = window.setTimeout(() => {
+              hoverLeaveTimerRef.current = 0;
+              setHoverTopOverlay(false);
+            }, 180);
           }
         }}
       >
@@ -2080,6 +2369,78 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
               <button
                 type="button"
+                className={`kr-pro-icon-btn${topBarMode === "pinned" ? " active" : ""}`}
+                title={
+                  isEffectivelyPinned
+                    ? t("stage.topBarUnpinBtnTitle")
+                    : t("stage.topBarPinBtnTitle")
+                }
+                aria-label={
+                  isEffectivelyPinned
+                    ? t("stage.topBarUnpinBtnTitle")
+                    : t("stage.topBarPinBtnTitle")
+                }
+                aria-pressed={isEffectivelyPinned}
+                onClick={handleToggleTopBarPin}
+              >
+                {isEffectivelyPinned ? (
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <line x1="12" y1="17" x2="12" y2="22" />
+                    <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
+                  </svg>
+                ) : (
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    style={{ transform: "rotate(38deg)" }}
+                  >
+                    <line x1="12" y1="17" x2="12" y2="22" />
+                    <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
+                  </svg>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className={`kr-pro-icon-btn${isLockedHidden ? " active" : ""}`}
+                title={t("stage.topBarLockHideBtnTitle")}
+                aria-label={t("stage.topBarLockHideBtnTitle")}
+                aria-pressed={isLockedHidden}
+                onClick={handleToggleTopBarLockHide}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.95"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+              </button>
+
+              <button
+                type="button"
                 className="kr-pro-icon-btn"
                 title={isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
                 aria-label={isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
@@ -2455,10 +2816,37 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       <button
                         type="button"
                         className={`kr-pro-mini-toggle${floatingBallEnabled ? " active" : ""}`}
-                        onClick={() => setFloatingBallEnabled((v) => !v)}
+                        onClick={handleToggleFloatingBall}
                       >
                         {t("proHome.floatingBallToggle")}
                       </button>
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
+                        {t("stage.topBarModeLabel")}
+                      </span>
+                      <div className="kr-pro-seg-row">
+                        {(
+                          [
+                            { id: "auto" as StageTopBarMode, label: t("stage.topBarModeAuto") },
+                            { id: "pinned" as StageTopBarMode, label: t("stage.topBarModePinned") },
+                            { id: "auto_hide" as StageTopBarMode, label: t("stage.topBarModeAutoHide") },
+                            {
+                              id: "locked_hidden" as StageTopBarMode,
+                              label: t("stage.topBarModeLockedHidden"),
+                            },
+                          ]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`kr-pro-seg-btn${topBarMode === opt.id ? " active" : ""}`}
+                            onClick={() => handleSelectTopBarMode(opt.id)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                     {isDesktopTarget && onToggleRelativeMouse && (
                       <div className="kr-pro-seg-row">
@@ -3280,10 +3668,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       {/* KuKu Pro Draggable Edge-Snapping FloatingBall + Horizontal Bar (`FloatingBallView`, §5.2) */}
       {floatingBallEnabled && activeHost && activeTarget && (
         <div
-          className="kr-pro-fb-anchor"
+          ref={fbAnchorRef}
+          className={`kr-pro-fb-anchor${clampedFb.snappedLeft ? " snapped-left" : ""}`}
           style={{
-            right: fbPos.right,
-            top: fbPos.top,
+            right: clampedFb.right,
+            top: clampedFb.top,
             pointerEvents: relativeMouseLocked ? "none" : undefined,
             cursor: relativeMouseLocked ? "none" : undefined,
           }}
@@ -3291,6 +3680,32 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         >
           {floatingBallExpanded && (
             <div className="kr-pro-fb-bar">
+              {isLockedHidden ? (
+                <button
+                  type="button"
+                  className="kr-pro-fb-item active"
+                  onClick={() => {
+                    setFloatingBallExpanded(false);
+                    handleToggleTopBarLockHide();
+                  }}
+                >
+                  <span>{t("proHome.fbRestoreTopBar")}</span>
+                </button>
+              ) : (
+                isOverlayMode && (
+                  <button
+                    type="button"
+                    className={`kr-pro-fb-item${overlayBarVisible ? " active" : ""}`}
+                    onClick={() => {
+                      setFloatingBallExpanded(false);
+                      clearHoverTimers();
+                      setHoverTopOverlay((v) => !v);
+                    }}
+                  >
+                    <span>{t("proHome.fbExpandTopBar")}</span>
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 className="kr-pro-fb-item"
@@ -3352,7 +3767,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 className="kr-pro-fb-item"
                 onClick={() => {
                   setFloatingBallExpanded(false);
-                  if (isFullscreen) setHoverTopFullscreen(true);
+                  clearHoverTimers();
+                  if (isOverlayMode && !isLockedHidden) {
+                    setHoverTopOverlay(true);
+                  }
                   setOpenMenu("control");
                 }}
               >
@@ -3372,8 +3790,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 moved: false,
                 startX: e.clientX,
                 startY: e.clientY,
-                startRight: fbPos.right,
-                startTop: fbPos.top,
+                startRight: clampedFb.right,
+                startTop: clampedFb.top,
               };
             }}
             onPointerMove={(e) => {
@@ -3383,12 +3801,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               const dy = e.clientY - g.startY;
               if (Math.hypot(dx, dy) > 5) g.moved = true;
               if (!g.moved) return;
-              const maxR = Math.max(12, window.innerWidth - 60);
-              const maxT = Math.max(48, window.innerHeight - 60);
-              setFbPos({
-                right: Math.min(maxR, Math.max(10, g.startRight - dx)),
-                top: Math.min(maxT, Math.max(46, g.startTop + dy)),
+              const next = clampFloatingBallPosition({
+                rightPx: g.startRight - dx,
+                topPx: g.startTop + dy,
+                viewportWidth: window.innerWidth || viewportSize.w,
+                viewportHeight: window.innerHeight || viewportSize.h,
+                hasRightAndroidDockRail: !isDesktopTarget,
               });
+              setFbPos({ right: next.right, top: next.top });
             }}
             onPointerUp={() => {
               const g = fbDragRef.current;
@@ -3396,14 +3816,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               if (!g.moved) {
                 setFloatingBallExpanded((v) => !v);
               } else {
-                // Edge-snap horizontally to nearest side (KuKu Pro FloatingBall behavior)
-                setFbPos((prev) => ({
-                  right:
-                    prev.right > window.innerWidth / 2
-                      ? Math.max(12, window.innerWidth - 58)
-                      : 14,
-                  top: prev.top,
-                }));
+                // Edge-snap horizontally to nearest side while avoiding Android right dock rail
+                setFbPos((prev) => {
+                  const snapped = clampFloatingBallPosition({
+                    rightPx: prev.right,
+                    topPx: prev.top,
+                    viewportWidth: window.innerWidth || viewportSize.w,
+                    viewportHeight: window.innerHeight || viewportSize.h,
+                    hasRightAndroidDockRail: !isDesktopTarget,
+                    snapToEdge: true,
+                  });
+                  return { right: snapped.right, top: snapped.top };
+                });
               }
             }}
           >

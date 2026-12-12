@@ -575,8 +575,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         </div>
 
         {/* Search, Add Device, Group Edit & Refresh Toolbar */}
-        <div className="kr-toolbar">
-          <div style={{ flex: 1, minWidth: 0, position: "relative", display: "flex", alignItems: "center" }}>
+        <div className="kr-toolbar" style={{ flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 160px", minWidth: 140, position: "relative", display: "flex", alignItems: "center" }}>
             <span style={{ position: "absolute", left: 11, color: "var(--text-muted)", pointerEvents: "none", display: "flex" }}>
               <SearchIcon size={15} />
             </span>

@@ -170,6 +170,8 @@ pub struct BuildFlavorInfo {
     pub supports_controller_ui: bool,
     pub supports_agent_target: bool,
     pub os_platform: String,
+    #[serde(default)]
+    pub cpu_arch: String,
     pub policy: EntitlementPolicy,
     #[serde(default)]
     pub is_community_build: bool,
@@ -2495,16 +2497,19 @@ pub fn run() {
                     &boot_data_dir,
                 );
                 let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
-                let tun_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
+                let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                let phys_egress_v6 = kuku_remote::discovery::find_primary_physical_egress_v6_if_tun_active();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "net.env",
                     &format!(
-                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?}",
+                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?} phys_egress_v6={:?}",
                         active_apk_flavor(),
                         lan_ips,
-                        tun_egress.is_some(),
-                        tun_egress
+                        tun_active,
+                        phys_egress,
+                        phys_egress_v6
                     ),
                 );
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
@@ -2717,16 +2722,19 @@ pub fn run() {
                     &data_dir,
                 );
                 let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
-                let tun_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
+                let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                let phys_egress_v6 = kuku_remote::discovery::find_primary_physical_egress_v6_if_tun_active();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "net.env",
                     &format!(
-                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?}",
+                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?} phys_egress_v6={:?}",
                         active_apk_flavor(),
                         lan_ips,
-                        tun_egress.is_some(),
-                        tun_egress
+                        tun_active,
+                        phys_egress,
+                        phys_egress_v6
                     ),
                 );
                 let _ = kuku_proto::init_in_process_crash_hooks(

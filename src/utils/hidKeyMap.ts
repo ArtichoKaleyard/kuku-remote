@@ -349,3 +349,86 @@ export function adaptHidForTargetDesktop(
 
   return { usage: mappedUsage, modifiers: mappedMods };
 }
+
+export interface LiveModifierFlags {
+  ctrl: boolean;
+  shift: boolean;
+  alt: boolean;
+  meta: boolean;
+}
+
+const MODIFIER_FAMILY_DOM_CODES: ReadonlyArray<{
+  flag: keyof LiveModifierFlags;
+  bit: number;
+  codes: readonly string[];
+}> = [
+  { flag: "ctrl", bit: 0x01, codes: ["ControlLeft", "ControlRight"] },
+  { flag: "shift", bit: 0x02, codes: ["ShiftLeft", "ShiftRight"] },
+  { flag: "alt", bit: 0x04, codes: ["AltLeft", "AltRight"] },
+  { flag: "meta", bit: 0x08, codes: ["MetaLeft", "MetaRight", "OSLeft", "OSRight"] },
+];
+
+export function modifierBitForDomCode(code: string): number {
+  for (const fam of MODIFIER_FAMILY_DOM_CODES) {
+    if (fam.codes.includes(code)) {
+      return fam.bit;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Strips the modifier family bit for `releasedCode` on `keyup` unless an opposite-side physical
+ * modifier key of the same family is still held in `heldCodes` or latched in `stickyMask`.
+ * Prevents browsers/WebViews that still report `e.altKey === true` during `Alt` `keyup` from
+ * sending a release packet with the modifier bit still asserted.
+ */
+export function normalizeModifiersForKeyUp(
+  modifiers: number,
+  releasedCode: string,
+  heldCodes: ReadonlyMap<string, number>,
+  stickyMask = 0
+): number {
+  const fam = MODIFIER_FAMILY_DOM_CODES.find((entry) => entry.codes.includes(releasedCode));
+  if (!fam) return modifiers;
+  if ((stickyMask & fam.bit) !== 0) return modifiers;
+  const siblingStillHeld = fam.codes.some((c) => c !== releasedCode && heldCodes.has(c));
+  if (siblingStillHeld) return modifiers;
+  return modifiers & ~fam.bit;
+}
+
+/**
+ * Reconciles `heldHidUsages` (keyed by physical DOM `code` -> adapted remote HID usage) against
+ * live physical modifier flags on an incoming keyboard event.
+ *
+ * Whenever a modifier family (`ctrl`/`shift`/`alt`/`meta`) is reported `false` by the OS/DOM and
+ * not latched by a virtual sticky modifier, any stale left/right entry in `heldHidUsages` for
+ * that family is evicted and its adapted remote HID usage is returned for immediate synthetic
+ * key-up delivery BEFORE the new keystroke is dispatched.
+ */
+export function reconcileStaleHeldModifiers(
+  heldHidUsages: Map<string, number>,
+  liveMods: LiveModifierFlags,
+  options?: {
+    exemptCode?: string;
+    stickyMask?: number;
+  }
+): number[] {
+  const exemptCode = options?.exemptCode;
+  const stickyMask = options?.stickyMask ?? 0;
+  const staleUsages: number[] = [];
+  for (const fam of MODIFIER_FAMILY_DOM_CODES) {
+    if (liveMods[fam.flag] || (stickyMask & fam.bit) !== 0) {
+      continue;
+    }
+    for (const domCode of fam.codes) {
+      if (domCode === exemptCode) continue;
+      const usage = heldHidUsages.get(domCode);
+      if (usage !== undefined) {
+        heldHidUsages.delete(domCode);
+        staleUsages.push(usage);
+      }
+    }
+  }
+  return staleUsages;
+}

@@ -2073,7 +2073,7 @@ export const remoteApi = {
       }
       return;
     }
-    if (typeof navigator !== "undefined" && /iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+    if (typeof window !== "undefined" && isIosClient()) {
       window.open(url, "_blank", "noopener,noreferrer");
     }
   },
@@ -2623,6 +2623,14 @@ export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent || "";
   return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+export function isIpadClient(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    (/ipad/i.test(navigator.userAgent || "") ||
+      (/macintosh/i.test(navigator.userAgent || "") && navigator.maxTouchPoints > 1))
+  );
 }
 
 export async function copyTextSafe(text: string): Promise<boolean> {

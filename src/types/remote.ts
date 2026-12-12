@@ -179,6 +179,7 @@ export interface BuildFlavorInfo {
   supports_agent_target: boolean;
   supports_trackpad_gestures?: boolean;
   os_platform: string;
+  cpu_arch?: string;
   policy: EntitlementPolicy;
   is_community_build?: boolean;
 }

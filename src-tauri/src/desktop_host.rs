@@ -332,6 +332,104 @@ pub struct DesktopInputState {
     pub pending_num_sync: Option<(bool, u64)>,
 }
 
+/// Reconciles `held_modifier_mask` against an incoming `KrpInputPacket::HidKey` packet so that a
+/// dropped, reordered, or OS-swallowed modifier key-up (such as Windows `Alt` / `WH_KEYBOARD_LL`
+/// / WebView2 menu-focus transitions) can NEVER leave a modifier permanently latched on the host.
+///
+/// Returns `(stale_modifier_usages_to_release, effective_modifier_mask)`:
+/// - For a modifier key (`0xE0..=0xE7`):
+///   - Updates `held_modifier_mask` bit `1 << (usage - 0xE0)`.
+///   - On release (`!pressed`), clears that modifier family (`Ctrl=0x11`, `Shift=0x22`, `Alt=0x44`,
+///     `Meta=0x88`) from `packet_modifiers` unless the opposite side of that same family is still
+///     held in `held_modifier_mask`, preventing WebViews that still report `e.altKey == true`
+///     during `Alt` `keyup` from keeping the modifier asserted in the host OS.
+///   - Also clears any *other* modifier family that is `0` in `packet_modifiers` while stale in
+///     `held_modifier_mask`, returning those stale HID usages to release first.
+/// - For a non-modifier key (`!(0xE0..=0xE7)`):
+///   - Treats `packet_modifiers` as authoritative across all 4 modifier families: any family set
+///     in `held_modifier_mask` whose bits are `0` in `packet_modifiers` is cleared and returned
+///     in `stale_modifier_usages_to_release` so the host releases them BEFORE injecting the key.
+///   - Preserves left/right side specificity from surviving `held_modifier_mask` bits whenever
+///     that family IS asserted in `packet_modifiers`, while decoupling from any cleared family.
+pub fn reconcile_held_modifier_mask(
+    held_modifier_mask: &mut u8,
+    usb_hid_usage: u16,
+    pressed: bool,
+    packet_modifiers: u8,
+) -> (Vec<u16>, u8) {
+    const MOD_FAMILIES: [(u8, u16, u16); 4] = [
+        (0x11, 0xE0, 0xE4), // Ctrl (L/R)
+        (0x22, 0xE1, 0xE5), // Shift (L/R)
+        (0x44, 0xE2, 0xE6), // Alt / Option (L/R)
+        (0x88, 0xE3, 0xE7), // Meta / Command / Win (L/R)
+    ];
+
+    let mut stale_usages = Vec::new();
+    if (0xE0..=0xE7).contains(&usb_hid_usage) {
+        let bit = 1u8 << (usb_hid_usage - 0xE0);
+        let self_family = match (usb_hid_usage - 0xE0) & 0x03 {
+            0 => 0x11u8,
+            1 => 0x22u8,
+            2 => 0x44u8,
+            _ => 0x88u8,
+        };
+        if pressed {
+            *held_modifier_mask |= bit;
+        } else {
+            *held_modifier_mask &= !bit;
+        }
+        for &(family, left_hid, right_hid) in &MOD_FAMILIES {
+            if family == self_family {
+                continue;
+            }
+            if (packet_modifiers & family) == 0 && (*held_modifier_mask & family) != 0 {
+                let left_bit = 1u8 << (left_hid - 0xE0);
+                let right_bit = 1u8 << (right_hid - 0xE0);
+                if (*held_modifier_mask & left_bit) != 0 {
+                    stale_usages.push(left_hid);
+                }
+                if (*held_modifier_mask & right_bit) != 0 {
+                    stale_usages.push(right_hid);
+                }
+                *held_modifier_mask &= !family;
+            }
+        }
+        let mut cleaned_packet = packet_modifiers;
+        if !pressed && (*held_modifier_mask & self_family) == 0 {
+            cleaned_packet &= !self_family;
+        } else if pressed {
+            cleaned_packet |= bit;
+        }
+        let effective = cleaned_packet | *held_modifier_mask;
+        (stale_usages, effective)
+    } else {
+        let mut effective = 0u8;
+        for &(family, left_hid, right_hid) in &MOD_FAMILIES {
+            if (packet_modifiers & family) == 0 {
+                if (*held_modifier_mask & family) != 0 {
+                    let left_bit = 1u8 << (left_hid - 0xE0);
+                    let right_bit = 1u8 << (right_hid - 0xE0);
+                    if (*held_modifier_mask & left_bit) != 0 {
+                        stale_usages.push(left_hid);
+                    }
+                    if (*held_modifier_mask & right_bit) != 0 {
+                        stale_usages.push(right_hid);
+                    }
+                    *held_modifier_mask &= !family;
+                }
+            } else {
+                let held_side = *held_modifier_mask & family;
+                effective |= if held_side != 0 {
+                    held_side
+                } else {
+                    packet_modifiers & family
+                };
+            }
+        }
+        (stale_usages, effective)
+    }
+}
+
 /// Translates a `KrpInputPacket::Multitouch` packet arriving at a desktop host (`macOS`, `Windows`,
 /// `Linux`) into an optional `KrpInputPacket::PointerMouse` packet while tracking `state.multitouch_down`.
 ///
@@ -1559,6 +1657,40 @@ mod tests {
         assert!(!st.multitouch_down);
         assert_eq!(st.held_modifier_mask, 0);
         assert!(send_key_combo("release_all_modifiers").is_ok());
+
+        // Stale AltLeft in `held_modifier_mask` is automatically healed when a subsequent `KeyF`
+        // arrives with `modifiers == 0` (e.g. lost/delayed Windows Alt keyup):
+        let mut held_mod = 0u8;
+        let (stale_down, eff_down) = reconcile_held_modifier_mask(&mut held_mod, 0xE2, true, 0x04);
+        assert!(stale_down.is_empty());
+        assert_eq!(held_mod, 0x04);
+        assert_eq!(eff_down, 0x04);
+
+        // Simulate dropped AltLeft keyup followed by plain `KeyF` (`0x09`, `modifiers = 0`):
+        let (stale_f, eff_f) = reconcile_held_modifier_mask(&mut held_mod, 0x09, true, 0x00);
+        assert_eq!(stale_f, vec![0xE2]);
+        assert_eq!(held_mod, 0x00);
+        assert_eq!(eff_f, 0x00);
+
+        // Simulate WebView reporting stale `e.altKey == true` (`0x04`) during `AltLeft` keyup:
+        let _ = reconcile_held_modifier_mask(&mut held_mod, 0xE2, true, 0x04);
+        let (stale_up, eff_up) = reconcile_held_modifier_mask(&mut held_mod, 0xE2, false, 0x04);
+        assert!(stale_up.is_empty());
+        assert_eq!(held_mod, 0x00);
+        assert_eq!(eff_up, 0x00);
+
+        // Holding both Left Alt (`0xE2`) and Right Alt (`0xE6`) keeps Alt active until both release:
+        let _ = reconcile_held_modifier_mask(&mut held_mod, 0xE2, true, 0x04);
+        let _ = reconcile_held_modifier_mask(&mut held_mod, 0xE6, true, 0x04);
+        assert_eq!(held_mod, 0x44);
+        let (_, eff_after_left_up) = reconcile_held_modifier_mask(&mut held_mod, 0xE2, false, 0x04);
+        assert_eq!(held_mod, 0x40);
+        assert_eq!(eff_after_left_up, 0x44);
+        let (_, eff_f_with_ralt) = reconcile_held_modifier_mask(&mut held_mod, 0x09, true, 0x04);
+        assert_eq!(eff_f_with_ralt, 0x40);
+        let (_, eff_after_right_up) = reconcile_held_modifier_mask(&mut held_mod, 0xE6, false, 0x00);
+        assert_eq!(held_mod, 0x00);
+        assert_eq!(eff_after_right_up, 0x00);
 
         // Idle 10-slot Multitouch(0,0) release sweep MUST NOT synthesize a PointerMouse jump to (0,0)!
         let mut idle_st = DesktopInputState {

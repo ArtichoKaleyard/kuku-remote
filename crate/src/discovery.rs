@@ -939,10 +939,10 @@ pub async fn probe_lan_peer_instant(
 fn is_virtual_unix_iface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        "utun", "tun", "tap", "ppp", "wg", "tailscale", "zt", "mihomo", "clash", "meta", "sing",
-        "nekobox", "docker", "podman", "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr",
-        "cni", "flannel", "cali", "cilium", "vmnet", "vmenet", "vboxnet", "bridge", "awdl",
-        "llw", "anpi",
+        "utun", "tun", "tap", "ppp", "ipsec", "cscotun", "gpd", "svpn", "gif", "stf", "wg",
+        "tailscale", "zt", "mihomo", "clash", "meta", "sing", "nekobox", "docker", "podman",
+        "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr", "cni", "flannel", "cali", "cilium",
+        "vmnet", "vmenet", "vboxnet", "bridge", "awdl", "llw", "anpi",
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
@@ -952,10 +952,201 @@ fn is_virtual_unix_iface_name(name: &str) -> bool {
 fn is_tun_proxy_unix_iface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
-        "utun", "tun", "ppp", "mihomo", "clash", "meta", "sing", "nekobox",
+        "utun", "tun", "ppp", "ipsec", "cscotun", "gpd", "svpn", "mihomo", "clash", "meta",
+        "sing", "nekobox",
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_cfnetwork {
+    use std::ffi::{CStr, c_void};
+
+    type CFTypeRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
+
+    #[link(name = "CFNetwork", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNetworkCopySystemProxySettings() -> CFDictionaryRef;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetCount(the_dict: CFDictionaryRef) -> CFIndex;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFDictionaryGetKeysAndValues(
+            the_dict: CFDictionaryRef,
+            keys: *mut *const c_void,
+            values: *mut *const c_void,
+        );
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const libc::c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut libc::c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFNumberGetValue(
+            number: CFTypeRef,
+            the_type: CFIndex,
+            value_ptr: *mut c_void,
+        ) -> u8;
+        fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+    }
+
+    struct OwnedCfRef(CFTypeRef);
+
+    impl Drop for OwnedCfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn create_cf_key(c_str: &CStr) -> Option<OwnedCfRef> {
+        let ptr = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c_str.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        (!ptr.is_null()).then_some(OwnedCfRef(ptr))
+    }
+
+    unsafe fn cf_value_is_nonzero(val: CFTypeRef) -> bool {
+        if val.is_null() {
+            return false;
+        }
+        unsafe {
+            let tid = CFGetTypeID(val);
+            if tid == CFNumberGetTypeID() {
+                let mut num: i64 = 0;
+                CFNumberGetValue(
+                    val,
+                    K_CF_NUMBER_SINT64_TYPE,
+                    (&mut num as *mut i64).cast::<c_void>(),
+                ) != 0
+                    && num != 0
+            } else if tid == CFBooleanGetTypeID() {
+                CFBooleanGetValue(val) != 0
+            } else {
+                false
+            }
+        }
+    }
+
+    unsafe fn dict_has_any_proxy_enabled(dict: CFDictionaryRef, enable_keys: &[OwnedCfRef]) -> bool {
+        if dict.is_null() || unsafe { CFGetTypeID(dict) != CFDictionaryGetTypeID() } {
+            return false;
+        }
+        for key in enable_keys {
+            let val = unsafe { CFDictionaryGetValue(dict, key.0) };
+            if unsafe { cf_value_is_nonzero(val) } {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn query_proxy_or_scoped_vpn(check_scoped_vpn_ifaces: bool) -> bool {
+        unsafe {
+            let root = OwnedCfRef(CFNetworkCopySystemProxySettings());
+            if root.0.is_null() || CFGetTypeID(root.0) != CFDictionaryGetTypeID() {
+                return false;
+            }
+            let enable_cstrs: [&CStr; 4] = [
+                c"HTTPEnable",
+                c"HTTPSEnable",
+                c"SOCKSEnable",
+                c"ProxyAutoConfigEnable",
+            ];
+            let mut enable_keys = Vec::with_capacity(4);
+            for cs in enable_cstrs {
+                if let Some(k) = create_cf_key(cs) {
+                    enable_keys.push(k);
+                }
+            }
+            if dict_has_any_proxy_enabled(root.0, &enable_keys) {
+                return true;
+            }
+            let Some(scoped_key) = create_cf_key(c"__SCOPED__") else {
+                return false;
+            };
+            let scoped = CFDictionaryGetValue(root.0, scoped_key.0);
+            if scoped.is_null() || CFGetTypeID(scoped) != CFDictionaryGetTypeID() {
+                return false;
+            }
+            let count = CFDictionaryGetCount(scoped);
+            if !(1..=128).contains(&count) {
+                return false;
+            }
+            let n = count as usize;
+            let mut keys: Vec<*const c_void> = vec![std::ptr::null(); n];
+            let mut vals: Vec<*const c_void> = vec![std::ptr::null(); n];
+            CFDictionaryGetKeysAndValues(scoped, keys.as_mut_ptr(), vals.as_mut_ptr());
+            let str_tid = CFStringGetTypeID();
+            for (&key_ptr, &val_ptr) in keys.iter().zip(vals.iter()) {
+                if dict_has_any_proxy_enabled(val_ptr, &enable_keys) {
+                    return true;
+                }
+                if check_scoped_vpn_ifaces
+                    && !key_ptr.is_null()
+                    && CFGetTypeID(key_ptr) == str_tid
+                {
+                    let mut buf = [0 as libc::c_char; 64];
+                    if CFStringGetCString(
+                        key_ptr,
+                        buf.as_mut_ptr(),
+                        buf.len() as CFIndex,
+                        K_CF_STRING_ENCODING_UTF8,
+                    ) != 0
+                    {
+                        let iface = CStr::from_ptr(buf.as_ptr())
+                            .to_string_lossy()
+                            .to_ascii_lowercase();
+                        // Do NOT match bare `utun*` keys without proxy enabled because iOS 17/18
+                        // always registers system `utun0` in `__SCOPED__`.
+                        if ["ipsec", "ppp", "tap", "tun"]
+                            .iter()
+                            .any(|pfx| iface.starts_with(pfx))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Queries Darwin `CFNetworkCopySystemProxySettings()` (both macOS and iOS) to detect active OS
+/// HTTP / HTTPS / SOCKS / PAC system proxies configured by GUI clients (Clash/Surge/Shadowrocket/Quantumult).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn has_apple_cfnetwork_system_proxy() -> bool {
+    apple_cfnetwork::query_proxy_or_scoped_vpn(false)
+}
+
+#[cfg(target_os = "ios")]
+fn has_ios_cfnetwork_vpn_or_proxy() -> bool {
+    apple_cfnetwork::query_proxy_or_scoped_vpn(true)
 }
 
 /// Returns `true` when `name` is an Android/Linux/iOS WWAN mobile cellular interface
@@ -1268,71 +1459,82 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
                 let is_up = (flags & libc::IFF_UP) != 0;
                 let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
                 let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                if is_up && !is_loopback {
                     let name = if ifa.ifa_name.is_null() {
                         String::new()
                     } else {
                         CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
                     };
-                    if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                        let o = ip.octets();
-                        if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                            || is_tun_proxy_unix_iface_name(&name)
-                            || (is_clash_or_singbox_tun_ipv4(ip)
-                                && (is_p2p || is_virtual_unix_iface_name(&name)))
-                        {
-                            tun_detected = true;
-                        }
-                        let mask = if !ifa.ifa_netmask.is_null()
-                            && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
-                        {
-                            let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                            std::net::Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr))
-                        } else {
-                            std::net::Ipv4Addr::new(255, 255, 255, 0)
-                        };
-                        let if_idx = if !ifa.ifa_name.is_null() {
-                            let idx = libc::if_nametoindex(ifa.ifa_name);
-                            (idx > 0).then_some(idx)
-                        } else {
-                            None
-                        };
-                        entries.push(UnixIpv4IfaceEntry {
-                            name,
-                            ip,
-                            mask,
-                            if_idx,
-                            is_p2p,
-                        });
-                    } else if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
-                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                        let segs = v6.segments();
-                        let is_fake_v6 =
-                            segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba);
-                        let is_routed_v6 = !v6.is_loopback()
-                            && !v6.is_unspecified()
-                            && (segs[0] & 0xffc0) != 0xfe80;
-                        if is_fake_v6
-                            || (is_routed_v6 && is_tun_proxy_unix_iface_name(&name))
-                            || (!cfg!(any(target_os = "macos", target_os = "ios"))
-                                && (name.starts_with("tun") || name.starts_with("ppp")))
-                        {
-                            tun_detected = true;
-                        }
-                    } else if !cfg!(any(target_os = "macos", target_os = "ios"))
-                        && is_p2p
-                        && (name.starts_with("tun") || name.starts_with("ppp"))
-                    {
+                    let lower_name = name.to_ascii_lowercase();
+                    if lower_name.starts_with("ipsec") || lower_name.starts_with("ppp") {
                         tun_detected = true;
+                    }
+                    if !ifa.ifa_addr.is_null() {
+                        if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                            let o = ip.octets();
+                            if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                                || is_tun_proxy_unix_iface_name(&name)
+                                || (is_clash_or_singbox_tun_ipv4(ip)
+                                    && (is_p2p || is_virtual_unix_iface_name(&name)))
+                            {
+                                tun_detected = true;
+                            }
+                            let mask = if !ifa.ifa_netmask.is_null()
+                                && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                            {
+                                let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                                std::net::Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr))
+                            } else {
+                                std::net::Ipv4Addr::new(255, 255, 255, 0)
+                            };
+                            let if_idx = if !ifa.ifa_name.is_null() {
+                                let idx = libc::if_nametoindex(ifa.ifa_name);
+                                (idx > 0).then_some(idx)
+                            } else {
+                                None
+                            };
+                            entries.push(UnixIpv4IfaceEntry {
+                                name,
+                                ip,
+                                mask,
+                                if_idx,
+                                is_p2p,
+                            });
+                        } else if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                            let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                            let segs = v6.segments();
+                            let is_fake_v6 =
+                                segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba);
+                            let is_routed_v6 = !v6.is_loopback()
+                                && !v6.is_unspecified()
+                                && (segs[0] & 0xffc0) != 0xfe80;
+                            if is_fake_v6
+                                || (is_routed_v6 && is_tun_proxy_unix_iface_name(&name))
+                                || (!cfg!(any(target_os = "macos", target_os = "ios"))
+                                    && lower_name.starts_with("tun"))
+                            {
+                                tun_detected = true;
+                            }
+                        } else if !cfg!(any(target_os = "macos", target_os = "ios"))
+                            && is_p2p
+                            && lower_name.starts_with("tun")
+                        {
+                            tun_detected = true;
+                        }
                     }
                 }
                 cur = ifa.ifa_next;
             }
             libc::freeifaddrs(ifap);
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    if !tun_detected && has_ios_cfnetwork_vpn_or_proxy() {
+        tun_detected = true;
     }
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -1599,19 +1801,24 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
                         let is_up = (flags & libc::IFF_UP) != 0;
                         let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
                         let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                        if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                        if is_up && !is_loopback {
                             let name = if ifa.ifa_name.is_null() {
                                 String::new()
                             } else {
                                 CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
                             };
-                            if !cfg!(any(target_os = "macos", target_os = "ios"))
-                                && is_p2p
-                                && (name.starts_with("tun") || name.starts_with("ppp"))
+                            let lower_name = name.to_ascii_lowercase();
+                            if lower_name.starts_with("ipsec")
+                                || lower_name.starts_with("ppp")
+                                || (!cfg!(any(target_os = "macos", target_os = "ios"))
+                                    && is_p2p
+                                    && lower_name.starts_with("tun"))
                             {
                                 tun_detected = true;
                             }
-                            if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                            if !ifa.ifa_addr.is_null()
+                                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6
+                            {
                                 let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                                 let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                                 let segs = v6.segments();
@@ -1657,6 +1864,11 @@ pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6
                     }
                     libc::freeifaddrs(ifap);
                 }
+            }
+
+            #[cfg(target_os = "ios")]
+            if !tun_detected && has_ios_cfnetwork_vpn_or_proxy() {
+                tun_detected = true;
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2051,6 +2263,7 @@ fn probe_udp_route_v6(target: SocketAddr) -> Option<std::net::Ipv6Addr> {
 fn probe_fallback_udp_routes(
     raw_ips: &mut Vec<std::net::IpAddr>,
     excluded_v4s: &[std::net::Ipv4Addr],
+    excluded_v6s: &[std::net::Ipv6Addr],
 ) {
     let tun_active = is_any_tun_adapter_active();
     let has_phys_172_19 = raw_ips.iter().any(|ip| {
@@ -2082,6 +2295,9 @@ fn probe_fallback_udp_routes(
         SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 53)),
     ] {
         if let Some(v6) = probe_udp_route_v6(v6_probe) {
+            if excluded_v6s.contains(&v6) {
+                continue;
+            }
             let is_overlay_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
             if tun_active && !is_global_unicast_ipv6(v6) && !is_overlay_v6 {
                 continue;
@@ -2099,6 +2315,7 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
     use std::ffi::CStr;
     let mut candidates: Vec<(u8, std::net::IpAddr)> = Vec::new();
     let mut excluded_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut excluded_v6s: Vec<std::net::Ipv6Addr> = Vec::new();
     let (v4_entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
     let has_hw_172_19 = v4_entries.iter().any(|e| {
         !e.is_p2p
@@ -2198,12 +2415,17 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
                         && !is_p2p;
                     let allow_v6 = (is_global_unicast_ipv6(v6)
                         && !is_p2p
-                        && !is_virtual_unix_iface_name(&name))
+                        && !is_virtual_unix_iface_name(&name)
+                        && !is_mobile_cellular_unix_iface_name(&name))
                         || is_overlay_v6
                         || is_non_tun_ula;
-                    if sin6.sin6_scope_id == 0 && is_usable_direct_ipv6(v6) && allow_v6 {
-                        let prio = if is_physical_iface { 2 } else { 3 };
-                        candidates.push((prio, std::net::IpAddr::V6(v6)));
+                    if allow_v6 {
+                        if sin6.sin6_scope_id == 0 && is_usable_direct_ipv6(v6) {
+                            let prio = if is_physical_iface { 2 } else { 3 };
+                            candidates.push((prio, std::net::IpAddr::V6(v6)));
+                        }
+                    } else if !excluded_v6s.contains(&v6) {
+                        excluded_v6s.push(v6);
                     }
                 }
                 cur = ifa.ifa_next;
@@ -2218,7 +2440,9 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
             out.push(ip);
         }
     }
-    probe_fallback_udp_routes(&mut out, &excluded_v4s);
+    if out.is_empty() {
+        probe_fallback_udp_routes(&mut out, &excluded_v4s, &excluded_v6s);
+    }
     out
 }
 
@@ -2338,7 +2562,7 @@ fn collect_windows_lan_raw_ips() -> Vec<std::net::IpAddr> {
         raw_ips
     } else {
         let mut fallback = resolve_hostname_fallback_ips(&tun_proxy_v4s);
-        probe_fallback_udp_routes(&mut fallback, &tun_proxy_v4s);
+        probe_fallback_udp_routes(&mut fallback, &tun_proxy_v4s, &[]);
         fallback
     }
 }
@@ -2346,7 +2570,7 @@ fn collect_windows_lan_raw_ips() -> Vec<std::net::IpAddr> {
 #[cfg(all(not(unix), not(target_os = "windows")))]
 fn collect_non_unix_fallback_lan_raw_ips() -> Vec<std::net::IpAddr> {
     let mut raw_ips = resolve_hostname_fallback_ips(&[]);
-    probe_fallback_udp_routes(&mut raw_ips, &[]);
+    probe_fallback_udp_routes(&mut raw_ips, &[], &[]);
     raw_ips
 }
 
@@ -2891,6 +3115,23 @@ mod tests {
                 !is_mobile_cellular_unix_iface_name(non_cell),
                 "{non_cell} must NOT be classified as mobile cellular WWAN"
             );
+        }
+        #[cfg(unix)]
+        {
+            for vpn_iface in ["ipsec0", "cscotun0", "gpd0", "svpn0"] {
+                assert!(is_tun_proxy_unix_iface_name(vpn_iface), "{vpn_iface} must be tun_proxy");
+                assert!(is_virtual_unix_iface_name(vpn_iface), "{vpn_iface} must be virtual");
+            }
+            for tunnel_iface in ["gif0", "stf0"] {
+                assert!(
+                    is_virtual_unix_iface_name(tunnel_iface),
+                    "{tunnel_iface} must be virtual"
+                );
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let _ = has_apple_cfnetwork_system_proxy();
         }
 
         if find_local_physical_lan_bind_v4(Ipv4Addr::new(172, 19, 0, 1)).is_none()

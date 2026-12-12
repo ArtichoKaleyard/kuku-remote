@@ -805,7 +805,7 @@ jobs:
 
       - name: Stage release files, compute SHA256SUMS.txt & assemble release notes
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.KUKU_RELEASE_PAT || github.token }}
           TAG: ${{ needs.gate-and-ui.outputs.tag }}
         run: |
           set -euo pipefail
@@ -873,7 +873,7 @@ jobs:
 
       - name: Publish to GitHub Releases (with retry for transient HTTP/2 resets)
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.KUKU_RELEASE_PAT || github.token }}
           TAG: ${{ needs.gate-and-ui.outputs.tag }}
           REL_TITLE: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
           IS_PARTIAL: ${{ needs.gate-and-ui.outputs.is_partial }}
@@ -885,7 +885,7 @@ jobs:
           fi
           for attempt in 1 2 3; do
             if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}" && \
+              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md --prerelease=false "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}" && \
                  gh release upload "$TAG" release-files/* --clobber; then
                 exit 0
               fi

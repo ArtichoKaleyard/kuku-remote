@@ -111,7 +111,9 @@ fn blend_adjacent_rgba_groups<const SRC: usize, const DST: usize>(
     // For N+1 -> N, output i always interpolates input i and i+1 in its group.
     // Constant group sizes let the compiler unroll the loop without x-map lookups.
     for ((top, bottom), out) in row0
-        .as_chunks::<SRC>().0.iter()
+        .as_chunks::<SRC>()
+        .0
+        .iter()
         .zip(row1.as_chunks::<SRC>().0)
         .zip(dst.as_chunks_mut::<DST>().0)
     {

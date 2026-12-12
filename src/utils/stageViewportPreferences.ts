@@ -13,6 +13,10 @@ export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
 
 export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
 
+export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
+
+export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">;
+
 export type MobileNativeOrientationCommand =
   | "auto"
   | "auto_landscape"
@@ -54,6 +58,22 @@ export interface StageShortcutPreferences {
   smartClipboardEnabled: boolean;
   /** Freshness window in minutes (`1` | `5` | `15` | `0` for unlimited) for automatic entry/focus clipboard sync. */
   smartClipboardWindowMinutes: SmartClipboardWindowMinutes;
+  /**
+   * Controls the remote stage top bar / top HUD anti-misclick behavior across all controller & target OS combinations:
+   * - `"auto"` (default): Desktop docks in windowed mode & collapses to a narrow draggable pull-tab in fullscreen; Mobile shows collapsible top HUD.
+   * - `"pinned"`: Desktop keeps top bar docked as a non-overlapping flex row even in fullscreen; Mobile keeps top HUD expanded.
+   * - `"auto_hide"`: Desktop collapses top bar to the narrow draggable pull-tab in both windowed and fullscreen; Mobile collapses top HUD to a draggable side-edge tab.
+   * - `"locked_hidden"`: Completely hides and locks top bar / top pull-tab / mobile top HUD against top-edge misclicks; auto-enables side FloatingBall on desktop and restores via FloatingBall, Mobile Control Center, or `Ctrl+Alt+Shift+H`.
+   */
+  stageTopBarMode: StageTopBarMode;
+  /** Remembers the last non-locked top bar mode so unlocking from `"locked_hidden"` restores the user's prior preference. */
+  stageTopBarPrevMode: StageNonLockedTopBarMode;
+  /** Normalized horizontal center ratio (`[0.06, 0.94]`) of the ~64px draggable top pull-tab on desktop/web stages. */
+  stageTopBarPullTabRatio: number;
+  /** Persists visibility of the edge-snapping stage FloatingBall (auto-enabled when entering `"locked_hidden"`). */
+  stageFloatingBallEnabled: boolean;
+  /** Normalized vertical position ratio (`[0.12, 0.86]`) of the collapsed mobile top HUD edge reveal tab, avoiding `y=0` browser/app close buttons. */
+  mobileTopHudRailRatio: number;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -75,6 +95,11 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileDefaultOrientation: "auto_landscape",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
+  stageTopBarMode: "auto",
+  stageTopBarPrevMode: "auto",
+  stageTopBarPullTabRatio: 0.5,
+  stageFloatingBallEnabled: false,
+  mobileTopHudRailRatio: 0.26,
 };
 
 function getStorageSafe(): Storage | null {
@@ -128,6 +153,158 @@ export function normalizeMobileStageOrientationMode(
     return val;
   }
   return fallback;
+}
+
+export function normalizeStageTopBarMode(
+  val: unknown,
+  fallback: StageTopBarMode = DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode
+): StageTopBarMode {
+  if (val === "auto" || val === "pinned" || val === "auto_hide" || val === "locked_hidden") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeStageNonLockedTopBarMode(
+  val: unknown,
+  fallback: StageNonLockedTopBarMode = DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPrevMode
+): StageNonLockedTopBarMode {
+  if (val === "auto" || val === "pinned" || val === "auto_hide") {
+    return val;
+  }
+  return fallback;
+}
+
+export function clampNormalizedRatio(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 10000) / 10000));
+}
+
+/**
+ * Returns `true` when `DesktopStageBar` should occupy its dedicated 38px flex row above the
+ * remote canvas (guaranteeing 0px overlap with remote browser tabs, macOS menu bar, or window close buttons).
+ */
+export function isDesktopTopBarEffectivelyPinned(
+  mode: StageTopBarMode,
+  isFullscreen: boolean
+): boolean {
+  if (mode === "pinned") return true;
+  if (mode === "auto") return !isFullscreen;
+  return false;
+}
+
+/**
+ * Computes the next `StageNonLockedTopBarMode` when the user clicks the Pin / Collapse button on `DesktopStageBar`.
+ */
+export function computeNextPinToggleTopBarMode(
+  currentMode: StageTopBarMode,
+  isFullscreen: boolean
+): StageNonLockedTopBarMode {
+  const currentlyPinned = isDesktopTopBarEffectivelyPinned(currentMode, isFullscreen);
+  if (currentlyPinned) {
+    return isFullscreen ? "auto" : "auto_hide";
+  }
+  return isFullscreen ? "pinned" : "auto";
+}
+
+/**
+ * Computes the preference patch for toggling `"locked_hidden"` mode (`🔒 锁定隐藏顶栏` / `Ctrl+Alt+Shift+H`),
+ * automatically linking `stageFloatingBallEnabled = true` when locking so touch and mouse users always have
+ * an off-top-edge restore entry.
+ */
+export function computeToggleLockHideTopBarPatch(
+  prefs: Pick<
+    StageShortcutPreferences,
+    "stageTopBarMode" | "stageTopBarPrevMode" | "stageFloatingBallEnabled"
+  >,
+  enableFloatingBallOnLock = true
+): {
+  patch: Partial<StageShortcutPreferences>;
+  locked: boolean;
+} {
+  if (prefs.stageTopBarMode !== "locked_hidden") {
+    const prevMode: StageNonLockedTopBarMode = normalizeStageNonLockedTopBarMode(
+      prefs.stageTopBarMode,
+      prefs.stageTopBarPrevMode
+    );
+    return {
+      locked: true,
+      patch: {
+        stageTopBarMode: "locked_hidden",
+        stageTopBarPrevMode: prevMode,
+        stageFloatingBallEnabled: enableFloatingBallOnLock
+          ? true
+          : prefs.stageFloatingBallEnabled,
+      },
+    };
+  }
+  const restoredMode = normalizeStageNonLockedTopBarMode(prefs.stageTopBarPrevMode, "auto");
+  return {
+    locked: false,
+    patch: {
+      stageTopBarMode: restoredMode,
+    },
+  };
+}
+
+/**
+ * Computes a clamped pixel `left` position for the ~64px top pull-tab capsule so it never overlaps
+ * macOS overlay traffic lights (`x < 84px`) or the right-edge Android action dock rail (`54px`).
+ */
+export function clampDesktopPullTabLeftPx(params: {
+  ratio: number;
+  viewportWidth: number;
+  pillWidth?: number;
+  macTrafficLightInset?: number;
+  hasRightAndroidDockRail?: boolean;
+}): number {
+  const pillW = Math.max(40, params.pillWidth ?? 64);
+  const vw = Math.max(240, params.viewportWidth || 1200);
+  const minLeft = Math.max(14, (params.macTrafficLightInset ?? 10) > 40 ? 84 : 14);
+  const rightReserve = params.hasRightAndroidDockRail ? 68 : 14;
+  const maxLeft = Math.max(minLeft, vw - pillW - rightReserve);
+  const safeRatio = clampNormalizedRatio(params.ratio, 0.06, 0.94, 0.5);
+  const desiredLeft = Math.round(vw * safeRatio - pillW / 2);
+  return Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+}
+
+/**
+ * Clamps the edge-snapping `FloatingBall` horizontal `right` offset so it avoids the 54px right-side
+ * `.kr-android-dock-rail` when controlling Android/iOS targets and reports `snappedLeft` so the expanded
+ * quick-action bar always opens inward toward the center of the viewport without clipping off-screen.
+ */
+export function clampFloatingBallPosition(params: {
+  rightPx: number;
+  topPx: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  hasRightAndroidDockRail: boolean;
+  snapToEdge?: boolean;
+}): { right: number; top: number; snappedLeft: boolean } {
+  const vw = Math.max(280, params.viewportWidth || 1200);
+  const vh = Math.max(240, params.viewportHeight || 720);
+  const ballSize = 44;
+  const minRight = params.hasRightAndroidDockRail ? 68 : 14;
+  const maxRight = Math.max(minRight, vw - ballSize - 14);
+  const minTop = 52;
+  const maxTop = Math.max(minTop, vh - ballSize - 16);
+  let clampedRight = Math.min(maxRight, Math.max(minRight, Math.round(params.rightPx)));
+  const clampedTop = Math.min(maxTop, Math.max(minTop, Math.round(params.topPx)));
+  const midpointRight = (minRight + maxRight) / 2;
+  if (params.snapToEdge) {
+    clampedRight = clampedRight > midpointRight ? maxRight : minRight;
+  }
+  return {
+    right: clampedRight,
+    top: clampedTop,
+    snappedLeft: clampedRight > midpointRight,
+  };
 }
 
 /**
@@ -215,6 +392,32 @@ function normalizeStageShortcutPreferences(
       parsed.smartClipboardWindowMinutes,
       DEFAULT_STAGE_SHORTCUT_PREFS.smartClipboardWindowMinutes
     ),
+    stageTopBarMode: normalizeStageTopBarMode(
+      parsed.stageTopBarMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode
+    ),
+    stageTopBarPrevMode: normalizeStageNonLockedTopBarMode(
+      parsed.stageTopBarPrevMode,
+      parsed.stageTopBarMode && parsed.stageTopBarMode !== "locked_hidden"
+        ? normalizeStageNonLockedTopBarMode(parsed.stageTopBarMode, "auto")
+        : DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPrevMode
+    ),
+    stageTopBarPullTabRatio: clampNormalizedRatio(
+      parsed.stageTopBarPullTabRatio,
+      0.06,
+      0.94,
+      DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPullTabRatio
+    ),
+    stageFloatingBallEnabled:
+      typeof parsed.stageFloatingBallEnabled === "boolean"
+        ? parsed.stageFloatingBallEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.stageFloatingBallEnabled,
+    mobileTopHudRailRatio: clampNormalizedRatio(
+      parsed.mobileTopHudRailRatio,
+      0.12,
+      0.86,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileTopHudRailRatio
+    ),
   };
 }
 
@@ -285,6 +488,40 @@ export function saveStageShortcutPreferences(
             current.smartClipboardWindowMinutes
           )
         : current.smartClipboardWindowMinutes,
+    stageTopBarMode:
+      patch.stageTopBarMode !== undefined
+        ? normalizeStageTopBarMode(patch.stageTopBarMode, current.stageTopBarMode)
+        : current.stageTopBarMode,
+    stageTopBarPrevMode:
+      patch.stageTopBarPrevMode !== undefined
+        ? normalizeStageNonLockedTopBarMode(patch.stageTopBarPrevMode, current.stageTopBarPrevMode)
+        : patch.stageTopBarMode !== undefined && patch.stageTopBarMode !== "locked_hidden"
+        ? normalizeStageNonLockedTopBarMode(patch.stageTopBarMode, current.stageTopBarPrevMode)
+        : current.stageTopBarPrevMode,
+    stageTopBarPullTabRatio:
+      patch.stageTopBarPullTabRatio !== undefined
+        ? clampNormalizedRatio(
+            patch.stageTopBarPullTabRatio,
+            0.06,
+            0.94,
+            current.stageTopBarPullTabRatio
+          )
+        : current.stageTopBarPullTabRatio,
+    stageFloatingBallEnabled:
+      patch.stageFloatingBallEnabled !== undefined
+        ? Boolean(patch.stageFloatingBallEnabled)
+        : patch.stageTopBarMode === "locked_hidden"
+        ? true
+        : current.stageFloatingBallEnabled,
+    mobileTopHudRailRatio:
+      patch.mobileTopHudRailRatio !== undefined
+        ? clampNormalizedRatio(
+            patch.mobileTopHudRailRatio,
+            0.12,
+            0.86,
+            current.mobileTopHudRailRatio
+          )
+        : current.mobileTopHudRailRatio,
   };
   const storage = getStorageSafe();
   if (storage) {

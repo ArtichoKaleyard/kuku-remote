@@ -1,0 +1,193 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  clampDesktopPullTabLeftPx,
+  clampFloatingBallPosition,
+  computeNextPinToggleTopBarMode,
+  computeToggleLockHideTopBarPatch,
+  DEFAULT_STAGE_SHORTCUT_PREFS,
+  isDesktopTopBarEffectivelyPinned,
+  loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
+} from "./stageViewportPreferences.ts";
+
+function installMockWindow(): Map<string, string> {
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+    },
+  });
+  Object.defineProperty(globalThis, "CustomEvent", {
+    configurable: true,
+    writable: true,
+    value: class MockCustomEvent {
+      type: string;
+      detail: unknown;
+      constructor(type: string, init?: { detail?: unknown }) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+  });
+  return store;
+}
+
+void describe("stageViewportPreferences top bar anti-misclick modes", () => {
+  void it("resolves effective pin state across windowed and fullscreen modes", () => {
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto", false), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto", true), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("pinned", false), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("pinned", true), true);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto_hide", false), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("auto_hide", true), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("locked_hidden", false), false);
+    assert.equal(isDesktopTopBarEffectivelyPinned("locked_hidden", true), false);
+  });
+
+  void it("toggles pin <-> pull-tab cleanly in both windowed and fullscreen modes", () => {
+    // Windowed: default 'auto' (pinned) -> 'auto_hide' (pull-tab) -> 'auto' (pinned)
+    assert.equal(computeNextPinToggleTopBarMode("auto", false), "auto_hide");
+    assert.equal(computeNextPinToggleTopBarMode("auto_hide", false), "auto");
+    assert.equal(computeNextPinToggleTopBarMode("pinned", false), "auto_hide");
+
+    // Fullscreen: default 'auto' (pull-tab) -> 'pinned' (docked non-overlapping) -> 'auto' (pull-tab)
+    assert.equal(computeNextPinToggleTopBarMode("auto", true), "pinned");
+    assert.equal(computeNextPinToggleTopBarMode("pinned", true), "auto");
+    assert.equal(computeNextPinToggleTopBarMode("auto_hide", true), "pinned");
+  });
+
+  void it("locks top bar with floating ball auto-link on desktop and restores previous mode on unlock", () => {
+    installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.stageTopBarMode, DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarMode);
+    assert.equal(initial.stageFloatingBallEnabled, false);
+
+    // User pins top bar in fullscreen, then locks/hides via button or Ctrl+Alt+Shift+H
+    const pinnedPrefs = saveStageShortcutPreferences({ stageTopBarMode: "pinned" });
+    assert.equal(pinnedPrefs.stageTopBarMode, "pinned");
+    assert.equal(pinnedPrefs.stageTopBarPrevMode, "pinned");
+
+    const lockStep = computeToggleLockHideTopBarPatch(pinnedPrefs, true);
+    assert.equal(lockStep.locked, true);
+    const lockedPrefs = saveStageShortcutPreferences(lockStep.patch);
+    assert.equal(lockedPrefs.stageTopBarMode, "locked_hidden");
+    assert.equal(lockedPrefs.stageTopBarPrevMode, "pinned");
+    assert.equal(lockedPrefs.stageFloatingBallEnabled, true);
+
+    // Unlocking restores exact prior 'pinned' mode
+    const unlockStep = computeToggleLockHideTopBarPatch(lockedPrefs, true);
+    assert.equal(unlockStep.locked, false);
+    const unlockedPrefs = saveStageShortcutPreferences(unlockStep.patch);
+    assert.equal(unlockedPrefs.stageTopBarMode, "pinned");
+  });
+
+  void it("does not force desktop floating ball when locking mobile top HUD", () => {
+    installMockWindow();
+    const prefs = loadStageShortcutPreferences();
+    const mobileLock = computeToggleLockHideTopBarPatch(prefs, false);
+    const saved = saveStageShortcutPreferences(mobileLock.patch);
+    assert.equal(saved.stageTopBarMode, "locked_hidden");
+    assert.equal(saved.stageFloatingBallEnabled, false);
+  });
+
+  void it("clamps top pull-tab away from macOS overlay traffic lights and Android right dock rail", () => {
+    // macOS standalone overlay window (`macTrafficLightInset = 76`) clamps left edge >= 84px
+    const macLeft = clampDesktopPullTabLeftPx({
+      ratio: 0.01,
+      viewportWidth: 1200,
+      pillWidth: 64,
+      macTrafficLightInset: 76,
+      hasRightAndroidDockRail: false,
+    });
+    assert.equal(macLeft, 84);
+
+    // Standard Windows/Linux window (`macTrafficLightInset = 10`) allows left edge down to 40px (0.06 ratio) or >= 14px
+    const winLeft = clampDesktopPullTabLeftPx({
+      ratio: 0.5,
+      viewportWidth: 1000,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      hasRightAndroidDockRail: false,
+    });
+    assert.equal(winLeft, 468);
+
+    // Controlling Android/iOS target on desktop reserves 68px on the right for the 54px dock rail
+    const androidTargetRight = clampDesktopPullTabLeftPx({
+      ratio: 0.99,
+      viewportWidth: 1000,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      hasRightAndroidDockRail: true,
+    });
+    assert.equal(androidTargetRight, 1000 - 64 - 68);
+  });
+
+  void it("snaps floating ball away from Android right dock rail and detects left-edge inward expansion", () => {
+    // Desktop target right snap -> 14px, snappedLeft = false
+    const desktopRight = clampFloatingBallPosition({
+      rightPx: 30,
+      topPx: 90,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: false,
+      snapToEdge: true,
+    });
+    assert.equal(desktopRight.right, 14);
+    assert.equal(desktopRight.snappedLeft, false);
+
+    // Android target right snap -> 68px (clears 54px right dock rail!), snappedLeft = false
+    const androidRight = clampFloatingBallPosition({
+      rightPx: 20,
+      topPx: 90,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: true,
+      snapToEdge: true,
+    });
+    assert.equal(androidRight.right, 68);
+    assert.equal(androidRight.snappedLeft, false);
+
+    // Dragged past center to left side -> snaps to left edge (`1280 - 44 - 14 = 1222`), snappedLeft = true
+    const leftEdge = clampFloatingBallPosition({
+      rightPx: 980,
+      topPx: 120,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      hasRightAndroidDockRail: true,
+      snapToEdge: true,
+    });
+    assert.equal(leftEdge.right, 1222);
+    assert.equal(leftEdge.snappedLeft, true);
+  });
+});

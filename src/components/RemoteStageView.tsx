@@ -29,7 +29,9 @@ import {
   type ViewportTransform,
 } from "../utils/kukuDesktopInput";
 import {
+  clampNormalizedRatio,
   loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
   STAGE_PREFS_SYNC_EVENT,
   type StageShortcutPreferences,
 } from "../utils/stageViewportPreferences";
@@ -237,6 +239,7 @@ interface RemoteStageViewProps {
   onToggleMinimap?: () => void;
   edgePushGlow?: EdgePushGlowState;
   stageHudToast?: string | null;
+  onShowStageHudToast?: (msg: string, durationMs?: number) => void;
   toolbarForceRevealed?: boolean;
   forceExitFullscreenNonce?: number;
   handoffHold?: { newVersion: string; reconnected: boolean } | null;
@@ -707,6 +710,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onToggleMinimap,
     edgePushGlow = { left: 0, right: 0, top: 0, bottom: 0 },
     stageHudToast = null,
+    onShowStageHudToast,
     toolbarForceRevealed = false,
     forceExitFullscreenNonce = 0,
     handoffHold = null,
@@ -835,8 +839,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       const detail = (ev as CustomEvent<StageShortcutPreferences>).detail;
       setStagePrefs(detail ?? loadStageShortcutPreferences());
     };
+    const onStorage = () => {
+      setStagePrefs(loadStageShortcutPreferences());
+    };
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
-    return () => window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   // Measure `displayFrameSize` of `stageWrapRef` inner content-box across both desktop & mobile
@@ -919,6 +930,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [autoHideToolbar, setAutoHideToolbar] = useState(false);
   const [toolbarAutoHidden, setToolbarAutoHidden] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [mobileTopHudCollapsed, setMobileTopHudCollapsed] = useState(false);
+  const [mobileTopHudTempExpanded, setMobileTopHudTempExpanded] = useState(false);
+  const [mobileTopHudDragRatio, setMobileTopHudDragRatio] = useState<number | null>(null);
+  const mobileTopHudDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    pointerId: number;
+    startY: number;
+    startRatio: number;
+  }>({ active: false, moved: false, pointerId: -1, startY: 0, startRatio: 0.26 });
+
+  useEffect(() => {
+    setMobileTopHudCollapsed(false);
+    setMobileTopHudTempExpanded(false);
+    setSignalPopupOpen(false);
+    setLagPopupOpen(false);
+  }, [stagePrefs.stageTopBarMode]);
   const [edgeShortcutsVisible, setEdgeShortcutsVisible] = useState(true);
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
@@ -1112,15 +1140,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   // Show interactive 3-step KuKu Gesture Guide once on first mobile desktop session
   useEffect(() => {
     if (!hasFirstFrame || !isDesktopTarget || typeof window === "undefined") return;
-    const isMobile =
+    const isMobileStage =
+      isMobile ||
+      isIosClient() ||
       window.matchMedia("(max-width: 900px)").matches ||
       /android|iphone|ipad/i.test(navigator.userAgent);
-    if (!isMobile) return;
+    if (!isMobileStage) return;
     if (!window.localStorage.getItem(GUIDE_SEEN_KEY)) {
       window.localStorage.setItem(GUIDE_SEEN_KEY, "1");
       setGestureGuideOpen(true);
     }
-  }, [hasFirstFrame, isDesktopTarget]);
+  }, [hasFirstFrame, isDesktopTarget, isMobile]);
 
   // Auto-hide 4-button bar after 4s idle when `autoHideToolbar` is enabled
   useEffect(() => {
@@ -2594,6 +2624,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onSelectTarget={onSelectTarget}
           onRefreshHosts={onRefreshHosts}
           onShowToast={onShowToast}
+          onShowStageHudToast={onShowStageHudToast}
           onCloseTab={() => {
             onDisconnectSession?.();
           }}
@@ -2762,7 +2793,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     : "padding 0.18s cubic-bezier(0.22, 1, 0.36, 1)",
                 }}
                 onPointerDown={(e) => {
-                  if (toolbarAutoHidden) setToolbarAutoHidden(false);
                   const targetEl = e.target as HTMLElement | null;
                   if (
                     !desktopLockedPointerActive &&
@@ -2857,8 +2887,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   e.preventDefault();
                 }}
               >
-                {/* Mobile Minimal Translucent Top HUD: Row 1 = Back Pill ONLY; Row 2 (shifted down) = Signal Button + Conditional Lag Warning Button */}
+                {/* Mobile Minimal Translucent Top HUD: Row 1 = Back Pill ONLY; Row 2 (shifted down) = Signal Button + Conditional Lag Warning Button + Anti-Mistouch Collapse */}
                 {isMobile && (() => {
+                  const isTopHudLockedHidden =
+                    stagePrefs.stageTopBarMode === "locked_hidden" && !toolbarForceRevealed;
+                  if (isTopHudLockedHidden) {
+                    return null;
+                  }
                   const effRtt = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost.rtt_ms || 0;
                   const isNetworkLagging = Boolean(
                     activeHost.connected &&
@@ -2876,6 +2911,103 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       : 3;
                   const signalColor =
                     signalBars === 1 ? "#ef4444" : signalBars === 2 ? "#f59e0b" : "#22c55e";
+                  const isTopHudCollapsed =
+                    !toolbarForceRevealed &&
+                    (mobileTopHudCollapsed ||
+                      (stagePrefs.stageTopBarMode === "auto_hide" && !mobileTopHudTempExpanded));
+                  if (isTopHudCollapsed) {
+                    const effectiveRailRatio =
+                      mobileTopHudDragRatio ?? stagePrefs.mobileTopHudRailRatio;
+                    return (
+                      <button
+                        type="button"
+                        className="kr-kuku-top-hud-reveal-tab kr-kuku-floating-ctl"
+                        aria-label={t("kuku.expandTopHudAria")}
+                        title={t("kuku.expandTopHudAria")}
+                        style={{ top: `${Math.round(effectiveRailRatio * 1000) / 10}%` }}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          capturePointerSafe(e.currentTarget, e.pointerId);
+                          mobileTopHudDragRef.current = {
+                            active: true,
+                            moved: false,
+                            pointerId: e.pointerId,
+                            startY: e.clientY,
+                            startRatio: effectiveRailRatio,
+                          };
+                        }}
+                        onPointerMove={(e) => {
+                          e.stopPropagation();
+                          const g = mobileTopHudDragRef.current;
+                          if (!g.active || g.pointerId !== e.pointerId) return;
+                          const dy = e.clientY - g.startY;
+                          if (!g.moved && Math.abs(dy) > 5) {
+                            g.moved = true;
+                          }
+                          if (!g.moved) return;
+                          const wrapH = Math.max(
+                            220,
+                            stageWrapRef?.current?.clientHeight ||
+                              (typeof window !== "undefined" ? window.innerHeight : 640)
+                          );
+                          const nextRatio = clampNormalizedRatio(
+                            g.startRatio + dy / wrapH,
+                            0.12,
+                            0.86,
+                            0.26
+                          );
+                          setMobileTopHudDragRatio(nextRatio);
+                        }}
+                        onPointerUp={(e) => {
+                          e.stopPropagation();
+                          const g = mobileTopHudDragRef.current;
+                          if (!g.active || g.pointerId !== e.pointerId) return;
+                          g.active = false;
+                          if (g.moved) {
+                            const finalRatio =
+                              mobileTopHudDragRatio ?? stagePrefs.mobileTopHudRailRatio;
+                            setMobileTopHudDragRatio(null);
+                            const saved = saveStageShortcutPreferences({
+                              mobileTopHudRailRatio: finalRatio,
+                            });
+                            setStagePrefs(saved);
+                          } else {
+                            setMobileTopHudCollapsed(false);
+                            if (stagePrefs.stageTopBarMode === "auto_hide") {
+                              setMobileTopHudTempExpanded(true);
+                            }
+                          }
+                        }}
+                        onPointerCancel={(e) => {
+                          e.stopPropagation();
+                          mobileTopHudDragRef.current.active = false;
+                          setMobileTopHudDragRatio(null);
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 999,
+                            background: signalColor,
+                            boxShadow: `0 0 6px ${signalColor}`,
+                          }}
+                        />
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <polyline points="9 18 15 12 9 6" />
+                        </svg>
+                      </button>
+                    );
+                  }
                   const speedBytesKB = liveSpeedKbps / 8;
                   const liveSpeedText =
                     speedBytesKB < 0.5
@@ -3177,6 +3309,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               </span>
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            title={t("kuku.collapseTopHudAria")}
+                            aria-label={t("kuku.collapseTopHudAria")}
+                            className="kr-kuku-floating-ctl"
+                            onClick={() => {
+                              setSignalPopupOpen(false);
+                              setLagPopupOpen(false);
+                              setMobileTopHudTempExpanded(false);
+                              setMobileTopHudCollapsed(true);
+                            }}
+                            style={{
+                              pointerEvents: "auto",
+                              width: 28,
+                              height: 28,
+                              padding: 0,
+                              borderRadius: 7,
+                              border: "1px solid rgba(255, 255, 255, 0.14)",
+                              background: "rgba(24, 26, 34, 0.84)",
+                              color: "rgba(244, 244, 245, 0.88)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              cursor: "pointer",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <svg
+                              width="14"
+                              height="14"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.1"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <polyline points="11 17 6 12 11 7" />
+                              <polyline points="18 17 13 12 18 7" />
+                            </svg>
+                          </button>
                         </div>
 
                         {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Codec + Encryption + Copy All) */}
@@ -5012,6 +5187,21 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         >
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                             <polyline points="15 18 9 12 15 6" />
+                          </svg>
+                        </button>
+                      )}
+
+                      {!isLandscapeStage && toolbarAutoHidden && (
+                        <button
+                          type="button"
+                          className="kr-kuku-portrait-reveal-pill kr-kuku-floating-ctl"
+                          aria-label={t("stage.expandRailAria")}
+                          onClick={() => {
+                            setToolbarAutoHidden(false);
+                          }}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="18 15 12 9 6 15" />
                           </svg>
                         </button>
                       )}

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { isIosClient, isIpadClient, remoteApi } from "../api/remote";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import type {
   BuildFlavorInfo,
@@ -47,22 +47,63 @@ function saveTicket(ticket: CloudFeedbackLookupTicket): CloudFeedbackLookupTicke
 
 function detectLocalSystemPreview(flavorInfo: BuildFlavorInfo | null): FeedbackSystemDiagnostics {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const isIosOrIpad =
+    flavorInfo?.os_platform === "ios" ||
+    flavorInfo?.os_platform === "ipados" ||
+    isIosClient();
+
   let osVer = flavorInfo?.os_platform ?? "unknown";
-  if (/Mac OS X ([0-9_]+)/i.test(ua)) {
-    osVer = `macOS ${RegExp.$1.replace(/_/g, ".")}`;
-  } else if (/Windows NT ([0-9.]+)/i.test(ua)) {
-    osVer = `Windows NT ${RegExp.$1}`;
-  } else if (/Android ([0-9.]+)/i.test(ua)) {
-    osVer = `Android ${RegExp.$1}`;
-  } else if (/OS ([0-9_]+) like Mac OS X/i.test(ua)) {
-    osVer = `iOS ${RegExp.$1.replace(/_/g, ".")}`;
+  const iosLikeMatch = ua.match(/OS ([0-9_]+) like Mac OS X/i);
+  const macMatch = ua.match(/Mac OS X ([0-9_]+)/i);
+  const winMatch = ua.match(/Windows NT ([0-9.]+)/i);
+  const androidMatch = ua.match(/Android ([0-9.]+)/i);
+  if (isIosOrIpad) {
+    if (isIpadClient()) {
+      osVer = iosLikeMatch ? `iPadOS ${iosLikeMatch[1].replace(/_/g, ".")}` : "iPadOS";
+    } else {
+      osVer = iosLikeMatch ? `iOS ${iosLikeMatch[1].replace(/_/g, ".")}` : "iOS";
+    }
+  } else if (macMatch) {
+    osVer = `macOS ${macMatch[1].replace(/_/g, ".")}`;
+  } else if (winMatch) {
+    osVer = `Windows NT ${winMatch[1]}`;
+  } else if (androidMatch) {
+    osVer = `Android ${androidMatch[1]}`;
   } else if (/Linux/i.test(ua)) {
     osVer = "Linux";
   }
-  const scr =
-    typeof window !== "undefined" && window.screen
-      ? `${window.screen.width}×${window.screen.height} @${window.devicePixelRatio || 1}x`
-      : null;
+
+  const rawArch = (flavorInfo?.cpu_arch ?? "").trim().toLowerCase();
+  let cpuArch: string;
+  if (rawArch) {
+    cpuArch =
+      rawArch === "aarch64" || rawArch === "arm64"
+        ? "arm64"
+        : rawArch === "x86_64" || rawArch === "amd64" || rawArch === "x64"
+        ? "x64"
+        : rawArch;
+  } else if (
+    isIosOrIpad ||
+    /arm64|aarch64/i.test(ua) ||
+    (flavorInfo?.os_platform ?? "").toLowerCase().includes("arm64")
+  ) {
+    cpuArch = "arm64";
+  } else {
+    cpuArch = "x64";
+  }
+
+  let scr: string | null = null;
+  if (typeof window !== "undefined" && window.screen) {
+    const baseScr = `${window.screen.width}×${window.screen.height} @${window.devicePixelRatio || 1}x`;
+    const vw = Math.round(window.innerWidth || 0);
+    const vh = Math.round(window.innerHeight || 0);
+    const hasSplitViewport =
+      vw > 0 &&
+      vh > 0 &&
+      (vw !== window.screen.width || vh !== window.screen.height);
+    scr = hasSplitViewport ? `${baseScr} (viewport ${vw}×${vh})` : baseScr;
+  }
+
   const mem =
     typeof navigator !== "undefined" && "deviceMemory" in navigator
       ? Number((navigator as unknown as { deviceMemory?: number }).deviceMemory) || null
@@ -71,7 +112,7 @@ function detectLocalSystemPreview(flavorInfo: BuildFlavorInfo | null): FeedbackS
   return {
     os_platform: flavorInfo?.os_platform ?? "desktop",
     os_version: osVer,
-    cpu_arch: /arm64|aarch64/i.test(ua) || (flavorInfo?.os_platform ?? "").includes("arm64") ? "arm64" : "x64",
+    cpu_arch: cpuArch,
     memory_gb: mem,
     screen_info: scr,
     extra_summary: flavorInfo?.flavor ? `edition=${flavorInfo.flavor}` : null,
@@ -154,7 +195,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   const appVersion = flavorInfo?.app_version ?? "0.1.8.0010";
   const isZh = language.toLowerCase().startsWith("zh");
-  const sysPreview = useMemo(() => detectLocalSystemPreview(flavorInfo), [flavorInfo]);
+  const sysPreview = useMemo(() => {
+    void open;
+    return detectLocalSystemPreview(flavorInfo);
+  }, [flavorInfo, open]);
   const sysPreviewText = useMemo(() => {
     const parts = [sysPreview.os_platform, sysPreview.os_version, sysPreview.cpu_arch];
     if (sysPreview.screen_info) parts.push(sysPreview.screen_info);
@@ -345,7 +389,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           width: "100%",
           maxWidth: 560,
           maxHeight: "88vh",
-          padding: 18,
+          padding: "clamp(12px, 4vw, 18px)",
           display: "flex",
           flexDirection: "column",
           gap: 12,
@@ -365,11 +409,11 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           </button>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
           <button
             type="button"
             className={`kr-btn ${tab === "about" ? "primary" : ""}`}
-            style={{ fontSize: 12 }}
+            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
             onClick={() => setTab("about")}
           >
             {t("app.aboutTabInfo")}
@@ -377,7 +421,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           <button
             type="button"
             className={`kr-btn ${tab === "feedback" ? "primary" : ""}`}
-            style={{ fontSize: 12 }}
+            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
             onClick={() => setTab("feedback")}
           >
             {t("app.aboutTabFeedback")}
@@ -385,7 +429,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           <button
             type="button"
             className={`kr-btn ${tab === "history" ? "primary" : ""}`}
-            style={{ fontSize: 12 }}
+            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
             onClick={() => setTab("history")}
           >
             {t("app.aboutTabHistory", { count: tickets.length })}
@@ -643,7 +687,17 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     type="file"
                     accept="image/png,image/jpeg,image/webp"
                     multiple
-                    style={{ display: "none" }}
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    style={{
+                      position: "fixed",
+                      left: "50%",
+                      top: "50%",
+                      width: 1,
+                      height: 1,
+                      opacity: 0,
+                      pointerEvents: "none",
+                    }}
                     onChange={(e) => {
                       const files = Array.from(e.target.files ?? []);
                       files.slice(0, 3 - screenshots.length).forEach(appendImageFile);

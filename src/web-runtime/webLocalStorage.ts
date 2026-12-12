@@ -131,7 +131,8 @@ function detectBrowserDeviceName(): string {
 
   let os = "Web";
   if (/Windows/i.test(ua)) os = "Windows";
-  else if (/iPhone|iPad|iPod/i.test(ua)) os = "iOS";
+  else if (/iPad/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) os = "iPadOS";
+  else if (/iPhone|iPod/i.test(ua)) os = "iOS";
   else if (/Android/i.test(ua)) os = "Android";
   else if (/Macintosh|Mac OS X/i.test(ua)) os = "macOS";
   else if (/Linux/i.test(ua)) os = "Linux";

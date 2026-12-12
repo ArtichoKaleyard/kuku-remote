@@ -70,13 +70,35 @@ const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
 const K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
 
+const K_CG_EVENT_SOURCE_PRIVATE: i32 = -1;
 const K_CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 const K_CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
-/// Explicit modifier bits controlled by `modifiers_to_cg_flags`; intrinsic non-modifier key bits
+/// Lower-16-bit device-dependent modifier masks (`IOLLEvent.h`):
+/// `NX_DEVICELCTLKEYMASK` (0x01) | `NX_DEVICELSHIFTKEYMASK` (0x02) | `NX_DEVICERSHIFTKEYMASK` (0x04)
+/// | `NX_DEVICELCMDKEYMASK` (0x08) | `NX_DEVICERCMDKEYMASK` (0x10)
+/// | `NX_DEVICELALTKEYMASK` (0x20) | `NX_DEVICERALTKEYMASK` (0x40) | `NX_DEVICERCTLKEYMASK` (0x2000).
+const K_CG_NX_DEVICE_LCTRL: u64 = 0x0000_0001;
+const K_CG_NX_DEVICE_LSHIFT: u64 = 0x0000_0002;
+const K_CG_NX_DEVICE_RSHIFT: u64 = 0x0000_0004;
+const K_CG_NX_DEVICE_LCMD: u64 = 0x0000_0008;
+const K_CG_NX_DEVICE_RCMD: u64 = 0x0000_0010;
+const K_CG_NX_DEVICE_LALT: u64 = 0x0000_0020;
+const K_CG_NX_DEVICE_RALT: u64 = 0x0000_0040;
+const K_CG_NX_DEVICE_RCTRL: u64 = 0x0000_2000;
+const K_CG_DEVICE_DEPENDENT_MODIFIER_MASK: u64 = K_CG_NX_DEVICE_LCTRL
+    | K_CG_NX_DEVICE_LSHIFT
+    | K_CG_NX_DEVICE_RSHIFT
+    | K_CG_NX_DEVICE_LCMD
+    | K_CG_NX_DEVICE_RCMD
+    | K_CG_NX_DEVICE_LALT
+    | K_CG_NX_DEVICE_RALT
+    | K_CG_NX_DEVICE_RCTRL;
+/// Explicit modifier bits controlled by `modifiers_to_cg_flags` (both device-independent and
+/// lower-16-bit device-dependent bits); intrinsic non-modifier key bits
 /// (`kCGEventFlagMaskNumericPad = 0x0020_0000`, `kCGEventFlagMaskSecondaryFn = 0x0080_0000`)
 /// initialized by `CGEventCreateKeyboardEvent` on Arrow / Function / Navigation keys MUST be preserved
 /// so WindowServer Symbolic HotKeys (`⌃+←/→/↑/↓` Space switch & Mission Control) match physical Magic Keyboards.
@@ -84,7 +106,8 @@ const K_CG_EXPLICIT_MODIFIER_CLEAR_MASK: u64 = K_CG_EVENT_FLAG_ALPHA_SHIFT
     | K_CG_EVENT_FLAG_SHIFT
     | K_CG_EVENT_FLAG_CONTROL
     | K_CG_EVENT_FLAG_ALTERNATE
-    | K_CG_EVENT_FLAG_COMMAND;
+    | K_CG_EVENT_FLAG_COMMAND
+    | K_CG_DEVICE_DEPENDENT_MODIFIER_MASK;
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const KUKU_SYNTHETIC_EVENT_MAGIC: i64 = 0x4B55_4B55_524D_5431;
 const RTLD_LAZY: i32 = 0x1;
@@ -2430,7 +2453,7 @@ fn post_mouse_event_with_flags(
         return;
     }
     unsafe {
-        let src = CGEventSourceCreate(1);
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
         let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
         if !ev.is_null() {
             CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, KUKU_SYNTHETIC_EVENT_MAGIC);
@@ -2441,9 +2464,7 @@ fn post_mouse_event_with_flags(
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
             }
-            if cg_flags != 0 {
-                CGEventSetFlags(ev, cg_flags);
-            }
+            CGEventSetFlags(ev, cg_flags);
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
         }
@@ -2554,17 +2575,29 @@ fn post_mouse_event_ex(
 
 fn modifiers_to_cg_flags(modifiers: u8) -> u64 {
     let mut f = 0u64;
-    if (modifiers & (0x01 | 0x10)) != 0 {
-        f |= K_CG_EVENT_FLAG_CONTROL;
+    if (modifiers & 0x01) != 0 {
+        f |= K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_LCTRL;
     }
-    if (modifiers & (0x02 | 0x20)) != 0 {
-        f |= K_CG_EVENT_FLAG_SHIFT;
+    if (modifiers & 0x10) != 0 {
+        f |= K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_RCTRL;
     }
-    if (modifiers & (0x04 | 0x40)) != 0 {
-        f |= K_CG_EVENT_FLAG_ALTERNATE;
+    if (modifiers & 0x02) != 0 {
+        f |= K_CG_EVENT_FLAG_SHIFT | K_CG_NX_DEVICE_LSHIFT;
     }
-    if (modifiers & (0x08 | 0x80)) != 0 {
-        f |= K_CG_EVENT_FLAG_COMMAND;
+    if (modifiers & 0x20) != 0 {
+        f |= K_CG_EVENT_FLAG_SHIFT | K_CG_NX_DEVICE_RSHIFT;
+    }
+    if (modifiers & 0x04) != 0 {
+        f |= K_CG_EVENT_FLAG_ALTERNATE | K_CG_NX_DEVICE_LALT;
+    }
+    if (modifiers & 0x40) != 0 {
+        f |= K_CG_EVENT_FLAG_ALTERNATE | K_CG_NX_DEVICE_RALT;
+    }
+    if (modifiers & 0x08) != 0 {
+        f |= K_CG_EVENT_FLAG_COMMAND | K_CG_NX_DEVICE_LCMD;
+    }
+    if (modifiers & 0x80) != 0 {
+        f |= K_CG_EVENT_FLAG_COMMAND | K_CG_NX_DEVICE_RCMD;
     }
     f
 }
@@ -2588,10 +2621,11 @@ pub fn release_all_modifiers() {
         return;
     }
     unsafe {
-        let src = CGEventSourceCreate(1);
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
         for kc in [55u16, 54, 56, 60, 58, 61, 59, 62, 63] {
             let ev = CGEventCreateKeyboardEvent(src, kc, false);
             if !ev.is_null() {
+                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
                 CGEventSetFlags(ev, 0);
                 CGEventSetIntegerValueField(
                     ev,
@@ -2867,7 +2901,7 @@ pub fn dispatch_input(
             {
                 let flags = modifiers_to_cg_flags(state.held_modifier_mask);
                 unsafe {
-                    let src = CGEventSourceCreate(1);
+                    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
                     let ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wy, wx, 0);
                     if !ev.is_null() {
                         CGEventSetIntegerValueField(
@@ -2906,9 +2940,7 @@ pub fn dispatch_input(
                                 cg_momentum_phase,
                             );
                         }
-                        if flags != 0 {
-                            CGEventSetFlags(ev, flags);
-                        }
+                        CGEventSetFlags(ev, flags);
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev.cast());
                     }
@@ -3020,7 +3052,7 @@ pub fn dispatch_input(
                             0
                         };
                     unsafe {
-                        let src = CGEventSourceCreate(1);
+                        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
                         let ev = CGEventCreateKeyboardEvent(src, 0x3F, *pressed);
                         if !ev.is_null() {
                             CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
@@ -3040,24 +3072,38 @@ pub fn dispatch_input(
                 }
                 return Ok(());
             }
-            if (0xE0..=0xE7).contains(usb_hid_usage) {
-                let bit = 1u8 << (*usb_hid_usage - 0xE0);
-                if *pressed {
-                    state.held_modifier_mask |= bit;
-                } else {
-                    state.held_modifier_mask &= !bit;
-                }
-            }
+            let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
+                &mut state.held_modifier_mask,
+                *usb_hid_usage,
+                *pressed,
+                *modifiers,
+            );
+            let is_modifier_usage = (0xE0..=0xE7).contains(usb_hid_usage);
             if let Some(kc) = hid_usage_to_macos_keycode(*usb_hid_usage) {
-                let flags = modifiers_to_cg_flags(*modifiers | state.held_modifier_mask);
+                let flags = modifiers_to_cg_flags(effective_mods);
                 if !cfg!(test) {
                     unsafe {
-                        // kCGEventSourceStateHIDSystemState = 1 ensures clean delivery without inheriting
-                        // stale host modifier state across AppKit, Electron, and terminal apps, while
-                        // `apply_cg_keyboard_flags` preserves intrinsic Arrow/F-key SecondaryFn/NumericPad flags.
-                        let src = CGEventSourceCreate(1);
+                        // `kCGEventSourceStatePrivate = -1` isolates synthetic keystrokes from
+                        // stale host HID modifier state across WindowServer/AppKit/Electron, while
+                        // `apply_cg_keyboard_flags` strips leaked lower-16-bit `NX_DEVICE*` bits
+                        // and preserves intrinsic Arrow/F-key SecondaryFn/NumericPad flags.
+                        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
+                        for stale_hid in &stale_mods {
+                            if let Some(stale_kc) = hid_usage_to_macos_keycode(*stale_hid) {
+                                let rel = CGEventCreateKeyboardEvent(src, stale_kc, false);
+                                if !rel.is_null() {
+                                    CGEventSetType(rel, K_CG_EVENT_FLAGS_CHANGED);
+                                    apply_cg_keyboard_flags(rel, flags, state.fn_globe_held);
+                                    CGEventPost(K_CG_HID_EVENT_TAP, rel);
+                                    CFRelease(rel.cast());
+                                }
+                            }
+                        }
                         let ev = CGEventCreateKeyboardEvent(src, kc, *pressed);
                         if !ev.is_null() {
+                            if is_modifier_usage {
+                                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                            }
                             apply_cg_keyboard_flags(ev, flags, state.fn_globe_held);
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev.cast());
@@ -3072,7 +3118,7 @@ pub fn dispatch_input(
         }
         KrpInputPacket::TextCommit(text) => {
             unsafe {
-                let src = CGEventSourceCreate(1);
+                let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
                 let mut utf16_run: Vec<u16> = Vec::new();
                 let flush_run = |buf: &mut Vec<u16>| {
                     if buf.is_empty() {
@@ -3781,7 +3827,7 @@ fn tap_macos_combo_with_up_flags(keycode: u16, down_flags: u64, up_flags: u64) {
         return;
     }
     unsafe {
-        let src = CGEventSourceCreate(1);
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
         let down = CGEventCreateKeyboardEvent(src, keycode, true);
         if !down.is_null() {
             apply_cg_keyboard_flags(down, down_flags, false);
@@ -4544,5 +4590,62 @@ mod macos_host_tests {
 
         let bad_err = send_key_combo("bogus_nonexistent_chord").unwrap_err();
         assert!(bad_err.starts_with("INVALID_ARGUMENT:"));
+    }
+
+    #[test]
+    fn macos_modifier_flags_and_dispatch_heal_stale_option_on_plain_f() {
+        assert_eq!(modifiers_to_cg_flags(0), 0);
+        assert_eq!(
+            modifiers_to_cg_flags(0x04),
+            K_CG_EVENT_FLAG_ALTERNATE | K_CG_NX_DEVICE_LALT
+        );
+        assert_eq!(
+            modifiers_to_cg_flags(0x40),
+            K_CG_EVENT_FLAG_ALTERNATE | K_CG_NX_DEVICE_RALT
+        );
+        assert_ne!(K_CG_EXPLICIT_MODIFIER_CLEAR_MASK & K_CG_NX_DEVICE_LALT, 0);
+        assert_ne!(K_CG_EXPLICIT_MODIFIER_CLEAR_MASK & K_CG_NX_DEVICE_RALT, 0);
+
+        let mon = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Main".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let mut st = DesktopInputState::default();
+        // Press AltLeft -> held_modifier_mask becomes 0x04
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::HidKey {
+                usb_hid_usage: 0xE2,
+                pressed: true,
+                modifiers: 0x04,
+                lock_flags: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.held_modifier_mask, 0x04);
+
+        // Even if AltLeft keyup was lost on the wire, a plain `KeyF` (`modifiers = 0`) MUST
+        // clear stale AltLeft from `held_modifier_mask` immediately instead of latching Option+F!
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::HidKey {
+                usb_hid_usage: 0x09,
+                pressed: true,
+                modifiers: 0x00,
+                lock_flags: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.held_modifier_mask, 0x00);
     }
 }

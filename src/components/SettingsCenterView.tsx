@@ -50,6 +50,7 @@ import {
   SelfHostedRelayQuickDeployCard,
 } from "./SelfHostedRelayDeployModal";
 import {
+  computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
@@ -57,6 +58,7 @@ import {
   type MobileStageOrientationMode,
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
+  type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
 
 export type SettingsMenuSection =
@@ -4124,6 +4126,111 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   updateStagePrefs({
                                     mobileImeShortcutBarMode: opt.mode,
                                   } as Partial<StageShortcutPreferences>);
+                                }}
+                                style={{
+                                  flex: "1 0 0px",
+                                  minWidth: 0,
+                                  height: 30,
+                                  borderRadius: 6,
+                                  border: active
+                                    ? "1px solid var(--border-subtle)"
+                                    : "1px solid transparent",
+                                  background: active ? "var(--bg-surface)" : "transparent",
+                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
+                                  fontSize: 12,
+                                  fontWeight: active ? 600 : 500,
+                                  cursor: "pointer",
+                                  boxShadow: active ? "var(--shadow-sm)" : "none",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  padding: "0 6px",
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(() => {
+                    const currentTopBarMode: StageTopBarMode =
+                      isMobile && stagePrefs.stageTopBarMode === "pinned"
+                        ? "auto"
+                        : stagePrefs.stageTopBarMode ?? "auto";
+                    const topBarOptions: Array<{
+                      mode: StageTopBarMode;
+                      label: string;
+                    }> = isMobile
+                      ? [
+                          { mode: "auto", label: t("stage.topBarModeAuto") },
+                          { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
+                          { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
+                        ]
+                      : [
+                          { mode: "auto", label: t("stage.topBarModeAuto") },
+                          { mode: "pinned", label: t("stage.topBarModePinned") },
+                          { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
+                          { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
+                        ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {isMobile
+                              ? t("kuku.mobileTopHudModeTitle")
+                              : t("stage.topBarModeLabel")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {isMobile
+                              ? t("kuku.mobileTopHudModeDesc")
+                              : t("stage.topBarModeDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={
+                            isMobile
+                              ? t("kuku.mobileTopHudModeTitle")
+                              : t("stage.topBarModeLabel")
+                          }
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {topBarOptions.map((opt) => {
+                            const active = currentTopBarMode === opt.mode;
+                            return (
+                              <button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  if (opt.mode === "locked_hidden") {
+                                    const { patch } = computeToggleLockHideTopBarPatch(
+                                      stagePrefs,
+                                      !isMobile
+                                    );
+                                    updateStagePrefs(patch);
+                                  } else {
+                                    updateStagePrefs({ stageTopBarMode: opt.mode });
+                                  }
                                 }}
                                 style={{
                                   flex: "1 0 0px",

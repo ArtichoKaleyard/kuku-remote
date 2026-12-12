@@ -5289,15 +5289,30 @@ pub fn dispatch_input(
         if let KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
+            modifiers,
             ..
         } = packet
-            && (0xE0..=0xE7).contains(usb_hid_usage)
         {
-            let bit = 1u8 << (*usb_hid_usage - 0xE0);
-            if *pressed {
-                state.held_modifier_mask |= bit;
-            } else {
-                state.held_modifier_mask &= !bit;
+            let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
+                &mut state.held_modifier_mask,
+                *usb_hid_usage,
+                *pressed,
+                *modifiers,
+            );
+            for stale_hid in stale_mods {
+                let release_pkt = KrpInputPacket::HidKey {
+                    usb_hid_usage: stale_hid,
+                    pressed: false,
+                    modifiers: effective_mods,
+                    lock_flags: 0,
+                };
+                if is_wayland_session() {
+                    if !try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0)) {
+                        let _ = try_dispatch_via_xtest(monitor, state, &release_pkt, (0, 0));
+                    }
+                } else if !try_dispatch_via_xtest(monitor, state, &release_pkt, (0, 0)) {
+                    let _ = try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0));
+                }
             }
         }
 

@@ -34,6 +34,9 @@ import {
   HID_LOCK_NUM_SYNC,
   keyboardEventLockFlags,
   keyboardEventModifiersMask,
+  modifierBitForDomCode,
+  normalizeModifiersForKeyUp,
+  reconcileStaleHeldModifiers,
   resolveKeyboardEventHid,
 } from "./utils/hidKeyMap";
 import {
@@ -138,6 +141,7 @@ import { HostAntiFraudConfirmModal } from "./components/HostAntiFraudConfirmModa
 import { WebLoginPersistenceToggle } from "./components/WebLocalStateCard";
 import { QuickExitController } from "./utils/quickExitDetector";
 import {
+  computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
   saveStageShortcutPreferences,
@@ -353,7 +357,7 @@ function isMobileClient(): boolean {
   if (typeof window === "undefined") return false;
   return (
     isIosClient() ||
-    window.matchMedia("(max-width: 760px)").matches ||
+    window.matchMedia("(max-width: 900px)").matches ||
     /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
   );
 }
@@ -387,6 +391,19 @@ function parseQueryLaunchUri(): RemoteAppLaunchUri | null {
 export default function App() {
   const { t, language, setLanguage, locales } = useI18n();
   const [windowView] = useState<QueryWindowView>(() => parseQueryWindowView());
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 900px)").matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 900px)");
+    const onChange = (ev: MediaQueryListEvent) => setIsNarrowViewport(ev.matches);
+    setIsNarrowViewport(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [flavorInfo, setFlavorInfo] = useState<BuildFlavorInfo | null>(null);
   const flavorInfoRef = useRef<BuildFlavorInfo | null>(null);
   flavorInfoRef.current = flavorInfo;
@@ -5113,6 +5130,43 @@ export default function App() {
         return;
       }
 
+      // 0. Global Top Bar Lock/Hide Toggle (`Ctrl+Alt+Shift+H`) across all controllers & targets (including View-Only & Android/iOS targets)
+      if (
+        !e.repeat &&
+        e.ctrlKey &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.metaKey &&
+        (e.code === "KeyH" || e.key === "h" || e.key === "H")
+      ) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        releaseAllHeldKeys(true);
+        const mobileClient = isMobileClient();
+        const { patch, locked } = computeToggleLockHideTopBarPatch(
+          stageShortcutPrefsRef.current,
+          !mobileClient
+        );
+        const nextPrefs = saveStageShortcutPreferences(patch);
+        stageShortcutPrefsRef.current = nextPrefs;
+        setStageShortcutPrefs(nextPrefs);
+        if (locked) {
+          if (toolbarForceTimerRef.current) {
+            window.clearTimeout(toolbarForceTimerRef.current);
+            toolbarForceTimerRef.current = 0;
+          }
+          setToolbarForceRevealed(false);
+          showStageHudToast(
+            tNow(mobileClient ? "stage.topBarLockedMobileToast" : "stage.topBarLockedToast"),
+            2400
+          );
+        } else {
+          revealStageToolbarTemporarily(2600);
+          showStageHudToast(tNow("stage.topBarRestoredToast"), 1500);
+        }
+        return;
+      }
+
       // 1. Inspect physical `e.code` for Double-Tap `Ctrl` / Double-Tap `Esc` BEFORE OS HID remapping!
       const knownClientOs = flavorInfoRef.current?.os_platform;
       const isDesktopInputClient =
@@ -5312,8 +5366,9 @@ export default function App() {
       if (rawUsage !== undefined) {
         e.preventDefault();
         lastStageUserInputAtRef.current = performance.now();
+        const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
         const rawMods = activeIsDesktop
-          ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
+          ? keyboardEventModifiersMask(e) | stickyMask
           : 0;
         const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
         const adapted = activeIsDesktop
@@ -5326,6 +5381,28 @@ export default function App() {
           : { usage: rawUsage, modifiers: rawMods };
         const isLatchingLockKey =
           adapted.usage === 0x39 || adapted.usage === 0x47 || adapted.usage === 0x53;
+
+        if (activeIsDesktop) {
+          const staleModUsages = reconcileStaleHeldModifiers(
+            heldHidUsagesRef.current,
+            {
+              ctrl: e.ctrlKey,
+              shift: e.shiftKey,
+              alt: e.altKey,
+              meta: e.metaKey,
+            },
+            { exemptCode: effCode, stickyMask }
+          );
+          for (const staleUsage of staleModUsages) {
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              staleUsage,
+              false,
+              adapted.modifiers,
+              lockFlags
+            );
+          }
+        }
 
         // macOS `Cmd+<key>` swallowed keyup fix: flush stale non-modifier keys on Meta chords
         if (isLocalMacClient() && e.metaKey && adapted.usage < 0xe0) {
@@ -5376,12 +5453,15 @@ export default function App() {
 
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName?.toLowerCase();
-      if (
+      const isEditableTarget =
         tag === "input" ||
         tag === "textarea" ||
         tag === "select" ||
-        Boolean(targetEl?.isContentEditable)
-      ) {
+        Boolean(targetEl?.isContentEditable);
+
+      const resolvedUp = resolveKeyboardEventHid(e);
+      const effUpCode = resolvedUp?.code ?? e.code;
+      if (isEditableTarget && !heldHidUsagesRef.current.has(effUpCode)) {
         return;
       }
 
@@ -5392,7 +5472,7 @@ export default function App() {
             knownUpClientOs === "macos" ||
             knownUpClientOs === "linux"
           : !isMobileClient();
-      if (isDesktopUpClient && activeIsDesktop) {
+      if (isDesktopUpClient && activeIsDesktop && !isEditableTarget) {
         if (quickExitRef.current.handleKeyUp(e.code)) {
           e.preventDefault();
           return;
@@ -5404,16 +5484,24 @@ export default function App() {
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
 
-      const resolvedUp = resolveKeyboardEventHid(e);
-      const effUpCode = resolvedUp?.code ?? e.code;
       const rawUsage = fullHidKeyboard
         ? resolvedUp?.usage
         : ANDROID_HID_MAP[effUpCode];
       const sentUsage = heldHidUsagesRef.current.get(effUpCode);
       if (rawUsage !== undefined || sentUsage !== undefined) {
-        e.preventDefault();
+        if (!isEditableTarget) {
+          e.preventDefault();
+        }
+        clearMacChordTimer(effUpCode);
+        heldHidUsagesRef.current.delete(effUpCode);
+        const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
         const rawMods = activeIsDesktop
-          ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
+          ? normalizeModifiersForKeyUp(
+              keyboardEventModifiersMask(e) | stickyMask,
+              effUpCode,
+              heldHidUsagesRef.current,
+              stickyMask
+            )
           : 0;
         const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
         const adapted =
@@ -5426,8 +5514,27 @@ export default function App() {
               )
             : { usage: sentUsage ?? rawUsage ?? 0, modifiers: rawMods };
         const releaseUsage = sentUsage ?? adapted.usage;
-        clearMacChordTimer(effUpCode);
-        heldHidUsagesRef.current.delete(effUpCode);
+        if (activeIsDesktop) {
+          const staleModUsages = reconcileStaleHeldModifiers(
+            heldHidUsagesRef.current,
+            {
+              ctrl: e.ctrlKey,
+              shift: e.shiftKey,
+              alt: e.altKey,
+              meta: e.metaKey,
+            },
+            { exemptCode: effUpCode, stickyMask }
+          );
+          for (const staleUsage of staleModUsages) {
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              staleUsage,
+              false,
+              adapted.modifiers,
+              lockFlags
+            );
+          }
+        }
         void remoteApi.sendRemoteHidKey(
           hostNow.host_id,
           releaseUsage,
@@ -5494,21 +5601,60 @@ export default function App() {
     ) => {
       const activeEl = document.activeElement as HTMLElement | null;
       const activeTag = activeEl?.tagName?.toLowerCase();
-      if (
-        (activeTag === "input" ||
-          activeTag === "textarea" ||
-          activeTag === "select" ||
-          Boolean(activeEl?.isContentEditable)) &&
-        !ctrl &&
-        !alt &&
-        !meta
-      ) {
-        return;
+      const isEditableActive =
+        activeTag === "input" ||
+        activeTag === "textarea" ||
+        activeTag === "select" ||
+        Boolean(activeEl?.isContentEditable);
+      if (isEditableActive) {
+        if (!down) {
+          // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
+          if (!heldHidUsagesRef.current.has(code) && modifierBitForDomCode(code) === 0) {
+            return;
+          }
+        } else if (modifierBitForDomCode(code) !== 0 || (!ctrl && !alt && !meta)) {
+          return;
+        }
       }
-      if (viewOnlyModeRef.current) return;
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
+      if (
+        down &&
+        !repeat &&
+        ctrl &&
+        alt &&
+        shift &&
+        !meta &&
+        code === "KeyH"
+      ) {
+        releaseAllHeldKeys(true);
+        const tNow = tFuncRef.current;
+        const mobileClient = isMobileClient();
+        const { patch, locked } = computeToggleLockHideTopBarPatch(
+          stageShortcutPrefsRef.current,
+          !mobileClient
+        );
+        const nextPrefs = saveStageShortcutPreferences(patch);
+        stageShortcutPrefsRef.current = nextPrefs;
+        setStageShortcutPrefs(nextPrefs);
+        if (locked) {
+          if (toolbarForceTimerRef.current) {
+            window.clearTimeout(toolbarForceTimerRef.current);
+            toolbarForceTimerRef.current = 0;
+          }
+          setToolbarForceRevealed(false);
+          showStageHudToast(
+            tNow(mobileClient ? "stage.topBarLockedMobileToast" : "stage.topBarLockedToast"),
+            2400
+          );
+        } else {
+          revealStageToolbarTemporarily(2600);
+          showStageHudToast(tNow("stage.topBarRestoredToast"), 1500);
+        }
+        return;
+      }
+      if (viewOnlyModeRef.current) return;
       if (
         down &&
         !repeat &&
@@ -5532,11 +5678,18 @@ export default function App() {
       const resolved = resolveKeyboardEventHid({ code });
       const rawUsage = fullHidKeyboard ? resolved?.usage : ANDROID_HID_MAP[code];
       if (rawUsage === undefined) return;
-      let rawMods = stickyModifiersRef.current;
+      const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
+      let rawMods = stickyMask;
       if (ctrl) rawMods |= 0x01;
       if (shift) rawMods |= 0x02;
       if (alt) rawMods |= 0x04;
       if (meta) rawMods |= 0x08;
+      let previouslySentUsage: number | undefined;
+      if (!down) {
+        previouslySentUsage = heldHidUsagesRef.current.get(code);
+        heldHidUsagesRef.current.delete(code);
+        rawMods = normalizeModifiersForKeyUp(rawMods, code, heldHidUsagesRef.current, stickyMask);
+      }
       let lockFlags = 0;
       if (activeIsDesktop) {
         lockFlags = HID_LOCK_CAPS_SYNC | (capsLock ? HID_LOCK_CAPS_ON : 0);
@@ -5576,6 +5729,22 @@ export default function App() {
         }
       }
       lastStageUserInputAtRef.current = performance.now();
+      if (activeIsDesktop) {
+        const staleModUsages = reconcileStaleHeldModifiers(
+          heldHidUsagesRef.current,
+          { ctrl, shift, alt, meta },
+          { exemptCode: code, stickyMask }
+        );
+        for (const staleUsage of staleModUsages) {
+          void remoteApi.sendRemoteHidKey(
+            hostNow.host_id,
+            staleUsage,
+            false,
+            adapted.modifiers,
+            lockFlags
+          );
+        }
+      }
       if (down) {
         if (!repeat && adapted.usage !== 0x39 && adapted.usage !== 0x47 && adapted.usage !== 0x53) {
           heldHidUsagesRef.current.set(code, adapted.usage);
@@ -5588,8 +5757,7 @@ export default function App() {
           lockFlags
         );
       } else {
-        const releaseUsage = heldHidUsagesRef.current.get(code) ?? adapted.usage;
-        heldHidUsagesRef.current.delete(code);
+        const releaseUsage = previouslySentUsage ?? adapted.usage;
         void remoteApi.sendRemoteHidKey(
           hostNow.host_id,
           releaseUsage,
@@ -10623,7 +10791,7 @@ export default function App() {
       });
   };
 
-  const isMobileUi = isMobileClient();
+  const isMobileUi = isMobileClient() || isNarrowViewport;
 
   const eligibleSecondDisplayHosts = useMemo(
     () => buildEligibleSecondDisplayHosts(hosts, cloudNodes, selfDeviceId),
@@ -11677,6 +11845,7 @@ export default function App() {
       }}
       edgePushGlow={edgePushGlow}
       stageHudToast={stageHudToast}
+      onShowStageHudToast={showStageHudToast}
       toolbarForceRevealed={toolbarForceRevealed}
       forceExitFullscreenNonce={forceExitFullscreenNonce}
       handoffHold={
@@ -12255,7 +12424,14 @@ export default function App() {
         <div className="kr-modal-backdrop" onClick={() => setAccountModalOpen(false)}>
           <form
             className="kr-card"
-            style={{ width: "100%", maxWidth: 410, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}
+            style={{
+              width: "100%",
+              maxWidth: 410,
+              padding: "clamp(12px, 4vw, 18px)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
@@ -12314,8 +12490,8 @@ export default function App() {
               <>
                 <div
                   style={{
-                    display: "grid",
-                    gridTemplateColumns: isMobileUi ? "1fr 1fr 1fr" : "repeat(4, 1fr)",
+                    display: "flex",
+                    flexWrap: "wrap",
                     gap: 6,
                   }}
                 >
@@ -12323,7 +12499,7 @@ export default function App() {
                     <button
                       type="button"
                       className="kr-btn"
-                      style={{ padding: "0 6px", fontSize: 12 }}
+                      style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
                       onClick={() => setAuthMode("qr")}
                     >
                       {t("kuku.modeQrTab")}
@@ -12332,7 +12508,7 @@ export default function App() {
                   <button
                     type="button"
                     className={`kr-btn ${authMode === "login" && !forgotPasswordOpen ? "primary" : ""}`}
-                    style={{ padding: "0 6px", fontSize: 12 }}
+                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("login");
@@ -12343,7 +12519,7 @@ export default function App() {
                   <button
                     type="button"
                     className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
-                    style={{ padding: "0 6px", fontSize: 12 }}
+                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("register");
@@ -12354,7 +12530,7 @@ export default function App() {
                   <button
                     type="button"
                     className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
-                    style={{ padding: "0 6px", fontSize: 12 }}
+                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("private");

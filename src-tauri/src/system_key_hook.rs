@@ -257,6 +257,35 @@ pub(crate) fn win32_vk_to_dom_code(
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub(crate) fn canonical_win_vk(vk_code: u32, scan_code: u32, flags: u32) -> u32 {
+    let ext = (flags & LLKHF_EXTENDED) != 0;
+    match vk_code {
+        0x11 => {
+            if ext {
+                0xA3
+            } else {
+                0xA2
+            }
+        }
+        0x10 => {
+            if (scan_code & 0xFF) == 0x36 {
+                0xA1
+            } else {
+                0xA0
+            }
+        }
+        0x12 => {
+            if ext {
+                0xA5
+            } else {
+                0xA4
+            }
+        }
+        other => other,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 pub(crate) struct WinSystemKeyFilter {
     pub(crate) phys_mods: u8,
@@ -266,6 +295,17 @@ pub(crate) struct WinSystemKeyFilter {
 
 #[cfg(any(target_os = "windows", test))]
 impl WinSystemKeyFilter {
+    const MOD_VK_BITS: [(usize, u8); 8] = [
+        (0xA2, MOD_LCTRL),
+        (0xA3, MOD_RCTRL),
+        (0xA0, MOD_LSHIFT),
+        (0xA1, MOD_RSHIFT),
+        (0xA4, MOD_LALT),
+        (0xA5, MOD_RALT),
+        (0x5B, MOD_LWIN),
+        (0x5C, MOD_RWIN),
+    ];
+
     pub(crate) const fn new() -> Self {
         Self {
             phys_mods: 0,
@@ -278,6 +318,65 @@ impl WinSystemKeyFilter {
         self.phys_mods = 0;
         self.swallowed_vks = [0; 4];
         self.held_vks = [0; 4];
+    }
+
+    /// Seeds initial physical modifier state right after `SetWindowsHookExW` succeeds.
+    /// Marks already-held modifiers in `held_vks` (without marking `swallowed_vks`) so any
+    /// subsequent auto-repeat of an already-held key (e.g. `Alt` held across `Alt+Tab`) is never
+    /// swallowed mid-hold.
+    pub(crate) fn seed_os_modifiers(&mut self, os_mods: u8) {
+        self.reset();
+        self.phys_mods = os_mods;
+        for &(vk, bit) in &Self::MOD_VK_BITS {
+            if (os_mods & bit) != 0 {
+                Self::set_bit(&mut self.held_vks, vk);
+            }
+        }
+    }
+
+    /// Reconciles unswallowed modifier state against `GetAsyncKeyState` without ever resurrecting
+    /// `Alt` / `Win` bits after a swallowed release:
+    /// 1. For every modifier NOT currently in `swallowed_vks`, if the OS reports it UP, clear its
+    ///    stale bit from `phys_mods` and `held_vks` (downward self-healing).
+    /// 2. Only passive modifiers (`Ctrl` / `Shift`, which `WH_KEYBOARD_LL` never swallows alone)
+    ///    are upward-synced when `!self.has_any_swallowed()`.
+    pub(crate) fn reconcile_os_modifiers(&mut self, os_mods: u8) {
+        for &(vk, bit) in &Self::MOD_VK_BITS {
+            if Self::is_bit_set(&self.swallowed_vks, vk) {
+                continue;
+            }
+            if (os_mods & bit) == 0 {
+                self.phys_mods &= !bit;
+                Self::clear_bit(&mut self.held_vks, vk);
+            }
+        }
+        if !self.has_any_swallowed() {
+            const PASSIVE_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LSHIFT | MOD_RSHIFT;
+            let passive_up = os_mods & PASSIVE_MASK;
+            self.phys_mods |= passive_up;
+            for &(vk, bit) in &Self::MOD_VK_BITS {
+                if (passive_up & bit) != 0 {
+                    Self::set_bit(&mut self.held_vks, vk);
+                }
+            }
+        }
+    }
+
+    /// Drains all keys still marked in `swallowed_vks` (for example when the hook is disarmed
+    /// while `Alt` or `Win` is held) so synthetic key-up releases can be emitted before reset.
+    pub(crate) fn drain_swallowed_releases(&mut self) -> Vec<(&'static str, u8)> {
+        let mut releases = Vec::new();
+        for vk in 1usize..256usize {
+            if Self::clear_bit(&mut self.swallowed_vks, vk) {
+                Self::clear_bit(&mut self.held_vks, vk);
+                let mod_bit = modifier_bit_for_vk(vk as u32, 0, 0);
+                self.phys_mods &= !mod_bit;
+                if let Some(code) = win32_vk_to_dom_code(vk as u32, 0, 0) {
+                    releases.push((code, self.phys_mods));
+                }
+            }
+        }
+        releases
     }
 
     pub(crate) fn has_any_swallowed(&self) -> bool {
@@ -324,9 +423,11 @@ impl WinSystemKeyFilter {
             return (false, None);
         }
 
-        let vk = vk_code as usize;
-        let mod_bit = modifier_bit_for_vk(vk_code, scan_code, flags);
+        let canon_vk = canonical_win_vk(vk_code, scan_code, flags);
+        let vk = canon_vk as usize;
+        let mod_bit = modifier_bit_for_vk(canon_vk, scan_code, flags);
         let was_held = Self::is_bit_set(&self.held_vks, vk);
+        let was_swallowed = Self::is_bit_set(&self.swallowed_vks, vk);
         if is_down {
             Self::set_bit(&mut self.held_vks, vk);
         } else {
@@ -342,7 +443,7 @@ impl WinSystemKeyFilter {
         if !is_down {
             self.phys_mods = next_mods;
             if Self::clear_bit(&mut self.swallowed_vks, vk) {
-                let emit = win32_vk_to_dom_code(vk_code, scan_code, flags)
+                let emit = win32_vk_to_dom_code(canon_vk, scan_code, flags)
                     .map(|code| (code, false, self.phys_mods));
                 return (true, emit);
             }
@@ -354,7 +455,15 @@ impl WinSystemKeyFilter {
             return (false, None);
         }
 
-        let Some(code) = win32_vk_to_dom_code(vk_code, scan_code, flags) else {
+        // Never start swallowing an auto-repeat of a key whose initial key-down passed through to
+        // Windows (e.g. `Alt` held across `Alt+Tab` into KuKu Remote); doing so would steal the
+        // matching `keyup` from Windows and permanently poison `GetAsyncKeyState(VK_LMENU)`.
+        if was_held && !was_swallowed {
+            self.phys_mods = next_mods;
+            return (false, None);
+        }
+
+        let Some(code) = win32_vk_to_dom_code(canon_vk, scan_code, flags) else {
             self.phys_mods = next_mods;
             return (false, None);
         };
@@ -363,11 +472,11 @@ impl WinSystemKeyFilter {
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
 
-        let should_swallow = Self::is_bit_set(&self.swallowed_vks, vk)
-            || matches!(vk_code, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x12 | 0x2C)
+        let should_swallow = was_swallowed
+            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C)
             || any_win
             || any_alt
-            || (vk_code == 0x1B && any_ctrl);
+            || (canon_vk == 0x1B && any_ctrl);
 
         self.phys_mods = next_mods;
         if should_swallow {
@@ -508,6 +617,11 @@ mod imp {
 
     static ARMED_WINDOWS: OnceLock<Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>> =
         OnceLock::new();
+    /// Retains `(window_label -> (top_hwnd, window))` until `clear_window_capture` so synthetic
+    /// key-up releases drained when disarming the hook still reach the webview reliably.
+    static RELEASE_FALLBACK_WINDOWS: OnceLock<
+        Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>,
+    > = OnceLock::new();
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
     static EMIT_TX: OnceLock<SyncSender<HookEmitEvent>> = OnceLock::new();
@@ -517,6 +631,11 @@ mod imp {
 
     fn armed_windows_map() -> &'static Mutex<HashMap<String, (isize, tauri::WebviewWindow)>> {
         ARMED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn release_fallback_windows_map()
+    -> &'static Mutex<HashMap<String, (isize, tauri::WebviewWindow)>> {
+        RELEASE_FALLBACK_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     fn resolve_top_hwnd(window: &tauri::WebviewWindow) -> Option<isize> {
@@ -641,10 +760,7 @@ mod imp {
         }
     }
 
-    fn sync_unswallowed_os_modifiers(filter: &mut WinSystemKeyFilter) {
-        if filter.has_any_swallowed() {
-            return;
-        }
+    fn query_async_os_modifiers() -> u8 {
         unsafe {
             let mut m = 0u8;
             if (GetAsyncKeyState(0xA2) as u16 & 0x8000) != 0 {
@@ -671,7 +787,39 @@ mod imp {
             if (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0 {
                 m |= MOD_RWIN;
             }
-            filter.phys_mods = m;
+            m
+        }
+    }
+
+    fn sync_unswallowed_os_modifiers(filter: &mut WinSystemKeyFilter) {
+        let os_mods = query_async_os_modifiers();
+        filter.reconcile_os_modifiers(os_mods);
+    }
+
+    fn emit_drained_swallowed_releases(filter: &mut WinSystemKeyFilter) {
+        let releases = filter.drain_swallowed_releases();
+        if releases.is_empty() {
+            return;
+        }
+        let target_hwnd = LAST_ACTIVE_TOP_HWND.load(Ordering::Acquire);
+        if target_hwnd == 0 {
+            return;
+        }
+        let Some(tx) = EMIT_TX.get() else {
+            return;
+        };
+        let caps_lock = unsafe { (GetKeyState(0x14) & 1) != 0 };
+        let num_lock = unsafe { (GetKeyState(0x90) & 1) != 0 };
+        for (code, mods) in releases {
+            let _ = tx.try_send(HookEmitEvent {
+                target_top_hwnd: target_hwnd,
+                code,
+                down: false,
+                repeat: false,
+                mods,
+                caps_lock,
+                num_lock,
+            });
         }
     }
 
@@ -739,11 +887,18 @@ mod imp {
                 .name("kuku-win-kbd-emit".into())
                 .spawn(move || {
                     while let Ok(ev) = rx.recv() {
-                        let win_opt = armed_windows_map().lock().ok().and_then(|map| {
+                        let mut win_opt = armed_windows_map().lock().ok().and_then(|map| {
                             map.values()
                                 .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
                                 .map(|(_, w)| w.clone())
                         });
+                        if win_opt.is_none() && !ev.down {
+                            win_opt = release_fallback_windows_map().lock().ok().and_then(|map| {
+                                map.values()
+                                    .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
+                                    .map(|(_, w)| w.clone())
+                            });
+                        }
                         if let Some(win) = win_opt {
                             let label = win.label().to_owned();
                             let payload = NativeSystemKeyPayload {
@@ -791,6 +946,8 @@ mod imp {
 
                 let mut active_hook: *mut c_void = ptr::null_mut();
                 if ARMED_COUNT.load(Ordering::Acquire) > 0 {
+                    (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER))
+                        .seed_os_modifiers(query_async_os_modifiers());
                     active_hook = try_install_low_level_keyboard_hook();
                 }
 
@@ -799,12 +956,15 @@ mod imp {
                     if msg.message == WM_APP_SYNC_HOOK {
                         let want = ARMED_COUNT.load(Ordering::Acquire) > 0;
                         if want && active_hook.is_null() {
-                            (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER)).reset();
+                            (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER))
+                                .seed_os_modifiers(query_async_os_modifiers());
                             active_hook = try_install_low_level_keyboard_hook();
                         } else if !want && !active_hook.is_null() {
                             let _ = UnhookWindowsHookEx(active_hook);
                             active_hook = ptr::null_mut();
-                            (*ptr::addr_of_mut!(THREAD_LOCAL_FILTER)).reset();
+                            let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
+                            emit_drained_swallowed_releases(filter);
+                            filter.reset();
                         }
                         continue;
                     }
@@ -902,7 +1062,10 @@ mod imp {
                     );
                     return Ok(false);
                 };
-                map.insert(label, (top_hwnd, window.clone()));
+                map.insert(label.clone(), (top_hwnd, window.clone()));
+                if let Ok(mut fb) = release_fallback_windows_map().lock() {
+                    fb.insert(label, (top_hwnd, window.clone()));
+                }
             } else {
                 map.remove(&label);
             }
@@ -941,6 +1104,9 @@ mod imp {
                 return;
             };
             let existed = map.remove(trimmed).is_some();
+            if let Ok(mut fb) = release_fallback_windows_map().lock() {
+                fb.remove(trimmed);
+            }
             let c = refresh_atomic_armed_hwnds_locked(&map);
             (existed, c)
         };
@@ -1826,6 +1992,55 @@ mod tests {
         f.reset();
         assert_eq!(f.phys_mods, 0);
         assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn alt_held_across_focus_entry_or_stale_async_state_never_sticks_subsequent_f() {
+        let mut f = WinSystemKeyFilter::new();
+        // 1. User starts Alt+Tab outside our window (`stage_focused == false`) -> NOT swallowed:
+        assert_eq!(f.process_key(0xA4, 0x38, 0, true, false), (false, None));
+        assert!(!f.has_any_swallowed());
+        // 2. Focus lands on KuKu Remote while Alt auto-repeats -> MUST NOT start swallowing
+        //    mid-hold (otherwise Alt key-up would be stolen from Windows and poison GetAsyncKeyState):
+        assert_eq!(f.process_key(0xA4, 0x38, 0, true, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        // 3. User releases Alt -> passes through to Windows, phys_mods clears to 0:
+        assert_eq!(f.process_key(0xA4, 0x38, 0, false, true), (false, None));
+        assert_eq!(f.phys_mods, 0);
+        // 4. Even if GetAsyncKeyState still reported stale MOD_LALT, reconcile_os_modifiers MUST
+        //    NOT resurrect Alt on subsequent `KeyF`!
+        f.reconcile_os_modifiers(MOD_LALT);
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(f.process_key(0x46, 0x21, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, false, true), (false, None));
+
+        // 5. Generic VK_MENU (0x12) down paired with VK_LMENU (0xA4) up clears swallowed state:
+        assert_eq!(
+            f.process_key(0x12, 0x38, 0, true, true),
+            (true, Some(("AltLeft", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, false, true),
+            (true, Some(("AltLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.process_key(0x46, 0x21, 0, true, true), (false, None));
+
+        // 6. Disarming hook while AltLeft is held drains synthetic AltLeft release cleanly:
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, true, true),
+            (true, Some(("AltLeft", false, MOD_LALT)))
+        );
+        assert_eq!(f.drain_swallowed_releases(), vec![("AltLeft", 0)]);
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+
+        // 7. Seeding on hook install while Shift+Alt are already held marks them held without
+        //    swallowing, and downward reconciliation clears them once released:
+        f.seed_os_modifiers(MOD_LSHIFT | MOD_LALT);
+        assert_eq!(f.process_key(0xA4, 0x38, 0, true, true), (false, None));
+        f.reconcile_os_modifiers(MOD_LSHIFT);
+        assert_eq!(f.phys_mods, MOD_LSHIFT);
     }
 
     #[test]

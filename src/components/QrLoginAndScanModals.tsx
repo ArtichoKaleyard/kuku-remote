@@ -651,7 +651,17 @@ export function MobileQrScannerModal({
               ref={photoInputRef}
               type="file"
               accept="image/*"
-              style={{ display: "none" }}
+              tabIndex={-1}
+              aria-hidden="true"
+              style={{
+                position: "fixed",
+                left: "50%",
+                top: "50%",
+                width: 1,
+                height: 1,
+                opacity: 0,
+                pointerEvents: "none",
+              }}
               onChange={(e) => {
                 const f = e.target.files?.[0] ?? null;
                 e.currentTarget.value = "";

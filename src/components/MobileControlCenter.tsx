@@ -36,12 +36,14 @@ import {
   isRemoteHostOtaError,
 } from "../utils/remoteHostOta";
 import {
+  computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
+  type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
 
 export type ControlCenterPage =
@@ -2259,6 +2261,87 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   />
                 </div>
               )}
+
+              {(() => {
+                const curTopHudMode: "auto" | "auto_hide" | "locked_hidden" =
+                  stagePrefs.stageTopBarMode === "locked_hidden"
+                    ? "locked_hidden"
+                    : stagePrefs.stageTopBarMode === "auto_hide"
+                    ? "auto_hide"
+                    : "auto";
+                const topHudOptions: Array<{
+                  mode: StageTopBarMode;
+                  label: string;
+                }> = [
+                  { mode: "auto", label: t("stage.topBarModeAuto") },
+                  { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
+                  { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
+                ];
+                return (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{
+                      flexDirection: "column",
+                      alignItems: "stretch",
+                      gap: 8,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>
+                        {t("kuku.mobileTopHudModeTitle")}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "rgba(161,161,170,0.85)",
+                          marginTop: 2,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {t("kuku.mobileTopHudModeDesc")}
+                      </div>
+                    </div>
+                    <div className="kr-kuku-segmented">
+                      {topHudOptions.map((opt) => {
+                        const active = curTopHudMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                            style={{ height: 34, fontSize: 12 }}
+                            onClick={() => {
+                              if (opt.mode === "locked_hidden") {
+                                const { patch } = computeToggleLockHideTopBarPatch(
+                                  stagePrefs,
+                                  false
+                                );
+                                const next = saveStageShortcutPreferences(patch);
+                                setStagePrefs(next);
+                                onShowToast?.(t("stage.topBarLockedMobileToast"));
+                              } else {
+                                const wasLocked = stagePrefs.stageTopBarMode === "locked_hidden";
+                                const next = saveStageShortcutPreferences({
+                                  stageTopBarMode: opt.mode,
+                                });
+                                setStagePrefs(next);
+                                if (wasLocked) {
+                                  onShowToast?.(t("stage.topBarRestoredToast"));
+                                }
+                              }
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.moreAutoHideBar")}</span>
