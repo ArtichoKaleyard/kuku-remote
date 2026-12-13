@@ -87,9 +87,10 @@ jobs:
               t = {"all"}
           def has(*names):
               return "true" if ("all" in t or any(n in t for n in names)) else "false"
+          all_native = ("all" in t) or ({"macos", "ios", "windows", "linux", "android"} <= t)
           print(f"tag={tag}")
           print(f"version={ver}")
-          print(f"is_partial={'false' if 'all' in t else 'true'}")
+          print(f"is_partial={'false' if all_native else 'true'}")
           print(f"want_ui={has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
           print(f"want_web_remote={has('web-remote')}")
           print(f"want_macos={has('macos')}")
@@ -880,8 +881,14 @@ jobs:
         run: |
           set -euo pipefail
           LATEST_FLAG=()
-          if [[ "${IS_PARTIAL:-false}" == "true" ]]; then
+          EXISTING_IS_LATEST="false"
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)" == "$TAG" ]]; then
+            EXISTING_IS_LATEST="true"
+          fi
+          if [[ "${IS_PARTIAL:-false}" == "true" && "$EXISTING_IS_LATEST" != "true" ]]; then
             LATEST_FLAG+=(--latest=false)
+          else
+            LATEST_FLAG+=(--latest)
           fi
           for attempt in 1 2 3; do
             if gh release view "$TAG" >/dev/null 2>&1; then

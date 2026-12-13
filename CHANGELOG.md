@@ -2,16 +2,6 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
-## [v0.1.8.0086] - 2026-12-13
-
-> **Fix Windows Rust 1.100 Clippy Zero-Warning Gate** · 修复 Windows 端 Rust 1.100 Clippy 零警告门禁
-
-### 🐛 Bug Fixes
-- **`windows`**: Replace constant-width chunks_exact(2) with slice::as_chunks::<2>() in the Windows registry UTF-16 proxy reader to satisfy Rust 1.100 clippy -D warnings, and publish the Windows-only build.
-
-### 📋 中文更新说明
-- **[修复 · `windows`]** 修复 Windows 系统代理注册表 UTF-16 读取路径在 Rust 1.100 下触发 chunks_exact_to_as_chunks 告警的问题（改用 slice::as_chunks::<2>() 零分配切片解析），并同步补齐 Windows 端 CI 零警告门禁与构建。
-
 ## [v0.1.8.0085] - 2026-12-13
 
 > **Fix macOS CapsLock CGEventTap Crash, Linux Missing AppIndicator Startup Panic, Android QR Camera Permission Blackout & Windows System Proxy Support, Headless Virtual Display Auto-Takeover & D3D11 Compatibility Hardening, Fix Cross-Account Login Auto-Rebind, Android 1fps QoS Lock & WebCodecs Resets, and Mobile Top-Left HUD Obstruction & 2 More Updates** · 修复 macOS 切换大小写崩溃、Linux 缺托盘库启动崩溃、安卓仅主控端扫一扫权限黑屏及 Windows 系统代理不生效问题、无屏幕虚拟显示器自动接管与兼容模式增强、修复跨账号登录换绑失败、安卓稳定1fps与帧率解码器重置及移动端左上角状态栏遮挡问题等 5 项更新
