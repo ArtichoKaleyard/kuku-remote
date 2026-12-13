@@ -4291,6 +4291,32 @@ async fn serve_krp_ws_stream(
     let (video_sent_tx, mut video_sent_rx) = mpsc::unbounded_channel::<(u32, usize, Duration)>();
     let writer_video_sent_tx = video_sent_tx.clone();
     let writer_handle = tokio::spawn(async move {
+        fn trigger_autonomous_udp_demotion(
+            now: Instant,
+            first_udp_sent_at: &mut Option<Instant>,
+            writer_first_udp_seq: &std::sync::atomic::AtomicU32,
+            writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
+            udp_video_demoted_until: &mut Option<Instant>,
+            writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
+            reason: &str,
+        ) {
+            let elapsed_ms = first_udp_sent_at
+                .map(|t0| t0.elapsed().as_millis())
+                .unwrap_or(0);
+            *first_udp_sent_at = None;
+            writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+            let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
+            *udp_video_demoted_until = Some(now + Duration::from_secs(30));
+            writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "net.udp",
+                &format!(
+                    "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP (strikes={strikes}) and requesting IDR"
+                ),
+            );
+        }
+
         let mut limiter = relay_limiter;
         let mut active_tx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
         let mut active_udp_handle: Option<Arc<crate::udp_fast::HostUdpSessionHandle>> = None;
@@ -4306,9 +4332,26 @@ async fn serve_krp_ws_stream(
             enum WriterAction {
                 Ctrl(ServerCtrlOutbound),
                 WritePendingVideo,
+                DemoteUnackedUdp,
                 IncomingVideo(ServerVideoOutbound),
                 Exit,
             }
+            let now_wall = Instant::now();
+            let udp_video_still_active = udp_video_demoted_until
+                .is_none_or(|until| now_wall >= until)
+                && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active());
+            let udp_unacked_deadline = if udp_video_still_active
+                && !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
+            {
+                first_udp_sent_at
+                    .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(1100)))
+            } else {
+                None
+            };
+            let has_udp_unacked_dl = udp_unacked_deadline.is_some();
+            let udp_unacked_dl =
+                udp_unacked_deadline.unwrap_or_else(tokio::time::Instant::now);
             let action = tokio::select! {
                 biased;
                 ctrl = ctrl_rx.recv() => match ctrl {
@@ -4317,6 +4360,9 @@ async fn serve_krp_ws_stream(
                 },
                 _ = tokio::time::sleep_until(video_ready_at), if pending_video.is_some() => {
                     WriterAction::WritePendingVideo
+                },
+                _ = tokio::time::sleep_until(udp_unacked_dl), if has_udp_unacked_dl => {
+                    WriterAction::DemoteUnackedUdp
                 },
                 vid = video_rx.recv(), if pending_video.is_none() => match vid {
                     Some(v) => WriterAction::IncomingVideo(v),
@@ -4427,12 +4473,15 @@ async fn serve_krp_ws_stream(
                         && first_udp_sent_at
                             .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
                     {
-                        first_udp_sent_at = None;
-                        writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-                        let _ = saturating_inc_atomic_u8(&writer_udp_demote_strikes);
-                        udp_video_demoted_until = Some(t_send + Duration::from_secs(30));
-                        writer_autonomous_demote_kf
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        trigger_autonomous_udp_demotion(
+                            t_send,
+                            &mut first_udp_sent_at,
+                            &writer_first_udp_seq,
+                            &writer_udp_demote_strikes,
+                            &mut udp_video_demoted_until,
+                            &writer_autonomous_demote_kf,
+                            "host UDP video unacked",
+                        );
                     }
                     let udp_video_ok = udp_video_demoted_until.is_none_or(|until| t_send >= until);
                     let sent_over_udp = match active_udp_handle {
@@ -4542,6 +4591,26 @@ async fn serve_krp_ws_stream(
                         let _ = writer_video_sent_tx.send((v.seq, pkt_len, reported_dur));
                     }
                 }
+                WriterAction::DemoteUnackedUdp => {
+                    let now = Instant::now();
+                    if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+                        first_udp_sent_at = None;
+                    } else if first_udp_sent_at.is_some()
+                        && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
+                        && udp_video_demoted_until.is_none_or(|until| now >= until)
+                        && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active())
+                    {
+                        trigger_autonomous_udp_demotion(
+                            now,
+                            &mut first_udp_sent_at,
+                            &writer_first_udp_seq,
+                            &writer_udp_demote_strikes,
+                            &mut udp_video_demoted_until,
+                            &writer_autonomous_demote_kf,
+                            "host static-screen UDP video unacked timer",
+                        );
+                    }
+                }
                 WriterAction::WritePendingVideo => {
                     if let Some(v) = pending_video.take() {
                         let pkt_len = v.payload.len();
@@ -4553,12 +4622,15 @@ async fn serve_krp_ws_stream(
                             && first_udp_sent_at
                                 .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
                         {
-                            first_udp_sent_at = None;
-                            writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-                            let _ = saturating_inc_atomic_u8(&writer_udp_demote_strikes);
-                            udp_video_demoted_until = Some(t_send + Duration::from_secs(30));
-                            writer_autonomous_demote_kf
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            trigger_autonomous_udp_demotion(
+                                t_send,
+                                &mut first_udp_sent_at,
+                                &writer_first_udp_seq,
+                                &writer_udp_demote_strikes,
+                                &mut udp_video_demoted_until,
+                                &writer_autonomous_demote_kf,
+                                "host UDP video unacked",
+                            );
                         }
                         let udp_video_ok =
                             udp_video_demoted_until.is_none_or(|until| t_send >= until);

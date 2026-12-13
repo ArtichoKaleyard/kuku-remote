@@ -1954,6 +1954,51 @@ impl Drop for FrameWsAudioCandidateGuard {
     }
 }
 
+#[inline]
+fn encode_ws_ping_timestamp_ms(since_session_start_ms: u64) -> [u8; 8] {
+    since_session_start_ms.to_be_bytes()
+}
+
+#[inline]
+fn decode_ws_pong_rtt_ms(payload: &[u8], now_since_start_ms: u64) -> Option<u32> {
+    let raw: [u8; 8] = payload.try_into().ok()?;
+    let sent_ms = u64::from_be_bytes(raw);
+    if now_since_start_ms < sent_ms {
+        return None;
+    }
+    Some(now_since_start_ms.saturating_sub(sent_ms).clamp(1, 5000) as u32)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct UdpStallSubTrack {
+    last_sub_target: Option<String>,
+    last_observed_sub_ms: u64,
+    strikes_for_sub: u8,
+    udp_video_stall_ticks: u8,
+}
+
+impl UdpStallSubTrack {
+    /// Updates subscription tracking on each blackhole-breaker tick.
+    /// Returns `true` when switching to a new target or resubscribing after frames were already
+    /// received (`last_v_ms > 0`), resetting stall counters and skipping this tick; returns `false`
+    /// when resubscribing to the same target with `last_v_ms == 0` so stall ticks keep accruing.
+    fn on_tick(&mut self, cur_sub: &Option<String>, sub_ms: u64, last_v_ms: u64) -> bool {
+        let target_changed = *cur_sub != self.last_sub_target;
+        let sub_ms_changed = sub_ms != self.last_observed_sub_ms;
+        if !target_changed && !sub_ms_changed {
+            return false;
+        }
+        self.last_sub_target = cur_sub.clone();
+        self.last_observed_sub_ms = sub_ms;
+        if target_changed || last_v_ms > 0 {
+            self.strikes_for_sub = 0;
+            self.udp_video_stall_ticks = 0;
+            return true;
+        }
+        false
+    }
+}
+
 pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
@@ -2453,7 +2498,6 @@ impl KrpRemoteClient {
         let mut rx_frag: Option<(u8, Vec<u8>)> = None;
         let mut chunk = vec![0u8; 65_536];
         let mut security_pin = security_pin;
-        let t_hello = std::time::Instant::now();
 
         let host_str = endpoint
             .trim()
@@ -2690,6 +2734,7 @@ impl KrpRemoteClient {
             None => None,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
+        let t_hello = std::time::Instant::now();
         if let Some(ref mut cipher) = e2ee_tx {
             let sealed = cipher.seal(crate::e2ee::E2EE_INNER_TEXT, hello_json.as_bytes())?;
             write_ws_frame(&mut writer, 0x2, &sealed, true)
@@ -2999,7 +3044,8 @@ impl KrpRemoteClient {
                             if elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS {
                                 break;
                             }
-                            if write_ws_frame(&mut writer, 0x9, b"kp", true).await.is_err() {
+                            let ping_ts = encode_ws_ping_timestamp_ms(elapsed_ms);
+                            if write_ws_frame(&mut writer, 0x9, &ping_ts, true).await.is_err() {
                                 break;
                             }
                             None
@@ -3154,7 +3200,7 @@ impl KrpRemoteClient {
             e2ee_active: e2ee_tid.is_some(),
             transport_kind,
             handshake_rtt_ms,
-            live_rtt_ms: AtomicU32::new(handshake_rtt_ms),
+            live_rtt_ms: AtomicU32::new(handshake_rtt_ms.clamp(1, 5000)),
             udp_active: Arc::clone(&udp_active),
             viewer_sends_acks: Arc::clone(&viewer_sends_acks),
             udp_fast_tx: udp_fast_tx.clone(),
@@ -3234,11 +3280,8 @@ impl KrpRemoteClient {
                 // 2) Post-activation MTU/TUN burst blackhole (`udp_active == true` because tiny 45B
                 //    `UDP_PKT_PROBE_ACK` / `UDP_PKT_CTRL_INPUT` datagrams succeed, while multi-packet
                 //    IDR video bursts lose >24 shards and never complete a single UDP video frame!).
-                let mut strikes_for_sub = 0u8;
-                let mut udp_video_stall_ticks = 0u8;
+                let mut sub_track = UdpStallSubTrack::default();
                 let mut udp_demote_round = 0u8;
-                let mut last_sub_target: Option<String> = None;
-                let mut last_observed_sub_ms: u64 = 0;
                 let mut check_tick = tokio::time::interval(Duration::from_millis(330));
                 check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 check_tick.tick().await;
@@ -3255,11 +3298,8 @@ impl KrpRemoteClient {
                                 .ok()
                                 .and_then(|g| g.as_ref().map(|(t, _, _)| t.clone()));
                             let sub_ms = cli_bh.last_stream_sub_ms.load(Ordering::Relaxed);
-                            if cur_sub != last_sub_target || sub_ms != last_observed_sub_ms {
-                                last_sub_target = cur_sub.clone();
-                                last_observed_sub_ms = sub_ms;
-                                strikes_for_sub = 0;
-                                udp_video_stall_ticks = 0;
+                            let last_v_ms = cli_bh.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                            if sub_track.on_tick(&cur_sub, sub_ms, last_v_ms) {
                                 continue;
                             }
                             if cur_sub.is_none() {
@@ -3268,17 +3308,17 @@ impl KrpRemoteClient {
                             if cli_bh.udp_active.load(Ordering::Relaxed) {
                                 let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
                                 let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
-                                let last_v_ms = cli_bh.last_udp_video_rx_ms.load(Ordering::Relaxed);
                                 let last_frag_ms =
                                     cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
                                 let mut demote_reason: Option<String> = None;
                                 if act_ms > 0 && last_v_ms < act_ms.max(sub_ms) {
                                     // Zero complete video frames have reassembled since UDP activated or stream resubscribed!
-                                    udp_video_stall_ticks = udp_video_stall_ticks.saturating_add(1);
-                                    if udp_video_stall_ticks >= 3 {
+                                    sub_track.udp_video_stall_ticks =
+                                        sub_track.udp_video_stall_ticks.saturating_add(1);
+                                    if sub_track.udp_video_stall_ticks >= 3 {
                                         let _ = cli_bh.request_keyframe_with_loss_hint();
                                     }
-                                    if udp_video_stall_ticks >= 5 {
+                                    if sub_track.udp_video_stall_ticks >= 5 {
                                         demote_reason = Some("pre-first-frame UDP blackhole".to_owned());
                                     }
                                 } else if should_demote_udp_on_post_activation_drought(
@@ -3295,10 +3335,10 @@ impl KrpRemoteClient {
                                         last_v_ms
                                     ));
                                 } else {
-                                    udp_video_stall_ticks = 0;
+                                    sub_track.udp_video_stall_ticks = 0;
                                 }
                                 if let Some(reason) = demote_reason {
-                                    udp_video_stall_ticks = 0;
+                                    sub_track.udp_video_stall_ticks = 0;
                                     udp_demote_round = udp_demote_round.saturating_add(1);
                                     let demoted_until = if udp_demote_round >= 2 {
                                         u64::MAX
@@ -3328,8 +3368,8 @@ impl KrpRemoteClient {
                             {
                                 continue;
                             }
-                            if strikes_for_sub < 5 {
-                                strikes_for_sub += 1;
+                            if sub_track.strikes_for_sub < 5 {
+                                sub_track.strikes_for_sub += 1;
                                 let _ = cli_bh.request_keyframe_with_loss_hint();
                             }
                         }
@@ -3882,7 +3922,18 @@ impl KrpRemoteClient {
                             let _ = high_tx_reader.send(OutboundItem::Pong(p));
                             continue;
                         }
-                        WsFrame::Pong(_) => continue,
+                        WsFrame::Pong(payload) => {
+                            if !client_reader.via_relay
+                                && !client_reader.udp_active.load(Ordering::Relaxed)
+                                && let Some(rtt_ms) = decode_ws_pong_rtt_ms(
+                                    &payload,
+                                    session_started_at.elapsed().as_millis() as u64,
+                                )
+                            {
+                                client_reader.live_rtt_ms.store(rtt_ms, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
                         other => {
                             if let Some(ref mut cipher) = e2ee_rx {
                                 let WsFrame::Binary(sealed) = other else {
@@ -9129,5 +9180,51 @@ mod tests {
         assert!(should_demote_udp_on_post_activation_drought(
             3_500, 500, 500, 1_000, 2_500
         ));
+    }
+
+    #[test]
+    fn same_target_resubscribe_with_zero_frames_preserves_udp_stall_ticks() {
+        let mut track = UdpStallSubTrack::default();
+        let disp0 = Some("display:0".to_owned());
+        let disp1 = Some("display:1".to_owned());
+
+        // Initial subscribe to display:0 resets & skips first tick
+        assert!(track.on_tick(&disp0, 100, 0));
+        assert_eq!(track.udp_video_stall_ticks, 0);
+
+        // Simulate 3 stall ticks with zero UDP video frames received (`last_v_ms == 0`)
+        assert!(!track.on_tick(&disp0, 100, 0));
+        track.udp_video_stall_ticks = 3;
+        track.strikes_for_sub = 3;
+
+        // Re-subscribing to the SAME target (`display:0`) while `last_v_ms == 0` advances `sub_ms`,
+        // which MUST NOT reset `udp_video_stall_ticks` or skip the tick.
+        assert!(!track.on_tick(&disp0, 950, 0));
+        assert_eq!(track.udp_video_stall_ticks, 3);
+        assert_eq!(track.strikes_for_sub, 3);
+
+        // Once frames have actually been received (`last_v_ms > 0`), a same-target resubscribe resets.
+        assert!(track.on_tick(&disp0, 1400, 800));
+        assert_eq!(track.udp_video_stall_ticks, 0);
+        assert_eq!(track.strikes_for_sub, 0);
+
+        // Switching to a different target (`display:1`) also resets even when `last_v_ms == 0`.
+        track.udp_video_stall_ticks = 4;
+        assert!(track.on_tick(&disp1, 1800, 0));
+        assert_eq!(track.udp_video_stall_ticks, 0);
+    }
+
+    #[test]
+    fn ws_ping_pong_timestamp_roundtrip_and_clamp() {
+        let payload = encode_ws_ping_timestamp_ms(1_250);
+        assert_eq!(payload.len(), 8);
+        assert_eq!(decode_ws_pong_rtt_ms(&payload, 1_292), Some(42));
+        // Sub-millisecond echo clamps up to 1ms
+        assert_eq!(decode_ws_pong_rtt_ms(&payload, 1_250), Some(1));
+        // Long stall clamps down to 5000ms
+        assert_eq!(decode_ws_pong_rtt_ms(&payload, 15_000), Some(5000));
+        // Non-8-byte or future-timestamp payloads are ignored
+        assert_eq!(decode_ws_pong_rtt_ms(b"kp", 1_300), None);
+        assert_eq!(decode_ws_pong_rtt_ms(&payload, 1_200), None);
     }
 }

@@ -880,7 +880,11 @@ export const remoteApi = {
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       try {
-        await getCurrentWindow().setFullscreen(fullscreen);
+        try {
+          await invoke("set_window_fullscreen", { fullscreen });
+        } catch {
+          await getCurrentWindow().setFullscreen(fullscreen);
+        }
         return await getCurrentWindow().isFullscreen();
       } catch {
         // fall back to DOM fullscreen API

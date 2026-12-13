@@ -5553,6 +5553,30 @@ pub fn set_native_trackpad_capture(
     crate::system_key_hook::set_trackpad_capture(&window, enabled)
 }
 
+#[tauri::command]
+pub async fn set_window_fullscreen(
+    window: tauri::WebviewWindow,
+    fullscreen: bool,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        window
+            .set_fullscreen(fullscreen)
+            .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        if !crate::pointer_lock::is_pointer_locked() {
+            let _ = window.set_cursor_visible(true);
+            let _ = window.set_focus();
+        }
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (window, fullscreen);
+        Ok(())
+    }
+}
+
 fn resolve_client_and_target(
     state: &RemoteAppState,
     host_id: Option<&str>,

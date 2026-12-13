@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.8.0086] - 2026-12-13
+
+> **Fix Windows Fullscreen Cursor Freeze, Tailscale IPv6 LAN Misclassification & Relay RTT Telemetry** · 修复 Windows 全屏光标冻结、Tailscale IPv6 误占局域网优先级及中继 RTT 延时统计偏差
+
+### 🐛 Bug Fixes
+- **`remote`**: Prevent Windows 10 borderless fullscreen hardware-cursor plane freezes in WebView2 by disabling DirectComposition MPO swapchain promotion by default (keeping hardware WebCodecs decode) and refreshing cursor visibility and window focus across fullscreen transitions; exclude Tailscale ULA IPv6 (fd7a:115c::/32) from Tier-1 physical LAN priority so native global IPv6 and WAN P2P candidates race immediately without cold-start stalls; add a 1100ms timer trigger for host autonomous UDP-to-TCP demotion on static screens while preserving client UDP stall counters across same-target retries; isolate genuine Hello->Welcome roundtrip RTT from relay pairing wait and update live RTT via echoed WebSocket Pong timestamps on direct TCP sessions.
+
+### 📋 中文更新说明
+- **[修复 · `remote`]** 修复 Windows 10 无边框全屏下 WebView2 DirectComposition 多平面叠加触发系统硬件光标冻结的问题（默认关闭 DirectComposition MPO 合成并保留硬件视频解码，同步增加全屏切换后光标可见性与窗口焦点刷新兜底）；修复智能选路将 Tailscale ULA IPv6（fd7a:115c::/32）误判为物理局域网第一梯队从而压制原生公网 IPv6 与 WAN P2P 直连并触发 3.5 秒黑洞退回中继的问题（改为归入 wan_direct 平级竞速）；补齐静态桌面下被控端 1100ms UDP 自动退守 TCP 的定时器触发，避免客户端同目标重订阅重置黑洞计数；将握手与中继等待耗时从网络 RTT 统计中剥离，并在直连纯 TCP 会话下通过 WebSocket Pong 时间戳持续刷新实时延时。
+
 ## [v0.1.8.0085] - 2026-12-13
 
 > **Fix macOS CapsLock CGEventTap Crash, Linux Missing AppIndicator Startup Panic, Android QR Camera Permission Blackout & Windows System Proxy Support, Headless Virtual Display Auto-Takeover & D3D11 Compatibility Hardening, Fix Cross-Account Login Auto-Rebind, Android 1fps QoS Lock & WebCodecs Resets, and Mobile Top-Left HUD Obstruction & 2 More Updates** · 修复 macOS 切换大小写崩溃、Linux 缺托盘库启动崩溃、安卓仅主控端扫一扫权限黑屏及 Windows 系统代理不生效问题、无屏幕虚拟显示器自动接管与兼容模式增强、修复跨账号登录换绑失败、安卓稳定1fps与帧率解码器重置及移动端左上角状态栏遮挡问题等 5 项更新

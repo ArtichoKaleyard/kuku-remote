@@ -2060,6 +2060,41 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
     CRASH_DIALOG_ONLY_MODE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Builds deduplicated `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 startup,
+/// preserving any caller-supplied flags while disabling Chromium DirectComposition overlays by
+/// default (`!enable_dcomp`) to avoid blank/black WebView2 swapchain frames on Windows.
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_webview2_browser_args(existing: Option<&str>, enable_dcomp: bool) -> String {
+    const BASE_FLAGS: [&str; 2] = [
+        "--autoplay-policy=no-user-gesture-required",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    ];
+    const DISABLE_DCOMP_FLAGS: [&str; 2] = [
+        "--disable-direct-composition",
+        "--disable-direct-composition-video-overlays",
+    ];
+
+    let mut tokens: Vec<&str> = Vec::new();
+    if let Some(raw) = existing {
+        for tok in raw.split_whitespace() {
+            if !tokens.contains(&tok) {
+                tokens.push(tok);
+            }
+        }
+    }
+    for flag in BASE_FLAGS.iter().copied().chain(
+        (!enable_dcomp)
+            .then_some(DISABLE_DCOMP_FLAGS.iter().copied())
+            .into_iter()
+            .flatten(),
+    ) {
+        if !tokens.contains(&flag) {
+            tokens.push(flag);
+        }
+    }
+    tokens.join(" ")
+}
+
 /// Returns `true` when a Windows WebView2 creation failure is a known transient race
 /// (e.g. `0x80070490` `ERROR_NOT_FOUND` while a previous `msedgewebview2.exe` singleton on the
 /// same `UserDataFolder` is exiting after Core OTA, Edge Evergreen background version swap, or
@@ -2516,17 +2551,15 @@ pub fn run() {
             // renderer backgrounding, and occluded-window backgrounding enabled so any covered or
             // minimized window (e.g. `main` sitting behind `remote-vm-*`) automatically enters
             // Chromium EcoQoS / background mode while visible foreground windows run at 60–144fps.
-            const WV2_BROWSER_FLAGS: &str = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-            let merged_args = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
-                Ok(existing) if !existing.trim().is_empty() => {
-                    if existing.contains("msSmartScreenProtection") {
-                        existing
-                    } else {
-                        format!("{existing} {WV2_BROWSER_FLAGS}")
-                    }
-                }
-                _ => WV2_BROWSER_FLAGS.to_owned(),
-            };
+            let enable_dcomp = std::env::var("KUKU_ENABLE_DIRECT_COMPOSITION")
+                .ok()
+                .is_some_and(|v| {
+                    let trimmed = v.trim();
+                    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+                });
+            let existing_args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+            let merged_args =
+                build_windows_webview2_browser_args(existing_args.as_deref(), enable_dcomp);
             // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
             unsafe {
                 std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
@@ -3303,6 +3336,7 @@ pub fn run() {
             commands::set_native_pointer_lock,
             commands::set_native_system_key_capture,
             commands::set_native_trackpad_capture,
+            commands::set_window_fullscreen,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
@@ -3617,5 +3651,31 @@ mod tests {
         assert!(elev.relaunch_elevated);
         assert!(!elev.ota_relaunch);
         assert!(!elev.handoff);
+    }
+
+    #[test]
+    fn windows_webview2_browser_args_disable_dcomp_by_default_and_deduplicate() {
+        let default_args = build_windows_webview2_browser_args(None, false);
+        assert_eq!(
+            default_args,
+            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition --disable-direct-composition-video-overlays"
+        );
+
+        let deduped = build_windows_webview2_browser_args(
+            Some("  --custom-flag=1   --autoplay-policy=no-user-gesture-required  --custom-flag=1 --disable-direct-composition "),
+            false,
+        );
+        assert_eq!(
+            deduped,
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
+        );
+
+        let with_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);
+        assert_eq!(
+            with_dcomp,
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+        );
+        assert!(!with_dcomp.contains("--disable-direct-composition"));
+        assert!(!with_dcomp.contains("--disable-direct-composition-video-overlays"));
     }
 }
