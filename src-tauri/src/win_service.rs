@@ -667,6 +667,16 @@ fn is_console_session_user_logged_in(session_id: u32) -> bool {
 pub fn run_headless_loginwindow_agent() {
     crate::desktop_host::mark_system_desktop_worker_mode();
     crate::desktop_host::init_process_dpi_awareness();
+    let headless_vdd_on = crate::win_vdd::read_headless_vdd_flag();
+    crate::desktop_host::init_headless_virtual_display_enabled(headless_vdd_on);
+    if headless_vdd_on {
+        std::thread::Builder::new()
+            .name("kuku-prelogin-vdd".into())
+            .spawn(|| {
+                let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
+            })
+            .ok();
+    }
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(

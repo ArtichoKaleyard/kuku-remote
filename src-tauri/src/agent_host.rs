@@ -107,6 +107,8 @@ pub struct PersistedHostSecuritySettings {
     #[serde(default = "default_true")]
     pub silent_autostart: bool,
     #[serde(default = "default_true")]
+    pub headless_virtual_display: bool,
+    #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
     #[serde(default)]
     pub allow_guest_power_control: bool,
@@ -142,6 +144,7 @@ impl Default for PersistedHostSecuritySettings {
             remember_hosting_state: true,
             close_to_tray: true,
             silent_autostart: true,
+            headless_virtual_display: true,
             allow_remote_terminal: true,
             allow_guest_power_control: false,
             filesystem_scope: default_host_filesystem_scope(),
@@ -378,6 +381,7 @@ pub struct LocalAgentHostBackend {
     remember_hosting_state: AtomicBool,
     close_to_tray: AtomicBool,
     silent_autostart: AtomicBool,
+    headless_virtual_display: AtomicBool,
     allow_remote_terminal: AtomicBool,
     allow_guest_power_control: AtomicBool,
     filesystem_scope: RwLock<String>,
@@ -578,6 +582,18 @@ impl LocalAgentHostBackend {
         if matches!(os_platform.as_str(), "macos" | "windows" | "linux") {
             desktop_host::startup_recover_host_cursor_cloak();
         }
+        crate::desktop_host::init_headless_virtual_display_enabled(
+            saved_sec.headless_virtual_display,
+        );
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if !cfg!(test) && saved_sec.headless_virtual_display {
+            std::thread::Builder::new()
+                .name("kuku-headless-vdd-boot".into())
+                .spawn(|| {
+                    let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
+                })
+                .ok();
+        }
         Self {
             host_id,
             host_name: RwLock::new(initial_host_name),
@@ -602,6 +618,7 @@ impl LocalAgentHostBackend {
             remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
+            headless_virtual_display: AtomicBool::new(saved_sec.headless_virtual_display),
             allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
             allow_guest_power_control: AtomicBool::new(saved_sec.allow_guest_power_control),
             filesystem_scope: RwLock::new(initial_filesystem_scope),
@@ -1144,6 +1161,7 @@ impl LocalAgentHostBackend {
             remember_hosting_state: self.remember_hosting_state.load(Ordering::SeqCst),
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
+            headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
             allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             filesystem_scope: self.current_filesystem_scope(),
@@ -1417,6 +1435,14 @@ impl LocalAgentHostBackend {
             self.silent_autostart.store(v, Ordering::SeqCst);
         }
         self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn set_headless_virtual_display(&self, enabled: bool) {
+        self.headless_virtual_display.store(enabled, Ordering::SeqCst);
+        crate::desktop_host::set_headless_virtual_display_enabled(enabled);
+        self.persist_security_settings();
+        self.invalidate_desktop_caps_cache();
         self.notify_guard_ui_changed();
     }
 
@@ -2408,6 +2434,7 @@ impl LocalAgentHostBackend {
             launch_at_login: crate::autostart::is_autostart_enabled(),
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
+            headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
             active_controllers: self
                 .active_controllers
                 .read()

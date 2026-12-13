@@ -358,6 +358,7 @@ pub struct OhosRemoteRuntime {
     connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
     last_net_reset_nic_hash: AtomicU64,
+    last_feedback_rev: AtomicU64,
     frame_ws_port: AtomicU16,
     frame_ws_tickets: FrameWsTicketStore,
     pub(crate) bookmarks: RwLock<Vec<SavedHostBookmark>>,
@@ -925,6 +926,7 @@ impl OhosRemoteRuntime {
             connect_locks: Mutex::new(HashMap::new()),
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: AtomicU64::new(compute_local_nic_hash_uncached()),
+            last_feedback_rev: AtomicU64::new(0),
             frame_ws_port: AtomicU16::new(ws_port),
             frame_ws_tickets: tickets,
             bookmarks: RwLock::new(bookmarks),
@@ -1812,6 +1814,17 @@ impl OhosRemoteRuntime {
                             snap.avatar = next_avatar;
                             prof_changed = true;
                         }
+                    }
+                    let (fb_rev, fb_ev_opt) = h.feedback_event_snapshot();
+                    let prev_fb_rev = self.last_feedback_rev.load(Ordering::SeqCst);
+                    if fb_rev > prev_fb_rev
+                        && self
+                            .last_feedback_rev
+                            .compare_exchange(prev_fb_rev, fb_rev, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        && let Some(ev) = fb_ev_opt
+                    {
+                        self.events.emit("feedback-updated", ev);
                     }
                 }
                 if prof_changed {
@@ -5648,8 +5661,13 @@ impl OhosRemoteRuntime {
                 )
                 .map_err(|e| format!("invalid feedback payload: {e}"))?;
                 let tok = self.snapshot_account().access_token;
+                let effective_tok = if payload.bind_account == Some(false) {
+                    None
+                } else {
+                    tok.as_deref()
+                };
                 let res = CloudClient::new(&self.active_cloud_url())
-                    .submit_feedback(tok.as_deref(), &payload)
+                    .submit_feedback(effective_tok, &payload)
                     .await?;
                 serde_json::to_value(res).map_err(|e| e.to_string())
             }
@@ -5658,8 +5676,30 @@ impl OhosRemoteRuntime {
                     args.get("tickets").cloned().unwrap_or_else(|| json!([])),
                 )
                 .map_err(|e| format!("invalid feedback tickets: {e}"))?;
+                let tok = self.snapshot_account().access_token;
                 let res = CloudClient::new(&self.active_cloud_url())
-                    .lookup_feedback_tickets(tickets)
+                    .lookup_feedback_tickets(tok.as_deref(), tickets, None)
+                    .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "followup_app_feedback" => {
+                let feedback_id = args
+                    .get("feedbackId")
+                    .or_else(|| args.get("feedback_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if feedback_id.is_empty() {
+                    return Err("feedbackId is required".into());
+                }
+                let payload: kuku_proto::CloudFeedbackFollowUpRequest = serde_json::from_value(
+                    args.get("payload").cloned().unwrap_or_else(|| json!({})),
+                )
+                .map_err(|e| format!("invalid feedback followup payload: {e}"))?;
+                let tok = self.snapshot_account().access_token;
+                let res = CloudClient::new(&self.active_cloud_url())
+                    .submit_feedback_followup(tok.as_deref(), &feedback_id, &payload)
                     .await?;
                 serde_json::to_value(res).map_err(|e| e.to_string())
             }

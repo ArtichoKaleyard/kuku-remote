@@ -937,9 +937,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     active: boolean;
     moved: boolean;
     pointerId: number;
+    startX: number;
     startY: number;
     startRatio: number;
-  }>({ active: false, moved: false, pointerId: -1, startY: 0, startRatio: 0.26 });
+  }>({ active: false, moved: false, pointerId: -1, startX: 0, startY: 0, startRatio: 0.26 });
 
   useEffect(() => {
     setMobileTopHudCollapsed(false);
@@ -951,6 +952,78 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
   const [lagPopupOpen, setLagPopupOpen] = useState(false);
+  const firstFrameAtRef = useRef(0);
+
+  useEffect(() => {
+    firstFrameAtRef.current = hasFirstFrame ? Date.now() : 0;
+  }, [hasFirstFrame, activeHost?.host_id, activeTarget?.id]);
+
+  // Auto-collapse mobile top-left HUD into edge reveal tab in `auto` mode (3.5s)
+  useEffect(() => {
+    if (
+      !isMobile ||
+      !hasFirstFrame ||
+      stagePrefs.stageTopBarMode !== "auto" ||
+      mobileTopHudCollapsed ||
+      signalPopupOpen ||
+      lagPopupOpen
+    ) {
+      return;
+    }
+    const id = window.setTimeout(() => setMobileTopHudCollapsed(true), 3500);
+    return () => window.clearTimeout(id);
+  }, [
+    isMobile,
+    hasFirstFrame,
+    stagePrefs.stageTopBarMode,
+    mobileTopHudCollapsed,
+    signalPopupOpen,
+    lagPopupOpen,
+  ]);
+
+  // Auto-collapse temporary expansion in `auto_hide` mode (4.0s)
+  useEffect(() => {
+    if (
+      !isMobile ||
+      stagePrefs.stageTopBarMode !== "auto_hide" ||
+      !mobileTopHudTempExpanded ||
+      signalPopupOpen ||
+      lagPopupOpen
+    ) {
+      return;
+    }
+    const id = window.setTimeout(() => setMobileTopHudTempExpanded(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [
+    isMobile,
+    stagePrefs.stageTopBarMode,
+    mobileTopHudTempExpanded,
+    signalPopupOpen,
+    lagPopupOpen,
+  ]);
+
+  // Fold top-left HUD alongside auto-hiding bottom/rail toolbar (unless pinned or popup open)
+  useEffect(() => {
+    if (
+      !isMobile ||
+      !autoHideToolbar ||
+      !toolbarAutoHidden ||
+      signalPopupOpen ||
+      lagPopupOpen ||
+      stagePrefs.stageTopBarMode === "pinned"
+    ) {
+      return;
+    }
+    setMobileTopHudCollapsed(true);
+    setMobileTopHudTempExpanded(false);
+  }, [
+    isMobile,
+    autoHideToolbar,
+    toolbarAutoHidden,
+    signalPopupOpen,
+    lagPopupOpen,
+    stagePrefs.stageTopBarMode,
+  ]);
   const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
   const [fitWindowPermanentMap, setFitWindowPermanentMap] = useState<Record<string, boolean>>({});
   const [sessionPinnedResShortMap, setSessionPinnedResShortMap] = useState<Record<string, number>>({});
@@ -977,12 +1050,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   } | null>(null);
   const autoScaleFrom1To1FullscreenRef = useRef<StageScaleMode | null>(null);
   const [showHudStats, setShowHudStats] = useState<boolean>(() => {
-    if (typeof window === "undefined") return true;
+    if (typeof window === "undefined") return !isMobile;
     try {
       const saved = window.localStorage.getItem(SHOW_HUD_STATS_KEY);
-      return saved === null ? true : saved === "1";
+      return saved === null ? !isMobile : saved === "1";
     } catch {
-      return true;
+      return !isMobile;
     }
   });
 
@@ -2874,6 +2947,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   ) {
                     return;
                   }
+                  if (
+                    isMobile &&
+                    hasFirstFrame &&
+                    firstFrameAtRef.current > 0 &&
+                    Date.now() - firstFrameAtRef.current >= 1500 &&
+                    !signalPopupOpen &&
+                    !lagPopupOpen
+                  ) {
+                    if (stagePrefs.stageTopBarMode === "auto" && !mobileTopHudCollapsed) {
+                      setMobileTopHudCollapsed(true);
+                    } else if (
+                      stagePrefs.stageTopBarMode === "auto_hide" &&
+                      mobileTopHudTempExpanded
+                    ) {
+                      setMobileTopHudTempExpanded(false);
+                    }
+                  }
                   if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
                     const activeEl = document.activeElement;
                     const activeTag = activeEl.tagName.toLowerCase();
@@ -3006,6 +3096,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             active: true,
                             moved: false,
                             pointerId: e.pointerId,
+                            startX: e.clientX,
                             startY: e.clientY,
                             startRatio: effectiveRailRatio,
                           };
@@ -3014,18 +3105,38 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           e.stopPropagation();
                           const g = mobileTopHudDragRef.current;
                           if (!g.active || g.pointerId !== e.pointerId) return;
-                          const dy = e.clientY - g.startY;
-                          if (!g.moved && Math.abs(dy) > 5) {
+                          const wrapEl = stageWrapRef?.current;
+                          const wrapRect = wrapEl?.getBoundingClientRect();
+                          const wrapW = Math.max(
+                            220,
+                            wrapRect?.width ||
+                              wrapEl?.clientHeight ||
+                              (typeof window !== "undefined" ? window.innerWidth : 390)
+                          );
+                          const wrapH = Math.max(
+                            220,
+                            wrapEl?.clientHeight ||
+                              wrapRect?.height ||
+                              (typeof window !== "undefined" ? window.innerHeight : 640)
+                          );
+                          const deltaPx =
+                            cssRotDeg === 90
+                              ? -(e.clientX - g.startX)
+                              : cssRotDeg === -90
+                              ? e.clientX - g.startX
+                              : e.clientY - g.startY;
+                          if (!g.moved && Math.abs(deltaPx) > 5) {
                             g.moved = true;
                           }
                           if (!g.moved) return;
-                          const wrapH = Math.max(
-                            220,
-                            stageWrapRef?.current?.clientHeight ||
-                              (typeof window !== "undefined" ? window.innerHeight : 640)
-                          );
+                          const deltaRatio =
+                            cssRotDeg === 90
+                              ? -(e.clientX - g.startX) / wrapW
+                              : cssRotDeg === -90
+                              ? (e.clientX - g.startX) / wrapW
+                              : (e.clientY - g.startY) / wrapH;
                           const nextRatio = clampNormalizedRatio(
-                            g.startRatio + dy / wrapH,
+                            g.startRatio + deltaRatio,
                             0.12,
                             0.86,
                             0.26
@@ -3108,14 +3219,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         className="kr-kuku-top-hud-group"
                         style={{
                           display: "flex",
-                          flexDirection: "column",
-                          alignItems: "flex-start",
-                          gap: 8,
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
                           position: "relative",
                           minWidth: 0,
                         }}
                       >
-                        {/* Row 1: Dedicated Back Pill (never squeezed by signal or lag icons) */}
+                        {/* Dedicated Back Pill (never squeezed by signal or lag icons) */}
                         <button
                           type="button"
                           className="kr-kuku-hud-pill kr-kuku-floating-ctl"
@@ -3125,7 +3237,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
                           <span
                             style={{
-                              maxWidth: 126,
+                              maxWidth: isLandscapeStage ? 126 : 96,
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -3158,8 +3270,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           )}
                         </button>
 
-                        {/* Row 2 (shifted down below Back): Signal Button (click -> RTT & FPS) + Lag Button (shown ONLY when lagging; click -> Lag Notice) */}
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        {/* Compact HUD Controls: Signal Button (click -> RTT & FPS) + Rotate + Lag Button + Anti-Mistouch Collapse */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <button
                             type="button"
                             aria-label="Network Signal"
@@ -3436,7 +3548,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             style={{
                               pointerEvents: "auto",
                               position: "absolute",
-                              top: 68,
+                              top: "calc(100% + 8px)",
                               left: 0,
                               width: 268,
                               maxWidth: "calc(100vw - 36px)",
@@ -3572,7 +3684,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             style={{
                               pointerEvents: "auto",
                               position: "absolute",
-                              top: 68,
+                              top: "calc(100% + 8px)",
                               left: 0,
                               width: 268,
                               maxWidth: "calc(100vw - 40px)",

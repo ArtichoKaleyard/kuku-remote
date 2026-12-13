@@ -388,6 +388,7 @@ async fn handle_ws_client(
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
+    let mut last_ws_keepalive_at = std::time::Instant::now();
     let mut writer_swap_ticks = 0u8;
 
     // Immediately request a fresh IDR keyframe if a reused client does not currently hold a fresh,
@@ -451,6 +452,7 @@ async fn handle_ws_client(
                     audio_write_err = true;
                     break;
                 }
+                last_ws_keepalive_at = std::time::Instant::now();
             }
             if audio_write_err {
                 break;
@@ -463,6 +465,7 @@ async fn handle_ws_client(
             if send_binary_ws_frame(&mut write_half, &cur_pkt).await.is_err() {
                 break;
             }
+            last_ws_keepalive_at = std::time::Instant::now();
             last_sent_cursor = Some(cur_shape);
         }
 
@@ -508,6 +511,7 @@ async fn handle_ws_client(
                     write_failed = true;
                     break;
                 }
+                last_ws_keepalive_at = std::time::Instant::now();
                 last_seq = next_seq;
                 if burst_bytes >= MAX_DOWNSTREAM_BURST_BYTES {
                     break;
@@ -523,6 +527,7 @@ async fn handle_ws_client(
                 if send_binary_ws_frame(&mut write_half, &pkt).await.is_err() {
                     break;
                 }
+                last_ws_keepalive_at = std::time::Instant::now();
                 last_seq = pkt_seq;
             }
         }
@@ -541,13 +546,29 @@ async fn handle_ws_client(
             tokio::task::yield_now().await;
             continue;
         }
-        let sleep_dur = if last_seq == 0 {
+        // Keep localhost WS provably alive every ~500ms during idle/GOP-gap silences:
+        // - RFC 6455 Ping (`0x89, 0x00`) exercises browser Pong roundtrip on the socket.
+        // - 1-byte binary keepalive (`0x82, 0x01, 0x00`) refreshes `lastWsBinaryAtMs` in JS
+        //   (`byteLength > 0`) while `enqueueBuffer` ignores `byteLength < 12`.
+        let keepalive_interval = Duration::from_millis(500);
+        if last_ws_keepalive_at.elapsed() >= keepalive_interval {
+            if write_half.write_all(&[0x89, 0x00, 0x82, 0x01, 0x00]).await.is_err() {
+                break;
+            }
+            last_ws_keepalive_at = std::time::Instant::now();
+        }
+        let base_sleep = if last_seq == 0 {
             Duration::from_millis(80)
         } else if active_frames.has_pending_h264_gap_after(last_seq) {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(2_000)
         };
+        let sleep_dur = base_sleep.min(
+            keepalive_interval
+                .saturating_sub(last_ws_keepalive_at.elapsed())
+                .max(Duration::from_millis(1)),
+        );
         tokio::select! {
             biased;
             _ = close_rx.changed() => {

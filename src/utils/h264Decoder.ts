@@ -8,7 +8,9 @@
  * compatibility across Apple WebKit (`iOS` / `macOS`) and Chromium/Blink (`Android` / `Windows` / `Linux`),
  * with automatic `<50ms` fallback from HEVC -> H.264 if a device's HEVC hardware pipeline fails.
  */
-import { logDiag } from "./diagLogger";
+import { logDiag } from "./diagLogger.ts";
+
+const MAX_IN_FLIGHT_HW_DECODES = 4;
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 
@@ -814,6 +816,7 @@ export class HardwareH264StreamDecoder {
   private chunksSinceLastOutput = 0;
   private unansweredChunkSince = 0;
   private lastOutputAt = 0;
+  private lastFeedAtMs = 0;
   private queueHighSince = 0;
   private disposed = false;
   private pendingChunks: Array<{
@@ -832,6 +835,7 @@ export class HardwareH264StreamDecoder {
       seq: number;
       fedAt: number;
       queueAtFeed: number;
+      interFeedGapMs: number;
       isHevc: boolean;
     }
   >();
@@ -889,6 +893,7 @@ export class HardwareH264StreamDecoder {
     this.lastFedSeq = 0;
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
+    this.lastFeedAtMs = 0;
     this.queueHighSince = 0;
     this.metaByTs.clear();
   }
@@ -948,10 +953,18 @@ export class HardwareH264StreamDecoder {
               ? prevOut
               : meta.fedAt
             : nowOut - 2.0;
-          const decodeMs = Math.max(
+          let decodeMs = Math.max(
             0.2,
             Math.round((nowOut - effectiveStart) * 10) / 10
           );
+          if (
+            meta &&
+            meta.queueAtFeed === 0 &&
+            meta.interFeedGapMs >= 150 &&
+            decodeMs > 80
+          ) {
+            decodeMs = Math.min(decodeMs, 32);
+          }
           const pktIsHevc = meta?.isHevc ?? isHevc;
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
@@ -969,8 +982,16 @@ export class HardwareH264StreamDecoder {
           this.onFrame(vf, fw, fh, fseq, decodeMs, pktIsHevc, remainingBacklog);
           this.drainPendingChunks();
         },
-        error: () => {
+        error: (err) => {
           if (this.disposed) return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const cfgW = this.configuredW || w;
+          const cfgH = this.configuredH || h;
+          logDiag(
+            "warn",
+            "video.decoder",
+            `${isHevc ? "HEVC" : "H264"} VideoDecoder error (${cfgW}x${cfgH}): ${errMsg}`
+          );
           if (isHevc) {
             this.hevcErrorCount++;
             this.closeDecoder();
@@ -1280,9 +1301,9 @@ export class HardwareH264StreamDecoder {
         return false;
       }
     } else if (
-      this.chunksSinceLastOutput >= 3 &&
+      (this.chunksSinceLastOutput >= 2 || this.pendingChunks.length >= 6) &&
       this.unansweredChunkSince > 0 &&
-      nowFeed - this.unansweredChunkSince >= 450
+      nowFeed - this.unansweredChunkSince >= 650
     ) {
       logDiag(
         "warn",
@@ -1308,22 +1329,29 @@ export class HardwareH264StreamDecoder {
     }
 
     this.lastFedSeq = seq;
-    // Cap in-flight hardware `VideoDecoder` depth at 2 chunks (`MAX_IN_FLIGHT_HW_DECODES = 2`)
-    // so multi-lane Relay / UDP reorder bursts NEVER starve 3–4 surface GPU pools (`AImageReader`,
-    // `D3D11VideoDecoder`, `VTDecompressionSession`) or stamp stacked burst queue waits onto `fedAt`.
-    const MAX_IN_FLIGHT_HW_DECODES = 2;
+    // Cap in-flight hardware `VideoDecoder` depth at 4 chunks (`MAX_IN_FLIGHT_HW_DECODES = 4`)
+    // so Android MediaCodec 2-frame DPB pools can run without starving while preventing stacked
+    // multi-lane Relay / UDP burst waits from overwhelming GPU surface pools.
     const MAX_PENDING_JS_CHUNKS = 18;
     if (
       !isKey &&
       (this.pendingChunks.length > 0 || qSize >= MAX_IN_FLIGHT_HW_DECODES)
     ) {
       if (this.pendingChunks.length >= MAX_PENDING_JS_CHUNKS) {
+        const wedgedDrought =
+          this.lastOutputAt > 0 && nowFeed - this.lastOutputAt >= 900;
         logDiag(
           "warn",
           "video.decoder",
-          `burst backlog=${this.pendingChunks.length} >= ${MAX_PENDING_JS_CHUNKS}, fast-forwarding to fresh IDR`
+          `burst backlog=${this.pendingChunks.length} >= ${MAX_PENDING_JS_CHUNKS}${
+            wedgedDrought ? ` (wedged ${Math.round(nowFeed - this.lastOutputAt)}ms)` : ""
+          }, ${wedgedDrought ? "resetting decoder and " : ""}fast-forwarding to fresh IDR`
         );
-        this.pendingChunks.length = 0;
+        if (wedgedDrought) {
+          this.closeDecoder();
+        } else {
+          this.pendingChunks.length = 0;
+        }
         this.waitingForKey = true;
         this.requestKeyframeThrottled();
         return true;
@@ -1334,7 +1362,7 @@ export class HardwareH264StreamDecoder {
         seq,
         isKey: false,
         isHevc: pktIsHevc,
-        chunkBytes,
+        chunkBytes: new Uint8Array(chunkBytes),
       });
       return true;
     }
@@ -1343,7 +1371,6 @@ export class HardwareH264StreamDecoder {
   }
 
   private drainPendingChunks() {
-    const MAX_IN_FLIGHT_HW_DECODES = 2;
     while (
       !this.disposed &&
       !this.waitingForKey &&
@@ -1395,12 +1422,17 @@ export class HardwareH264StreamDecoder {
     const queueAtFeed = this.decoder.decodeQueueSize;
     this.nextChunkPts += 16667;
     const ts = this.nextChunkPts;
+    const fedAt = performance.now();
+    const interFeedGapMs =
+      this.lastFeedAtMs > 0 ? Math.max(0, fedAt - this.lastFeedAtMs) : 0;
+    this.lastFeedAtMs = fedAt;
     this.metaByTs.set(ts, {
       w,
       h,
       seq,
-      fedAt: performance.now(),
+      fedAt,
       queueAtFeed,
+      interFeedGapMs,
       isHevc: pktIsHevc,
     });
     try {
@@ -1465,6 +1497,7 @@ export class HardwareH264StreamDecoder {
     this.activeAvcC = null;
     this.queueHighSince = 0;
     this.lastOutputAt = 0;
+    this.lastFeedAtMs = 0;
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.metaByTs.clear();

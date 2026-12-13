@@ -1949,6 +1949,7 @@ export default function App() {
     let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
     let unlistenProfileUpdated: (() => void) | undefined;
+    let unlistenFeedbackUpdated: (() => void) | undefined;
     let unlistenUiPrefs: (() => void) | undefined;
     let unlistenSsoApproved: (() => void) | undefined;
     let unlistenCloudNodes: (() => void) | undefined;
@@ -2053,6 +2054,16 @@ export default function App() {
     }).then((fn) => {
       unlistenProfileUpdated = fn;
     });
+    void listen<{ event?: string; status?: string }>("feedback-updated", (ev) => {
+      const kind = ev.payload?.event;
+      if (kind === "admin_reply") {
+        showToast(t("app.fbLiveReplyToast"));
+      } else if (kind === "status_changed") {
+        showToast(t("app.fbLiveStatusToast"));
+      }
+    }).then((fn) => {
+      unlistenFeedbackUpdated = fn;
+    });
     void listen<UiPreferencesView>("kuku-ui-preferences-updated", (ev) => {
       const prefs = ev.payload;
       if (!prefs) return;
@@ -2152,6 +2163,7 @@ export default function App() {
       unlistenNavSection?.();
       unlistenSignOut?.();
       unlistenProfileUpdated?.();
+      unlistenFeedbackUpdated?.();
       unlistenUiPrefs?.();
       unlistenSsoApproved?.();
       unlistenCloudNodes?.();
@@ -7075,6 +7087,7 @@ export default function App() {
     let wsOpenedAtMs = 0;
     let lastWsBinaryAtMs = 0;
     let wsLaggingSinceMs = 0;
+    let wsHealthySinceMs = 0;
     let wsWedgedRecoveryCount = 0;
     let pendingBuf: ArrayBuffer | null = null;
     let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
@@ -7259,7 +7272,9 @@ export default function App() {
       if (pendingVideoFrame) {
         const nextVf = pendingVideoFrame;
         pendingVideoFrame = null;
-        lastSeqRef.current = nextVf.seq;
+        if (nextVf.seq > lastSeqRef.current || (nextVf.seq <= 4 && lastSeqRef.current > 16)) {
+          lastSeqRef.current = nextVf.seq;
+        }
         lastFrameAt = performance.now();
         notifyFrameAlive();
         const glRenderer = getRenderer();
@@ -7787,6 +7802,7 @@ export default function App() {
       if (cancelled) return;
       wsConnected = false;
       wsLaggingSinceMs = 0;
+      wsHealthySinceMs = 0;
       wsOpenedAtMs = 0;
       if (wsLaggingCheckTimer !== null) {
         window.clearTimeout(wsLaggingCheckTimer);
@@ -7818,6 +7834,7 @@ export default function App() {
       if (wsConnected) {
         if (backendSeq > lastSeqRef.current) {
           if (lastWsBinaryAtMs > 0 && now - lastWsBinaryAtMs > 1400) {
+            wsHealthySinceMs = 0;
             if (
               lastSeqRef.current === 0 ||
               (wsLaggingSinceMs > 0 && now - wsLaggingSinceMs >= 300)
@@ -7879,6 +7896,7 @@ export default function App() {
         wsOpenedAtMs = 0;
         lastWsBinaryAtMs = 0;
         wsLaggingSinceMs = 0;
+        wsHealthySinceMs = 0;
 
         socket.onopen = () => {
           if (cancelled || ws !== socket) {
@@ -7898,21 +7916,31 @@ export default function App() {
 
         socket.onmessage = (ev) => {
           if (ev.data instanceof ArrayBuffer) {
-            if (ev.data.byteLength > 0) {
-              lastWsBinaryAtMs = performance.now();
+            const nowMsg = performance.now();
+            if (ev.data.byteLength <= 1) {
+              // 0-byte / 1-byte keepalive pings refresh liveness without feeding invalid bytes
+              lastWsBinaryAtMs = nowMsg;
               wsLaggingSinceMs = 0;
-              if (!wsConnected && ws === socket && !cancelled) {
-                wsConnected = true;
-                wsReconnectAttempt = 0;
-                if (wsReconnectTimer) {
-                  window.clearTimeout(wsReconnectTimer);
-                  wsReconnectTimer = 0;
-                }
-                remoteApi.registerLiveFrameSocket(activeHostId, socket);
-                if (pollTimer !== null) {
-                  window.clearTimeout(pollTimer);
-                  pollTimer = null;
-                }
+              return;
+            }
+            lastWsBinaryAtMs = nowMsg;
+            wsLaggingSinceMs = 0;
+            if (wsHealthySinceMs === 0) {
+              wsHealthySinceMs = nowMsg;
+            } else if (wsWedgedRecoveryCount > 0 && nowMsg - wsHealthySinceMs >= 10_000) {
+              wsWedgedRecoveryCount = 0;
+            }
+            if (!wsConnected && ws === socket && !cancelled) {
+              wsConnected = true;
+              wsReconnectAttempt = 0;
+              if (wsReconnectTimer) {
+                window.clearTimeout(wsReconnectTimer);
+                wsReconnectTimer = 0;
+              }
+              remoteApi.registerLiveFrameSocket(activeHostId, socket);
+              if (pollTimer !== null) {
+                window.clearTimeout(pollTimer);
+                pollTimer = null;
               }
             }
             enqueueBuffer(ev.data);
@@ -7921,6 +7949,7 @@ export default function App() {
 
         socket.onerror = () => {
           wsConnected = false;
+          wsHealthySinceMs = 0;
           remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           scheduleFallbackPoll(8);
           scheduleWsReconnect();
@@ -7930,6 +7959,7 @@ export default function App() {
           remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           if (ws === socket) {
             wsConnected = false;
+            wsHealthySinceMs = 0;
             ws = null;
             if (!cancelled) {
               scheduleFallbackPoll(16);
@@ -13739,6 +13769,7 @@ export default function App() {
         language={language}
         flavorInfo={flavorInfo}
         accountEmail={account?.email}
+        isSignedIn={Boolean(account?.signed_in)}
         onShowToast={showToast}
         hasActiveRemoteSession={hosts.some((h) => h.connected)}
       />

@@ -39,8 +39,28 @@ pub const VDD_ARM64_ZIP_NAME: &str = "VirtualDisplayDriver-ARM64.Driver.Only.zip
 pub const VDD_ARM64_SHA256: &str =
     "7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274";
 
+/// Offline-bundled MIT-licensed, SignPath-signed `Virtual-Display-Driver` (`MttVDD`) driver-only
+/// archives (`~185 KB` x64 + `~182 KB` ARM64), compiled ONLY into Windows binaries and unit tests
+/// so offline / intranet / headless Windows machines never fail waiting for internet downloads.
+#[cfg(any(target_os = "windows", test))]
+const BUNDLED_VDD_X64_ZIP: &[u8] =
+    include_bytes!("../windows/vdd/VirtualDisplayDriver-x64.Driver.Only.zip");
+#[cfg(any(target_os = "windows", test))]
+const BUNDLED_VDD_ARM64_ZIP: &[u8] =
+    include_bytes!("../windows/vdd/VirtualDisplayDriver-ARM64.Driver.Only.zip");
+
+#[cfg(any(target_os = "windows", test))]
+pub fn bundled_vdd_archive_bytes(arch: WindowsDriverArch) -> &'static [u8] {
+    match arch {
+        WindowsDriverArch::X64 => BUNDLED_VDD_X64_ZIP,
+        WindowsDriverArch::Arm64 => BUNDLED_VDD_ARM64_ZIP,
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub const KUKU_VDD_ROOT_DIR: &str = r"C:\ProgramData\KuKuRemote\vdd";
+#[cfg(target_os = "windows")]
+pub const KUKU_HEADLESS_VDD_FLAG_PATH: &str = r"C:\ProgramData\KuKuRemote\headless_vdd.flag";
 #[cfg(target_os = "windows")]
 const MTT_VDD_PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 #[cfg(target_os = "windows")]
@@ -103,12 +123,106 @@ pub fn encode_mtt_pipe_command_utf16le(cmd: &str) -> Vec<u8> {
     out
 }
 
-/// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
-/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, and any extra custom `(w, h, hz)`
-/// mode requested by the remote tablet / desktop controller.
+/// Escapes XML special characters inside `<gpu><friendlyname>...</friendlyname></gpu>`.
 #[cfg(any(target_os = "windows", test))]
-pub fn render_vdd_settings_xml(count: u32, custom_modes: &[(u32, u32, u32)]) -> String {
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Selects the best real hardware GPU description (`DXGI_ADAPTER_DESC1::Description`) for
+/// `MttVDD`'s `<gpu><friendlyname>` binding so dual-GPU laptops bind to the primary high-VRAM
+/// GPU instead of an unpredictable `default` or WARP/virtual adapter.
+/// Each candidate tuple is `(vendor_id, device_id, dedicated_video_memory_bytes, flags, description)`.
+#[cfg(any(target_os = "windows", test))]
+pub fn select_preferred_gpu_friendly_name_from_candidates(
+    candidates: &[(u32, u32, u64, u32, String)],
+) -> String {
+    const SOFTWARE_ADAPTER_FLAG: u32 = 2;
+    const VIRTUAL_PATTERNS: &[&str] = &[
+        "basic display",
+        "basic render",
+        "virtual",
+        "indirect",
+        "mttvdd",
+        "parsec",
+        "sudovda",
+        "idd",
+        "usb mobile",
+        "usb display",
+        "mirror",
+        "remote display",
+        "hyper-v",
+        "headless",
+        "dummy",
+    ];
+
+    let mut best: Option<(u8, u64, &str)> = None;
+    for (vendor_id, device_id, vram, flags, desc) in candidates {
+        let trimmed = desc.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip DXGI software/WARP rasterizers & Microsoft Basic Render Driver (`0x1414:0x008c`)
+        if (flags & SOFTWARE_ADAPTER_FLAG) != 0 || (*vendor_id == 0x1414 && *device_id == 0x008c) {
+            continue;
+        }
+        if *vendor_id == 0 {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if VIRTUAL_PATTERNS.iter().any(|pat| low.contains(pat)) {
+            continue;
+        }
+        // Prefer discrete hardware GPU vendors (NVIDIA/AMD/Intel/Qualcomm) with highest VRAM.
+        let vendor_tier: u8 = match *vendor_id {
+            0x10DE | 0x1002 => 3, // NVIDIA / AMD
+            0x8086 | 0x5143 | 0x4D4F_4351 => 2, // Intel / Qualcomm
+            _ => 1,
+        };
+        let replace = match best {
+            None => true,
+            Some((best_tier, best_vram, _)) => {
+                *vram > best_vram || (*vram == best_vram && vendor_tier > best_tier)
+            }
+        };
+        if replace {
+            best = Some((vendor_tier, *vram, trimmed));
+        }
+    }
+
+    best.map(|(_, _, name)| name.to_owned())
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+/// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
+/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D11-compatible SwapChain
+/// (`<D3D12SwapChain>false</D3D12SwapChain>`), explicit hardware GPU binding, and any extra custom
+/// `(w, h, hz)` mode requested by the remote tablet / desktop controller.
+#[cfg(any(target_os = "windows", test))]
+pub fn render_vdd_settings_xml(
+    count: u32,
+    custom_modes: &[(u32, u32, u32)],
+    gpu_friendly_name: Option<&str>,
+) -> String {
     let clamped_count = count.min(4);
+    let gpu_name = gpu_friendly_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_xml_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_owned());
     let mut global_rates: Vec<u32> = vec![30, 60, 90, 120, 144];
     let mut modes: Vec<(u32, u32, u32)> = vec![
         (1280, 720, 60),
@@ -153,7 +267,7 @@ pub fn render_vdd_settings_xml(count: u32, custom_modes: &[(u32, u32, u32)]) -> 
         <count>{clamped_count}</count>\n\
     </monitors>\n\
     <gpu>\n\
-        <friendlyname>default</friendlyname>\n\
+        <friendlyname>{gpu_name}</friendlyname>\n\
     </gpu>\n\
     <global>\n\
 {global_xml}    </global>\n\
@@ -183,7 +297,7 @@ pub fn render_vdd_settings_xml(count: u32, custom_modes: &[(u32, u32, u32)]) -> 
         <EdidCeaOverride>false</EdidCeaOverride>\n\
     </edid>\n\
     <iddcx>\n\
-        <D3D12SwapChain>true</D3D12SwapChain>\n\
+        <D3D12SwapChain>false</D3D12SwapChain>\n\
         <VirtualI2c>false</VirtualI2c>\n\
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
     </iddcx>\n\
@@ -974,6 +1088,125 @@ mod imp {
         }
     }
 
+    pub fn detect_preferred_windows_gpu_friendly_name() -> String {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let mut candidates: Vec<(u32, u32, u64, u32, String)> = Vec::new();
+        unsafe {
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                for idx in 0..16u32 {
+                    let Ok(adapter) = factory.EnumAdapters1(idx) else {
+                        break;
+                    };
+                    if let Ok(desc) = adapter.GetDesc1() {
+                        let end = desc
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..end]);
+                        candidates.push((
+                            desc.VendorId,
+                            desc.DeviceId,
+                            desc.DedicatedVideoMemory as u64,
+                            desc.Flags,
+                            name,
+                        ));
+                    }
+                }
+            }
+        }
+        select_preferred_gpu_friendly_name_from_candidates(&candidates)
+    }
+
+    pub fn detect_windows_os_build() -> u32 {
+        unsafe {
+            let sub = wide_z(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE_RAW,
+                sub.as_ptr(),
+                0,
+                KEY_QUERY_VALUE_RIGHT | KEY_WOW64_64KEY_FLAG,
+                &mut hkey,
+            ) != 0
+                || hkey.is_null()
+            {
+                return 0;
+            }
+            let val_name = wide_z("CurrentBuildNumber");
+            let mut dtype: u32 = 0;
+            let mut buf = [0u16; 64];
+            let mut cb = (buf.len() * 2) as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null_mut(),
+                &mut dtype,
+                buf.as_mut_ptr().cast(),
+                &mut cb,
+            );
+            let _ = RegCloseKey(hkey);
+            if rc != 0 || cb < 2 {
+                return 0;
+            }
+            let units = (cb as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            String::from_utf16_lossy(&buf[..end])
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn is_windows_iddcx_present() -> bool {
+        Path::new(r"C:\Windows\System32\drivers\UMDF\IddCx.dll").is_file()
+    }
+
+    pub fn read_headless_vdd_flag() -> bool {
+        match std::fs::read_to_string(KUKU_HEADLESS_VDD_FLAG_PATH) {
+            Ok(raw) => !matches!(raw.trim(), "0" | "false" | "off"),
+            Err(_) => true, // Default ON: auto-create virtual display when host has 0 physical displays
+        }
+    }
+
+    pub fn write_headless_vdd_flag(enabled: bool) {
+        let p = Path::new(KUKU_HEADLESS_VDD_FLAG_PATH);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, if enabled { b"1" } else { b"0" });
+    }
+
+    pub struct WindowsVddEnvProbe {
+        pub os_build: u32,
+        pub os_compatible: bool,
+        pub iddcx_present: bool,
+        pub wudf_registered: bool,
+        pub pipe_reachable: bool,
+        pub kuku_managed: bool,
+        pub preferred_gpu: String,
+    }
+
+    pub fn probe_windows_vdd_environment() -> WindowsVddEnvProbe {
+        let os_build = detect_windows_os_build();
+        let iddcx_present = is_windows_iddcx_present();
+        // `IddCx0102` requires Windows 10 1809+ (build >= 17763) and `IddCx.dll`.
+        let os_compatible = (os_build == 0 || os_build >= 17_763) && iddcx_present;
+        let pipe_reachable = is_mtt_vdd_pipe_reachable();
+        let wudf_registered = pipe_reachable || is_mtt_vdd_wudf_registered();
+        let kuku_managed = is_kuku_managed_mtt_vdd();
+        let preferred_gpu = detect_preferred_windows_gpu_friendly_name();
+        WindowsVddEnvProbe {
+            os_build,
+            os_compatible,
+            iddcx_present,
+            wudf_registered,
+            pipe_reachable,
+            kuku_managed,
+            preferred_gpu,
+        }
+    }
+
     pub fn is_kuku_managed_mtt_vdd() -> bool {
         load_kuku_managed_state().is_some_and(|s| s.kuku_managed)
     }
@@ -1038,7 +1271,8 @@ mod imp {
         save_kuku_managed_state(&st);
 
         let xml_path = kuku_root.join("vdd_settings.xml");
-        let new_xml = render_vdd_settings_xml(count, &st.custom_modes);
+        let gpu_name = detect_preferred_windows_gpu_friendly_name();
+        let new_xml = render_vdd_settings_xml(count, &st.custom_modes, Some(&gpu_name));
         let unchanged = std::fs::read_to_string(&xml_path)
             .ok()
             .is_some_and(|old| old == new_xml);
@@ -1628,27 +1862,55 @@ mod imp {
         let extracted_dir = if let Some(dir) = cached_dir {
             dir
         } else {
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "video.virtual_display",
-                &format!(
-                    "auto-downloading signed Windows Virtual-Display-Driver ({} {})",
-                    VDD_RELEASE_VERSION, spec.arch_slug
-                ),
-            );
-            let zip_bytes = download_verified_vdd_archive(&spec)
-                .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
-            let enforce_sha = if std::env::var("KUKU_VDD_DRIVER_ZIP_URL")
+            let has_custom_url = std::env::var("KUKU_VDD_DRIVER_ZIP_URL")
                 .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                None
+                .is_some_and(|v| !v.trim().is_empty());
+            if !has_custom_url {
+                // Offline-first path: extract directly from the SHA-256-verified archive bundled
+                // inside `kuku-remote-app.exe` (0 internet dependency on air-gapped/headless hosts).
+                let bundled = bundled_vdd_archive_bytes(arch);
+                if extract_vdd_driver_zip_verified(bundled, Some(spec.sha256_hex), &stage_dir)
+                    .is_ok()
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.virtual_display",
+                        &format!(
+                            "extracted offline-bundled Windows Virtual-Display-Driver ({} {})",
+                            VDD_RELEASE_VERSION, spec.arch_slug
+                        ),
+                    );
+                    stage_dir
+                } else {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.virtual_display",
+                        &format!(
+                            "auto-downloading signed Windows Virtual-Display-Driver ({} {})",
+                            VDD_RELEASE_VERSION, spec.arch_slug
+                        ),
+                    );
+                    let zip_bytes = download_verified_vdd_archive(&spec)
+                        .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
+                    extract_vdd_driver_zip_verified(&zip_bytes, Some(spec.sha256_hex), &stage_dir)
+                        .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+                    stage_dir
+                }
             } else {
-                Some(spec.sha256_hex)
-            };
-            extract_vdd_driver_zip_verified(&zip_bytes, enforce_sha, &stage_dir)
-                .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
-            stage_dir
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.virtual_display",
+                    &format!(
+                        "auto-downloading custom Windows Virtual-Display-Driver ({} {})",
+                        VDD_RELEASE_VERSION, spec.arch_slug
+                    ),
+                );
+                let zip_bytes = download_verified_vdd_archive(&spec)
+                    .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
+                extract_vdd_driver_zip_verified(&zip_bytes, None, &stage_dir)
+                    .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+                stage_dir
+            }
         };
 
         if elevated {
@@ -1735,8 +1997,14 @@ mod imp {
     }
 
     pub fn set_mtt_vdd_display_count(desired_count: u32) -> bool {
-        if crate::desktop_host::is_process_elevated() && is_kuku_managed_mtt_vdd() {
-            let _ = sync_mtt_vdd_settings_on_disk(desired_count, None, false);
+        if is_kuku_managed_mtt_vdd() {
+            if crate::desktop_host::is_process_elevated() {
+                let _ = sync_mtt_vdd_settings_on_disk(desired_count, None, false);
+            } else if let Some(Ok(())) =
+                crate::win_service::uac_bridge_provision_vdd("", 1920, 1080, 60, desired_count)
+            {
+                return true;
+            }
         }
         if is_mtt_vdd_pipe_reachable() {
             return send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
@@ -1747,9 +2015,11 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
+    WindowsVddEnvProbe, detect_preferred_windows_gpu_friendly_name,
     ensure_windows_vdd_provisioned_and_active, handle_elevated_vdd_cli_provision,
     is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
-    set_mtt_vdd_display_count,
+    probe_windows_vdd_environment, read_headless_vdd_flag, set_mtt_vdd_display_count,
+    write_headless_vdd_flag,
 };
 
 #[cfg(test)]
@@ -1836,8 +2106,14 @@ mod tests {
 
     #[test]
     fn render_and_inject_vdd_settings_xml_includes_custom_tablet_modes() {
-        let xml = render_vdd_settings_xml(1, &[(2360, 1640, 120)]);
+        let xml = render_vdd_settings_xml(
+            1,
+            &[(2360, 1640, 120)],
+            Some("NVIDIA GeForce RTX 4070 & Ti"),
+        );
         assert!(xml.contains("<count>1</count>"));
+        assert!(xml.contains("<friendlyname>NVIDIA GeForce RTX 4070 &amp; Ti</friendlyname>"));
+        assert!(xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
         assert!(xml.contains("<width>2360</width>"));
         assert!(xml.contains("<height>1640</height>"));
         assert!(xml.contains("<refresh_rate>120</refresh_rate>"));
@@ -1849,6 +2125,50 @@ mod tests {
         let updated = inject_custom_mode_into_existing_vdd_xml(&xml, 2160, 1440, 90).unwrap();
         assert!(updated.contains("<width>2160</width>"));
         assert!(updated.contains("<height>1440</height>"));
+    }
+
+    #[test]
+    fn select_preferred_gpu_prefers_discrete_hw_and_skips_warp_and_virtual_adapters() {
+        // Dual-GPU laptop: Intel iGPU + NVIDIA dGPU + WARP + MttVDD
+        let dual = vec![
+            (0x8086, 0x46A6, 128 * 1024 * 1024, 0, "Intel(R) Iris(R) Xe Graphics".into()),
+            (0x10DE, 0x2782, 12 * 1024 * 1024 * 1024, 0, "NVIDIA GeForce RTX 4070 Ti".into()),
+            (0x1414, 0x008C, 0, 2, "Microsoft Basic Render Driver".into()),
+            (0x0000, 0x0000, 0, 0, "Virtual Display Driver".into()),
+        ];
+        assert_eq!(
+            select_preferred_gpu_friendly_name_from_candidates(&dual),
+            "NVIDIA GeForce RTX 4070 Ti"
+        );
+
+        // GPU-less Windows Server / VM: only Basic Render Driver -> falls back to "default"
+        let headless_vm = vec![
+            (0x1414, 0x008C, 0, 2, "Microsoft Basic Render Driver".into()),
+            (0x1414, 0x0001, 0, 0, "Microsoft Basic Display Adapter".into()),
+        ];
+        assert_eq!(
+            select_preferred_gpu_friendly_name_from_candidates(&headless_vm),
+            "default"
+        );
+    }
+
+    #[test]
+    fn bundled_vdd_archives_match_pinned_sha256_and_extract_cleanly() {
+        for arch in [WindowsDriverArch::X64, WindowsDriverArch::Arm64] {
+            let spec = vdd_archive_spec(arch);
+            let bytes = bundled_vdd_archive_bytes(arch);
+            let dir = std::env::temp_dir().join(format!(
+                "kuku-bundled-vdd-{}-{}",
+                spec.arch_slug,
+                uuid::Uuid::new_v4()
+            ));
+            extract_vdd_driver_zip_verified(bytes, Some(spec.sha256_hex), &dir)
+                .expect("bundled MttVDD archive must pass SHA-256 and ZIP extraction");
+            assert!(dir.join("MttVDD.inf").is_file());
+            assert!(dir.join("MttVDD.cat").is_file());
+            assert!(dir.join("MttVDD.dll").is_file());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

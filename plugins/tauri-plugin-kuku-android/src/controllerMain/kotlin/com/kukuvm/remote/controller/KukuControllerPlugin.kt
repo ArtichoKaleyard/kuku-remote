@@ -6,11 +6,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutManager
 import android.net.Uri
+import android.provider.Settings
 import android.util.Base64
 import android.webkit.WebView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -70,7 +75,11 @@ class PinShortcutArgs {
 /**
  * Tauri 2 Controller Plugin (`com.kukuvm.remote` & `.full`, `docs/08` §6.2 & §7.2).
  */
-@TauriPlugin
+@TauriPlugin(
+    permissions = [
+        Permission(strings = [Manifest.permission.CAMERA], alias = "camera"),
+    ],
+)
 class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun load(webView: WebView) {
@@ -156,14 +165,89 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun ensureCameraPermission(invoke: Invoke) {
-        // Check current grant status without firing a competing fire-and-forget
-        // `ActivityCompat.requestPermissions(..., 1909)` dialog that races 1ms later against
-        // WebView `getUserMedia()` -> `RustWebChromeClient.onPermissionRequest` -> `WryActivity.requestPermissions`.
+        val shouldRequest = runCatching {
+            val args = invoke.getArgs()
+            if (args.has("request") && !args.isNull("request")) {
+                args.getBoolean("request", true)
+            } else {
+                true
+            }
+        }.getOrDefault(true)
+
         val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val ret = JSObject()
+            ret.put("granted", true)
+            ret.put("permanentlyDenied", false)
+            ret.put("canAskAgain", true)
+            invoke.resolve(ret)
+            return
+        }
+
+        if (!shouldRequest) {
+            val cachedDenied = getPermissionState("camera") == PermissionState.DENIED
+            val rationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                Manifest.permission.CAMERA,
+            )
+            val permanentlyDenied = cachedDenied && !rationale
+            val ret = JSObject()
+            ret.put("granted", false)
+            ret.put("permanentlyDenied", permanentlyDenied)
+            ret.put("canAskAgain", !permanentlyDenied)
+            invoke.resolve(ret)
+            return
+        }
+
+        activity.runOnUiThread {
+            runCatching {
+                requestPermissionForAlias("camera", invoke, "onCameraPermissionResult")
+            }.onFailure { err ->
+                val ret = JSObject()
+                ret.put("granted", false)
+                ret.put("permanentlyDenied", false)
+                ret.put("canAskAgain", true)
+                ret.put("error", err.message ?: "Failed to request camera permission")
+                invoke.resolve(ret)
+            }
+        }
+    }
+
+    @PermissionCallback
+    fun onCameraPermissionResult(invoke: Invoke) {
+        val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val canAskAgain = !granted &&
+            ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                Manifest.permission.CAMERA,
+            )
+        val permanentlyDenied = !granted && !canAskAgain
         val ret = JSObject()
         ret.put("granted", granted)
+        ret.put("permanentlyDenied", permanentlyDenied)
+        ret.put("canAskAgain", canAskAgain)
         invoke.resolve(ret)
+    }
+
+    @Command
+    fun openAppSettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            val opened = runCatching {
+                val intent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", activity.packageName, null),
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            val ret = JSObject()
+            ret.put("opened", opened)
+            invoke.resolve(ret)
+        }
     }
 
     @Command

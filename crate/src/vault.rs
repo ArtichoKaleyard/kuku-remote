@@ -15,6 +15,7 @@ use crate::{is_sealed_secret_at_rest, open_secret_at_rest, seal_secret_at_rest, 
 const MASTER_KEY_FILE: &str = ".host_pin_master.key";
 const MIGRATE_LOCK_FILE: &str = ".migrate.lock";
 const MCP_POLICY_FILE: &str = "mcp_policy.json";
+const NETWORK_PROXY_FILE: &str = "network_proxy.json";
 
 fn default_policy_true() -> bool {
     true
@@ -445,5 +446,126 @@ pub fn save_saved_host_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
         .collect();
     if let Ok(json) = serde_json::to_string_pretty(&sealed_list) {
         let _ = atomic_write_string(&data_dir.join("hosts.json"), &json);
+    }
+}
+
+/// Loads `<data_dir>/network_proxy.json`, transparently unsealing any AEAD-protected
+/// `customUrl` in memory (and auto-migrating plaintext entries on disk).
+pub fn load_network_proxy_settings(
+    data_dir: &Path,
+) -> crate::system_proxy::NetworkProxySettings {
+    if data_dir.as_os_str().is_empty() {
+        return crate::system_proxy::NetworkProxySettings::default();
+    }
+    let Ok(raw) = fs::read_to_string(data_dir.join(NETWORK_PROXY_FILE)) else {
+        return crate::system_proxy::NetworkProxySettings::default();
+    };
+    let Ok(mut parsed) =
+        serde_json::from_str::<crate::system_proxy::NetworkProxySettings>(&raw)
+    else {
+        return crate::system_proxy::NetworkProxySettings::default();
+    };
+
+    let trimmed = parsed.custom_url.trim().to_owned();
+    if trimmed.is_empty() {
+        parsed.custom_url.clear();
+        return parsed;
+    }
+
+    match open_pin(data_dir, &trimmed) {
+        Ok((plain, was_cleartext)) => {
+            parsed.custom_url = plain;
+            if was_cleartext {
+                let snapshot = parsed.clone();
+                with_migrate_lock(data_dir, || {
+                    let _ = save_network_proxy_settings(data_dir, &snapshot);
+                });
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to decrypt saved custom network proxy URL; clearing unreadable entry"
+            );
+            parsed.custom_url.clear();
+        }
+    }
+    parsed
+}
+
+/// Seals any non-empty `customUrl` via ChaCha20-Poly1305 AEAD (`enc:v1:...`) and atomically
+/// persists `<data_dir>/network_proxy.json` with `0600` owner-only permissions on Unix.
+pub fn save_network_proxy_settings(
+    data_dir: &Path,
+    settings: &crate::system_proxy::NetworkProxySettings,
+) -> Result<(), String> {
+    if data_dir.as_os_str().is_empty() {
+        return Err("network proxy data_dir is unavailable".into());
+    }
+    let mut to_store = settings.clone();
+    let trimmed = to_store.custom_url.trim().to_owned();
+    if trimmed.is_empty() {
+        to_store.custom_url.clear();
+    } else {
+        to_store.custom_url = seal_pin(data_dir, &trimmed)?;
+    }
+    let json = serde_json::to_string_pretty(&to_store)
+        .map_err(|e| format!("failed to serialize network_proxy.json: {e}"))?;
+    atomic_write_string(&data_dir.join(NETWORK_PROXY_FILE), &json)
+}
+
+#[cfg(test)]
+mod network_proxy_vault_tests {
+    use super::*;
+    use crate::system_proxy::{NetworkProxyMode, NetworkProxySettings};
+
+    #[test]
+    fn network_proxy_settings_seals_custom_url_at_rest_and_migrates_plaintext() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-vault-proxy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing file returns defaults.
+        assert_eq!(
+            load_network_proxy_settings(&dir),
+            NetworkProxySettings::default()
+        );
+
+        let settings = NetworkProxySettings {
+            mode: NetworkProxyMode::Custom,
+            custom_url: "http://alice:TopSecretPass@127.0.0.1:7890".into(),
+            control_plane_only: true,
+            bypass_hosts: "localhost,*.internal".into(),
+        };
+        save_network_proxy_settings(&dir, &settings).unwrap();
+
+        let raw_on_disk = fs::read_to_string(dir.join(NETWORK_PROXY_FILE)).unwrap();
+        assert!(
+            raw_on_disk.contains("enc:v1:"),
+            "customUrl must be AEAD-sealed on disk"
+        );
+        assert!(
+            !raw_on_disk.contains("TopSecretPass"),
+            "proxy password must NEVER be stored in cleartext"
+        );
+
+        let loaded = load_network_proxy_settings(&dir);
+        assert_eq!(loaded, settings);
+
+        // Plaintext migration: writing raw plaintext JSON is accepted on load and sealed on disk.
+        let plain_json = r#"{"mode":"custom","customUrl":"http://bob:Plain123@127.0.0.1:8888","controlPlaneOnly":false,"bypassHosts":""}"#;
+        fs::write(dir.join(NETWORK_PROXY_FILE), plain_json).unwrap();
+        let migrated = load_network_proxy_settings(&dir);
+        assert_eq!(migrated.mode, NetworkProxyMode::Custom);
+        assert_eq!(migrated.custom_url, "http://bob:Plain123@127.0.0.1:8888");
+        assert!(!migrated.control_plane_only);
+
+        let migrated_on_disk = fs::read_to_string(dir.join(NETWORK_PROXY_FILE)).unwrap();
+        assert!(migrated_on_disk.contains("enc:v1:"));
+        assert!(!migrated_on_disk.contains("Plain123"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

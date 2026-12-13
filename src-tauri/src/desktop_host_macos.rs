@@ -308,10 +308,72 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
-pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+static MAC_AUTO_HEADLESS_DISPLAY_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static MAC_AUTO_HEADLESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+pub fn ensure_headless_virtual_display_if_needed() -> bool {
+    if cfg!(test) || !super::is_headless_virtual_display_enabled() {
+        return false;
+    }
     let mut ids = [0u32; 16];
     let mut count = 0u32;
     let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if st == 0 && count > 0 {
+        return false;
+    }
+    let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = lock.lock() else {
+        return false;
+    };
+    let mut recheck_count = 0u32;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut recheck_count) }
+        == 0
+        && recheck_count > 0
+    {
+        return false;
+    }
+    let cname = std::ffi::CString::new("KuKu Headless Display").ok();
+    let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let mut out_did = 0u32;
+    let rc = unsafe { kuku_macos_create_virtual_display(1920, 1080, 60, 0, name_ptr, &mut out_did) };
+    if rc == 0 && out_did != 0 {
+        MAC_AUTO_HEADLESS_DISPLAY_ID.store(out_did, std::sync::atomic::Ordering::Release);
+        invalidate_monitor_topology_cache();
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.virtual_display",
+            &format!("macOS headless auto virtual display created (CGDirectDisplayID={out_did})"),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
+    if cfg!(test) {
+        return;
+    }
+    if enabled {
+        let _ = ensure_headless_virtual_display_if_needed();
+    } else {
+        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if auto_did != 0 {
+            let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
+            invalidate_monitor_topology_cache();
+        }
+    }
+}
+
+pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let mut st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if (st != 0 || count == 0) && ensure_headless_virtual_display_if_needed() {
+        st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    }
     if st != 0 || count == 0 {
         return vec![DesktopMonitorInfo {
             id: "display-0".into(),
@@ -3409,6 +3471,51 @@ pub fn supports_host_cursor_cloak() -> bool {
 
 pub fn is_virtual_display_ready() -> bool {
     true
+}
+
+pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
+    let mons = list_monitors();
+    let phys_cnt = mons
+        .iter()
+        .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && !m.is_virtual && m.native_id != 0)
+        .count() as u32;
+    let virt_cnt = mons
+        .iter()
+        .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.is_virtual)
+        .count() as u32;
+    let auto_active =
+        MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire) != 0
+            && virt_cnt > 0;
+    super::VirtualDisplayHostStatus {
+        supported: true,
+        platform: "macos".to_owned(),
+        driver_installed: true,
+        driver_active: true,
+        driver_name: "macOS CGVirtualDisplay".to_owned(),
+        os_compatible: true,
+        os_build: 0,
+        iddcx_present: true,
+        preferred_gpu: "Apple Metal / CoreGraphics".to_owned(),
+        physical_display_count: phys_cnt,
+        virtual_display_count: virt_cnt,
+        basic_display_only: false,
+        headless_takeover_active: auto_active,
+        headless_auto_enabled: super::is_headless_virtual_display_enabled(),
+        can_silent_install: true,
+        status_code: "ready".to_owned(),
+        detail: format!("CGVirtualDisplay ready · {phys_cnt} physical / {virt_cnt} virtual"),
+    }
+}
+
+pub fn prepare_virtual_display_driver(
+    activate_now: bool,
+) -> Result<super::VirtualDisplayHostStatus, String> {
+    if activate_now {
+        let _ = create_virtual_display(1920, 1080, 60, false, Some("KuKu Virtual Display"))?;
+    } else {
+        let _ = ensure_headless_virtual_display_if_needed();
+    }
+    Ok(virtual_display_host_status())
 }
 
 pub fn startup_recover_host_cursor_cloak() {

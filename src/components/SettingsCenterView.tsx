@@ -10,6 +10,7 @@ import {
   copyTextSafe,
   isIosClient,
   isWebControllerRuntime,
+  listenHostEvent,
   remoteApi,
   triggerHapticSafe,
 } from "../api/remote";
@@ -29,6 +30,9 @@ import {
   type EntitlementPolicy,
   type MacosPreloginStatus,
   type MeshNodeSummary,
+  type NetworkProxyMode,
+  type NetworkProxySettingsView,
+  type NetworkProxyTestResult,
   type OfficialRelayNodeCert,
   type PrivateCloudStatusView,
   type PublicChangelogEntry,
@@ -39,6 +43,7 @@ import {
   type SelfHostedRelayNode,
   type TrustedControllerEntry,
   type WindowsPreloginStatus,
+  type VirtualDisplayHostStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
 import {
@@ -416,6 +421,124 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
   const [preferOfficialRelayOnly, setPreferOfficialRelayOnly] = useState(false);
+  const [proxyMode, setProxyMode] = useState<NetworkProxyMode>("system");
+  const [proxyCustomUrl, setProxyCustomUrl] = useState("");
+  const [proxyControlPlaneOnly, setProxyControlPlaneOnly] = useState(true);
+  const [proxyBypassHosts, setProxyBypassHosts] = useState("");
+  const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
+  const [proxyDirty, setProxyDirty] = useState(false);
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<NetworkProxyTestResult | null>(null);
+  const [proxyError, setProxyError] = useState<string | null>(null);
+  const [proxySavedNotice, setProxySavedNotice] = useState(false);
+
+  const applyLoadedProxyView = useCallback((view: NetworkProxySettingsView, overwriteDraft: boolean) => {
+    setDetectedSystemProxy(view.detectedSystemProxy ?? null);
+    if (overwriteDraft) {
+      setProxyMode(view.mode ?? "system");
+      setProxyCustomUrl(view.customUrl ?? "");
+      setProxyControlPlaneOnly(view.controlPlaneOnly !== false);
+      setProxyBypassHosts(view.bypassHosts ?? "");
+      setProxyDirty(false);
+    }
+  }, []);
+
+  const refreshNetworkProxySettings = useCallback(
+    (overwriteDraft = false) => {
+      if (isWebControllerRuntime()) return;
+      void remoteApi
+        .getNetworkProxySettings()
+        .then((view) => {
+          if (view) {
+            applyLoadedProxyView(view, overwriteDraft);
+          }
+        })
+        .catch(() => {});
+    },
+    [applyLoadedProxyView]
+  );
+
+  useEffect(() => {
+    refreshNetworkProxySettings(true);
+  }, [refreshNetworkProxySettings]);
+
+  useEffect(() => {
+    if (activeMenu === "private_net") {
+      refreshNetworkProxySettings(!proxyDirty);
+    }
+  }, [activeMenu, proxyDirty, refreshNetworkProxySettings]);
+
+  useEffect(() => {
+    if (isWebControllerRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenHostEvent<NetworkProxySettingsView>("kuku-network-proxy-updated", (ev) => {
+      if (!active || !ev?.payload) return;
+      applyLoadedProxyView(ev.payload, true);
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [applyLoadedProxyView]);
+
+  const handleTestNetworkProxy = useCallback(async () => {
+    if (isWebControllerRuntime()) return;
+    setProxyError(null);
+    setProxySavedNotice(false);
+    setProxyTesting(true);
+    try {
+      const res = await remoteApi.testNetworkProxy({
+        mode: proxyMode,
+        customUrl: proxyCustomUrl.trim(),
+        controlPlaneOnly: proxyControlPlaneOnly,
+        bypassHosts: proxyBypassHosts.trim(),
+      });
+      setProxyTestResult(res);
+    } catch (err) {
+      setProxyTestResult(null);
+      setProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProxyTesting(false);
+    }
+  }, [proxyMode, proxyCustomUrl, proxyControlPlaneOnly, proxyBypassHosts]);
+
+  const handleSaveNetworkProxy = useCallback(async () => {
+    if (isWebControllerRuntime()) return;
+    setProxyError(null);
+    setProxySavedNotice(false);
+    setProxySaving(true);
+    try {
+      const saved = await remoteApi.setNetworkProxySettings({
+        mode: proxyMode,
+        customUrl: proxyCustomUrl.trim(),
+        controlPlaneOnly: proxyControlPlaneOnly,
+        bypassHosts: proxyBypassHosts.trim(),
+      });
+      applyLoadedProxyView(saved, true);
+      setProxySavedNotice(true);
+      onShowToast?.(t("networkProxy.savedToast"));
+    } catch (err) {
+      setProxyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProxySaving(false);
+    }
+  }, [
+    proxyMode,
+    proxyCustomUrl,
+    proxyControlPlaneOnly,
+    proxyBypassHosts,
+    applyLoadedProxyView,
+    onShowToast,
+    t,
+  ]);
 
   useEffect(() => {
     void remoteApi
@@ -512,6 +635,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [winPrelogin, setWinPrelogin] = useState<WindowsPreloginStatus | null>(null);
   const [winPreloginBusy, setWinPreloginBusy] = useState(false);
   const [winPreloginMsg, setWinPreloginMsg] = useState<string | null>(null);
+  const [vddStatus, setVddStatus] = useState<VirtualDisplayHostStatus | null>(null);
+  const [vddBusy, setVddBusy] = useState(false);
+  const [vddMsg, setVddMsg] = useState<string | null>(null);
 
   const isMacDesktop =
     !isMobile &&
@@ -546,6 +672,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       void remoteApi
         .getWindowsPreloginStatus()
         .then((st) => setWinPrelogin(st))
+        .catch(() => {});
+    }
+    if ((isWinDesktop || isMacDesktop) && (activeMenu === "security" || activeMenu === "general")) {
+      void remoteApi
+        .getVirtualDisplayHostStatus()
+        .then((st) => setVddStatus(st))
         .catch(() => {});
     }
   }, [activeMenu, isMobile, isMacDesktop, isWinDesktop]);
@@ -2522,6 +2654,437 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   />
                 </label>
               </div>
+
+              {/* Network Proxy Settings Card */}
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("networkProxy.title")}</span>
+                  {!isWebControllerRuntime() && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        background:
+                          proxyMode === "custom"
+                            ? "var(--accent-soft)"
+                            : proxyMode === "direct"
+                              ? "rgba(148, 163, 184, 0.16)"
+                              : detectedSystemProxy
+                                ? "rgba(16, 185, 129, 0.14)"
+                                : "var(--bg-elevated)",
+                        color:
+                          proxyMode === "custom"
+                            ? "var(--accent-text)"
+                            : proxyMode === "system" && detectedSystemProxy
+                              ? "var(--online-text)"
+                              : "var(--text-secondary)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      {proxyMode === "system"
+                        ? t("networkProxy.modeSystem")
+                        : proxyMode === "custom"
+                          ? t("networkProxy.modeCustom")
+                          : t("networkProxy.modeDirect")}
+                    </span>
+                  )}
+                </div>
+
+                {isWebControllerRuntime() ? (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {t("networkProxy.webControllerNote")}
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      {t("networkProxy.desc")}
+                    </div>
+
+                    {/* 3-Mode Selector */}
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {(
+                        [
+                          { id: "system", label: t("networkProxy.modeSystem") },
+                          { id: "custom", label: t("networkProxy.modeCustom") },
+                          { id: "direct", label: t("networkProxy.modeDirect") },
+                        ] as const
+                      ).map((opt) => {
+                        const active = proxyMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className="kr-btn"
+                            style={{
+                              flex: "1 1 130px",
+                              minHeight: 34,
+                              fontWeight: active ? 700 : 500,
+                              background: active ? "var(--accent-soft)" : "var(--bg-elevated)",
+                              color: active ? "var(--accent-text)" : "var(--text-strong)",
+                              borderColor: active ? "var(--accent-border)" : "var(--border-subtle)",
+                            }}
+                            onClick={() => {
+                              setProxyMode(opt.id);
+                              setProxyDirty(true);
+                              setProxyError(null);
+                              setProxyTestResult(null);
+                              setProxySavedNotice(false);
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* System mode detected proxy pill */}
+                    {proxyMode === "system" && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            minWidth: 0,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              background: detectedSystemProxy
+                                ? "var(--online)"
+                                : "var(--text-muted)",
+                            }}
+                          />
+                          {detectedSystemProxy ? (
+                            <>
+                              <span style={{ color: "var(--text-secondary)" }}>
+                                {t("networkProxy.detectedLabel")}:
+                              </span>
+                              <span
+                                style={{
+                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                  fontWeight: 600,
+                                  color: "var(--text-strong)",
+                                  wordBreak: "break-all",
+                                }}
+                              >
+                                {detectedSystemProxy}
+                              </span>
+                            </>
+                          ) : (
+                            <span style={{ color: "var(--text-muted)" }}>
+                              {t("networkProxy.detectedNone")}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                          onClick={() => refreshNetworkProxySettings(false)}
+                        >
+                          {t("networkProxy.refreshSystemBtn")}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Custom mode URL input */}
+                    {proxyMode === "custom" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          {t("networkProxy.customUrlLabel")}
+                        </span>
+                        <input
+                          className="kr-input"
+                          value={proxyCustomUrl}
+                          onChange={(e) => {
+                            setProxyCustomUrl(e.target.value);
+                            setProxyDirty(true);
+                            setProxyError(null);
+                            setProxySavedNotice(false);
+                          }}
+                          placeholder={t("networkProxy.customUrlPlaceholder")}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-muted)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("networkProxy.customUrlHint")}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Control-plane-only toggle & Bypass Hosts (system + custom) */}
+                    {proxyMode !== "direct" && (
+                      <>
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            paddingTop: 6,
+                            borderTop: "1px solid var(--border-subtle)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("networkProxy.controlPlaneOnlyTitle")}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {t("networkProxy.controlPlaneOnlyDesc")}
+                            </span>
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={proxyControlPlaneOnly}
+                            onChange={(e) => {
+                              setProxyControlPlaneOnly(e.target.checked);
+                              setProxyDirty(true);
+                              setProxySavedNotice(false);
+                            }}
+                            style={{ marginTop: 3, width: 16, height: 16, flexShrink: 0 }}
+                          />
+                        </label>
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 600,
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {t("networkProxy.bypassHostsLabel")}
+                          </span>
+                          <input
+                            className="kr-input"
+                            value={proxyBypassHosts}
+                            onChange={(e) => {
+                              setProxyBypassHosts(e.target.value);
+                              setProxyDirty(true);
+                              setProxySavedNotice(false);
+                            }}
+                            placeholder={t("networkProxy.bypassHostsPlaceholder")}
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-muted)",
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("networkProxy.bypassHostsHint")}
+                          </span>
+                        </div>
+                      </>
+                    )}
+
+                    {/* Action Row */}
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        paddingTop: 2,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        disabled={
+                          proxyTesting ||
+                          proxySaving ||
+                          (proxyMode === "custom" && !proxyCustomUrl.trim())
+                        }
+                        onClick={() => void handleTestNetworkProxy()}
+                      >
+                        {proxyTesting
+                          ? t("networkProxy.testingBtn")
+                          : t("networkProxy.testBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-btn primary"
+                        style={{ flex: 1 }}
+                        disabled={
+                          proxySaving ||
+                          (proxyMode === "custom" && !proxyCustomUrl.trim())
+                        }
+                        onClick={() => void handleSaveNetworkProxy()}
+                      >
+                        {proxySaving
+                          ? t("networkProxy.savingBtn")
+                          : t("networkProxy.saveBtn")}
+                      </button>
+                    </div>
+
+                    {/* Inline Test Result / Error / Saved Status Badge */}
+                    {proxyError && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(239, 68, 68, 0.12)",
+                          border: "1px solid rgba(239, 68, 68, 0.35)",
+                          fontSize: 12,
+                          color: "#ef4444",
+                          lineHeight: 1.45,
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {proxyError}
+                      </div>
+                    )}
+
+                    {proxyTestResult && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: proxyTestResult.ok
+                            ? "rgba(16, 185, 129, 0.12)"
+                            : "rgba(245, 158, 11, 0.12)",
+                          border: proxyTestResult.ok
+                            ? "1px solid rgba(16, 185, 129, 0.35)"
+                            : "1px solid rgba(245, 158, 11, 0.35)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          fontSize: 12,
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            fontWeight: 700,
+                            color: proxyTestResult.ok ? "var(--online-text)" : "#d97706",
+                          }}
+                        >
+                          <span>
+                            {proxyTestResult.ok
+                              ? t("networkProxy.testOkSummary", {
+                                  ms: proxyTestResult.latencyMs,
+                                })
+                              : t("networkProxy.testFailSummary", {
+                                  ms: proxyTestResult.latencyMs,
+                                })}
+                          </span>
+                          {proxyTestResult.httpStatus != null && (
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                opacity: 0.9,
+                              }}
+                            >
+                              HTTP {proxyTestResult.httpStatus}
+                            </span>
+                          )}
+                          {proxyTestResult.connectTunnelOk != null && (
+                            <span style={{ fontSize: 11, fontWeight: 600 }}>
+                              ·{" "}
+                              {proxyTestResult.connectTunnelOk
+                                ? t("networkProxy.testConnectOk")
+                                : t("networkProxy.testConnectFail")}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {proxyTestResult.effectiveProxyDisplay
+                            ? t("networkProxy.testViaProxy", {
+                                proxy: proxyTestResult.effectiveProxyDisplay,
+                              })
+                            : t("networkProxy.testDirect")}
+                        </div>
+                        {proxyTestResult.error && (
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: "#ef4444",
+                              wordBreak: "break-word",
+                            }}
+                          >
+                            {proxyTestResult.error}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {proxySavedNotice && !proxyError && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--online-text)",
+                          fontWeight: 600,
+                        }}
+                      >
+                        ✓ {t("networkProxy.savedToast")}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
             </>
           )}
 
@@ -4024,6 +4587,191 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   >
                                     {winPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {(isWinDesktop || isMacDesktop) && vddStatus?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.headlessVddTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${vddStatus.status_code === "ready" ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {vddStatus.status_code === "ready"
+                                      ? t("kuku.headlessVddStatusReady")
+                                      : vddStatus.status_code === "os_too_old"
+                                      ? t("kuku.headlessVddStatusOsTooOld")
+                                      : vddStatus.status_code === "driver_disabled"
+                                      ? t("kuku.headlessVddStatusDisabled")
+                                      : t("kuku.headlessVddStatusMissing")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.headlessVddDesc")}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-secondary)",
+                                    padding: "6px 8px",
+                                    borderRadius: 7,
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--border-subtle)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.headlessVddDiagSummary", {
+                                    phys: vddStatus.physical_display_count,
+                                    virt: vddStatus.virtual_display_count,
+                                    gpu: vddStatus.preferred_gpu || "default",
+                                  })}
+                                  {vddStatus.driver_name ? ` · ${vddStatus.driver_name}` : ""}
+                                  {vddStatus.basic_display_only
+                                    ? ` · ${t("kuku.headlessVddBasicDisplayWarn")}`
+                                    : ""}
+                                </div>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("kuku.headlessVddAutoToggleTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("kuku.headlessVddAutoToggleDesc")}
+                                    </div>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    disabled={vddBusy}
+                                    checked={vddStatus.headless_auto_enabled}
+                                    onChange={(e) => {
+                                      const next = e.target.checked;
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .setHeadlessVirtualDisplayPref(next)
+                                        .then((st) => {
+                                          setVddStatus(st);
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setVddMsg(String(err));
+                                        })
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  />
+                                </label>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  {isWinDesktop && vddStatus.status_code !== "ready" && (
+                                    <button
+                                      type="button"
+                                      className="kr-btn primary"
+                                      disabled={vddBusy || !vddStatus.os_compatible}
+                                      onClick={() => {
+                                        setVddBusy(true);
+                                        setVddMsg(null);
+                                        void remoteApi
+                                          .prepareLocalVirtualDisplayDriver(false)
+                                          .then((st) => {
+                                            setVddStatus(st);
+                                            setVddMsg(t("kuku.headlessVddDriverReadyToast"));
+                                            onRefreshAgentStatus();
+                                          })
+                                          .catch((err: unknown) => {
+                                            setVddMsg(String(err));
+                                          })
+                                          .finally(() => setVddBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.headlessVddInstallDriverBtn")}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className={
+                                      vddStatus.virtual_display_count > 0
+                                        ? "kr-btn"
+                                        : "kr-btn primary"
+                                    }
+                                    disabled={vddBusy || !vddStatus.os_compatible}
+                                    onClick={() => {
+                                      const wantActive = vddStatus.virtual_display_count === 0;
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .setLocalVirtualDisplayActive(wantActive)
+                                        .then((st) => {
+                                          setVddStatus(st);
+                                          setVddMsg(
+                                            wantActive
+                                              ? t("kuku.headlessVddActivatedToast")
+                                              : t("kuku.headlessVddRemovedToast")
+                                          );
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setVddMsg(String(err));
+                                        })
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  >
+                                    {vddStatus.virtual_display_count > 0
+                                      ? t("kuku.headlessVddDeactivateBtn")
+                                      : t("kuku.headlessVddActivateBtn")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="kr-btn"
+                                    disabled={vddBusy}
+                                    onClick={() => {
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .getVirtualDisplayHostStatus()
+                                        .then((st) => setVddStatus(st))
+                                        .catch((err: unknown) => setVddMsg(String(err)))
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.headlessVddRefreshBtn")}
+                                  </button>
+                                </div>
+                                {vddMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {vddMsg}
                                   </div>
                                 )}
                               </div>

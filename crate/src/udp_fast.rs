@@ -1694,9 +1694,9 @@ impl HostUdpSessionHandle {
             }
         } else {
             // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB), INCLUDING
-            // on LAN, so 60–300 packet window-drag / IDR bursts never overflow Wi-Fi, carrier, or
-            // VPN `utun`/`tun0` socket buffers (`<= 5ms` on local LAN; `<= 25ms` on WAN/Relay so
-            // large IDR keyframes don't blast unpaced after 2 Windows timer ticks).
+            // on LAN, so 60–500 packet window-drag / IDR bursts never overflow Wi-Fi, carrier, or
+            // VPN `utun`/`tun0` socket buffers (`<= 5ms` on local LAN; `25ms..=45ms` on WAN/Relay
+            // scaling smoothly for >100-fragment 2880x1800 IDRs so the tail never blasts unpaced).
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
             let pace_bps = if is_lan_peer {
                 96_000_000u64
@@ -1708,7 +1708,8 @@ impl HostUdpSessionHandle {
             let max_pace_budget = if is_lan_peer {
                 Duration::from_millis(5)
             } else {
-                Duration::from_millis(25)
+                let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
+                Duration::from_millis(25 + extra_ms)
             };
             let pace_started = Instant::now();
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);

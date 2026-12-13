@@ -350,6 +350,20 @@ pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<A
     Some(updated)
 }
 
+pub(crate) fn poll_feedback_update_from_cloud_handle(
+    state: &RemoteAppState,
+    last_rev: &mut u64,
+) -> Option<serde_json::Value> {
+    let ch = state.cloud_handle.lock().ok()?;
+    let handle = ch.as_ref()?;
+    let (rev, ev_opt) = handle.feedback_event_snapshot();
+    if rev > *last_rev {
+        *last_rev = rev;
+        return ev_opt;
+    }
+    None
+}
+
 /// Synchronizes live cloud node directory updates (`DirectorySnapshot` / `Registered`) and
 /// live KRP `HostIdentityUpdated` changes into connected `KrpRemoteClient`s, cached
 /// `AuthorizedSessionLease`s, and persisted `SavedHostBookmark`s.
@@ -1502,8 +1516,13 @@ pub async fn submit_app_feedback(
             (u, a.access_token.clone())
         })
         .unwrap_or_else(|| (kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned(), None));
+    let effective_tok = if payload.bind_account == Some(false) {
+        None
+    } else {
+        tok_opt.as_deref()
+    };
     CloudClient::new(&base_url)
-        .submit_feedback(tok_opt.as_deref(), &payload)
+        .submit_feedback(effective_tok, &payload)
         .await
 }
 
@@ -1512,15 +1531,45 @@ pub async fn lookup_app_feedback_tickets(
     tickets: Vec<kuku_proto::CloudFeedbackLookupTicket>,
     state: State<'_, RemoteAppState>,
 ) -> Result<Vec<kuku_proto::CloudFeedbackStatusItem>, String> {
-    let base_url = state
+    let (base_url, tok_opt) = state
         .account
         .read()
         .ok()
-        .and_then(|a| a.cloud_url.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+        .map(|a| {
+            let u = a
+                .cloud_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            (u, a.access_token.clone())
+        })
+        .unwrap_or_else(|| (kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned(), None));
     CloudClient::new(&base_url)
-        .lookup_feedback_tickets(tickets)
+        .lookup_feedback_tickets(tok_opt.as_deref(), tickets, None)
+        .await
+}
+
+#[tauri::command]
+pub async fn followup_app_feedback(
+    feedback_id: String,
+    payload: kuku_proto::CloudFeedbackFollowUpRequest,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudFeedbackFollowUpResponse, String> {
+    let (base_url, tok_opt) = state
+        .account
+        .read()
+        .ok()
+        .map(|a| {
+            let u = a
+                .cloud_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            (u, a.access_token.clone())
+        })
+        .unwrap_or_else(|| (kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned(), None));
+    CloudClient::new(&base_url)
+        .submit_feedback_followup(tok_opt.as_deref(), &feedback_id, &payload)
         .await
 }
 
@@ -7629,6 +7678,7 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             launch_at_login: false,
             close_to_tray: true,
             silent_autostart: true,
+            headless_virtual_display: true,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -8092,6 +8142,7 @@ pub(crate) fn stop_all_agent_sessions_inner(
             launch_at_login: false,
             close_to_tray: true,
             silent_autostart: true,
+            headless_virtual_display: true,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -8457,6 +8508,58 @@ pub async fn uninstall_windows_prelogin_service() -> Result<crate::win_service::
 }
 
 #[tauri::command]
+pub async fn get_virtual_display_host_status() -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    tokio::task::spawn_blocking(crate::desktop_host::virtual_display_host_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_headless_virtual_display_pref(
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_headless_virtual_display(enabled);
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        crate::desktop_host::set_headless_virtual_display_enabled(enabled);
+    }
+    tokio::task::spawn_blocking(crate::desktop_host::virtual_display_host_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn prepare_local_virtual_display_driver(
+    activate_now: Option<bool>,
+) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    let activate = activate_now.unwrap_or(false);
+    tokio::task::spawn_blocking(move || crate::desktop_host::prepare_virtual_display_driver(activate))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_local_virtual_display_active(
+    active: bool,
+) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        if active {
+            crate::desktop_host::prepare_virtual_display_driver(true)
+        } else {
+            let _ = crate::desktop_host::remove_virtual_display("all");
+            Ok(crate::desktop_host::virtual_display_host_status())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn request_desktop_permission(
     kind: String,
     app: AppHandle,
@@ -8703,51 +8806,160 @@ pub async fn authenticate_mobile_biometric(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileCameraPermissionStatus {
+    pub granted: bool,
+    pub permanently_denied: bool,
+    pub can_ask_again: bool,
+}
+
 #[tauri::command]
-pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
+pub async fn ensure_mobile_camera_permission_detail(
+    app: AppHandle,
+    request: Option<bool>,
+) -> Result<MobileCameraPermissionStatus, String> {
     #[cfg(target_os = "android")]
     {
-        use tauri::Manager;
-        #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
-                "ensureCameraPermission",
-                serde_json::json!({}),
-            ) {
-                return res
-                    .get("granted")
+        let should_request = request.unwrap_or(true);
+        tokio::task::spawn_blocking(move || {
+            #[cfg(any(feature = "role-agent", feature = "role-controller"))]
+            use tauri::Manager;
+            #[cfg(feature = "role-agent")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "ensureCameraPermission",
+                        serde_json::json!({ "request": should_request }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let granted = res.get("granted").and_then(|v| v.as_bool()).unwrap_or(false);
+                let permanently_denied = res
+                    .get("permanentlyDenied")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let can_ask_again = res
+                    .get("canAskAgain")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!granted && !permanently_denied);
+                return Ok(MobileCameraPermissionStatus {
+                    granted,
+                    permanently_denied,
+                    can_ask_again,
+                });
             }
-        #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
-            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
-                "ensureCameraPermission",
-                serde_json::json!({}),
-            ) {
-                return res
-                    .get("granted")
+            #[cfg(feature = "role-controller")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "ensureCameraPermission",
+                        serde_json::json!({ "request": should_request }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let granted = res.get("granted").and_then(|v| v.as_bool()).unwrap_or(false);
+                let permanently_denied = res
+                    .get("permanentlyDenied")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let can_ask_again = res
+                    .get("canAskAgain")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!granted && !permanently_denied);
+                return Ok(MobileCameraPermissionStatus {
+                    granted,
+                    permanently_denied,
+                    can_ask_again,
+                });
             }
-        false
+            #[cfg(not(any(feature = "role-agent", feature = "role-controller")))]
+            let _ = (&app, should_request);
+            Ok(MobileCameraPermissionStatus {
+                granted: false,
+                permanently_denied: false,
+                can_ask_again: true,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(target_os = "ios")]
     {
-        let _ = app;
-        tokio::task::spawn_blocking(move || {
+        let _ = (app, request);
+        let granted = tokio::task::spawn_blocking(move || {
             unsafe extern "C" {
                 fn kuku_ios_ensure_camera_permission() -> i32;
             }
             unsafe { kuku_ios_ensure_camera_permission() != 0 }
         })
         .await
-        .unwrap_or(false)
+        .map_err(|e| e.to_string())?;
+        Ok(MobileCameraPermissionStatus {
+            granted,
+            permanently_denied: !granted,
+            can_ask_again: false,
+        })
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        let _ = (app, request);
+        Ok(MobileCameraPermissionStatus {
+            granted: true,
+            permanently_denied: false,
+            can_ask_again: true,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
+    ensure_mobile_camera_permission_detail(app, Some(true))
+        .await
+        .map(|status| status.granted)
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn open_mobile_app_settings(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        tokio::task::spawn_blocking(move || {
+            #[cfg(any(feature = "role-agent", feature = "role-controller"))]
+            use tauri::Manager;
+            #[cfg(feature = "role-agent")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "openAppSettings",
+                        serde_json::json!({}),
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(res.get("opened").and_then(|v| v.as_bool()).unwrap_or(false));
+            }
+            #[cfg(feature = "role-controller")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "openAppSettings",
+                        serde_json::json!({}),
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(res.get("opened").and_then(|v| v.as_bool()).unwrap_or(false));
+            }
+            #[cfg(not(any(feature = "role-agent", feature = "role-controller")))]
+            let _ = &app;
+            Ok(false)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
         let _ = app;
-        true
+        Ok(false)
     }
 }
 
@@ -10886,6 +11098,283 @@ pub fn sync_ui_preferences(
     saved
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkProxySettingsView {
+    pub mode: kuku_remote::system_proxy::NetworkProxyMode,
+    pub custom_url: String,
+    pub control_plane_only: bool,
+    pub bypass_hosts: String,
+    pub detected_system_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkProxyTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub http_status: Option<u16>,
+    pub connect_tunnel_ok: Option<bool>,
+    pub effective_proxy_display: Option<String>,
+    pub error: Option<String>,
+}
+
+fn format_detected_proxy_display(
+    cfg: &kuku_remote::system_proxy::OsHttpProxyConfig,
+) -> Option<String> {
+    let raw = cfg.https_proxy.as_deref().or(cfg.http_proxy.as_deref())?;
+    let redacted = kuku_remote::system_proxy::redact_proxy_url(raw);
+    (!redacted.is_empty()).then_some(redacted)
+}
+
+fn sanitize_proxy_error(raw_err: &str, custom_url: &str) -> String {
+    let mut out = raw_err.to_owned();
+    let trimmed = custom_url.trim();
+    if !trimmed.is_empty() {
+        let redacted = kuku_remote::system_proxy::redact_proxy_url(trimmed);
+        if redacted != trimmed {
+            out = out.replace(trimmed, &redacted);
+        }
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if let Some(pass) = parsed.password()
+                && !pass.is_empty()
+            {
+                out = out.replace(pass, "***");
+            }
+            let user = parsed.username();
+            if !user.is_empty() {
+                let user_prefix = format!("{user}:");
+                if out.contains(&user_prefix) {
+                    out = out.replace(&user_prefix, "***:");
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub fn get_network_proxy_settings(state: State<'_, RemoteAppState>) -> NetworkProxySettingsView {
+    let settings = kuku_remote::vault::load_network_proxy_settings(&state.data_dir);
+    let os_snapshot = kuku_remote::system_proxy::detect_os_http_proxy_snapshot();
+    NetworkProxySettingsView {
+        mode: settings.mode,
+        custom_url: settings.custom_url,
+        control_plane_only: settings.control_plane_only,
+        bypass_hosts: settings.bypass_hosts,
+        detected_system_proxy: format_detected_proxy_display(&os_snapshot),
+    }
+}
+
+#[tauri::command]
+pub fn set_network_proxy_settings(
+    mode: kuku_remote::system_proxy::NetworkProxyMode,
+    custom_url: String,
+    control_plane_only: bool,
+    bypass_hosts: String,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<NetworkProxySettingsView, String> {
+    let trimmed_custom = custom_url.trim().to_owned();
+    let normalized_custom = match mode {
+        kuku_remote::system_proxy::NetworkProxyMode::Custom => {
+            kuku_remote::system_proxy::validate_custom_proxy_url(&trimmed_custom)?
+        }
+        kuku_remote::system_proxy::NetworkProxyMode::System
+        | kuku_remote::system_proxy::NetworkProxyMode::Direct => {
+            if trimmed_custom.is_empty() {
+                String::new()
+            } else {
+                kuku_remote::system_proxy::normalize_http_proxy_url(&trimmed_custom)
+                    .unwrap_or(trimmed_custom)
+            }
+        }
+    };
+    let settings = kuku_remote::system_proxy::NetworkProxySettings {
+        mode,
+        custom_url: normalized_custom,
+        control_plane_only,
+        bypass_hosts: bypass_hosts.trim().to_owned(),
+    };
+
+    kuku_remote::vault::save_network_proxy_settings(&state.data_dir, &settings)?;
+    kuku_remote::system_proxy::set_user_proxy_override(settings.clone());
+    kuku_remote::reset_network_transports();
+    if let Ok(g) = state.cloud_handle.lock()
+        && let Some(h) = g.as_ref()
+    {
+        h.reconnect_now();
+    }
+
+    let redacted_custom = kuku_remote::system_proxy::redact_proxy_url(&settings.custom_url);
+    tracing::info!(
+        mode = ?settings.mode,
+        custom_proxy = %redacted_custom,
+        control_plane_only = settings.control_plane_only,
+        bypass_hosts_len = settings.bypass_hosts.len(),
+        "updated in-app network proxy settings"
+    );
+
+    let os_snapshot = kuku_remote::system_proxy::detect_os_http_proxy_snapshot();
+    let view = NetworkProxySettingsView {
+        mode: settings.mode,
+        custom_url: settings.custom_url,
+        control_plane_only: settings.control_plane_only,
+        bypass_hosts: settings.bypass_hosts,
+        detected_system_proxy: format_detected_proxy_display(&os_snapshot),
+    };
+    let _ = app.emit("kuku-network-proxy-updated", &view);
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn test_network_proxy(
+    mode: kuku_remote::system_proxy::NetworkProxyMode,
+    custom_url: String,
+    control_plane_only: bool,
+    bypass_hosts: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<NetworkProxyTestResult, String> {
+    let cloud_base = active_cloud_base_url(&state);
+    Box::pin(test_network_proxy_inner(
+        mode,
+        custom_url,
+        control_plane_only,
+        bypass_hosts,
+        cloud_base,
+    ))
+    .await
+}
+
+async fn test_network_proxy_inner(
+    mode: kuku_remote::system_proxy::NetworkProxyMode,
+    custom_url: String,
+    control_plane_only: bool,
+    bypass_hosts: String,
+    cloud_base: String,
+) -> Result<NetworkProxyTestResult, String> {
+    let draft = kuku_remote::system_proxy::NetworkProxySettings {
+        mode,
+        custom_url: custom_url.trim().to_owned(),
+        control_plane_only,
+        bypass_hosts: bypass_hosts.trim().to_owned(),
+    };
+    let proxy_cfg = match kuku_remote::system_proxy::build_http_proxy_config_from_settings(&draft) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return Ok(NetworkProxyTestResult {
+                ok: false,
+                latency_ms: 0,
+                http_status: None,
+                connect_tunnel_ok: None,
+                effective_proxy_display: None,
+                error: Some(err),
+            });
+        }
+    };
+
+    let effective_proxy_display = format_detected_proxy_display(&proxy_cfg);
+    let clean_base = cloud_base.trim().trim_end_matches('/');
+    let health_url = format!("{clean_base}/healthz");
+    let parsed_health = reqwest::Url::parse(&health_url)
+        .map_err(|e| format!("invalid cloud base URL for proxy test: {e}"))?;
+
+    let tls = kuku_remote::rustls_http_client_config()
+        .map_err(|e| format!("failed to initialize TLS root certs: {e}"))?;
+    let proxy_cfg_for_client = proxy_cfg.clone();
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(8))
+        .tcp_nodelay(true)
+        .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
+    if proxy_cfg.is_empty() {
+        builder = builder.no_proxy();
+    } else {
+        builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            kuku_remote::system_proxy::resolve_http_proxy_for_url_with_config(
+                &proxy_cfg_for_client,
+                url,
+            )
+        }));
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("failed to build proxy test HTTP client: {e}"))?;
+
+    let started = std::time::Instant::now();
+    let http_res = client.get(&health_url).send().await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let (http_status, http_ok, mut err_msg) = match http_res {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                (Some(code), true, None)
+            } else {
+                (Some(code), false, Some(format!("Cloud /healthz returned HTTP {code}")))
+            }
+        }
+        Err(err) => {
+            let formatted = kuku_remote::cloud::format_reqwest_error(&err);
+            let sanitized = sanitize_proxy_error(&formatted, &draft.custom_url);
+            (None, false, Some(sanitized))
+        }
+    };
+
+    let mut connect_tunnel_ok: Option<bool> = None;
+    if !proxy_cfg.is_empty()
+        && let Some(cloud_host) = parsed_health.host_str()
+    {
+        let is_tls = parsed_health.scheme().eq_ignore_ascii_case("https");
+        let cloud_port = parsed_health
+            .port_or_known_default()
+            .unwrap_or(if is_tls { 443 } else { 80 });
+        if let Some((proxy_host, proxy_port, proxy_auth)) =
+            kuku_remote::system_proxy::resolve_connect_proxy_for_host_with_config(
+                &proxy_cfg,
+                cloud_host,
+                cloud_port,
+                is_tls,
+            )
+        {
+            match kuku_remote::ws::connect_via_http_proxy(
+                &proxy_host,
+                proxy_port,
+                proxy_auth.as_deref(),
+                cloud_host,
+                cloud_port,
+                std::time::Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok(_) => {
+                    connect_tunnel_ok = Some(true);
+                }
+                Err(ce) => {
+                    connect_tunnel_ok = Some(false);
+                    if err_msg.is_none() {
+                        err_msg = Some(format!(
+                            "HTTP CONNECT tunnel failed: {}",
+                            sanitize_proxy_error(&ce.to_string(), &draft.custom_url)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let ok = http_ok && connect_tunnel_ok.unwrap_or(true);
+    Ok(NetworkProxyTestResult {
+        ok,
+        latency_ms,
+        http_status,
+        connect_tunnel_ok,
+        effective_proxy_display,
+        error: err_msg,
+    })
+}
+
 #[tauri::command]
 pub fn get_mcp_audit_recent(
     limit: Option<usize>,
@@ -10979,6 +11468,10 @@ mod ipc_stack_budget_tests {
             (
                 "reset_remote_network_stack",
                 ret_sz_3::<_, _, St, _>(reset_remote_network_stack),
+            ),
+            (
+                "test_network_proxy",
+                ret_sz_5::<_, _, _, _, St, _>(test_network_proxy),
             ),
             (
                 "sign_in_pioneer_account",

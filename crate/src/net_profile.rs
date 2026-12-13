@@ -152,6 +152,9 @@ pub async fn refresh_network_profile_from_cloud(
     let tls_cfg = crate::ws::rustls_http_client_config().map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)
+        .proxy(reqwest::Proxy::custom(
+            crate::system_proxy::resolve_http_proxy_for_url,
+        ))
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;

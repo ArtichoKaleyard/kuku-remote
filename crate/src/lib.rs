@@ -20,6 +20,7 @@ pub mod pty;
 pub mod relay_bundle;
 pub mod server;
 pub mod shortcut;
+pub mod system_proxy;
 pub mod udp_fast;
 pub mod udp_stream;
 pub mod vault;

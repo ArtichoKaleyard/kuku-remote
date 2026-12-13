@@ -14,6 +14,8 @@ import type {
   BuildFlavorInfo,
   BuiltinKeymapSummary,
   ClientAnnouncementItem,
+  CloudFeedbackFollowUpRequest,
+  CloudFeedbackFollowUpResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -632,6 +634,8 @@ function ensureSignalSocketConnected(): void {
             by: String(p.reason ?? "remote"),
           });
         }
+      } else if (t === "krp_extension" && p.schema === "kuku.feedback.updated.v1") {
+        emitWebHostEvent("feedback-updated", p.payload ?? {});
       } else if (t === "krp_extension" && Boolean(p.must_understand)) {
         pushWebDiag(
           "WARN",
@@ -2997,23 +3001,46 @@ export async function webInvoke<T>(
     case "submit_app_feedback": {
       const base = normalizeCloudOrigin();
       const payload = args.payload as CloudFeedbackSubmitRequest;
-      return (await cloudFetchJson<CloudFeedbackSubmitResponse>(`${base}/v1/feedback/submit`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      })) as unknown as T;
+      const bearer =
+        payload.bind_account === false ? null : (loadWebAuthSession()?.access_token ?? null);
+      return (await cloudFetchJson<CloudFeedbackSubmitResponse>(
+        `${base}/v1/feedback/submit`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        bearer
+      )) as unknown as T;
     }
 
     case "lookup_app_feedback_tickets": {
       const base = normalizeCloudOrigin();
       const tickets = args.tickets as CloudFeedbackLookupTicket[];
+      const bearer = loadWebAuthSession()?.access_token ?? null;
       const res = await cloudFetchJson<{ items?: CloudFeedbackStatusItem[] }>(
         `${base}/v1/feedback/lookup`,
         {
           method: "POST",
-          body: JSON.stringify({ tickets }),
-        }
+          body: JSON.stringify({ tickets, claim_to_account: true }),
+        },
+        bearer
       ).catch(() => ({ items: [] }));
       return (Array.isArray(res.items) ? res.items : []) as unknown as T;
+    }
+
+    case "followup_app_feedback": {
+      const base = normalizeCloudOrigin();
+      const feedbackId = String(args.feedbackId ?? args.feedback_id ?? "").trim();
+      const payload = args.payload as CloudFeedbackFollowUpRequest;
+      const bearer = loadWebAuthSession()?.access_token ?? null;
+      return (await cloudFetchJson<CloudFeedbackFollowUpResponse>(
+        `${base}/v1/feedback/${encodeURIComponent(feedbackId)}/followup`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        bearer
+      )) as unknown as T;
     }
 
     case "get_diagnostic_log_snapshot": {
@@ -3127,6 +3154,27 @@ export async function webInvoke<T>(
         service_running: false,
         sas_enabled: false,
       } satisfies WindowsPreloginStatus as unknown as T;
+
+    case "get_virtual_display_host_status":
+      return {
+        supported: false,
+        platform: "web",
+        driver_installed: false,
+        driver_active: false,
+        driver_name: "",
+        os_compatible: false,
+        os_build: 0,
+        iddcx_present: false,
+        preferred_gpu: "",
+        physical_display_count: 0,
+        virtual_display_count: 0,
+        basic_display_only: false,
+        headless_takeover_active: false,
+        headless_auto_enabled: false,
+        can_silent_install: false,
+        status_code: "unsupported",
+        detail: "",
+      } as unknown as T;
 
     case "check_app_update":
       return {
@@ -3324,6 +3372,26 @@ export async function webInvoke<T>(
     case "open_settings_window":
     case "open_standalone_remote_window":
       throw new Error("web_inline_navigation");
+
+    case "get_network_proxy_settings":
+    case "set_network_proxy_settings":
+      return {
+        mode: "system",
+        customUrl: "",
+        controlPlaneOnly: true,
+        bypassHosts: "",
+        detectedSystemProxy: null,
+      } as unknown as T;
+
+    case "test_network_proxy":
+      return {
+        ok: false,
+        latencyMs: 0,
+        httpStatus: null,
+        connectTunnelOk: null,
+        effectiveProxyDisplay: null,
+        error: "Network proxy settings are managed by your browser in Web Controller mode.",
+      } as unknown as T;
 
     case "show_main_app_window":
     case "close_current_remote_window":

@@ -286,6 +286,8 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub silent_autostart: bool,
     #[serde(default)]
+    pub headless_virtual_display: bool,
+    #[serde(default)]
     pub active_controllers: Vec<ActiveControllerSessionView>,
     #[serde(default)]
     pub requires_pin: bool,
@@ -1004,15 +1006,33 @@ impl RemoteAppState {
 }
 
 fn load_or_init_device_id(data_dir: &Path) -> String {
+    use std::io::Write;
+
     let f = data_dir.join("device-id.txt");
     if let Ok(s) = fs::read_to_string(&f) {
         let t = s.trim();
-        if !t.is_empty() {
+        if t.len() >= 8
+            && t.len() <= 64
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
             return t.to_owned();
         }
     }
+    let _ = fs::create_dir_all(data_dir);
     let fresh = format!("kcremote-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let _ = fs::write(&f, &fresh);
+    let tmp = data_dir.join("device-id.txt.tmp");
+    let atomic_ok = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(fresh.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp, &f)
+        })
+        .is_ok();
+    if !atomic_ok {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(&f, &fresh);
+    }
     fresh
 }
 
@@ -1045,6 +1065,8 @@ impl RemoteAppState {
         let _ = fs::create_dir_all(&data_dir);
         mcp::sync_mcp_gateway_enabled_from_disk(&data_dir);
         kuku_remote::init_network_profile_cache(&data_dir);
+        let boot_proxy_settings = kuku_remote::vault::load_network_proxy_settings(&data_dir);
+        kuku_remote::system_proxy::set_user_proxy_override(boot_proxy_settings);
         let _ = kuku_remote::init_global_controller_identity(&data_dir);
         kuku_remote::init_global_pinned_hosts(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
@@ -2613,21 +2635,26 @@ pub fn run() {
                             return;
                         }
                         if window.label() == "main" {
-                            let should_hide_to_tray = window
+                            let has_tray = window
                                 .app_handle()
-                                .try_state::<RemoteAppState>()
-                                .map(|st| {
-                                    #[cfg(feature = "role-agent")]
-                                    {
-                                        st.agent_backend.close_to_tray()
-                                    }
-                                    #[cfg(not(feature = "role-agent"))]
-                                    {
-                                        let _ = st;
-                                        true
-                                    }
-                                })
-                                .unwrap_or(true);
+                                .tray_by_id(desktop_tray::MAIN_TRAY_ID)
+                                .is_some();
+                            let should_hide_to_tray = has_tray
+                                && window
+                                    .app_handle()
+                                    .try_state::<RemoteAppState>()
+                                    .map(|st| {
+                                        #[cfg(feature = "role-agent")]
+                                        {
+                                            st.agent_backend.close_to_tray()
+                                        }
+                                        #[cfg(not(feature = "role-agent"))]
+                                        {
+                                            let _ = st;
+                                            true
+                                        }
+                                    })
+                                    .unwrap_or(true);
                             if should_hide_to_tray {
                                 api.prevent_close();
                                 if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
@@ -3046,6 +3073,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
                 let mut last_cloud_nodes_rev: u64 = 0;
+                let mut last_feedback_rev: u64 = 0;
                 let mut client_name_revs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
                 loop {
@@ -3055,6 +3083,11 @@ pub fn run() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
                         if let Some(updated_acc) = commands::sync_account_from_cloud_handle(&st) {
                             let _ = watcher_app.emit("account-profile-updated", &updated_acc);
+                        }
+                        if let Some(fb_ev) =
+                            commands::poll_feedback_update_from_cloud_handle(&st, &mut last_feedback_rev)
+                        {
+                            let _ = watcher_app.emit("feedback-updated", &fb_ev);
                         }
                         let (nodes_opt, hosts_changed) = commands::sync_remote_host_identities_tick(
                             &st,
@@ -3171,6 +3204,7 @@ pub fn run() {
             commands::fetch_app_changelogs,
             commands::submit_app_feedback,
             commands::lookup_app_feedback_tickets,
+            commands::followup_app_feedback,
             commands::get_pending_crash_report,
             commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
@@ -3180,6 +3214,9 @@ pub fn run() {
             commands::clear_diagnostic_logs,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
+            commands::get_network_proxy_settings,
+            commands::set_network_proxy_settings,
+            commands::test_network_proxy,
             commands::delete_cloud_account,
             commands::sign_out_account,
             commands::list_cloud_mesh_nodes,
@@ -3335,12 +3372,18 @@ pub fn run() {
             commands::get_windows_prelogin_status,
             commands::install_windows_prelogin_service,
             commands::uninstall_windows_prelogin_service,
+            commands::get_virtual_display_host_status,
+            commands::set_headless_virtual_display_pref,
+            commands::prepare_local_virtual_display_driver,
+            commands::set_local_virtual_display_active,
             commands::request_mobile_screen_capture,
             commands::open_mobile_permission_wizard,
             commands::set_mobile_system_bar_theme,
             commands::check_mobile_biometric,
             commands::authenticate_mobile_biometric,
             commands::ensure_mobile_camera_permission,
+            commands::ensure_mobile_camera_permission_detail,
+            commands::open_mobile_app_settings,
             commands::read_local_clipboard_text,
             commands::read_local_clipboard_bundle,
             commands::write_local_clipboard_text,

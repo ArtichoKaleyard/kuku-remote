@@ -7,6 +7,8 @@ import type {
   AnonymousCrashReportResponse,
   BuildFlavorInfo,
   BuiltinKeymapSummary,
+  CloudFeedbackFollowUpRequest,
+  CloudFeedbackFollowUpResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -23,6 +25,9 @@ import type {
   LocalDropExpandedFile,
   LocalPackagePreview,
   MeshNodeSummary,
+  NetworkProxyMode,
+  NetworkProxySettingsView,
+  NetworkProxyTestResult,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
   RelayConnectionMode,
@@ -51,6 +56,12 @@ import {
   encodeRelayBundleCode,
   upsertImportedRelayNodes,
 } from "../utils/relayNodeCode";
+
+export interface MobileCameraPermissionStatus {
+  granted: boolean;
+  permanentlyDenied: boolean;
+  canAskAgain: boolean;
+}
 
 /**
  * Active localhost `frame_ws` sockets keyed by `hostId` for zero-JSON / zero-IPC binary input dispatch.
@@ -371,6 +382,16 @@ export const remoteApi = {
     return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
   },
 
+  followupAppFeedback(
+    feedbackId: string,
+    payload: CloudFeedbackFollowUpRequest
+  ): Promise<CloudFeedbackFollowUpResponse> {
+    return invoke<CloudFeedbackFollowUpResponse>("followup_app_feedback", {
+      feedbackId,
+      payload,
+    });
+  },
+
   getDiagnosticLogSnapshot(
     maxLines = 250,
     warnOnly = false
@@ -422,6 +443,38 @@ export const remoteApi = {
 
   getUiPreferences(): Promise<UiPreferencesView> {
     return invoke<UiPreferencesView>("get_ui_preferences");
+  },
+
+  getNetworkProxySettings(): Promise<NetworkProxySettingsView> {
+    return invoke<NetworkProxySettingsView>("get_network_proxy_settings");
+  },
+
+  setNetworkProxySettings(opts: {
+    mode: NetworkProxyMode;
+    customUrl: string;
+    controlPlaneOnly: boolean;
+    bypassHosts: string;
+  }): Promise<NetworkProxySettingsView> {
+    return invoke<NetworkProxySettingsView>("set_network_proxy_settings", {
+      mode: opts.mode,
+      customUrl: opts.customUrl,
+      controlPlaneOnly: opts.controlPlaneOnly,
+      bypassHosts: opts.bypassHosts,
+    });
+  },
+
+  testNetworkProxy(opts: {
+    mode: NetworkProxyMode;
+    customUrl: string;
+    controlPlaneOnly: boolean;
+    bypassHosts: string;
+  }): Promise<NetworkProxyTestResult> {
+    return invoke<NetworkProxyTestResult>("test_network_proxy", {
+      mode: opts.mode,
+      customUrl: opts.customUrl,
+      controlPlaneOnly: opts.controlPlaneOnly,
+      bypassHosts: opts.bypassHosts,
+    });
   },
 
   syncUiPreferences(
@@ -2178,6 +2231,48 @@ export const remoteApi = {
     return invoke<boolean>("ensure_mobile_camera_permission");
   },
 
+  async ensureMobileCameraPermissionDetail(
+    request = true
+  ): Promise<MobileCameraPermissionStatus> {
+    if (isWebControllerRuntime()) {
+      return { granted: true, permanentlyDenied: false, canAskAgain: true };
+    }
+    try {
+      const res = await invoke<Partial<MobileCameraPermissionStatus>>(
+        "ensure_mobile_camera_permission_detail",
+        { request }
+      );
+      const granted = Boolean(res?.granted);
+      const permanentlyDenied = !granted && Boolean(res?.permanentlyDenied);
+      const canAskAgain =
+        typeof res?.canAskAgain === "boolean"
+          ? res.canAskAgain
+          : !granted && !permanentlyDenied;
+      return { granted, permanentlyDenied, canAskAgain };
+    } catch {
+      if (!request) {
+        return { granted: false, permanentlyDenied: false, canAskAgain: true };
+      }
+      const granted = await invoke<boolean>("ensure_mobile_camera_permission").catch(() => false);
+      return {
+        granted: Boolean(granted),
+        permanentlyDenied: false,
+        canAskAgain: !granted,
+      };
+    }
+  },
+
+  async openMobileAppSettings(): Promise<boolean> {
+    if (isWebControllerRuntime()) {
+      return false;
+    }
+    try {
+      return Boolean(await invoke<boolean>("open_mobile_app_settings"));
+    } catch {
+      return false;
+    }
+  },
+
   getDynamicNetworkProfile(): Promise<import("../types/remote").DynamicNetworkProfile> {
     return invoke<import("../types/remote").DynamicNetworkProfile>("get_dynamic_network_profile");
   },
@@ -2275,6 +2370,39 @@ export const remoteApi = {
   uninstallWindowsPreloginService(): Promise<import("../types/remote").WindowsPreloginStatus> {
     return invoke<import("../types/remote").WindowsPreloginStatus>(
       "uninstall_windows_prelogin_service"
+    );
+  },
+
+  getVirtualDisplayHostStatus(): Promise<import("../types/remote").VirtualDisplayHostStatus> {
+    return invoke<import("../types/remote").VirtualDisplayHostStatus>(
+      "get_virtual_display_host_status"
+    );
+  },
+
+  setHeadlessVirtualDisplayPref(
+    enabled: boolean
+  ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
+    return invoke<import("../types/remote").VirtualDisplayHostStatus>(
+      "set_headless_virtual_display_pref",
+      { enabled }
+    );
+  },
+
+  prepareLocalVirtualDisplayDriver(
+    activateNow = false
+  ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
+    return invoke<import("../types/remote").VirtualDisplayHostStatus>(
+      "prepare_local_virtual_display_driver",
+      { activateNow }
+    );
+  },
+
+  setLocalVirtualDisplayActive(
+    active: boolean
+  ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
+    return invoke<import("../types/remote").VirtualDisplayHostStatus>(
+      "set_local_virtual_display_active",
+      { active }
     );
   },
 

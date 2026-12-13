@@ -3481,27 +3481,18 @@ static void kuku_post_cg_gesture_bracket(
 
 void kuku_macos_post_media_key(int nx_key_type, int is_down) {
     if (nx_key_type < 0 || nx_key_type > 31) return;
-    @autoreleasepool {
-        NSEventModifierFlags flags = is_down ? 0xa00 : 0xb00;
-        NSInteger data1 = ((NSInteger)nx_key_type << 16) | ((is_down ? 0x0a : 0x0b) << 8);
-        NSEvent *nsEv = [NSEvent otherEventWithType:NSEventTypeSystemDefined
-                                           location:NSZeroPoint
-                                      modifierFlags:flags
-                                          timestamp:0
-                                       windowNumber:0
-                                            context:nil
-                                            subtype:8
-                                              data1:data1
-                                              data2:-1];
-        if (!nsEv) return;
-        CGEventRef cgEv = [nsEv CGEvent];
-        if (!cgEv) return;
-        CGEventRef copyEv = CGEventCreateCopy(cgEv);
-        if (!copyEv) return;
-        CGEventSetIntegerValueField(copyEv, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
-        CGEventPost(kCGHIDEventTap, copyEv);
-        CFRelease(copyEv);
-    }
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    int64_t data1 = ((int64_t)nx_key_type << 16) | ((int64_t)(is_down ? 0x0a : 0x0b) << 8);
+    CGEventSetType(ev, (CGEventType)14);
+    CGEventSetFlags(ev, (CGEventFlags)(is_down ? 0xa00 : 0xb00));
+    CGEventSetLocation(ev, CGPointZero);
+    CGEventSetIntegerValueField(ev, (CGEventField)83, 8);
+    CGEventSetIntegerValueField(ev, (CGEventField)149, data1);
+    CGEventSetIntegerValueField(ev, (CGEventField)150, -1);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, KUKU_SYNTHETIC_EVENT_MAGIC);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
 }
 
 void kuku_macos_post_trackpad_gesture(
@@ -5852,9 +5843,9 @@ static _Atomic(uintptr_t) gMacKeyWindowPtr = 0;
 static _Atomic(uintptr_t) gMacLastSysKeyWindowPtr = 0;
 static _Atomic(int) gMacCgTapActive = 0;
 
-static KukuMacKeyHookCallback gMacKeyCb = NULL;
-static KukuMacMediaKeyHookCallback gMacMediaCb = NULL;
-static KukuMacTrackpadHookCallback gMacTrackpadCb = NULL;
+static _Atomic(KukuMacKeyHookCallback) gMacKeyCb = NULL;
+static _Atomic(KukuMacMediaKeyHookCallback) gMacMediaCb = NULL;
+static _Atomic(KukuMacTrackpadHookCallback) gMacTrackpadCb = NULL;
 
 static id gMacLocalEventMonitor = nil;
 static id gMacDidBecomeActiveObs = nil;
@@ -6021,7 +6012,9 @@ static void kuku_mac_process_indirect_gesture_event(
     double client_x,
     double client_y
 ) {
-    if (!win || !ev || !gMacTrackpadCb) return;
+    KukuMacTrackpadHookCallback trackpadCb =
+        atomic_load_explicit(&gMacTrackpadCb, memory_order_acquire);
+    if (!win || !ev || !trackpadCb) return;
     if (ev.type == NSEventTypeEndGesture) {
         kuku_mac_reset_indirect_touches();
         return;
@@ -6114,7 +6107,7 @@ static void kuku_mac_process_indirect_gesture_event(
             gIndirectGestureFired = YES;
             // 4-finger pinch in -> Launchpad (8); 4-finger spread out -> ShowDesktop (9)
             uint8_t kind = (dr < 0.0) ? 8 : 9;
-            gMacTrackpadCb(win_ptr, kind, 0, (float)dr, 0.0f, alt_held, client_x, client_y);
+            trackpadCb(win_ptr, kind, 0, (float)dr, 0.0f, alt_held, client_x, client_y);
             return;
         }
     }
@@ -6124,7 +6117,7 @@ static void kuku_mac_process_indirect_gesture_event(
         // Natural Mac Spaces swipe: fingers swipe Left (`dx < 0`) -> Next Space (`+1.0`),
         // fingers swipe Right (`dx > 0`) -> Previous Space (`-1.0`).
         float spaceDir = (dx < 0.0) ? 1.0f : -1.0f;
-        gMacTrackpadCb(win_ptr, 7 /* SwitchSpace */, 0, spaceDir, 0.0f, alt_held, client_x, client_y);
+        trackpadCb(win_ptr, 7 /* SwitchSpace */, 0, spaceDir, 0.0f, alt_held, client_x, client_y);
         return;
     }
 
@@ -6133,7 +6126,7 @@ static void kuku_mac_process_indirect_gesture_event(
         // Trackpad normalized Y is 0 at bottom, 1 at top:
         // fingers swipe Up (`dy > 0`) -> MissionControl (5), Down (`dy < 0`) -> AppExpose (6).
         uint8_t kind = (dy > 0.0) ? 5 : 6;
-        gMacTrackpadCb(win_ptr, kind, 0, (float)dy, 0.0f, alt_held, client_x, client_y);
+        trackpadCb(win_ptr, kind, 0, (float)dy, 0.0f, alt_held, client_x, client_y);
     }
 }
 
@@ -6147,6 +6140,7 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
     (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        pthread_mutex_lock(&gMacCgTapThreadMutex);
         if (gMacCgEventTap != NULL &&
             atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire) > 0) {
             CGEventTapEnable(gMacCgEventTap, true);
@@ -6154,6 +6148,7 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
         } else {
             atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
         }
+        pthread_mutex_unlock(&gMacCgTapThreadMutex);
         return event;
     }
 
@@ -6166,11 +6161,16 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
         return event;
     }
 
-    // System-defined media / brightness / volume keys (`NX_SYSDEFINED = 14`)
+    // System-defined media / brightness / volume keys (`NX_SYSDEFINED = 14`).
+    // Read pure CoreGraphics integer fields ONLY — NEVER call `+[NSEvent eventWithCGEvent:]`
+    // on this background tap thread (CapsLock `NX_SYSDEFINED` triggers HIToolbox TSM/TIS
+    // `dispatch_assert_queue(main)` SIGTRAP crashes on macOS).
     if ((uint32_t)type == 14) {
+        KukuMacMediaKeyHookCallback mediaCb =
+            atomic_load_explicit(&gMacMediaCb, memory_order_acquire);
         if (atomic_load_explicit(&gMacAppIsActive, memory_order_acquire) == 0 ||
             atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire) <= 0 ||
-            gMacMediaCb == NULL) {
+            mediaCb == NULL) {
             return event;
         }
         uintptr_t keyWin = atomic_load_explicit(&gMacKeyWindowPtr, memory_order_acquire);
@@ -6179,29 +6179,31 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
         if (!sysKeys) {
             return event;
         }
-        @autoreleasepool {
-            NSEvent *nsEv = [NSEvent eventWithCGEvent:event];
-            if (nsEv && nsEv.type == NSEventTypeSystemDefined && nsEv.subtype == 8) {
-                int nxKey = (int)((nsEv.data1 & 0xFFFF0000) >> 16);
-                int keyState = (int)((nsEv.data1 & 0x0000FF00) >> 8);
-                if (keyState == 0x0A || keyState == 0x0B) {
-                    switch (nxKey) {
-                        case 0:  // SOUND_UP
-                        case 1:  // SOUND_DOWN
-                        case 2:  // BRIGHTNESS_UP
-                        case 3:  // BRIGHTNESS_DOWN
-                        case 7:  // MUTE
-                        case 14: // EJECT
-                        case 16: // PLAY
-                        case 17: // NEXT
-                        case 18: // PREVIOUS
-                        case 19: // FAST
-                        case 20: // REWIND
-                            gMacMediaCb(keyWin, nxKey, keyState == 0x0A ? 1 : 0);
-                            return NULL;
-                        default:
-                            break;
-                    }
+        int64_t subtype = CGEventGetIntegerValueField(event, (CGEventField)99);
+        if (subtype == 0) {
+            subtype = CGEventGetIntegerValueField(event, (CGEventField)83);
+        }
+        if (subtype == 8 /* NX_SUBTYPE_AUX_CONTROL_BUTTONS */) {
+            uint64_t data1 = (uint64_t)CGEventGetIntegerValueField(event, (CGEventField)149);
+            int nxKey = (int)((data1 & 0xFFFF0000ULL) >> 16);
+            int keyState = (int)((data1 & 0x0000FF00ULL) >> 8);
+            if (keyState == 0x0A || keyState == 0x0B) {
+                switch (nxKey) {
+                    case 0:  // SOUND_UP
+                    case 1:  // SOUND_DOWN
+                    case 2:  // BRIGHTNESS_UP
+                    case 3:  // BRIGHTNESS_DOWN
+                    case 7:  // MUTE
+                    case 14: // EJECT
+                    case 16: // PLAY
+                    case 17: // NEXT
+                    case 18: // PREVIOUS
+                    case 19: // FAST
+                    case 20: // REWIND
+                        mediaCb(keyWin, nxKey, keyState == 0x0A ? 1 : 0);
+                        return NULL;
+                    default:
+                        break;
                 }
             }
         }
@@ -6212,7 +6214,7 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
         return event;
     }
 
-    KukuMacKeyHookCallback keyCb = gMacKeyCb;
+    KukuMacKeyHookCallback keyCb = atomic_load_explicit(&gMacKeyCb, memory_order_acquire);
     if (!keyCb) {
         return event;
     }
@@ -6434,7 +6436,9 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
         int altHeld = ((modFlags & NSEventModifierFlagOption) != 0) ? 1 : 0;
 
         // 1. Trackpad gestures & phased continuous scrolling
-        if (trackpad && gMacTrackpadCb != NULL && win != nil && [win isKeyWindow]) {
+        KukuMacTrackpadHookCallback trackpadCb =
+            atomic_load_explicit(&gMacTrackpadCb, memory_order_acquire);
+        if (trackpad && trackpadCb != NULL && win != nil && [win isKeyWindow]) {
             double clientX = 0.0;
             double clientY = 0.0;
             switch (evType) {
@@ -6443,7 +6447,7 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                         uint8_t packed = kuku_pack_ns_scroll_phases([ev phase], [ev momentumPhase]);
                         if (packed != 0) {
                             kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
-                            gMacTrackpadCb(
+                            trackpadCb(
                                 winPtr,
                                 0, // ScrollPhase
                                 packed,
@@ -6460,18 +6464,18 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                 case NSEventTypeMagnify: {
                     kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
                     uint8_t ph = kuku_map_ns_phase_to_krp([ev phase]);
-                    gMacTrackpadCb(winPtr, 1, ph, (float)[ev magnification], 0.0f, altHeld, clientX, clientY);
+                    trackpadCb(winPtr, 1, ph, (float)[ev magnification], 0.0f, altHeld, clientX, clientY);
                     return nil;
                 }
                 case NSEventTypeRotate: {
                     kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
                     uint8_t ph = kuku_map_ns_phase_to_krp([ev phase]);
-                    gMacTrackpadCb(winPtr, 2, ph, (float)[ev rotation], 0.0f, altHeld, clientX, clientY);
+                    trackpadCb(winPtr, 2, ph, (float)[ev rotation], 0.0f, altHeld, clientX, clientY);
                     return nil;
                 }
                 case NSEventTypeSmartMagnify: {
                     kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
-                    gMacTrackpadCb(winPtr, 3, 0, 0.0f, 0.0f, altHeld, clientX, clientY);
+                    trackpadCb(winPtr, 3, 0, 0.0f, 0.0f, altHeld, clientX, clientY);
                     return nil;
                 }
                 case NSEventTypeSwipe: {
@@ -6480,9 +6484,9 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                     CGFloat dy = [ev deltaY];
                     if (fabs(dx) >= fabs(dy) && dx != 0.0) {
                         float navVal = (dx > 0.0) ? -1.0f : 1.0f;
-                        gMacTrackpadCb(winPtr, 4, 0, navVal, (float)(-dy), altHeld, clientX, clientY);
+                        trackpadCb(winPtr, 4, 0, navVal, (float)(-dy), altHeld, clientX, clientY);
                     } else if (dy != 0.0) {
-                        gMacTrackpadCb(winPtr, (dy > 0.0) ? 5 : 6, 0, (float)dy, 0.0f, altHeld, clientX, clientY);
+                        trackpadCb(winPtr, (dy > 0.0) ? 5 : 6, 0, (float)dy, 0.0f, altHeld, clientX, clientY);
                     }
                     return nil;
                 }
@@ -6490,7 +6494,7 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                     NSInteger stage = [ev stage];
                     if (stage >= 2 && gPrevForceTouchStage < 2) {
                         kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
-                        gMacTrackpadCb(winPtr, 10, 0, [ev pressure], 0.0f, altHeld, clientX, clientY);
+                        trackpadCb(winPtr, 10, 0, [ev pressure], 0.0f, altHeld, clientX, clientY);
                     }
                     gPrevForceTouchStage = stage;
                     return ev;
@@ -6510,7 +6514,9 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
         // 2. Fallback in-app Magic Keyboard & media-key interception when `CGEventTap` is inactive
         //    (zero TCC / Accessibility permission required for `Cmd+Q/W/H/M/,/\``, `Fn/Globe`, Media keys!)
         if (atomic_load_explicit(&gMacCgTapActive, memory_order_acquire) == 0) {
-            if (evType == NSEventTypeSystemDefined && [ev subtype] == 8 && sysKeys && gMacMediaCb != NULL) {
+            KukuMacMediaKeyHookCallback mediaCb =
+                atomic_load_explicit(&gMacMediaCb, memory_order_acquire);
+            if (evType == NSEventTypeSystemDefined && [ev subtype] == 8 && sysKeys && mediaCb != NULL) {
                 int nxKey = (int)(([ev data1] & 0xFFFF0000) >> 16);
                 int keyState = (int)(([ev data1] & 0x0000FF00) >> 8);
                 if (keyState == 0x0A || keyState == 0x0B) {
@@ -6526,7 +6532,7 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                         case 18:
                         case 19:
                         case 20:
-                            gMacMediaCb(winPtr, nxKey, keyState == 0x0A ? 1 : 0);
+                            mediaCb(winPtr, nxKey, keyState == 0x0A ? 1 : 0);
                             return nil;
                         default:
                             break;
@@ -6534,8 +6540,10 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                 }
             }
 
+            KukuMacKeyHookCallback keyCb =
+                atomic_load_explicit(&gMacKeyCb, memory_order_acquire);
             if ((evType == NSEventTypeKeyDown || evType == NSEventTypeKeyUp || evType == NSEventTypeFlagsChanged) &&
-                gMacKeyCb != NULL) {
+                keyCb != NULL) {
                 uint16_t keycode = [ev keyCode];
                 uint64_t flags = cgRef ? (uint64_t)CGEventGetFlags(cgRef) : (uint64_t)modFlags;
                 int isDown = 0;
@@ -6555,7 +6563,7 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                 } else if (!isDown) {
                     targetWin = atomic_load_explicit(&gMacLastSysKeyWindowPtr, memory_order_acquire);
                 }
-                int swallowed = gMacKeyCb(
+                int swallowed = keyCb(
                     (sysKeys && win != nil && [win isKeyWindow]) ? targetWin : (isDown ? 0 : targetWin),
                     keycode,
                     isDown,
@@ -6578,9 +6586,9 @@ void kuku_macos_register_controller_input_callbacks(
     KukuMacMediaKeyHookCallback media_cb,
     KukuMacTrackpadHookCallback trackpad_cb
 ) {
-    gMacKeyCb = key_cb;
-    gMacMediaCb = media_cb;
-    gMacTrackpadCb = trackpad_cb;
+    atomic_store_explicit(&gMacKeyCb, key_cb, memory_order_release);
+    atomic_store_explicit(&gMacMediaCb, media_cb, memory_order_release);
+    atomic_store_explicit(&gMacTrackpadCb, trackpad_cb, memory_order_release);
 }
 
 void kuku_macos_set_window_input_capture(

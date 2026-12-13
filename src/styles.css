@@ -1040,6 +1040,14 @@ canvas[data-crisp-webkit="1"] {
   pointer-events: none;
 }
 
+:where(.kr-shell.kr-is-mobile) .kr-kuku-top-hud-group {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 :where(.kr-shell.kr-is-mobile) .kr-kuku-floating-layer {
   position: absolute;
   inset: 0;

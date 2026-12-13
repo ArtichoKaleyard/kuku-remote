@@ -6,8 +6,114 @@ import type {
   PendingControlApprovalView,
   ScannedQrLoginInfo,
 } from "../types/remote";
+import { logDiag } from "../utils/diagLogger";
 import { buildQrSvgPath, encodeQrMatrix } from "../utils/qrCodeSvg";
 import { ControlCenterSsoSection } from "./ControlCenterSsoSection";
+
+export const QR_CAMERA_GET_USER_MEDIA_TIMEOUT_MS = 8_000;
+export const QR_CAMERA_PREVIEW_WATCHDOG_MS = 4_500;
+
+export class CameraTimeoutError extends Error {
+  constructor(message = "getUserMedia timed out") {
+    super(message);
+    this.name = "CameraTimeoutError";
+  }
+}
+
+export function isCameraPermissionDeniedError(err: unknown): boolean {
+  const name =
+    err && typeof err === "object" && "name" in err
+      ? String((err as { name?: unknown }).name ?? "")
+      : "";
+  if (
+    name === "NotAllowedError" ||
+    name === "PermissionDeniedError" ||
+    name === "SecurityError"
+  ) {
+    return true;
+  }
+  const msg = String(err ?? "");
+  return /\b(NotAllowedError|PermissionDeniedError|SecurityError)\b/i.test(msg);
+}
+
+export async function acquireQrCameraStream(
+  getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>,
+  timeoutMs = QR_CAMERA_GET_USER_MEDIA_TIMEOUT_MS
+): Promise<MediaStream> {
+  const attempts: MediaStreamConstraints[] = [
+    {
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    },
+    {
+      video: { facingMode: { ideal: "environment" } },
+      audio: false,
+    },
+    {
+      video: true,
+      audio: false,
+    },
+  ];
+
+  const callWithTimeout = (constraints: MediaStreamConstraints): Promise<MediaStream> => {
+    let timedOut = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const rawPromise = getUserMedia(constraints).then((stream) => {
+      if (timedOut) {
+        stream.getTracks().forEach((tr) => tr.stop());
+      }
+      return stream;
+    });
+    const timeoutPromise = new Promise<MediaStream>((_, reject) => {
+      timerId = setTimeout(() => {
+        timedOut = true;
+        reject(new CameraTimeoutError(`getUserMedia timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    return Promise.race([rawPromise, timeoutPromise]).finally(() => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    });
+  };
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    try {
+      return await callWithTimeout(attempts[i]);
+    } catch (err) {
+      if (
+        isCameraPermissionDeniedError(err) ||
+        err instanceof CameraTimeoutError ||
+        i === attempts.length - 1
+      ) {
+        throw err;
+      }
+      logDiag(
+        "warn",
+        "qr.camera",
+        `[qr.camera] getUserMedia attempt ${i + 1} failed (${String(err)}), trying fallback constraints`
+      );
+    }
+  }
+  throw new Error("Unable to acquire camera stream");
+}
+
+type CameraErrorKind =
+  | "unsupported"
+  | "permission_denied"
+  | "permanently_denied"
+  | "timeout"
+  | "black_preview"
+  | "generic";
+
+interface CameraErrorState {
+  kind: CameraErrorKind;
+  detail?: string;
+}
 
 type JsQrDecoder = typeof import("jsqr").default;
 
@@ -325,11 +431,14 @@ export function MobileQrScannerModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [manualUri, setManualUri] = useState("");
-  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraError, setCameraError] = useState<CameraErrorState | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [scannedInfo, setScannedInfo] = useState<ScannedQrLoginInfo | null>(null);
   const [idleMins, setIdleMins] = useState<number>(30);
   const [submitting, setSubmitting] = useState(false);
   const handlingScanRef = useRef<boolean>(false);
+  const isAndroid =
+    typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
 
   const encodeRgbaToBase64 = (bytes: Uint8ClampedArray): string => {
     let bin = "";
@@ -452,7 +561,14 @@ export function MobileQrScannerModal({
         .then((info) => {
           setScannedInfo(info);
         })
-        .catch((err) => onShowToast(String(err)))
+        .catch((err) => {
+          logDiag(
+            "warn",
+            "qr.login",
+            `scanQrLoginUri failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+          onShowToast(String(err));
+        })
         .finally(() => {
           handlingScanRef.current = false;
         });
@@ -496,32 +612,67 @@ export function MobileQrScannerModal({
     let cancelled = false;
     let stream: MediaStream | null = null;
     let scanTimer: number | null = null;
+    let previewWatchdogTimer: number | null = null;
+    let detachVideoListeners: (() => void) | null = null;
+
+    const stopActiveStream = () => {
+      if (scanTimer !== null) {
+        window.clearInterval(scanTimer);
+        scanTimer = null;
+      }
+      if (previewWatchdogTimer !== null) {
+        window.clearTimeout(previewWatchdogTimer);
+        previewWatchdogTimer = null;
+      }
+      if (detachVideoListeners) {
+        detachVideoListeners();
+        detachVideoListeners = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        if (videoRef.current && videoRef.current.srcObject === stream) {
+          videoRef.current.srcObject = null;
+        }
+        stream = null;
+      }
+    };
+
+    setCameraError(null);
 
     void (async () => {
       try {
         void loadJsQr();
-        await remoteApi.ensureMobileCameraPermission().catch(() => false);
-        if (!navigator.mediaDevices?.getUserMedia) {
-          setCameraError(t("kuku.qrCameraUnsupported"));
+        const perm = await remoteApi.ensureMobileCameraPermissionDetail(true);
+        logDiag(
+          "info",
+          "qr.camera",
+          `[qr.camera] permission check: granted=${perm.granted} permanentlyDenied=${perm.permanentlyDenied} canAskAgain=${perm.canAskAgain}`
+        );
+        if (cancelled) return;
+        if (!perm.granted) {
+          logDiag(
+            "warn",
+            "qr.camera",
+            `[qr.camera] camera permission not granted; skipping getUserMedia (permanentlyDenied=${perm.permanentlyDenied})`
+          );
+          setCameraError({
+            kind: perm.permanentlyDenied ? "permanently_denied" : "permission_denied",
+          });
           return;
         }
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: "environment" },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-            },
-            audio: false,
-          });
-        } catch {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: "environment" } },
-            audio: false,
-          });
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+          logDiag("warn", "qr.camera", "[qr.camera] navigator.mediaDevices.getUserMedia unavailable");
+          setCameraError({ kind: "unsupported" });
+          return;
         }
+
+        stream = await acquireQrCameraStream(
+          (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+          QR_CAMERA_GET_USER_MEDIA_TIMEOUT_MS
+        );
         if (cancelled) {
-          stream.getTracks().forEach((tr) => tr.stop());
+          stopActiveStream();
           return;
         }
         const track = stream.getVideoTracks()[0];
@@ -535,17 +686,77 @@ export function MobileQrScannerModal({
           }
         }
         if (cancelled) {
-          stream.getTracks().forEach((tr) => tr.stop());
+          stopActiveStream();
           return;
         }
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
+
+        const isVideoPreviewReady = (v: HTMLVideoElement | null): boolean =>
+          Boolean(v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0);
+
+        let previewReady = false;
+        const markPreviewReady = () => {
+          if (previewReady) return;
+          previewReady = true;
+          if (previewWatchdogTimer !== null) {
+            window.clearTimeout(previewWatchdogTimer);
+            previewWatchdogTimer = null;
+          }
+          if (detachVideoListeners) {
+            detachVideoListeners();
+            detachVideoListeners = null;
+          }
+        };
+
+        const videoEl = videoRef.current;
+        if (videoEl) {
+          videoEl.srcObject = stream;
+          const onReadyEvent = () => {
+            if (isVideoPreviewReady(videoRef.current)) {
+              markPreviewReady();
+            }
+          };
+          videoEl.addEventListener("loadeddata", onReadyEvent);
+          videoEl.addEventListener("playing", onReadyEvent);
+          videoEl.addEventListener("resize", onReadyEvent);
+          detachVideoListeners = () => {
+            videoEl.removeEventListener("loadeddata", onReadyEvent);
+            videoEl.removeEventListener("playing", onReadyEvent);
+            videoEl.removeEventListener("resize", onReadyEvent);
+          };
+          await videoEl.play().catch((playErr) => {
+            logDiag("warn", "qr.camera", `[qr.camera] video.play() rejected: ${String(playErr)}`);
+          });
+          if (cancelled) {
+            stopActiveStream();
+            return;
+          }
+          if (isVideoPreviewReady(videoRef.current)) {
+            markPreviewReady();
+          } else {
+            previewWatchdogTimer = window.setTimeout(() => {
+              if (cancelled || previewReady) return;
+              const cur = videoRef.current;
+              if (isVideoPreviewReady(cur)) {
+                markPreviewReady();
+                return;
+              }
+              logDiag(
+                "error",
+                "qr.camera",
+                `[qr.camera] video preview timeout/black frame after ${QR_CAMERA_PREVIEW_WATCHDOG_MS}ms (readyState=${cur?.readyState ?? -1}, size=${cur?.videoWidth ?? 0}x${cur?.videoHeight ?? 0})`
+              );
+              stopActiveStream();
+              setCameraError({ kind: "black_preview" });
+            }, QR_CAMERA_PREVIEW_WATCHDOG_MS);
+          }
         }
 
         const nativeDetector = await createQrBarcodeDetector();
         let jsQrFn = await loadJsQr();
-        if (cancelled) return;
+        if (cancelled) {
+          stopActiveStream();
+          return;
+        }
 
         const scanCanvas = document.createElement("canvas");
         const scanCtx = scanCanvas.getContext("2d", { willReadFrequently: true });
@@ -557,6 +768,7 @@ export function MobileQrScannerModal({
           if (busy || cancelled || handlingScanRef.current) return;
           const v = videoRef.current;
           if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+          markPreviewReady();
           busy = true;
           void (async () => {
             try {
@@ -623,18 +835,81 @@ export function MobileQrScannerModal({
           })();
         }, 220);
       } catch (e) {
+        stopActiveStream();
         if (!cancelled) {
-          setCameraError(String(e));
+          if (isCameraPermissionDeniedError(e)) {
+            logDiag("warn", "qr.camera", `[qr.camera] getUserMedia permission denied: ${String(e)}`);
+            const silentPerm = await remoteApi
+              .ensureMobileCameraPermissionDetail(false)
+              .catch(() => ({ granted: false, permanentlyDenied: false, canAskAgain: true }));
+            if (!cancelled) {
+              setCameraError({
+                kind: silentPerm.permanentlyDenied ? "permanently_denied" : "permission_denied",
+                detail: String(e),
+              });
+            }
+          } else if (e instanceof CameraTimeoutError) {
+            logDiag(
+              "error",
+              "qr.camera",
+              `[qr.camera] getUserMedia timeout after ${QR_CAMERA_GET_USER_MEDIA_TIMEOUT_MS}ms`
+            );
+            setCameraError({ kind: "timeout", detail: e.message });
+          } else {
+            logDiag("error", "qr.camera", `[qr.camera] getUserMedia failed: ${String(e)}`);
+            setCameraError({ kind: "generic", detail: String(e) });
+          }
         }
       }
     })();
 
     return () => {
       cancelled = true;
-      if (scanTimer !== null) window.clearInterval(scanTimer);
-      if (stream) stream.getTracks().forEach((tr) => tr.stop());
+      stopActiveStream();
     };
-  }, [open, signedIn, scannedInfo]);
+  }, [open, signedIn, scannedInfo, retryNonce]);
+
+  useEffect(() => {
+    if (!open || scannedInfo || !cameraError || cameraError.kind === "unsupported") {
+      return;
+    }
+    let active = true;
+    let checking = false;
+
+    const recheckOnResume = () => {
+      if (!active || checking) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      checking = true;
+      void remoteApi
+        .ensureMobileCameraPermissionDetail(false)
+        .then((perm) => {
+          if (!active) return;
+          if (perm.granted) {
+            logDiag(
+              "info",
+              "qr.camera",
+              "[qr.camera] camera permission granted after returning to foreground; restarting preview"
+            );
+            setCameraError(null);
+            setRetryNonce((n) => n + 1);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          checking = false;
+        });
+    };
+
+    document.addEventListener("visibilitychange", recheckOnResume);
+    window.addEventListener("focus", recheckOnResume);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", recheckOnResume);
+      window.removeEventListener("focus", recheckOnResume);
+    };
+  }, [open, scannedInfo, cameraError]);
 
   if (!open) return null;
 
@@ -652,7 +927,14 @@ export function MobileQrScannerModal({
         onConfirmed();
         onClose();
       })
-      .catch((err) => onShowToast(String(err)))
+      .catch((err) => {
+        logDiag(
+          "warn",
+          "qr.login",
+          `confirmQrLoginUri(${mode}) failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        onShowToast(String(err));
+      })
       .finally(() => setSubmitting(false));
   };
 
@@ -837,17 +1119,114 @@ export function MobileQrScannerModal({
                   style={{
                     position: "absolute",
                     inset: 0,
-                    background: "rgba(9,9,11,0.86)",
-                    padding: 16,
+                    background: "rgba(9,9,11,0.9)",
+                    padding: 18,
                     display: "flex",
+                    flexDirection: "column",
                     alignItems: "center",
                     justifyContent: "center",
+                    gap: 10,
                     textAlign: "center",
-                    fontSize: 12,
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
                     color: "#e4e4e7",
                   }}
                 >
-                  {t("kuku.qrCameraFallbackHint")}
+                  <div>
+                    {cameraError.kind === "permanently_denied"
+                      ? t("kuku.qrCameraPermanentlyDeniedHint")
+                      : cameraError.kind === "permission_denied"
+                        ? t("kuku.qrCameraPermissionDeniedHint")
+                        : cameraError.kind === "timeout" || cameraError.kind === "black_preview"
+                          ? t("kuku.qrCameraTimeoutHint")
+                          : cameraError.kind === "unsupported"
+                            ? t("kuku.qrCameraUnsupported")
+                            : t("kuku.qrCameraFallbackHint")}
+                  </div>
+                  {cameraError.kind !== "unsupported" && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        width: "100%",
+                        maxWidth: 256,
+                        marginTop: 2,
+                      }}
+                    >
+                      {isAndroid && cameraError.kind === "permanently_denied" ? (
+                        <>
+                          <button
+                            type="button"
+                            className="kr-btn primary"
+                            style={{ width: "100%" }}
+                            onClick={() => {
+                              void remoteApi.openMobileAppSettings().then((opened) => {
+                                logDiag(
+                                  "info",
+                                  "qr.camera",
+                                  `[qr.camera] openMobileAppSettings opened=${opened}`
+                                );
+                                if (!opened) {
+                                  onShowToast(t("kuku.qrCameraOpenSettingsFailed"));
+                                }
+                              });
+                            }}
+                          >
+                            {t("kuku.qrCameraOpenSettingsBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            style={{ width: "100%" }}
+                            onClick={() => {
+                              setCameraError(null);
+                              setRetryNonce((n) => n + 1);
+                            }}
+                          >
+                            {t("kuku.qrCameraRetryBtn")}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="kr-btn primary"
+                            style={{ width: "100%" }}
+                            onClick={() => {
+                              setCameraError(null);
+                              setRetryNonce((n) => n + 1);
+                            }}
+                          >
+                            {cameraError.kind === "permission_denied"
+                              ? t("kuku.qrCameraRequestPermBtn")
+                              : t("kuku.qrCameraRetryBtn")}
+                          </button>
+                          {isAndroid && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ width: "100%" }}
+                              onClick={() => {
+                                void remoteApi.openMobileAppSettings().then((opened) => {
+                                  logDiag(
+                                    "info",
+                                    "qr.camera",
+                                    `[qr.camera] openMobileAppSettings opened=${opened}`
+                                  );
+                                  if (!opened) {
+                                    onShowToast(t("kuku.qrCameraOpenSettingsFailed"));
+                                  }
+                                });
+                              }}
+                            >
+                              {t("kuku.qrCameraOpenSettingsBtn")}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -430,6 +430,57 @@ class MainActivity : TauriActivity() {
     )
 
 
+def patch_wry_camera_permissions():
+    gen_dir = (
+        ANDROID_GEN
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "kukuvm"
+        / "remote"
+        / "generated"
+    )
+    wry_activity = gen_dir / "WryActivity.kt"
+    if wry_activity.exists():
+        text = wry_activity.read_text(encoding="utf-8")
+        old_line = "val allGranted = isGranted.values.all { it }"
+        new_line = "val allGranted = isGranted.isNotEmpty() && isGranted.values.all { it }"
+        if old_line in text and new_line not in text:
+            write_if_changed(wry_activity, text.replace(old_line, new_line, 1))
+
+    chrome_client = gen_dir / "RustWebChromeClient.kt"
+    if chrome_client.exists():
+        text = chrome_client.read_text(encoding="utf-8")
+        old_block = (
+            "      val permissions = permissionList.toTypedArray()\n"
+            "      activity.requestPermissions(permissions) { isGranted ->\n"
+            "        if (isGranted == true) {\n"
+            "          request.grant(resources)\n"
+            "        } else {\n"
+            "          request.deny()\n"
+            "        }\n"
+            "      }"
+        )
+        new_block = (
+            "      val permissions = permissionList.toTypedArray()\n"
+            "      if (PermissionHelper.hasPermissions(activity, permissions)) {\n"
+            "        request.grant(resources)\n"
+            "        return\n"
+            "      }\n"
+            "      activity.requestPermissions(permissions) { isGranted ->\n"
+            "        if (isGranted == true && PermissionHelper.hasPermissions(activity, permissions)) {\n"
+            "          request.grant(resources)\n"
+            "        } else {\n"
+            "          request.deny()\n"
+            "        }\n"
+            "      }"
+        )
+        if old_block in text:
+            write_if_changed(chrome_client, text.replace(old_block, new_block, 1))
+
+
 def main():
     flavor = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("KUKU_ANDROID_FLAVOR", "full")).strip()
     if flavor not in FLAVOR_META:
@@ -444,6 +495,7 @@ def main():
     patch_cargo_feature(flavor)
     sync_brand_icons()
     patch_main_activity()
+    patch_wry_camera_permissions()
     resolved_id = f"{FLAVOR_META[flavor][0]}.oss" if is_community_android_build() else FLAVOR_META[flavor][0]
     print(f"Configured Android flavor={flavor} ({resolved_id}) at {ANDROID_GEN}")
 

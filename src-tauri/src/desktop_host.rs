@@ -975,6 +975,47 @@ pub struct DesktopPermissionStatus {
     pub virtual_display_ready: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VirtualDisplayHostStatus {
+    pub supported: bool,
+    pub platform: String,
+    pub driver_installed: bool,
+    pub driver_active: bool,
+    pub driver_name: String,
+    pub os_compatible: bool,
+    pub os_build: u32,
+    pub iddcx_present: bool,
+    pub preferred_gpu: String,
+    pub physical_display_count: u32,
+    pub virtual_display_count: u32,
+    pub basic_display_only: bool,
+    pub headless_takeover_active: bool,
+    pub headless_auto_enabled: bool,
+    pub can_silent_install: bool,
+    pub status_code: String,
+    pub detail: String,
+}
+
+static HEADLESS_VIRTUAL_DISPLAY_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn is_headless_virtual_display_enabled() -> bool {
+    HEADLESS_VIRTUAL_DISPLAY_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_headless_virtual_display_enabled(enabled: bool) {
+    HEADLESS_VIRTUAL_DISPLAY_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "windows")]
+    crate::win_vdd::write_headless_vdd_flag(enabled);
+    platform::on_headless_virtual_display_pref_changed(enabled);
+}
+
+pub fn init_headless_virtual_display_enabled(enabled: bool) {
+    HEADLESS_VIRTUAL_DISPLAY_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "windows")]
+    crate::win_vdd::write_headless_vdd_flag(enabled);
+}
+
 /// Fast 4-lane ILP 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
 pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
     const P0: u64 = 0x0000_0100_0000_01b3;
@@ -1622,9 +1663,10 @@ mod platform;
 
 pub use platform::{
     core_capture_input_permissions, create_virtual_display, current_cursor_shape, dispatch_input,
-    ensure_capture_started, get_clipboard, init_process_dpi_awareness, inspect_active_file_drag,
-    inspect_ui_tree, is_virtual_display_ready, latest_capture_seq, latest_h264_seq,
-    list_monitor_display_modes, list_monitors, monitor_topology_epoch, permission_status,
+    ensure_capture_started, ensure_headless_virtual_display_if_needed, get_clipboard,
+    init_process_dpi_awareness, inspect_active_file_drag, inspect_ui_tree,
+    is_virtual_display_ready, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
+    list_monitors, monitor_topology_epoch, permission_status, prepare_virtual_display_driver,
     query_session_lock_state, read_local_clipboard_bundle, release_all_modifiers,
     release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
     request_permission, resolve_drop_target_at, restore_all_display_resolutions, send_key_combo,
@@ -1633,7 +1675,7 @@ pub use platform::{
     start_native_outbound_file_drag, startup_recover_host_cursor_cloak, stop_capture,
     supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio, take_captured_h264,
     take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
-    wake_capture, write_local_clipboard_files,
+    virtual_display_host_status, wake_capture, write_local_clipboard_files,
 };
 
 #[cfg(target_os = "macos")]

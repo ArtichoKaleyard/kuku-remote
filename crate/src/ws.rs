@@ -1397,6 +1397,187 @@ pub async fn client_ws_connect_public_wan_relay(
     client_ws_connect_with_caps_inner(addr_or_ws_url, default_path, true).await
 }
 
+fn split_host_and_port(tcp_addr: &str) -> Option<(String, u16)> {
+    let trimmed = tcp_addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        let port = after.parse::<u16>().ok()?;
+        return Some((host.to_owned(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host.to_owned(), port))
+}
+
+fn is_lan_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return is_private_lan_ip(&ip);
+    }
+    // Single-label hostnames (no dot and not an IPv6 literal) belong to local LAN/intranet.
+    !clean.contains('.') && !clean.contains(':')
+}
+
+async fn handshake_tls_ws_stream(tcp: TcpStream, host_hdr: &str) -> io::Result<WsStream> {
+    let tls_cfg = rustls_client_config()?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let sni_host = strip_port_for_sni(host_hdr).to_owned();
+    let server_name = ServerName::try_from(sni_host).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
+    })?;
+    let tls_stream = tokio::time::timeout(
+        Duration::from_secs(6),
+        Box::pin(connector.connect(server_name, tcp)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSS TLS handshake timed out"))?
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("TLS handshake failed: {e}"),
+        )
+    })?;
+    Ok(WsStream::Tls(Box::new(tls_stream)))
+}
+
+/// Opens a raw TCP tunnel to `target_host:target_port` through an HTTP/1.1 `CONNECT` proxy.
+/// Reads response headers byte-by-byte up to `\r\n\r\n` (max 8 KiB) so zero post-header bytes
+/// (such as TLS ServerHello or WebSocket frames) are ever consumed or lost.
+pub async fn connect_via_http_proxy(
+    proxy_host: &str,
+    proxy_port: u16,
+    proxy_auth: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_CONNECT_HEADER_BYTES: usize = 8192;
+
+    let clean_proxy_host = proxy_host.trim().trim_matches(['[', ']']);
+    if clean_proxy_host.is_empty() || proxy_port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP proxy endpoint",
+        ));
+    }
+    let proxy_addr = if clean_proxy_host.contains(':') {
+        format!("[{clean_proxy_host}]:{proxy_port}")
+    } else {
+        format!("{clean_proxy_host}:{proxy_port}")
+    };
+
+    let clean_target_host = target_host.trim().trim_matches(['[', ']']);
+    if clean_target_host.is_empty()
+        || target_port == 0
+        || clean_target_host
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid target host for HTTP CONNECT",
+        ));
+    }
+    let target_authority = if clean_target_host.contains(':') {
+        format!("[{clean_target_host}]:{target_port}")
+    } else {
+        format!("{clean_target_host}:{target_port}")
+    };
+
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&proxy_addr))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("HTTP proxy TCP connect timed out ({proxy_addr})"),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("HTTP proxy TCP connect failed ({proxy_addr}): {e}"),
+            )
+        })?;
+    let _ = stream.set_nodelay(true);
+
+    let mut req = format!(
+        "CONNECT {target_authority} HTTP/1.1\r\n\
+         Host: {target_authority}\r\n"
+    );
+    if let Some(auth) = proxy_auth {
+        let clean_auth = auth.trim();
+        if !clean_auth.is_empty() && !clean_auth.bytes().any(|b| b == b'\r' || b == b'\n') {
+            req.push_str("Proxy-Authorization: ");
+            req.push_str(clean_auth);
+            req.push_str("\r\n");
+        }
+    }
+    req.push_str("Proxy-Connection: Keep-Alive\r\n\r\n");
+
+    tokio::time::timeout(timeout, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP proxy CONNECT write timed out"))??;
+
+    let mut header_buf = Vec::with_capacity(256);
+    tokio::time::timeout(timeout, async {
+        let mut b = [0u8; 1];
+        while header_buf.len() < MAX_CONNECT_HEADER_BYTES {
+            let n = stream.read(&mut b).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP proxy closed connection before CONNECT response completed",
+                ));
+            }
+            header_buf.push(b[0]);
+            if header_buf.ends_with(b"\r\n\r\n") {
+                return Ok(());
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP proxy CONNECT response headers exceed 8 KiB",
+        ))
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP proxy CONNECT response timed out",
+        )
+    })??;
+
+    let header_str = String::from_utf8_lossy(&header_buf);
+    let status_line = header_str.lines().next().unwrap_or("").trim();
+    let mut parts = status_line.split_whitespace();
+    let http_ver = parts.next().unwrap_or("");
+    let status_code = parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/1.") || status_code != "200" {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("HTTP proxy CONNECT rejected for {target_authority}: {status_line}"),
+        ));
+    }
+
+    Ok(stream)
+}
+
 async fn client_ws_connect_with_caps_inner(
     addr_or_ws_url: &str,
     default_path: &str,
@@ -1429,34 +1610,137 @@ async fn client_ws_connect_with_caps_inner(
             )
             .await?;
             WsStream::Udp(udp_s)
-        } else if use_tls {
-            let tcp =
-                fast_tcp_connect_opts(&tcp_addr, Duration::from_secs(6), reject_non_global_dns)
-                    .await?;
-            let tls_cfg = rustls_client_config()?;
-            let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-            let sni_host = strip_port_for_sni(&host_hdr).to_owned();
-            let server_name = ServerName::try_from(sni_host).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
-            })?;
-            let tls_stream = tokio::time::timeout(
-                Duration::from_secs(6),
-                Box::pin(connector.connect(server_name, tcp)),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSS TLS handshake timed out"))?
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    format!("TLS handshake failed: {e}"),
-                )
-            })?;
-            WsStream::Tls(Box::new(tls_stream))
         } else {
-            let tcp =
-                fast_tcp_connect_opts(&tcp_addr, Duration::from_secs(6), reject_non_global_dns)
+            let is_control_plane =
+                !force_public_wan_relay && crate::system_proxy::is_control_plane_ws_path(&path);
+            let user_proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
+            let custom_proxy_first =
+                if user_proxy_mode == crate::system_proxy::NetworkProxyMode::Custom
+                    && let Some((target_host, target_port)) = split_host_and_port(&tcp_addr)
+                    && !is_lan_host(&target_host)
+                {
+                    crate::system_proxy::resolve_connect_proxy_for_ws(
+                        &target_host,
+                        target_port,
+                        use_tls,
+                        is_control_plane,
+                    )
+                    .map(|(ph, pp, pa)| (target_host, target_port, ph, pp, pa))
+                } else {
+                    None
+                };
+
+            if let Some((target_host, target_port, proxy_host, proxy_port, proxy_auth)) =
+                custom_proxy_first
+            {
+                let tunneled_tcp = connect_via_http_proxy(
+                    &proxy_host,
+                    proxy_port,
+                    proxy_auth.as_deref(),
+                    &target_host,
+                    target_port,
+                    Duration::from_secs(6),
+                )
+                .await?;
+                let proxied = if use_tls {
+                    handshake_tls_ws_stream(tunneled_tcp, &host_hdr).await?
+                } else {
+                    WsStream::Plain(tunneled_tcp)
+                };
+                tracing::info!(
+                    target_host = %target_host,
+                    target_port,
+                    proxy_host = %proxy_host,
+                    proxy_port,
+                    use_tls,
+                    is_control_plane,
+                    "WAN WebSocket connected via custom HTTP proxy CONNECT"
+                );
+                proxied
+            } else {
+                let direct_result: io::Result<WsStream> = async {
+                    let tcp = fast_tcp_connect_opts(
+                        &tcp_addr,
+                        Duration::from_secs(6),
+                        reject_non_global_dns,
+                    )
                     .await?;
-            WsStream::Plain(tcp)
+                    if use_tls {
+                        handshake_tls_ws_stream(tcp, &host_hdr).await
+                    } else {
+                        Ok(WsStream::Plain(tcp))
+                    }
+                }
+                .await;
+
+                match direct_result {
+                    Ok(s) => s,
+                    Err(direct_err) => {
+                        // Never bypass DNS-rebinding security rejections via HTTP proxy fallback.
+                        if direct_err.kind() == io::ErrorKind::PermissionDenied {
+                            return Err(direct_err);
+                        }
+                        if let Some((target_host, target_port)) = split_host_and_port(&tcp_addr)
+                            && !is_lan_host(&target_host)
+                        {
+                            crate::system_proxy::invalidate_cache();
+                            if let Some((proxy_host, proxy_port, proxy_auth)) =
+                                crate::system_proxy::resolve_connect_proxy_for_ws(
+                                    &target_host,
+                                    target_port,
+                                    use_tls,
+                                    is_control_plane,
+                                )
+                            {
+                                match connect_via_http_proxy(
+                                    &proxy_host,
+                                    proxy_port,
+                                    proxy_auth.as_deref(),
+                                    &target_host,
+                                    target_port,
+                                    Duration::from_secs(6),
+                                )
+                                .await
+                                {
+                                    Ok(tunneled_tcp) => {
+                                        let proxied = if use_tls {
+                                            handshake_tls_ws_stream(tunneled_tcp, &host_hdr).await?
+                                        } else {
+                                            WsStream::Plain(tunneled_tcp)
+                                        };
+                                        tracing::info!(
+                                            target_host = %target_host,
+                                            target_port,
+                                            proxy_host = %proxy_host,
+                                            proxy_port,
+                                            use_tls,
+                                            is_control_plane,
+                                            "WAN WebSocket connected via system HTTP proxy CONNECT fallback"
+                                        );
+                                        proxied
+                                    }
+                                    Err(proxy_err) => {
+                                        tracing::warn!(
+                                            target_host = %target_host,
+                                            target_port,
+                                            proxy_host = %proxy_host,
+                                            proxy_port,
+                                            direct_error = %direct_err,
+                                            proxy_error = %proxy_err,
+                                            "WAN WebSocket direct and system HTTP proxy CONNECT fallback both failed"
+                                        );
+                                        return Err(direct_err);
+                                    }
+                                }
+                            } else {
+                                return Err(direct_err);
+                            }
+                        } else {
+                            return Err(direct_err);
+                        }
+                    }
+                }
+            }
         };
 
         let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
@@ -2214,5 +2498,97 @@ mod tests {
             parse_ws_close_payload(&payload),
             Some((4408, "relay_host_join_timeout".to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn http_proxy_connect_tunnel_succeeds_and_rejects_non_200() {
+        use tokio::io::AsyncReadExt as _;
+
+        // 1. Mock HTTP CONNECT proxy returning 200 Connection Established and echoing tunneled payload.
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = tokio::spawn(async move {
+            let (mut sock, _) = ok_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = sock.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                req_buf.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_str.starts_with("CONNECT 103.118.198.210:17690 HTTP/1.1\r\n"),
+                "unexpected CONNECT line: {req_str}"
+            );
+            assert!(req_str.contains("Host: 103.118.198.210:17690\r\n"));
+            assert!(req_str.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            assert!(req_str.contains("Proxy-Connection: Keep-Alive\r\n"));
+
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nKUKU_TUNNEL_OK")
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+
+            let mut reply = [0u8; 4];
+            sock.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"PING");
+        });
+
+        let mut tunneled = connect_via_http_proxy(
+            "127.0.0.1",
+            ok_port,
+            Some("Basic dXNlcjpwYXNz"),
+            "103.118.198.210",
+            17690,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("HTTP CONNECT 200 tunnel must succeed");
+
+        // Verify zero over-read: pipelined post-header bytes arrive intact.
+        let mut greeting = [0u8; 14];
+        tunneled.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"KUKU_TUNNEL_OK");
+        tunneled.write_all(b"PING").await.unwrap();
+        tunneled.flush().await.unwrap();
+        ok_srv.await.unwrap();
+
+        // 2. Mock HTTP CONNECT proxy rejecting with 407 Proxy Authentication Required.
+        let err_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_srv = tokio::spawn(async move {
+            let (mut sock, _) = err_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = sock.read(&mut b).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.push(b[0]);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = sock.flush().await;
+        });
+
+        let err = connect_via_http_proxy(
+            "127.0.0.1",
+            err_port,
+            None,
+            "control-remote.kukuvm.com",
+            443,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("non-200 HTTP CONNECT response must fail");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            err.to_string().contains("407"),
+            "error must include proxy status line: {err}"
+        );
+        err_srv.await.unwrap();
     }
 }

@@ -1103,6 +1103,10 @@ fn build_ota_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
         .user_agent(concat!("KuKuUpdater/", env!("CARGO_PKG_VERSION")));
     if no_proxy {
         b = b.no_proxy();
+    } else {
+        b = b.proxy(reqwest::Proxy::custom(
+            kuku_remote::system_proxy::resolve_http_proxy_for_url,
+        ));
     }
     b.build().map_err(|e| format!("初始化 HTTP 下载客户端失败: {e}"))
 }

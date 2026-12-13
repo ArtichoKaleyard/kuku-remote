@@ -1527,11 +1527,59 @@ impl LatestRemoteFrameStore {
         buf
     }
 
+    /// Returns the highest frame sequence number currently deliverable to a viewer.
+    ///
+    /// For H.264/HEVC streams, orphan P-frames buffered behind an unresolved GOP gap cannot be
+    /// delivered until either the missing frame or a fresh IDR keyframe arrives, so this returns
+    /// the contiguous deliverable frontier instead of `hq.back().seq` (preventing false
+    /// `frame_ws stalled (backendSeq > localSeq)` kills during GOP gaps).
     pub fn latest_seq(&self) -> Option<u32> {
         if let Ok(hq) = self.h264_queue.lock()
-            && let Some((last, _)) = hq.back() {
-                return Some(last.seq);
+            && !hq.is_empty()
+        {
+            let delivered = self.last_delivered_h264_seq.load(Ordering::Relaxed);
+            let eff_delivered = if delivered > 0
+                && hq
+                    .back()
+                    .is_some_and(|(tail, _)| tail.seq < delivered && delivered.saturating_sub(tail.seq) > 64)
+            {
+                0
+            } else {
+                delivered
+            };
+            if let Some(kf_idx) = hq.iter().rposition(|(f, _)| f.keyframe)
+                && (eff_delivered == 0 || hq[kf_idx].0.seq > eff_delivered)
+            {
+                let mut frontier = hq[kf_idx].0.seq;
+                for (f, _) in hq.iter().skip(kf_idx + 1) {
+                    if f.seq == frontier.wrapping_add(1) {
+                        frontier = f.seq;
+                    } else {
+                        break;
+                    }
+                }
+                return Some(frontier);
             }
+            if eff_delivered > 0 {
+                let mut frontier = eff_delivered;
+                for (f, _) in hq.iter().filter(|(f, _)| f.seq > eff_delivered) {
+                    if f.seq == frontier.wrapping_add(1) {
+                        frontier = f.seq;
+                    } else {
+                        break;
+                    }
+                }
+                return Some(frontier);
+            }
+            return None;
+        }
+        if self.h264_stream_active.load(Ordering::Relaxed) {
+            let delivered = self.last_delivered_h264_seq.load(Ordering::Relaxed);
+            if delivered > 0 {
+                return Some(delivered);
+            }
+            return None;
+        }
         self.inner.read().ok()?.as_ref().map(|f| f.seq)
     }
 
@@ -1968,6 +2016,7 @@ pub struct KrpRemoteClient {
     udp_activated_at_ms: AtomicU64,
     last_stream_sub_ms: AtomicU64,
     last_udp_video_rx_ms: AtomicU64,
+    last_udp_video_frag_rx_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
     latest_qos_telemetry: RwLock<QosPipelineTelemetry>,
     rx_arrival_stats: Mutex<ClientRxArrivalStats>,
@@ -1985,6 +2034,19 @@ pub struct KrpRemoteClient {
     has_active_multitouch: AtomicBool,
     has_active_mouse_buttons: AtomicBool,
     has_active_modifiers: AtomicBool,
+}
+
+fn should_demote_udp_on_post_activation_drought(
+    now_ms: u64,
+    act_ms: u64,
+    sub_ms: u64,
+    last_v_ms: u64,
+    last_frag_ms: u64,
+) -> bool {
+    last_v_ms > 0
+        && now_ms.saturating_sub(last_v_ms) >= 2_500
+        && last_frag_ms > last_v_ms
+        && last_frag_ms >= act_ms.max(sub_ms)
 }
 
 impl KrpRemoteClient {
@@ -3144,6 +3206,7 @@ impl KrpRemoteClient {
             udp_activated_at_ms: AtomicU64::new(0),
             last_stream_sub_ms: AtomicU64::new(0),
             last_udp_video_rx_ms: AtomicU64::new(0),
+            last_udp_video_frag_rx_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
             latest_qos_telemetry: RwLock::new(QosPipelineTelemetry::default()),
             rx_arrival_stats: Mutex::new(ClientRxArrivalStats::default()),
@@ -3206,6 +3269,9 @@ impl KrpRemoteClient {
                                 let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
                                 let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
                                 let last_v_ms = cli_bh.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                let last_frag_ms =
+                                    cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
+                                let mut demote_reason: Option<String> = None;
                                 if act_ms > 0 && last_v_ms < act_ms.max(sub_ms) {
                                     // Zero complete video frames have reassembled since UDP activated or stream resubscribed!
                                     udp_video_stall_ticks = udp_video_stall_ticks.saturating_add(1);
@@ -3213,24 +3279,47 @@ impl KrpRemoteClient {
                                         let _ = cli_bh.request_keyframe_with_loss_hint();
                                     }
                                     if udp_video_stall_ticks >= 5 {
-                                        udp_video_stall_ticks = 0;
-                                        udp_demote_round = udp_demote_round.saturating_add(1);
-                                        let demoted_until = if udp_demote_round >= 2 {
-                                            u64::MAX
-                                        } else {
-                                            now_ms.saturating_add(20_000)
-                                        };
-                                        cli_bh.udp_video_demoted_until_ms.store(
-                                            demoted_until,
-                                            Ordering::Relaxed,
-                                        );
-                                        cli_bh.udp_active.store(false, Ordering::Relaxed);
-                                        cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
-                                        cli_bh.clear_all_stores_reasm_inflight();
-                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                        demote_reason = Some("pre-first-frame UDP blackhole".to_owned());
                                     }
+                                } else if should_demote_udp_on_post_activation_drought(
+                                    now_ms,
+                                    act_ms,
+                                    sub_ms,
+                                    last_v_ms,
+                                    last_frag_ms,
+                                ) {
+                                    demote_reason = Some(format!(
+                                        "post-activation UDP video drought ({}ms without complete frame, last_frag_ms={} > last_v_ms={})",
+                                        now_ms.saturating_sub(last_v_ms),
+                                        last_frag_ms,
+                                        last_v_ms
+                                    ));
                                 } else {
                                     udp_video_stall_ticks = 0;
+                                }
+                                if let Some(reason) = demote_reason {
+                                    udp_video_stall_ticks = 0;
+                                    udp_demote_round = udp_demote_round.saturating_add(1);
+                                    let demoted_until = if udp_demote_round >= 2 {
+                                        u64::MAX
+                                    } else {
+                                        now_ms.saturating_add(20_000)
+                                    };
+                                    cli_bh.udp_video_demoted_until_ms.store(
+                                        demoted_until,
+                                        Ordering::Relaxed,
+                                    );
+                                    cli_bh.udp_active.store(false, Ordering::Relaxed);
+                                    cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_bh.clear_all_stores_reasm_inflight();
+                                    let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.udp",
+                                        &format!(
+                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round})"
+                                        ),
+                                    );
                                 }
                                 continue;
                             }
@@ -3522,6 +3611,10 @@ impl KrpRemoteClient {
                                     .last_udp_video_rx_ms
                                     .store(cur_mono_ms, Ordering::Relaxed);
                                 ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                            } else if reasm.has_inflight() {
+                                cli_udp
+                                    .last_udp_video_frag_rx_ms
+                                    .store(cur_mono_ms, Ordering::Relaxed);
                             }
                         }
                         _ => {}
@@ -8957,5 +9050,84 @@ mod tests {
             "unexpected error: {err}"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn latest_seq_stops_at_gop_gap_and_post_activation_udp_drought_ignores_idle_silence() {
+        let store = LatestRemoteFrameStore::default();
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 7368,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
+                0x65, 0x88,
+            ]),
+        });
+        for seq in [7369u32, 7370] {
+            store.store_h264(EncodedH264Frame {
+                width: 1280,
+                height: 720,
+                seq,
+                rotation_deg: 0,
+                keyframe: false,
+                is_hevc: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
+            });
+        }
+        let mut cursor = 0u32;
+        for expected in 7368..=7370u32 {
+            let (pkt, next_seq, _) = store.encode_next_h264_packet(cursor);
+            assert!(!pkt.is_empty());
+            assert_eq!(next_seq, expected);
+            cursor = next_seq;
+        }
+        assert_eq!(store.latest_seq(), Some(7370));
+
+        // Drop P-frame 7371 and buffer orphan P-frames 7372..=7387:
+        // `latest_seq()` MUST stay at deliverable frontier `7370` (not `7387`!).
+        for seq in 7372..=7387u32 {
+            store.store_h264(EncodedH264Frame {
+                width: 1280,
+                height: 720,
+                seq,
+                rotation_deg: 0,
+                keyframe: false,
+                is_hevc: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
+            });
+        }
+        assert_eq!(
+            store.latest_seq(),
+            Some(7370),
+            "orphan P-frames behind GOP gap must not inflate latest_seq above deliverable frontier"
+        );
+
+        // Once missing frame 7371 arrives, the whole contiguous run 7370..=7387 becomes deliverable
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 7371,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x71]),
+        });
+        assert_eq!(store.latest_seq(), Some(7387));
+
+        // Post-activation UDP drought breaker: idle silence must NOT demote, while active partial
+        // fragments >= 2.5s after last completed frame MUST demote.
+        assert!(!should_demote_udp_on_post_activation_drought(
+            5_000, 500, 500, 1_000, 1_000
+        ));
+        assert!(!should_demote_udp_on_post_activation_drought(
+            3_400, 500, 500, 1_000, 2_500
+        ));
+        assert!(should_demote_udp_on_post_activation_drought(
+            3_500, 500, 500, 1_000, 2_500
+        ));
     }
 }

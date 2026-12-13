@@ -2,7 +2,7 @@
 //! Direct Challenge) and Trusted vs Temporary Device session modes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kuku_proto::{
@@ -231,16 +231,8 @@ pub async fn start_desktop_qr_challenge(
     let os_label = current_os_label().to_owned();
     let node_kind = crate::commands::current_node_kind();
 
-    let listener = TcpListener::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("unable to bind local QR auth listener: {e}"))?;
-    let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    let lan_addrs: Vec<String> = detect_local_lan_ips(local_port)
-        .into_iter()
-        .take(3)
-        .collect();
-
-    // Try creating a Cloud-relayed QR ticket as well (graceful fallback if offline or older server)
+    // Try creating a Cloud-relayed QR ticket first (skip binding an ephemeral LAN TCP listener when
+    // Compact QR v2 succeeds, and fall back gracefully to LAN v1 if offline or older server).
     let create_req = CloudQrCreateRequest {
         device_id: state.device_id.clone(),
         device_name: device_name.clone(),
@@ -249,17 +241,29 @@ pub async fn start_desktop_qr_challenge(
         apk_flavor: Some(active_apk_flavor()),
         public_key_hex: state.device_pubkey_hex.clone(),
     };
-    let cloud_created = tokio::time::timeout(
+    let (cloud_qr_id, cloud_secret) = match tokio::time::timeout(
         Duration::from_millis(4500),
         CloudClient::new(&resolved_cloud).qr_create(&create_req),
     )
     .await
-    .ok()
-    .and_then(|r| r.ok());
-
-    let (cloud_qr_id, cloud_secret) = match cloud_created {
-        Some(c) => (Some(c.qr_id), Some(c.secret)),
-        None => (None, None),
+    {
+        Ok(Ok(c)) => (Some(c.qr_id), Some(c.secret)),
+        Ok(Err(e)) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "qr.login",
+                &format!("start_desktop_qr_challenge cloud qr_create failed, falling back to LAN: {e}"),
+            );
+            (None, None)
+        }
+        Err(_) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "qr.login",
+                "start_desktop_qr_challenge cloud qr_create timed out, falling back to LAN",
+            );
+            (None, None)
+        }
     };
 
     let cloud_tail = if is_official_default_cloud_origin(&resolved_cloud) {
@@ -267,39 +271,83 @@ pub async fn start_desktop_qr_challenge(
     } else {
         format!("&cloud={}", percent_encode(&resolved_cloud))
     };
-    let qr_uri = if let Some(ref cid) = cloud_qr_id
-        && !cid.is_empty()
-    {
-        format!(
-            "kukuremote://qrlogin?id=1&dev=w&os={}&cid={}{cloud_tail}",
-            percent_encode(&os_label),
-            percent_encode(cid),
-        )
-    } else {
-        let ipv4_lan: Vec<&str> = lan_addrs
-            .iter()
-            .map(String::as_str)
-            .filter(|a| !a.starts_with('['))
-            .collect();
-        let lan_csv = if ipv4_lan.is_empty() {
-            lan_addrs.join(",")
-        } else {
-            ipv4_lan.join(",")
-        };
-        format!(
-            "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os={}&pk={}&lan={}{cloud_tail}",
-            percent_encode(&qr_id),
-            percent_encode(&nonce),
-            percent_encode(&state.device_id),
-            percent_encode(&device_name),
-            percent_encode(&os_label),
-            percent_encode(&state.device_pubkey_hex),
-            percent_encode(&lan_csv),
-        )
-    };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shared_slot = Arc::clone(&state.qr_challenge);
+
+    if let Some(ref cid) = cloud_qr_id
+        && !cid.is_empty()
+    {
+        let qr_uri = format!(
+            "kukuremote://qrlogin?id=1&dev=w&os={}&cid={}{cloud_tail}",
+            percent_encode(&os_label),
+            percent_encode(cid),
+        );
+        if let Ok(mut slot) = shared_slot.lock() {
+            *slot = Some(ActiveDesktopQrChallenge {
+                qr_id: qr_id.clone(),
+                nonce: nonce.clone(),
+                qr_uri: qr_uri.clone(),
+                expires_at_ms,
+                cloud_url: resolved_cloud,
+                cloud_qr_id,
+                cloud_secret,
+                status: "pending".into(),
+                scanner_email: None,
+                scanner_name: None,
+                trust_mode: DeviceTrustMode::Trusted,
+                idle_timeout_mins: 30,
+                confirmed_login: None,
+                shutdown_tx,
+            });
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "qr.login",
+            "start_desktop_qr_challenge ready mode=compact_v2 has_cid=true lan_count=0",
+        );
+        return Ok(DesktopQrLoginChallengeView {
+            qr_id,
+            qr_uri,
+            expires_at_ms,
+            status: "pending".into(),
+            scanner_email: None,
+            scanner_name: None,
+            trust_mode: "trusted".into(),
+            idle_timeout_mins: 30,
+            session: None,
+        });
+    }
+
+    let listener = TcpListener::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("unable to bind local QR auth listener: {e}"))?;
+    let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let lan_addrs: Vec<String> = detect_local_lan_ips(local_port)
+        .into_iter()
+        .take(3)
+        .collect();
+    let ipv4_lan: Vec<&str> = lan_addrs
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('['))
+        .collect();
+    let lan_csv = if ipv4_lan.is_empty() {
+        lan_addrs.join(",")
+    } else {
+        ipv4_lan.join(",")
+    };
+    let qr_uri = format!(
+        "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os={}&pk={}&lan={}{cloud_tail}",
+        percent_encode(&qr_id),
+        percent_encode(&nonce),
+        percent_encode(&state.device_id),
+        percent_encode(&device_name),
+        percent_encode(&os_label),
+        percent_encode(&state.device_pubkey_hex),
+        percent_encode(&lan_csv),
+    );
+
     let expected_id = qr_id.clone();
     let expected_nonce = nonce.clone();
 
@@ -321,6 +369,14 @@ pub async fn start_desktop_qr_challenge(
             shutdown_tx,
         });
     }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "qr.login",
+        &format!(
+            "start_desktop_qr_challenge ready mode=lan_v1 has_cid=false lan_count={}",
+            lan_addrs.len()
+        ),
+    );
 
     let slot_bg = Arc::clone(&shared_slot);
     tokio::spawn(async move {
@@ -339,7 +395,7 @@ pub async fn start_desktop_qr_challenge(
                     let exp_id = expected_id.clone();
                     let exp_nonce = expected_nonce.clone();
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 32 * 1024];
+                        let mut buf = vec![0u8; 128 * 1024];
                         let mut read_len = 0usize;
                         let mut header_end = None;
                         let mut content_len = 0usize;
@@ -627,6 +683,128 @@ async fn post_lan_json<T: Serialize>(addr: &str, path: &str, body: &T, timeout_m
         .is_some()
 }
 
+fn is_401_or_unauth_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("_401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid or expired token")
+        || lower.contains("token expired")
+}
+
+fn map_qr_scan_error(err: &str) -> String {
+    if is_401_or_unauth_err(err) || err.contains("no_access_token") {
+        "登录凭证已过期，请先在当前设备重新登录账号后再扫码".into()
+    } else if err.contains("qr_scan_404") || err.contains("qr_scan_410") {
+        "二维码已过期或无效，请刷新后重新扫码".into()
+    } else {
+        format!("扫码验证失败（{err}），请检查网络或刷新电脑端二维码后重试")
+    }
+}
+
+fn map_qr_confirm_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if is_401_or_unauth_err(err) || err.contains("no_access_token") {
+        "登录凭证已过期，请先在当前设备重新登录账号后再扫码".into()
+    } else if err.contains("qr_confirm_404") || err.contains("qr_confirm_410") || err.contains("已过期") {
+        "电脑端二维码已过期或已失效，请在电脑端刷新二维码后重新扫码".into()
+    } else if lower.contains("quota") || lower.contains("max_bound_nodes") || lower.contains("exceeded") {
+        "当前账号绑定设备数已达上限，请在设备列表中移除闲置设备后重试".into()
+    } else if lower.contains("revoked")
+        || lower.contains("disabled")
+        || lower.contains("suspended")
+        || lower.contains("cannot issue qr login")
+    {
+        "该设备已被禁用或吊销，请联系管理员或在控制台恢复".into()
+    } else if lower.contains("another kuku account")
+        || lower.contains("cross-account")
+        || lower.contains("already bound")
+    {
+        "该电脑仍绑定在其他账号且服务端暂未升级换绑策略，请先退出原账号或稍后重试".into()
+    } else {
+        format!("扫码确认失败（{err}），请确保手机与电脑网络畅通，并在电脑端刷新二维码重试")
+    }
+}
+
+async fn try_refresh_qr_access_token(
+    state: &RemoteAppState,
+    cloud_url: &str,
+    refresh_token: &str,
+    phase: &str,
+) -> Result<String, String> {
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "qr.login",
+        &format!("{phase}: attempting cloud session refresh before retrying QR request"),
+    );
+    let res = tokio::time::timeout(
+        Duration::from_millis(4500),
+        CloudClient::new(cloud_url).refresh_session(refresh_token, &state.device_id),
+    )
+    .await
+    .map_err(|_| "refresh_session timed out".to_owned())??;
+
+    let next_refresh = if res.refresh_token.trim().is_empty() {
+        refresh_token.to_owned()
+    } else {
+        res.refresh_token.clone()
+    };
+    let next_token = res.access_token.clone();
+
+    let (cur_trust, cur_idle, cur_prefs, cur_online, cur_err) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.trust_mode.clone(),
+                a.temp_idle_timeout_mins,
+                a.client_prefs_json.clone(),
+                a.cloud_online,
+                a.cloud_error.clone(),
+            )
+        })
+        .unwrap_or_else(|_| ("trusted".into(), 30, None, false, None));
+    let is_temp = cur_trust == "temporary";
+    if !is_temp {
+        let _ = kuku_remote::save_cloud_session(
+            &state.data_dir,
+            &kuku_remote::PersistedCloudSession {
+                cloud_base_url: cloud_url.to_owned(),
+                access_token: next_token.clone(),
+                refresh_token: next_refresh.clone(),
+                lease: res.lease.clone(),
+            },
+        );
+    }
+    let updated = AccountSessionView {
+        signed_in: true,
+        email: Some(res.email),
+        display_name: Some(res.display_name),
+        avatar: Some(res.avatar).filter(|s| !s.is_empty()),
+        client_prefs_json: cur_prefs,
+        cloud_url: Some(cloud_url.to_owned()),
+        device_id: state.device_id.clone(),
+        access_token: Some(next_token.clone()),
+        refresh_token: if is_temp { None } else { Some(next_refresh) },
+        lease: Some(res.lease),
+        policy: res.policy,
+        cloud_online: cur_online,
+        cloud_error: cur_err,
+        trust_mode: cur_trust,
+        temp_idle_timeout_mins: cur_idle,
+    };
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    crate::commands::persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "qr.login",
+        &format!("{phase}: cloud session refresh succeeded"),
+    );
+    Ok(next_token)
+}
+
 pub async fn scan_qr_login_from_mobile(
     qr_uri: &str,
     state: &RemoteAppState,
@@ -641,51 +819,130 @@ pub async fn scan_qr_login_from_mobile(
         return Err("请先在已登录账号的设备上扫码授权".into());
     }
 
-    if let (Some(cid), Some(tok)) = (info.cloud_qr_id.clone(), acc.access_token.as_deref()) {
+    let has_cid = info.cloud_qr_id.is_some();
+    let lan_count = info.lan_addrs.len();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "qr.login",
+        &format!("scan_qr_login_from_mobile start has_cid={has_cid} lan_count={lan_count}"),
+    );
+
+    if let Some(cid) = info.cloud_qr_id.clone() {
         let c_url = acc
             .cloud_url
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(&info.cloud_url)
             .to_owned();
-        match tokio::time::timeout(
-            Duration::from_millis(2500),
-            CloudClient::new(&c_url).qr_scan(tok, &cid),
-        )
-        .await
-        {
-            Ok(Ok(val)) => {
-                if let Some(nm) = val
-                    .get("device_name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    info.desktop_name = nm.to_owned();
+        let mut tok_opt = acc
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let rtok_opt = acc
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut scan_err: Option<String> = None;
+        if tok_opt.is_none() {
+            if let Some(ref rtok) = rtok_opt {
+                match try_refresh_qr_access_token(state, &c_url, rtok, "scan").await {
+                    Ok(new_tok) => tok_opt = Some(new_tok),
+                    Err(e) => scan_err = Some(format!("qr_scan_401: refresh failed: {e}")),
                 }
-                if let Some(os) = val
-                    .get("os_platform")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    info.os_platform = os.to_owned();
+            } else {
+                scan_err = Some("no_access_token_401".into());
+            }
+        }
+
+        if let Some(tok) = tok_opt {
+            let first_res = tokio::time::timeout(
+                Duration::from_millis(2500),
+                CloudClient::new(&c_url).qr_scan(&tok, &cid),
+            )
+            .await;
+            let final_res = match first_res {
+                Ok(Err(ref err)) if is_401_or_unauth_err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "qr.login",
+                        &format!("scan cloud qr_scan returned 401/unauth: {err}"),
+                    );
+                    if let Some(ref rtok) = rtok_opt {
+                        match try_refresh_qr_access_token(state, &c_url, rtok, "scan").await {
+                            Ok(new_tok) => {
+                                tokio::time::timeout(
+                                    Duration::from_millis(2500),
+                                    CloudClient::new(&c_url).qr_scan(&new_tok, &cid),
+                                )
+                                .await
+                            }
+                            Err(ref_err) => {
+                                Ok(Err(format!("qr_scan_401: refresh failed: {ref_err}")))
+                            }
+                        }
+                    } else {
+                        first_res
+                    }
                 }
-                if let Some(did) = val
-                    .get("device_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    info.desktop_device_id = did.to_owned();
+                other => other,
+            };
+
+            match final_res {
+                Ok(Ok(val)) => {
+                    if let Some(nm) = val
+                        .get("device_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        info.desktop_name = nm.to_owned();
+                    }
+                    if let Some(os) = val
+                        .get("os_platform")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        info.os_platform = os.to_owned();
+                    }
+                    if let Some(did) = val
+                        .get("device_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        info.desktop_device_id = did.to_owned();
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "qr.login",
+                        &format!("scan cloud qr_scan ok os={}", info.os_platform),
+                    );
+                }
+                Ok(Err(err)) => {
+                    scan_err = Some(err);
+                }
+                Err(_) => {
+                    scan_err = Some("qr_scan timed out".into());
                 }
             }
-            Ok(Err(err))
-                if info.lan_addrs.is_empty()
-                    && (err.contains("qr_scan_404") || err.contains("qr_scan_410")) =>
-            {
-                return Err("二维码已过期或无效，请刷新后重新扫码".into());
+        }
+
+        if let Some(ref err) = scan_err {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "qr.login",
+                &format!("scan cloud qr_scan failed (lan_count={lan_count}): {err}"),
+            );
+            if info.lan_addrs.is_empty() {
+                return Err(map_qr_scan_error(err));
             }
-            _ => {}
         }
     }
 
@@ -696,11 +953,18 @@ pub async fn scan_qr_login_from_mobile(
             scanner_email: acc.email.clone(),
             scanner_name: acc.display_name.clone(),
         };
+        let mut lan_ok = false;
         for addr in &info.lan_addrs {
             if post_lan_json(addr, "/qr/scan", &body, 900).await {
+                lan_ok = true;
                 break;
             }
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "qr.login",
+            &format!("scan lan /qr/scan finished ok={lan_ok} lan_count={lan_count}"),
+        );
     }
 
     Ok(info)
@@ -733,7 +997,7 @@ pub async fn confirm_qr_login_from_mobile(
     {
         return Err("不能使用当前设备为自身扫码登录".into());
     }
-    let acc = state
+    let mut acc = state
         .account
         .read()
         .map(|g| g.clone())
@@ -747,24 +1011,123 @@ pub async fn confirm_qr_login_from_mobile(
     } else {
         DeviceTrustMode::Trusted
     };
+    let mode_label = match mode_enum {
+        DeviceTrustMode::Temporary => "temporary",
+        DeviceTrustMode::Trusted => "trusted",
+    };
     let clamped_idle = idle_timeout_mins.clamp(5, 720);
+    let has_cid = info.cloud_qr_id.is_some();
+    let lan_count = info.lan_addrs.len();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "qr.login",
+        &format!(
+            "confirm_qr_login_from_mobile start has_cid={has_cid} lan_count={lan_count} trust_mode={mode_label}"
+        ),
+    );
+
+    let normalized_c_url = acc
+        .cloud_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&info.cloud_url)
+        .to_owned();
+    let mut active_tok_opt = acc
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rtok_opt = acc
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let mut cloud_confirmed = false;
-    if let (Some(cid), Some(tok)) = (info.cloud_qr_id.as_deref(), acc.access_token.as_deref()) {
-        let c_url = acc.cloud_url.as_deref().unwrap_or(&info.cloud_url);
-        if CloudClient::new(c_url)
-            .qr_confirm(
-                tok,
-                cid,
-                &CloudQrConfirmRequest {
-                    trust_mode: mode_enum,
-                    idle_timeout_mins: clamped_idle,
-                },
-            )
-            .await
-            .is_ok()
-        {
-            cloud_confirmed = true;
+    let mut cloud_err: Option<String> = None;
+    if let Some(cid) = info.cloud_qr_id.as_deref() {
+        if active_tok_opt.is_none() {
+            if let Some(ref rtok) = rtok_opt {
+                match try_refresh_qr_access_token(state, &normalized_c_url, rtok, "confirm").await {
+                    Ok(new_tok) => {
+                        active_tok_opt = Some(new_tok);
+                        if let Ok(fresh_acc) = state.account.read() {
+                            acc = fresh_acc.clone();
+                        }
+                    }
+                    Err(e) => cloud_err = Some(format!("qr_confirm_401: refresh failed: {e}")),
+                }
+            } else {
+                cloud_err = Some("no_access_token_401".into());
+            }
+        }
+
+        if let Some(tok) = active_tok_opt.clone() {
+            let confirm_req = CloudQrConfirmRequest {
+                trust_mode: mode_enum,
+                idle_timeout_mins: clamped_idle,
+            };
+            let first_res = CloudClient::new(&normalized_c_url)
+                .qr_confirm(&tok, cid, &confirm_req)
+                .await;
+            let final_res = match first_res {
+                Err(ref err) if is_401_or_unauth_err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "qr.login",
+                        &format!("confirm cloud qr_confirm returned 401/unauth: {err}"),
+                    );
+                    if let Some(ref rtok) = rtok_opt {
+                        match try_refresh_qr_access_token(state, &normalized_c_url, rtok, "confirm")
+                            .await
+                        {
+                            Ok(new_tok) => {
+                                active_tok_opt = Some(new_tok.clone());
+                                if let Ok(fresh_acc) = state.account.read() {
+                                    acc = fresh_acc.clone();
+                                }
+                                CloudClient::new(&normalized_c_url)
+                                    .qr_confirm(&new_tok, cid, &confirm_req)
+                                    .await
+                            }
+                            Err(ref_err) => {
+                                Err(format!("qr_confirm_401: refresh failed: {ref_err}"))
+                            }
+                        }
+                    } else {
+                        first_res
+                    }
+                }
+                other => other,
+            };
+
+            match final_res {
+                Ok(()) => {
+                    cloud_confirmed = true;
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "qr.login",
+                        &format!("confirm cloud qr_confirm ok trust_mode={mode_label}"),
+                    );
+                }
+                Err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "qr.login",
+                        &format!("confirm cloud qr_confirm failed: {err}"),
+                    );
+                    cloud_err = Some(err);
+                }
+            }
+        } else if let Some(ref err) = cloud_err {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "qr.login",
+                &format!("confirm cloud qr_confirm skipped: {err}"),
+            );
         }
     }
 
@@ -772,10 +1135,16 @@ pub async fn confirm_qr_login_from_mobile(
     // `/v1/auth/qr/*` is deployed to a remote cloud server).
     let mut lan_confirmed = false;
     if !info.lan_addrs.is_empty() && !nonce.is_empty() && !desktop_pk.is_empty() {
+        let acc_cloud_url = acc
+            .cloud_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let login_payload_opt: Option<(CloudLoginResponse, Option<String>)> =
             if let (Some(c_url), Some(tok), Some(phone_lease)) = (
-                acc.cloud_url.clone(),
-                acc.access_token.clone(),
+                acc_cloud_url,
+                active_tok_opt,
                 acc.lease.clone(),
             ) {
                 let cli = CloudClient::new(&c_url);
@@ -916,8 +1285,16 @@ pub async fn confirm_qr_login_from_mobile(
     }
 
     if !cloud_confirmed && !lan_confirmed {
-        return Err("扫码确认失败：请确保手机与电脑处于同一局域网或云端连接正常，并在电脑端刷新二维码重试".into());
+        let mapped = match cloud_err {
+            Some(ref err) => map_qr_confirm_error(err),
+            None => "扫码确认失败：请确保手机与电脑处于同一局域网或云端连接正常，并在电脑端刷新二维码重试".into(),
+        };
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Error,
+            "qr.login",
+            &format!("confirm_qr_login_from_mobile failed: {mapped}"),
+        );
+        return Err(mapped);
     }
-    let _ = Mutex::new(());
     Ok(())
 }

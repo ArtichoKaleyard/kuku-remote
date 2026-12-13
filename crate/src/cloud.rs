@@ -12,8 +12,9 @@ use kuku_proto::{
     CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
     CloudDeviceEnrollCreateRequest, CloudDeviceEnrollCreateResponse,
     CloudDeviceEnrollRedeemRequest, CloudDeviceEnrollRedeemResponse,
-    CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackStatusItem,
-    CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
+    CloudFeedbackFollowUpRequest, CloudFeedbackFollowUpResponse, CloudFeedbackLookupRequest,
+    CloudFeedbackLookupTicket, CloudFeedbackStatusItem, CloudFeedbackSubmitRequest,
+    CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
     CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
     CloudQrConfirmRequest, CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse,
     CloudRefreshRequest, CloudRegisterRequest, CloudRemoteDeviceSignOutRequest,
@@ -565,6 +566,139 @@ impl Default for PrivateNodeAnnounceMeta {
     }
 }
 
+/// Formats a `reqwest::Error` with its full underlying `source()` chain (up to 6 levels,
+/// deduplicated) and explicit `[timeout/connect/dns/tls]` tags so diagnostic logs never hide
+/// root causes behind bare `"error sending request for url (...)"`.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut tags: Vec<&'static str> = Vec::new();
+    if err.is_timeout() {
+        tags.push("timeout");
+    }
+    if err.is_connect() {
+        tags.push("connect");
+    }
+    if err.is_request() && tags.is_empty() {
+        tags.push("request");
+    }
+    if err.is_decode() {
+        tags.push("decode");
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let top = err.to_string();
+    if !top.trim().is_empty() {
+        parts.push(top);
+    }
+
+    let mut saw_dns = false;
+    let mut saw_tls = false;
+    let mut cur = err.source();
+    for _ in 0..6 {
+        let Some(src) = cur else {
+            break;
+        };
+        let msg = src.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("dns")
+                || lower.contains("failed to lookup")
+                || lower.contains("no such host")
+                || lower.contains("name or service not known")
+            {
+                saw_dns = true;
+            }
+            if lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("handshake")
+                || lower.contains("rustls")
+            {
+                saw_tls = true;
+            }
+            parts.push(trimmed.to_owned());
+        }
+        cur = src.source();
+    }
+    if saw_dns && !tags.contains(&"dns") {
+        tags.push("dns");
+    }
+    if saw_tls && !tags.contains(&"tls") {
+        tags.push("tls");
+    }
+
+    let chain = parts.join(": ");
+    if tags.is_empty() {
+        chain
+    } else {
+        format!("[{}] {chain}", tags.join("/"))
+    }
+}
+
+/// Executes a standalone self-hosted relay HTTP request with direct<->OS-proxy failover.
+/// Never lets a prior `PREFER_DIRECT_HTTP` flag from unrelated cloud traffic permanently block
+/// proxy access to a cross-border self-hosted relay.
+async fn send_private_node_resilient<F>(
+    build_req: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    Box::pin(async move {
+        let proxy_client = shared_http_client();
+        let direct_client = direct_http_client();
+        let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
+            == crate::system_proxy::NetworkProxyMode::Custom;
+        let prefer_direct =
+            !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed);
+        let proxy_before = crate::system_proxy::current_os_http_proxy();
+
+        if prefer_direct || proxy_before.is_empty() {
+            match build_req(&direct_client).send().await {
+                Ok(resp) => Ok(resp),
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    crate::system_proxy::invalidate_cache();
+                    if crate::system_proxy::has_active_os_http_proxy() {
+                        match build_req(&proxy_client).send().await {
+                            Ok(resp) => {
+                                PREFER_DIRECT_HTTP
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                                Ok(resp)
+                            }
+                            Err(_) => Err(e),
+                        }
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            match build_req(&proxy_client).send().await {
+                Ok(resp) => Ok(resp),
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    crate::system_proxy::invalidate_cache();
+                    let proxy_after = crate::system_proxy::current_os_http_proxy();
+                    if proxy_after != proxy_before
+                        && !proxy_after.is_empty()
+                        && let Ok(resp) = build_req(&proxy_client).send().await
+                    {
+                        return Ok(resp);
+                    }
+                    match build_req(&direct_client).send().await {
+                        Ok(resp) => Ok(resp),
+                        Err(_) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    })
+    .await
+}
+
 /// Validates reachability & access key against a self-hosted `kuku-relay` node.
 pub async fn probe_private_node_connection(
     ws_url: &str,
@@ -572,19 +706,18 @@ pub async fn probe_private_node_connection(
 ) -> Result<(), String> {
     let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
     let http_base = ws_to_http_base(ws_url);
-    let client = build_cloud_http_client(Duration::from_secs(4));
     let url = format!(
         "{http_base}/v1/self-hosted/peers?token={}",
         percent_encode(&clean_key)
     );
-    let req = client
-        .get(url)
-        .timeout(Duration::from_secs(4))
-        .header("x-kuku-relay-key", &clean_key);
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("无法连接自建私有节点 ({ws_url}): {e}"))?;
+    let resp = send_private_node_resilient(|client| {
+        client
+            .get(&url)
+            .timeout(Duration::from_secs(8))
+            .header("x-kuku-relay-key", &clean_key)
+    })
+    .await
+    .map_err(|e| format!("无法连接自建私有节点 ({ws_url}): {}", format_reqwest_error(&e)))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("自建私有节点密钥错误（Access Key 不匹配）".into());
     }
@@ -635,19 +768,18 @@ pub async fn list_private_node_peers(
 ) -> Result<Vec<MeshNodeSummary>, String> {
     let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
     let http_base = ws_to_http_base(ws_url);
-    let client = build_cloud_http_client(Duration::from_secs(5));
     let url = format!(
         "{http_base}/v1/self-hosted/peers?token={}",
         percent_encode(&clean_key)
     );
-    let req = client
-        .get(url)
-        .timeout(Duration::from_secs(5))
-        .header("x-kuku-relay-key", &clean_key);
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("private node peer list failed: {e}"))?;
+    let resp = send_private_node_resilient(|client| {
+        client
+            .get(&url)
+            .timeout(Duration::from_secs(8))
+            .header("x-kuku-relay-key", &clean_key)
+    })
+    .await
+    .map_err(|e| format!("private node peer list failed: {}", format_reqwest_error(&e)))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("自建私有节点密钥错误（Access Key 不匹配）".into());
     }
@@ -1988,14 +2120,18 @@ fn cached_official_relay_certs(base_url: &str, max_age: Duration) -> Option<Vec<
 
 fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_millis(2600))
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(6))
         .tcp_nodelay(true)
         .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
     if bypass_proxy {
         builder = builder.no_proxy();
+    } else {
+        builder = builder.proxy(reqwest::Proxy::custom(
+            crate::system_proxy::resolve_http_proxy_for_url,
+        ));
     }
     if let Ok(tls) = crate::ws::rustls_http_client_config() {
         builder = builder.tls_backend_preconfigured(tls);
@@ -2032,7 +2168,9 @@ fn direct_http_client() -> reqwest::Client {
 }
 
 fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
-    if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
+    let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Custom;
+    if !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
         direct_http_client()
     } else {
         shared_http_client()
@@ -2049,6 +2187,10 @@ fn make_ota_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
         .user_agent(concat!("KuKuUpdater/", env!("CARGO_PKG_VERSION")));
     if bypass_proxy {
         builder = builder.no_proxy();
+    } else {
+        builder = builder.proxy(reqwest::Proxy::custom(
+            crate::system_proxy::resolve_http_proxy_for_url,
+        ));
     }
     if let Ok(tls) = crate::ws::rustls_http_client_config() {
         builder = builder.tls_backend_preconfigured(tls);
@@ -2081,6 +2223,7 @@ fn ota_direct_http_client() -> reqwest::Client {
 /// caches immediately after an OS network switch (e.g. Android 5G <-> Wi-Fi roaming) so reconnect
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
+    crate::system_proxy::invalidate_cache();
     PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(lock) = SHARED_HTTP_CLIENT.get()
         && let Ok(mut g) = lock.write() {
@@ -2160,31 +2303,65 @@ impl CloudClient {
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
         Box::pin(async move {
-            if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
+            let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
+                == crate::system_proxy::NetworkProxyMode::Custom;
+            if !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
                 return match build_req(&self.direct_http).send().await {
                     Ok(resp) => Ok(resp),
                     Err(e) if e.is_connect() || e.is_timeout() => {
-                        match build_req(&self.http).send().await {
-                            Ok(resp) => {
-                                PREFER_DIRECT_HTTP
-                                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                                Ok(resp)
+                        tracing::debug!(
+                            error = %format_reqwest_error(&e),
+                            "direct HTTP failed; refreshing OS system proxy cache for failover"
+                        );
+                        crate::system_proxy::invalidate_cache();
+                        if crate::system_proxy::has_active_os_http_proxy() {
+                            match build_req(&self.http).send().await {
+                                Ok(resp) => {
+                                    PREFER_DIRECT_HTTP
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                    Ok(resp)
+                                }
+                                Err(_) => Err(e),
                             }
-                            Err(_) => Err(e),
+                        } else {
+                            Err(e)
                         }
                     }
                     Err(e) => Err(e),
                 };
             }
+            let proxy_before = crate::system_proxy::current_os_http_proxy();
             match build_req(&self.http).send().await {
                 Ok(resp) => Ok(resp),
                 Err(e) if e.is_connect() || e.is_timeout() => {
-                    match build_req(&self.direct_http).send().await {
-                        Ok(resp) => {
-                            PREFER_DIRECT_HTTP.store(true, std::sync::atomic::Ordering::Relaxed);
-                            Ok(resp)
+                    tracing::debug!(
+                        error = %format_reqwest_error(&e),
+                        had_proxy = !proxy_before.is_empty(),
+                        custom_proxy = is_custom_proxy,
+                        "HTTP request failed; invalidating OS proxy cache for failover"
+                    );
+                    if is_custom_proxy {
+                        return Err(e);
+                    }
+                    crate::system_proxy::invalidate_cache();
+                    let proxy_after = crate::system_proxy::current_os_http_proxy();
+                    if proxy_after != proxy_before
+                        && !proxy_after.is_empty()
+                        && let Ok(resp) = build_req(&self.http).send().await
+                    {
+                        return Ok(resp);
+                    }
+                    if !proxy_before.is_empty() {
+                        match build_req(&self.direct_http).send().await {
+                            Ok(resp) => {
+                                PREFER_DIRECT_HTTP
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                Ok(resp)
+                            }
+                            Err(_) => Err(e),
                         }
-                        Err(_) => Err(e),
+                    } else {
+                        Err(e)
                     }
                 }
                 Err(e) => Err(e),
@@ -2237,11 +2414,10 @@ impl CloudClient {
     }
 
     pub async fn register(&self, req: &CloudRegisterRequest) -> Result<CloudLoginResponse, String> {
-        let url = format!("{}/v1/auth/register", self.base_url);
         let resp = self
-            .send_resilient(|c| c.post(&url).json(req))
+            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/register")).json(req))
             .await
-            .map_err(|e| format!("cloud register request failed: {e}"))?;
+            .map_err(|e| format!("cloud register request failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -2249,15 +2425,14 @@ impl CloudClient {
         }
         resp.json::<CloudLoginResponse>()
             .await
-            .map_err(|e| format!("invalid cloud register response: {e}"))
+            .map_err(|e| format!("invalid cloud register response: {}", format_reqwest_error(&e)))
     }
 
     pub async fn login(&self, req: &CloudLoginRequest) -> Result<CloudLoginResponse, String> {
-        let url = format!("{}/v1/auth/login", self.base_url);
         let resp = self
-            .send_resilient(|c| c.post(&url).json(req))
+            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/login")).json(req))
             .await
-            .map_err(|e| format!("cloud login request failed: {e}"))?;
+            .map_err(|e| format!("cloud login request failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -2265,7 +2440,7 @@ impl CloudClient {
         }
         resp.json::<CloudLoginResponse>()
             .await
-            .map_err(|e| format!("invalid cloud login response: {e}"))
+            .map_err(|e| format!("invalid cloud login response: {}", format_reqwest_error(&e)))
     }
 
     pub async fn refresh_session(
@@ -2273,15 +2448,14 @@ impl CloudClient {
         refresh_token: &str,
         device_id: &str,
     ) -> Result<CloudLoginResponse, String> {
-        let url = format!("{}/v1/auth/refresh", self.base_url);
         let body = CloudRefreshRequest {
             refresh_token: refresh_token.to_owned(),
             device_id: device_id.to_owned(),
         };
         let resp = self
-            .send_resilient(|c| c.post(&url).json(&body))
+            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/refresh")).json(&body))
             .await
-            .map_err(|e| format!("cloud session refresh failed: {e}"))?;
+            .map_err(|e| format!("cloud session refresh failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -2289,7 +2463,7 @@ impl CloudClient {
         }
         resp.json::<CloudLoginResponse>()
             .await
-            .map_err(|e| format!("invalid cloud refresh response: {e}"))
+            .map_err(|e| format!("invalid cloud refresh response: {}", format_reqwest_error(&e)))
     }
 
     pub async fn logout(&self, access_token: &str, refresh_token: Option<&str>) -> Result<(), String> {
@@ -2511,12 +2685,22 @@ impl CloudClient {
 
     pub async fn lookup_feedback_tickets(
         &self,
+        access_token: Option<&str>,
         tickets: Vec<CloudFeedbackLookupTicket>,
+        product: Option<String>,
     ) -> Result<Vec<CloudFeedbackStatusItem>, String> {
-        let resp = self
+        let mut req = self
             .http
             .post(format!("{}/v1/feedback/lookup", self.base_url))
-            .json(&CloudFeedbackLookupRequest { tickets })
+            .json(&CloudFeedbackLookupRequest {
+                tickets,
+                product,
+                claim_to_account: true,
+            });
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("lookup feedback failed: {e}"))?;
@@ -2535,6 +2719,37 @@ impl CloudClient {
             .await
             .map_err(|e| format!("invalid feedback lookup json: {e}"))?;
         Ok(w.items)
+    }
+
+    pub async fn submit_feedback_followup(
+        &self,
+        access_token: Option<&str>,
+        feedback_id: &str,
+        payload: &CloudFeedbackFollowUpRequest,
+    ) -> Result<CloudFeedbackFollowUpResponse, String> {
+        let mut req = self
+            .http
+            .post(format!(
+                "{}/v1/feedback/{}/followup",
+                self.base_url,
+                percent_encode(feedback_id.trim())
+            ))
+            .json(payload);
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("submit feedback followup failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudFeedbackFollowUpResponse>()
+            .await
+            .map_err(|e| format!("invalid feedback followup response: {e}"))
     }
 
     pub async fn delete_account(&self, access_token: &str, password: &str) -> Result<(), String> {
@@ -2561,9 +2776,11 @@ impl CloudClient {
         access_token: &str,
         device_id: &str,
     ) -> Result<CloudPolicyRefreshResponse, String> {
-        let url = format!("{}/v1/mesh/policy?device_id={device_id}", self.base_url);
         let resp = self
-            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
+            .send_resilient_with_base(|c, base| {
+                c.get(format!("{base}/v1/mesh/policy?device_id={device_id}"))
+                    .bearer_auth(access_token)
+            })
             .await
             .map_err(|e| format!("cloud policy refresh failed: {e}"))?;
         if !resp.status().is_success() {
@@ -2886,37 +3103,31 @@ impl CloudClient {
         &self,
         product: &str,
     ) -> Result<Vec<PublicOAuthProviderBrief>, String> {
-        let url = format!(
-            "{}/v1/public/oauth-providers?product={}",
-            self.base_url,
-            percent_encode(product.trim())
-        );
+        let encoded_product = percent_encode(product.trim());
         let resp = self
-            .http
-            .get(&url)
-            .send()
+            .send_resilient_with_base(|client, base| {
+                client.get(format!("{base}/v1/public/oauth-providers?product={encoded_product}"))
+            })
             .await
-            .map_err(|e| format!("fetch OAuth providers failed: {e}"))?;
+            .map_err(|e| format!("fetch OAuth providers failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             return Err(format!("oauth providers status {}", resp.status()));
         }
         resp.json::<Vec<PublicOAuthProviderBrief>>()
             .await
-            .map_err(|e| format!("invalid OAuth providers JSON: {e}"))
+            .map_err(|e| format!("invalid OAuth providers JSON: {}", format_reqwest_error(&e)))
     }
 
     pub async fn app_sso_start(
         &self,
         req: &CloudAppSsoStartRequest,
     ) -> Result<CloudAppSsoStartResponse, String> {
-        let url = format!("{}/v1/auth/app-sso/start", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+            .send_resilient_with_base(|client, base| {
+                client.post(format!("{base}/v1/auth/app-sso/start")).json(req)
+            })
             .await
-            .map_err(|e| format!("App SSO start failed: {e}"))?;
+            .map_err(|e| format!("App SSO start failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -2928,7 +3139,7 @@ impl CloudClient {
         }
         resp.json::<CloudAppSsoStartResponse>()
             .await
-            .map_err(|e| format!("invalid App SSO start JSON: {e}"))
+            .map_err(|e| format!("invalid App SSO start JSON: {}", format_reqwest_error(&e)))
     }
 
     pub async fn app_sso_poll(
@@ -2936,18 +3147,15 @@ impl CloudClient {
         ticket_id: &str,
         req: &CloudAppSsoPollRequest,
     ) -> Result<CloudAppSsoPollResponse, String> {
-        let url = format!(
-            "{}/v1/auth/app-sso/{}/poll",
-            self.base_url,
-            percent_encode(ticket_id.trim())
-        );
+        let encoded_ticket = percent_encode(ticket_id.trim());
         let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
+            .send_resilient_with_base(|client, base| {
+                client
+                    .post(format!("{base}/v1/auth/app-sso/{encoded_ticket}/poll"))
+                    .json(req)
+            })
             .await
-            .map_err(|e| format!("App SSO poll failed: {e}"))?;
+            .map_err(|e| format!("App SSO poll failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -2959,7 +3167,7 @@ impl CloudClient {
         }
         resp.json::<CloudAppSsoPollResponse>()
             .await
-            .map_err(|e| format!("invalid App SSO poll JSON: {e}"))
+            .map_err(|e| format!("invalid App SSO poll JSON: {}", format_reqwest_error(&e)))
     }
 
     pub async fn qr_create(&self, req: &CloudQrCreateRequest) -> Result<CloudQrCreateResponse, String> {
@@ -3049,11 +3257,11 @@ impl CloudClient {
         reg: &MeshDeviceRegistration,
     ) -> Result<MeshNodeSummary, String> {
         let resp = self
-            .http
-            .post(format!("{}/v1/mesh/devices/register", self.base_url))
-            .bearer_auth(access_token)
-            .json(reg)
-            .send()
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/mesh/devices/register"))
+                    .bearer_auth(access_token)
+                    .json(reg)
+            })
             .await
             .map_err(|e| format!("register mesh device failed: {e}"))?;
         if !resp.status().is_success() {
@@ -3641,7 +3849,10 @@ impl CloudClient {
         }
 
         let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
-        let prefer_direct = PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed);
+        let is_custom_proxy = crate::system_proxy::current_user_proxy_settings().mode
+            == crate::system_proxy::NetworkProxyMode::Custom;
+        let prefer_direct =
+            !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed);
         let primary_client = if prefer_direct {
             ota_direct_http_client()
         } else {
@@ -5757,20 +5968,19 @@ fn collect_local_known_public_wan_ipv4s(_cloud: Option<&CloudClient>) -> Vec<std
 }
 
 fn has_system_http_proxy_env() -> bool {
+    if crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct
+    {
+        return false;
+    }
+    if crate::system_proxy::has_active_os_http_proxy() {
+        return true;
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if crate::discovery::has_apple_cfnetwork_system_proxy() {
         return true;
     }
-    [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+    false
 }
 
 async fn finish_probe_stage_for_mode(
@@ -7242,6 +7452,8 @@ pub struct CloudMeshHandle {
     pub profile: Arc<RwLock<Option<(String, String)>>>,
     pub client_prefs_json: Arc<RwLock<Option<String>>>,
     pub profile_rev: Arc<std::sync::atomic::AtomicU64>,
+    pub feedback_rev: Arc<std::sync::atomic::AtomicU64>,
+    pub latest_feedback_event: Arc<RwLock<Option<serde_json::Value>>>,
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
@@ -7348,6 +7560,12 @@ impl CloudMeshHandle {
         self.client_prefs_json.read().ok()?.clone()
     }
 
+    pub fn feedback_event_snapshot(&self) -> (u64, Option<serde_json::Value>) {
+        let rev = self.feedback_rev.load(std::sync::atomic::Ordering::SeqCst);
+        let ev = self.latest_feedback_event.read().ok().and_then(|g| g.clone());
+        (rev, ev)
+    }
+
     pub fn is_online(&self) -> bool {
         self.connected.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -7438,6 +7656,8 @@ fn spawn_cloud_mesh_agent_inner(
     let profile = Arc::new(RwLock::new(None));
     let client_prefs_json = Arc::new(RwLock::new(None));
     let profile_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let feedback_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest_feedback_event = Arc::new(RwLock::new(None));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7456,6 +7676,8 @@ fn spawn_cloud_mesh_agent_inner(
     let profile_task = Arc::clone(&profile);
     let client_prefs_task = Arc::clone(&client_prefs_json);
     let profile_rev_task = Arc::clone(&profile_rev);
+    let feedback_rev_task = Arc::clone(&feedback_rev);
+    let latest_feedback_event_task = Arc::clone(&latest_feedback_event);
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
@@ -8112,6 +8334,16 @@ fn spawn_cloud_mesh_agent_inner(
                                         }
                                         SignalEnvelope::KrpExtension {
                                             schema,
+                                            payload,
+                                            ..
+                                        } if schema == "kuku.feedback.updated.v1" => {
+                                            if let Ok(mut slot) = latest_feedback_event_task.write() {
+                                                *slot = Some(payload.as_value().clone());
+                                            }
+                                            feedback_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        SignalEnvelope::KrpExtension {
+                                            schema,
                                             must_understand: true,
                                             ..
                                         } => {
@@ -8349,6 +8581,8 @@ fn spawn_cloud_mesh_agent_inner(
         profile,
         client_prefs_json,
         profile_rev,
+        feedback_rev,
+        latest_feedback_event,
         connected,
         last_error,
         auth_expired,

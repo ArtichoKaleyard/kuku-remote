@@ -6760,6 +6760,90 @@ pub fn is_virtual_display_ready() -> bool {
     }
 }
 
+pub fn ensure_headless_virtual_display_if_needed() -> bool {
+    false
+}
+
+pub fn on_headless_virtual_display_pref_changed(_enabled: bool) {}
+
+pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let ready = is_virtual_display_ready();
+        let mons = list_monitors();
+        let phys_cnt = mons
+            .iter()
+            .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && !m.is_virtual)
+            .count() as u32;
+        let virt_cnt = mons
+            .iter()
+            .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID && m.is_virtual)
+            .count() as u32;
+        super::VirtualDisplayHostStatus {
+            supported: has_x11_env() && !is_wayland_session(),
+            platform: "linux".to_owned(),
+            driver_installed: ready,
+            driver_active: ready || virt_cnt > 0,
+            driver_name: if ready {
+                "X11 xrandr VIRTUAL".to_owned()
+            } else {
+                String::new()
+            },
+            os_compatible: has_x11_env() && !is_wayland_session(),
+            os_build: 0,
+            iddcx_present: false,
+            preferred_gpu: String::new(),
+            physical_display_count: phys_cnt,
+            virtual_display_count: virt_cnt,
+            basic_display_only: false,
+            headless_takeover_active: false,
+            headless_auto_enabled: super::is_headless_virtual_display_enabled(),
+            can_silent_install: false,
+            status_code: if ready {
+                "ready".to_owned()
+            } else {
+                "unsupported".to_owned()
+            },
+            detail: if ready {
+                format!("X11 VIRTUAL output ready · {phys_cnt} physical / {virt_cnt} virtual")
+            } else {
+                "Requires X11 virtual output (xserver-xorg-video-dummy / Intel VirtualHeads)".to_owned()
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        super::VirtualDisplayHostStatus {
+            supported: false,
+            platform: std::env::consts::OS.to_owned(),
+            driver_installed: false,
+            driver_active: false,
+            driver_name: String::new(),
+            os_compatible: false,
+            os_build: 0,
+            iddcx_present: false,
+            preferred_gpu: String::new(),
+            physical_display_count: 0,
+            virtual_display_count: 0,
+            basic_display_only: false,
+            headless_takeover_active: false,
+            headless_auto_enabled: super::is_headless_virtual_display_enabled(),
+            can_silent_install: false,
+            status_code: "unsupported".to_owned(),
+            detail: "Virtual display host management is only supported on desktop hosts".to_owned(),
+        }
+    }
+}
+
+pub fn prepare_virtual_display_driver(
+    activate_now: bool,
+) -> Result<super::VirtualDisplayHostStatus, String> {
+    if activate_now {
+        let _ = create_virtual_display(1920, 1080, 60, false, None)?;
+    }
+    Ok(virtual_display_host_status())
+}
+
 pub fn create_virtual_display(
     width: u32,
     height: u32,

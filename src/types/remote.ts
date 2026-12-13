@@ -183,6 +183,25 @@ export interface UiPreferencesView {
   relay_sync_include_keys?: boolean;
 }
 
+export type NetworkProxyMode = "system" | "custom" | "direct";
+
+export interface NetworkProxySettingsView {
+  mode: NetworkProxyMode;
+  customUrl: string;
+  controlPlaneOnly: boolean;
+  bypassHosts: string;
+  detectedSystemProxy?: string | null;
+}
+
+export interface NetworkProxyTestResult {
+  ok: boolean;
+  latencyMs: number;
+  httpStatus?: number | null;
+  connectTunnelOk?: boolean | null;
+  effectiveProxyDisplay?: string | null;
+  error?: string | null;
+}
+
 export interface PrivateCloudStatusView {
   enabled: boolean;
   ws_url: string;
@@ -776,6 +795,7 @@ export interface AgentHostStatusView {
   launch_at_login?: boolean;
   close_to_tray?: boolean;
   silent_autostart?: boolean;
+  headless_virtual_display?: boolean;
   active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
@@ -879,6 +899,7 @@ export interface CloudFeedbackSubmitRequest {
   screenshots: FeedbackScreenshotUpload[];
   diagnostic_log?: string | null;
   consented_fields: string[];
+  bind_account?: boolean | null;
 }
 
 export interface CloudFeedbackSubmitResponse {
@@ -899,6 +920,17 @@ export interface CloudFeedbackReplyPublic {
   created_at_ms: number;
 }
 
+export interface CloudFeedbackFollowUpPublic {
+  followup_id: string;
+  action: "comment" | "reopen" | string;
+  body_text: string;
+  app_version?: string | null;
+  has_diagnostic_log?: boolean;
+  screenshot_count?: number;
+  rating?: number | null;
+  created_at_ms: number;
+}
+
 export interface CloudFeedbackStatusItem {
   feedback_id: string;
   product: string;
@@ -908,6 +940,36 @@ export interface CloudFeedbackStatusItem {
   screenshot_count: number;
   created_at_ms: number;
   replies: CloudFeedbackReplyPublic[];
+  title?: string | null;
+  description?: string | null;
+  app_version?: string | null;
+  latest_app_version?: string | null;
+  has_diagnostic_log?: boolean;
+  bound_to_account?: boolean;
+  reopen_count?: number;
+  updated_at_ms?: number;
+  followups?: CloudFeedbackFollowUpPublic[];
+}
+
+export interface CloudFeedbackFollowUpRequest {
+  action: "comment" | "reopen";
+  description: string;
+  lookup_token?: string | null;
+  app_version?: string | null;
+  system_info?: FeedbackSystemDiagnostics | null;
+  screenshots: FeedbackScreenshotUpload[];
+  diagnostic_log?: string | null;
+  consented_fields: string[];
+  rating?: number | null;
+}
+
+export interface CloudFeedbackFollowUpResponse {
+  feedback_id: string;
+  followup_id: string;
+  status: string;
+  reopen_count: number;
+  updated_at_ms: number;
+  item: CloudFeedbackStatusItem;
 }
 
 export interface DynamicNetworkProfile {
@@ -1045,6 +1107,26 @@ export interface WindowsPreloginStatus {
   service_installed: boolean;
   service_running: boolean;
   sas_enabled: boolean;
+}
+
+export interface VirtualDisplayHostStatus {
+  supported: boolean;
+  platform: string;
+  driver_installed: boolean;
+  driver_active: boolean;
+  driver_name: string;
+  os_compatible: boolean;
+  os_build: number;
+  iddcx_present: boolean;
+  preferred_gpu: string;
+  physical_display_count: number;
+  virtual_display_count: number;
+  basic_display_only: boolean;
+  headless_takeover_active: boolean;
+  headless_auto_enabled: boolean;
+  can_silent_install: boolean;
+  status_code: "ready" | "driver_missing" | "driver_disabled" | "os_too_old" | "unsupported" | string;
+  detail: string;
 }
 
 export interface CrashEnvironmentMetadata {

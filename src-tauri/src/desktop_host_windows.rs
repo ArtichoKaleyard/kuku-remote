@@ -1911,6 +1911,11 @@ impl WinDxgiDuplicator {
                         }
                     }
                 }
+                // On GPU-less Windows Servers / VMs running `MttVDD` (0 physical PCI GPUs), allow
+                // a final attempt directly against the virtual adapter itself before falling back.
+                if dup_triple.is_none() && skip_self_virtual && !is_warp_adapter {
+                    dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
+                }
             }
             let (device, context, duplication) = dup_triple?;
             let init_hw_pointer = !is_windows_software_cursor_likely();
@@ -3221,7 +3226,22 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     let now_ms = win_monotonic_ms().max(1);
     if !list.is_empty() {
         WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
-        if let Some(phys) = list.iter().find(|m| !m.is_virtual && m.native_id != 0) {
+        let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&list);
+        if basic_only
+            && real_phys_cnt == 0
+            && virt_cnt == 0
+            && super::is_headless_virtual_display_enabled()
+            && (WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+                || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed))
+            && ensure_auto_virtual_display_for_screen_off("basic_display_only")
+        {
+            list = enumerate_sorted_monitors_win32();
+            cur_vrect = query_virtual_screen_bounds_win32();
+        }
+        if let Some(phys) = list
+            .iter()
+            .find(|m| !m.is_virtual && m.native_id != 0 && !is_win_monitor_basic_display(m))
+        {
             let dev_opt = resolve_win_monitor_device(phys).map(|(_, k)| k);
             let slot = WIN_LAST_LIVE_PHYSICAL_MONITOR
                 .get_or_init(|| std::sync::Mutex::new((1920, 1080, 60, None)));
@@ -3315,6 +3335,61 @@ static WIN_SAVED_MODES: std::sync::OnceLock<
 static WIN_ATTACHED_VIRTUAL_OUTPUTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::OnceLock::new();
+
+fn is_win_output_basic_display(dev_name: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    unsafe {
+        for dev_idx in 0..32u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            let end = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
+            let name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            if name.eq_ignore_ascii_case(dev_name) {
+                let s_end = dd
+                    .DeviceString
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(dd.DeviceString.len());
+                let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+                return desc.contains("basic display") || desc.contains("basic render");
+            }
+        }
+    }
+    false
+}
+
+fn is_win_monitor_basic_display(monitor: &DesktopMonitorInfo) -> bool {
+    if monitor.native_id == 0 {
+        return true;
+    }
+    resolve_win_monitor_device(monitor)
+        .is_some_and(|(_, dev_key)| is_win_output_basic_display(&dev_key))
+}
+
+fn count_windows_display_kinds(mons: &[DesktopMonitorInfo]) -> (u32, u32, bool) {
+    let mut real_phys: u32 = 0;
+    let mut virt: u32 = 0;
+    let mut basic: u32 = 0;
+    for m in mons {
+        if m.id == super::ALL_MONITORS_TARGET_ID {
+            continue;
+        }
+        if m.is_virtual {
+            virt += 1;
+        } else if is_win_monitor_basic_display(m) {
+            basic += 1;
+        } else {
+            real_phys += 1;
+        }
+    }
+    let basic_only = real_phys == 0 && virt == 0 && basic > 0;
+    (real_phys, virt, basic_only)
+}
 
 fn is_win_output_virtual(dev_name: &str) -> bool {
     if WIN_ATTACHED_VIRTUAL_OUTPUTS
@@ -3460,42 +3535,11 @@ fn invalidate_windows_vdd_cache() {
 }
 
 fn probe_windows_virtual_display_driver_uncached() -> bool {
-    if crate::win_vdd::is_mtt_vdd_wudf_registered()
-        || find_windows_idd_installer().is_some()
-        || find_windows_idd_inf().is_some()
-    {
+    if crate::win_vdd::is_mtt_vdd_wudf_registered() || find_windows_idd_installer().is_some() {
         return true;
     }
-    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
-    const KEY_QUERY_VALUE: u32 = 0x0001;
-    const KEY_WOW64_64KEY: u32 = 0x0100;
-    unsafe {
-        for svc in [
-            r"SYSTEM\CurrentControlSet\Services\MttVDD",
-            r"SYSTEM\CurrentControlSet\Services\IddSampleDriver",
-            r"SYSTEM\CurrentControlSet\Services\ParsecVDA",
-            r"SYSTEM\CurrentControlSet\Services\SudoVDA",
-            r"SYSTEM\CurrentControlSet\Services\usbmmidd",
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\MttVDD",
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\IddSampleDriver",
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\SudoVDA",
-        ] {
-            let sub = wide_z(svc);
-            let mut hkey: *mut c_void = ptr::null_mut();
-            if RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                sub.as_ptr(),
-                0,
-                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
-                &mut hkey,
-            ) == 0
-                && !hkey.is_null()
-            {
-                RegCloseKey(hkey);
-                return true;
-            }
-        }
-    }
+    // Check live enumerated display devices rather than stale third-party service registry keys
+    // (uninstalled `ParsecVDA`/`SudoVDA`/`usbmmidd` remnants must never block `MttVDD` auto-install).
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     unsafe {
         for dev_idx in 0..32u32 {
@@ -3788,6 +3832,9 @@ fn try_adopt_attached_virtual_windows_output(
         target_hz,
         effective_x,
     );
+    if !has_physical {
+        let _ = set_windows_primary_display_device(&candidate);
+    }
     Some(candidate)
 }
 
@@ -3851,14 +3898,24 @@ static WIN_SCREEN_OFF_BLACK_STREAK: std::sync::atomic::AtomicU8 =
 static WIN_VDD_UNAVAILABLE_UNTIL_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-fn record_win_frame_for_screen_off_detector(is_virtual: bool, rgba: &[u8]) {
-    if is_virtual || !WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+fn record_win_frame_for_screen_off_detector(is_virtual: bool, rgba: &[u8], dxgi_failed: bool) {
+    if is_virtual || !super::is_headless_virtual_display_enabled() {
         WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
         return;
     }
-    let off_at = WIN_DISPLAY_POWER_OFF_AT_MS.load(Ordering::Acquire);
-    if off_at > 0 && win_monotonic_ms().saturating_sub(off_at) < 900 {
+    let power_off = WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire);
+    // Cover both DPMS/console display power-off (`GUID_CONSOLE_DISPLAY_STATE == 0`) AND
+    // physical monitor power-button off / cable unplug where Windows never fires a power event
+    // but DXGI fails to attach and GDI returns consecutive all-black frames.
+    if !(power_off || (dxgi_failed && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire))) {
+        WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
         return;
+    }
+    if power_off {
+        let off_at = WIN_DISPLAY_POWER_OFF_AT_MS.load(Ordering::Acquire);
+        if off_at > 0 && win_monotonic_ms().saturating_sub(off_at) < 900 {
+            return;
+        }
     }
     if !is_sampled_rgba_all_black(rgba) {
         WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
@@ -3867,13 +3924,14 @@ fn record_win_frame_for_screen_off_detector(is_virtual: bool, rgba: &[u8]) {
     let streak = WIN_SCREEN_OFF_BLACK_STREAK
         .fetch_add(1, Ordering::AcqRel)
         .saturating_add(1);
-    if streak >= 2 {
+    let threshold = if power_off { 2 } else { 4 };
+    if streak >= threshold {
         spawn_screen_off_virtual_display_takeover_debounced();
     }
 }
 
 fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
-    if cfg!(test) {
+    if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
     }
     if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
@@ -3900,10 +3958,24 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
         .map(|g| (g.0, g.1, g.2, g.3.clone()))
         .unwrap_or((1920, 1080, 60, None));
 
-    match create_virtual_display_internal(w, h, hz, false, Some("KuKu-VirtualDisplay"), false) {
+    // Allow unattended zero-prompt offline driver provisioning whenever we already hold
+    // administrator rights OR `KuKuRemoteService` SYSTEM worker is reachable, so a headless PC
+    // works immediately out-of-the-box without requiring the user to pre-open Wireless Display.
+    let can_silent_install =
+        is_process_elevated_win32() || crate::win_service::is_uac_bridge_available_fast();
+
+    match create_virtual_display_internal(
+        w,
+        h,
+        hz,
+        false,
+        Some("KuKu-VirtualDisplay"),
+        can_silent_install,
+    ) {
         Ok(created_id) => {
             WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
             let mons = enumerate_sorted_monitors_win32();
+            let (real_phys_cnt, _, _) = count_windows_display_kinds(&mons);
             let virt_dev_opt = mons
                 .iter()
                 .find(|m| m.id == created_id || m.is_virtual)
@@ -3915,7 +3987,7 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
                         .and_then(|s| s.iter().next().cloned())
                 });
             if let Some(ref virt_dev) = virt_dev_opt {
-                if WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+                if WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) || real_phys_cnt == 0 {
                     let _ = set_windows_primary_display_device(virt_dev);
                 }
                 let st_lock = WIN_AUTO_VIRTUAL_DISPLAY_STATE
@@ -3931,7 +4003,7 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
                 kuku_proto::DiagLevel::Info,
                 "video.virtual_display",
                 &format!(
-                    "Windows screen-off virtual display takeover active ({reason}): {created_id} ({w}x{h}@{hz}Hz)"
+                    "Windows headless/screen-off virtual display takeover active ({reason}, silent_install={can_silent_install}): {created_id} ({w}x{h}@{hz}Hz)"
                 ),
             );
             true
@@ -3953,6 +4025,147 @@ fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
             false
         }
     }
+}
+
+pub fn ensure_headless_virtual_display_if_needed() -> bool {
+    if cfg!(test) || !super::is_headless_virtual_display_enabled() {
+        return false;
+    }
+    let mons = enumerate_sorted_monitors_win32();
+    let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
+    if real_phys_cnt > 0 || virt_cnt > 0 {
+        return virt_cnt > 0;
+    }
+    let reason = if basic_only {
+        "startup_basic_display_only"
+    } else {
+        "startup_headless_no_monitor"
+    };
+    ensure_auto_virtual_display_for_screen_off(reason)
+}
+
+pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
+    if cfg!(test) {
+        return;
+    }
+    if enabled {
+        std::thread::Builder::new()
+            .name("kuku-win-headless-check".into())
+            .spawn(|| {
+                let _ = ensure_headless_virtual_display_if_needed();
+            })
+            .ok();
+    } else if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        std::thread::Builder::new()
+            .name("kuku-win-headless-off".into())
+            .spawn(|| {
+                restore_auto_virtual_display_if_active();
+            })
+            .ok();
+    }
+}
+
+pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
+    let probe = crate::win_vdd::probe_windows_vdd_environment();
+    let mons = enumerate_sorted_monitors_win32();
+    let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
+    let any_driver = probe.wudf_registered || has_windows_virtual_display_driver();
+    let driver_active = probe.pipe_reachable || virt_cnt > 0;
+    let can_silent_install =
+        is_process_elevated_win32() || crate::win_service::is_uac_bridge_available_fast();
+    let driver_name = if probe.wudf_registered || probe.pipe_reachable {
+        format!("MttVDD {}", crate::win_vdd::VDD_RELEASE_VERSION)
+    } else if any_driver {
+        "Indirect Display Driver (IDD)".to_owned()
+    } else {
+        String::new()
+    };
+
+    let (status_code, detail) = if !probe.os_compatible {
+        (
+            "os_too_old".to_owned(),
+            format!(
+                "Windows build {} / IddCx.dll={} does not meet IddCx0102 minimum (Win10 1809+ build 17763)",
+                probe.os_build, probe.iddcx_present
+            ),
+        )
+    } else if driver_active {
+        (
+            "ready".to_owned(),
+            format!(
+                "D3D11 SwapChain · GPU: {} · {} physical / {} virtual",
+                probe.preferred_gpu, real_phys_cnt, virt_cnt
+            ),
+        )
+    } else if any_driver {
+        (
+            "driver_disabled".to_owned(),
+            format!(
+                "Driver registered ({}) but inactive; will wake automatically when needed",
+                driver_name
+            ),
+        )
+    } else {
+        (
+            "driver_missing".to_owned(),
+            format!(
+                "Offline-bundled MttVDD {} ready to install (GPU: {})",
+                crate::win_vdd::VDD_RELEASE_VERSION,
+                probe.preferred_gpu
+            ),
+        )
+    };
+
+    super::VirtualDisplayHostStatus {
+        supported: true,
+        platform: "windows".to_owned(),
+        driver_installed: any_driver,
+        driver_active,
+        driver_name,
+        os_compatible: probe.os_compatible,
+        os_build: probe.os_build,
+        iddcx_present: probe.iddcx_present,
+        preferred_gpu: probe.preferred_gpu,
+        physical_display_count: real_phys_cnt,
+        virtual_display_count: virt_cnt,
+        basic_display_only: basic_only,
+        headless_takeover_active: WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire),
+        headless_auto_enabled: super::is_headless_virtual_display_enabled(),
+        can_silent_install,
+        status_code,
+        detail,
+    }
+}
+
+pub fn prepare_virtual_display_driver(
+    activate_now: bool,
+) -> Result<super::VirtualDisplayHostStatus, String> {
+    let probe = crate::win_vdd::probe_windows_vdd_environment();
+    if !probe.os_compatible {
+        return Err(format!(
+            "VIRTUAL_DISPLAY_OS_UNSUPPORTED: Windows build {} lacks IddCx0102 support (requires Win10 1809+)",
+            probe.os_build
+        ));
+    }
+    if activate_now {
+        let _ = create_virtual_display(1920, 1080, 60, false, Some("KuKu-VirtualDisplay"))?;
+    } else {
+        let mons = enumerate_sorted_monitors_win32();
+        let (real_phys_cnt, virt_cnt, _) = count_windows_display_kinds(&mons);
+        // On a headless host with 0 real physical displays and headless mode ON, activate 1 screen
+        // immediately; on a normal PC with a physical monitor, pre-stage the driver at count=0.
+        let initial_count = if virt_cnt > 0 {
+            virt_cnt
+        } else if real_phys_cnt == 0 && super::is_headless_virtual_display_enabled() {
+            1
+        } else {
+            0
+        };
+        crate::win_vdd::ensure_windows_vdd_provisioned_and_active(1920, 1080, 60, initial_count)?;
+        invalidate_windows_vdd_cache();
+        reset_win_capture_caches();
+    }
+    Ok(virtual_display_host_status())
 }
 
 pub fn restore_auto_virtual_display_if_active() {
@@ -3981,7 +4194,9 @@ pub fn restore_auto_virtual_display_if_active() {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
         let mons = enumerate_sorted_monitors_win32();
-        has_live_physical = mons.iter().any(|m| !m.is_virtual);
+        has_live_physical = mons
+            .iter()
+            .any(|m| !m.is_virtual && !is_win_monitor_basic_display(m));
         if has_live_physical {
             if let Some(ref prev_primary) = prev_primary_opt {
                 restored_primary = set_windows_primary_display_device(prev_primary);
@@ -3989,7 +4204,9 @@ pub fn restore_auto_virtual_display_if_active() {
                     break;
                 }
             }
-            if let Some(phys_mon) = mons.iter().find(|m| !m.is_virtual)
+            if let Some(phys_mon) = mons
+                .iter()
+                .find(|m| !m.is_virtual && !is_win_monitor_basic_display(m))
                 && let Some((_, phys_dev)) = resolve_win_monitor_device(phys_mon)
                 && set_windows_primary_display_device(&phys_dev)
             {
@@ -3999,9 +4216,12 @@ pub fn restore_auto_virtual_display_if_active() {
         }
     }
 
+    // Keep the virtual display alive on a truly headless host (0 real physical monitors)
+    // whenever headless auto-virtual-display is enabled, so DWM stays active across disconnects
+    // and unattended reconnections instead of dropping back to 0 active outputs.
     if !has_live_physical
-        && prev_primary_opt.is_some()
-        && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+        && (super::is_headless_virtual_display_enabled()
+            || (prev_primary_opt.is_some() && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)))
     {
         return;
     }
@@ -4054,8 +4274,14 @@ fn spawn_screen_off_virtual_display_takeover_debounced() {
             std::thread::sleep(std::time::Duration::from_millis(380));
             PENDING.store(false, Ordering::Release);
             if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+                && super::is_headless_virtual_display_enabled()
                 && (WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire)
-                    || enumerate_sorted_monitors_win32().is_empty())
+                    || {
+                        let mons = enumerate_sorted_monitors_win32();
+                        let (real_phys, virt_cnt, _) = count_windows_display_kinds(&mons);
+                        mons.is_empty() || (real_phys == 0 && virt_cnt == 0)
+                    }
+                    || WIN_SCREEN_OFF_BLACK_STREAK.load(Ordering::Acquire) >= 4)
             {
                 let _ = ensure_auto_virtual_display_for_screen_off("console_display_off");
             }
@@ -8234,7 +8460,11 @@ impl WinThreadLocalCaptureEngine {
                                         blocked_in_dxgi: true,
                                     };
                                 }
-                                record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
+                                record_win_frame_for_screen_off_detector(
+                                    monitor.is_virtual,
+                                    &rgba,
+                                    false,
+                                );
                                 return WinStepResult::Frame {
                                     width: out_w,
                                     height: out_h,
@@ -8334,7 +8564,8 @@ impl WinThreadLocalCaptureEngine {
         if let Some((out_w, out_h, rgba, tenths)) =
             self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, force_seed)
         {
-            record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
+            let dxgi_failed = self.dxgi.duplicator.is_none() && self.dxgi.last_init_fail.is_some();
+            record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba, dxgi_failed);
             WinStepResult::Frame {
                 width: out_w,
                 height: out_h,

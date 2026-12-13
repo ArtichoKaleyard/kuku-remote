@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { isIosClient, isIpadClient, remoteApi } from "../api/remote";
+import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import type {
   BuildFlavorInfo,
@@ -128,6 +128,8 @@ interface AboutAndFeedbackModalProps {
   language: string;
   flavorInfo: BuildFlavorInfo | null;
   accountEmail?: string | null;
+  isSignedIn?: boolean;
+  onFeedbackSeen?: (latestMs: number) => void;
   onShowToast: (msg: string) => void;
   hasActiveRemoteSession?: boolean;
 }
@@ -142,6 +144,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     language,
     flavorInfo,
     accountEmail,
+    isSignedIn = false,
+    onFeedbackSeen,
     onShowToast,
     hasActiveRemoteSession = false,
   } = props;
@@ -186,12 +190,28 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [consentSystem, setConsentSystem] = useState(false);
   const [consentLogs, setConsentLogs] = useState(true);
   const [consentEmail, setConsentEmail] = useState(false);
+  const [consentAccount, setConsentAccount] = useState(true);
   const [contactEmail, setContactEmail] = useState(accountEmail ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [logSnapshot, setLogSnapshot] = useState<DiagnosticLogSnapshot | null>(null);
   const [showLogPreview, setShowLogPreview] = useState(false);
   const [logWarnOnly, setLogWarnOnly] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Follow-up / post-resolution review / versioned reopen composer state
+  const [activeFollowup, setActiveFollowup] = useState<{
+    feedbackId: string;
+    mode: "comment" | "reopen";
+  } | null>(null);
+  const [fuText, setFuText] = useState("");
+  const [fuRating, setFuRating] = useState<number | null>(null);
+  const [fuConsentVersion, setFuConsentVersion] = useState(true);
+  const [fuConsentSystem, setFuConsentSystem] = useState(false);
+  const [fuConsentLogs, setFuConsentLogs] = useState(true);
+  const [fuScreenshots, setFuScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
+  const [fuShowLogPreview, setFuShowLogPreview] = useState(false);
+  const [fuSubmitting, setFuSubmitting] = useState(false);
+  const fuFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const appVersion = flavorInfo?.app_version ?? "0.1.8.0010";
   const isZh = language.toLowerCase().startsWith("zh");
@@ -244,7 +264,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   }, [open, tab, logWarnOnly]);
 
   const refreshHistory = async (tkList = tickets) => {
-    if (tkList.length === 0) {
+    if (!isSignedIn && tkList.length === 0) {
       setHistoryItems([]);
       return;
     }
@@ -252,6 +272,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     try {
       const res = await remoteApi.lookupAppFeedbackTickets(tkList);
       setHistoryItems(res);
+      if (tab === "history" && res.length > 0 && onFeedbackSeen) {
+        const latestMs = res.reduce(
+          (acc, it) => Math.max(acc, it.updated_at_ms ?? it.created_at_ms),
+          0
+        );
+        if (latestMs > 0) onFeedbackSeen(latestMs);
+      }
     } catch {
       // ignore offline error
     } finally {
@@ -260,10 +287,24 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   };
 
   useEffect(() => {
-    if (open && tab === "history") {
+    if (!open) return;
+    if (isSignedIn || tickets.length > 0) {
       void refreshHistory();
     }
-  }, [open, tab]);
+  }, [open, tab, isSignedIn]);
+
+  useEffect(() => {
+    if (!open) return;
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent("feedback-updated", () => {
+      void refreshHistory();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [open, isSignedIn, tickets]);
 
   if (!open) return null;
 
@@ -342,6 +383,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       if (diagText) consented.push("diagnostic_log");
       if (consentEmail && contactEmail.trim()) consented.push("contact_email");
       if (screenshots.length > 0) consented.push("screenshots");
+      if (isSignedIn && consentAccount) consented.push("account_identity");
 
       const res = await remoteApi.submitAppFeedback({
         product: "kuku-remote",
@@ -355,6 +397,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         screenshots,
         diagnostic_log: diagText,
         consented_fields: consented,
+        bind_account: isSignedIn ? consentAccount : false,
       });
 
       const updatedTickets = saveTicket({
@@ -374,9 +417,101 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const appendFollowupImageFile = (file: File) => {
+    if (fuScreenshots.length >= 3) return;
+    if (file.size > 5 * 1024 * 1024) {
+      onShowToast(t("app.fbImageTooLargeToast"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) return;
+      setFuScreenshots((prev) =>
+        prev.length >= 3
+          ? prev
+          : [
+              ...prev,
+              {
+                file_name: file.name || `screenshot_${prev.length + 1}.png`,
+                content_type: file.type || "image/png",
+                data_base64: dataUrl,
+              },
+            ]
+      );
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const openFollowupComposer = (item: CloudFeedbackStatusItem, mode: "comment" | "reopen") => {
+    setActiveFollowup({ feedbackId: item.feedback_id, mode });
+    setFuText("");
+    setFuRating(null);
+    setFuScreenshots([]);
+    setFuShowLogPreview(false);
+    setFuConsentVersion(true);
+    setFuConsentSystem(mode === "reopen");
+    setFuConsentLogs(mode === "reopen");
+    if (mode === "reopen") {
+      void refreshDiagSnapshot(false);
+    }
+  };
+
+  const handleFollowupSubmit = async (e: React.FormEvent, item: CloudFeedbackStatusItem) => {
+    e.preventDefault();
+    if (!activeFollowup || fuText.trim().length < 2 || fuSubmitting) return;
+    setFuSubmitting(true);
+    try {
+      const latestSnap = fuConsentLogs
+        ? await remoteApi.getDiagnosticLogSnapshot(250, false).catch(() => logSnapshot)
+        : null;
+      const diagText = fuConsentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+
+      const consented: string[] = [];
+      if (fuConsentVersion) consented.push("app_version");
+      if (fuConsentSystem) consented.push("system_info");
+      if (diagText) consented.push("diagnostic_log");
+      if (fuScreenshots.length > 0) consented.push("screenshots");
+
+      const localTk = tickets.find((tk) => tk.feedback_id === item.feedback_id);
+      const res = await remoteApi.followupAppFeedback(item.feedback_id, {
+        action: activeFollowup.mode,
+        description: fuText.trim(),
+        lookup_token: localTk?.lookup_token ?? null,
+        app_version: fuConsentVersion ? appVersion : null,
+        system_info: fuConsentSystem ? sysPreview : null,
+        screenshots: fuScreenshots,
+        diagnostic_log: diagText,
+        consented_fields: consented,
+        rating: activeFollowup.mode === "comment" ? fuRating : null,
+      });
+
+      setHistoryItems((prev) =>
+        prev.map((it) => (it.feedback_id === res.item.feedback_id ? res.item : it))
+      );
+      if (onFeedbackSeen) {
+        onFeedbackSeen(res.updated_at_ms);
+      }
+      onShowToast(
+        activeFollowup.mode === "reopen"
+          ? t("app.fbReopenSuccessToast", { version: appVersion })
+          : t("app.fbFollowupSuccessToast")
+      );
+      setActiveFollowup(null);
+      setFuText("");
+      setFuScreenshots([]);
+      setFuRating(null);
+    } catch (err) {
+      onShowToast(String(err));
+    } finally {
+      setFuSubmitting(false);
+    }
+  };
+
   const statusLabel = (st: string) => {
     if (st === "replied") return t("app.fbStatusReplied");
     if (st === "resolved") return t("app.fbStatusResolved");
+    if (st === "archived") return t("app.fbStatusArchived");
     if (st === "in_progress") return t("app.fbStatusInProgress");
     return t("app.fbStatusPending");
   };
@@ -432,7 +567,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
             style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
             onClick={() => setTab("history")}
           >
-            {t("app.aboutTabHistory", { count: tickets.length })}
+            {t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}
           </button>
         </div>
 
@@ -876,6 +1011,24 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     placeholder={t("app.fbEmailPlaceholder")}
                   />
                 )}
+
+                {isSignedIn ? (
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      style={{ marginTop: 2 }}
+                      checked={consentAccount}
+                      onChange={(e) => setConsentAccount(e.target.checked)}
+                    />
+                    <span style={{ lineHeight: 1.45 }}>
+                      {t("app.fbConsentAccount", { email: accountEmail || "KuKu" })}
+                    </span>
+                  </label>
+                ) : (
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                    {t("app.fbGuestSyncHint")}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -895,11 +1048,26 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
           {tab === "history" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: isSignedIn ? "var(--accent-text)" : "var(--text-muted)" }}>
+                  {isSignedIn ? t("app.fbSyncedAccountBadge") : t("app.fbLocalOnlyBadge")}
+                </span>
                 <button
                   type="button"
                   className="kr-btn"
-                  style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
+                  style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                   disabled={historyLoading}
                   onClick={() => void refreshHistory()}
                 >
@@ -907,64 +1075,408 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 </button>
               </div>
 
-              {tickets.length === 0 ? (
+              {historyItems.length === 0 && !historyLoading ? (
                 <div style={{ padding: "24px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}>
                   {t("app.fbHistoryEmpty")}
                 </div>
               ) : (
-                historyItems.map((item) => (
-                  <div
-                    key={item.feedback_id}
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 7,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                        #{item.feedback_id.slice(0, 11)} · {new Date(item.created_at_ms).toLocaleString()}
-                      </span>
-                      <span
-                        className={`kr-status-pill ${item.replies.length > 0 ? "online" : ""}`}
-                        style={{ fontSize: 11, padding: "1px 7px" }}
-                      >
-                        {statusLabel(item.status)}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{item.description_excerpt}</div>
+                historyItems.map((item) => {
+                  const timeline = [
+                    ...item.replies.map((rep) => ({
+                      kind: "admin" as const,
+                      id: rep.reply_id,
+                      createdAtMs: rep.created_at_ms,
+                      rep,
+                    })),
+                    ...(item.followups ?? []).map((fu) => ({
+                      kind: "user" as const,
+                      id: fu.followup_id,
+                      createdAtMs: fu.created_at_ms,
+                      fu,
+                    })),
+                  ].sort((a, b) => a.createdAtMs - b.createdAtMs);
+                  const isClosed = item.status === "resolved" || item.status === "archived";
+                  const isComposingThis = activeFollowup?.feedbackId === item.feedback_id;
+                  const prevVer = item.latest_app_version || item.app_version;
 
-                    {item.replies.length > 0 ? (
-                      item.replies.map((rep) => (
-                        <div
-                          key={rep.reply_id}
+                  return (
+                    <div
+                      key={item.feedback_id}
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: 9,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            #{item.feedback_id.slice(0, 11)} · {new Date(item.created_at_ms).toLocaleString()}
+                          </span>
+                          {item.app_version && (
+                            <code style={{ fontSize: 10.5, padding: "1px 5px", borderRadius: 4, background: "var(--bg-surface, rgba(0,0,0,0.2))" }}>
+                              v{item.app_version}
+                              {item.latest_app_version && item.latest_app_version !== item.app_version
+                                ? ` → v${item.latest_app_version}`
+                                : ""}
+                            </code>
+                          )}
+                          {item.bound_to_account && (
+                            <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "var(--accent-soft)", color: "var(--accent-text)", border: "1px solid var(--accent-border)" }}>
+                              {t("app.fbBoundBadge")}
+                            </span>
+                          )}
+                          {(item.reopen_count ?? 0) > 0 && (
+                            <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 999, background: "rgba(244,63,94,0.12)", color: "#fb7185", border: "1px solid rgba(244,63,94,0.3)" }}>
+                              {t("app.fbReopenCountBadge", { count: item.reopen_count ?? 0 })}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`kr-status-pill ${item.replies.length > 0 ? "online" : ""}`}
+                          style={{ fontSize: 11, padding: "1px 7px" }}
+                        >
+                          {statusLabel(item.status)}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                        {item.description || item.description_excerpt}
+                      </div>
+
+                      {timeline.length > 0 ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {timeline.map((entry) =>
+                            entry.kind === "admin" ? (
+                              <div
+                                key={entry.id}
+                                style={{
+                                  padding: "8px 10px",
+                                  borderRadius: 8,
+                                  background: "var(--accent-soft)",
+                                  border: "1px solid var(--accent-border)",
+                                  fontSize: 12,
+                                  lineHeight: 1.55,
+                                }}
+                              >
+                                <div style={{ fontWeight: 700, marginBottom: 3 }}>
+                                  {entry.rep.responder_name} · {new Date(entry.rep.created_at_ms).toLocaleString()}
+                                </div>
+                                <div style={{ whiteSpace: "pre-wrap" }}>{entry.rep.body_text}</div>
+                              </div>
+                            ) : (
+                              <div
+                                key={entry.id}
+                                style={{
+                                  padding: "8px 10px",
+                                  borderRadius: 8,
+                                  background:
+                                    entry.fu.action === "reopen"
+                                      ? "rgba(244,63,94,0.08)"
+                                      : "var(--bg-surface, rgba(255,255,255,0.04))",
+                                  border:
+                                    entry.fu.action === "reopen"
+                                      ? "1px solid rgba(244,63,94,0.32)"
+                                      : "1px solid var(--border-subtle)",
+                                  fontSize: 12,
+                                  lineHeight: 1.55,
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 3 }}>
+                                  <span style={{ fontWeight: 700, color: entry.fu.action === "reopen" ? "#fb7185" : "var(--text-primary)" }}>
+                                    {entry.fu.action === "reopen" ? t("app.fbUserReopenTag") : t("app.fbUserFollowupTag")}
+                                  </span>
+                                  {entry.fu.app_version && (
+                                    <code style={{ fontSize: 10.5 }}>v{entry.fu.app_version}</code>
+                                  )}
+                                  {entry.fu.rating && (
+                                    <span style={{ fontSize: 11, color: "#fbbf24", fontWeight: 700 }}>
+                                      {t("app.fbRatingBadge", { rating: entry.fu.rating })}
+                                    </span>
+                                  )}
+                                  {entry.fu.has_diagnostic_log && (
+                                    <span style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
+                                      · {t("app.fbFollowupLogAttached")}
+                                    </span>
+                                  )}
+                                  {(entry.fu.screenshot_count ?? 0) > 0 && (
+                                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                      · {t("app.fbFollowupShotsAttached", { count: entry.fu.screenshot_count ?? 0 })}
+                                    </span>
+                                  )}
+                                  <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: "auto" }}>
+                                    {new Date(entry.fu.created_at_ms).toLocaleString()}
+                                  </span>
+                                </div>
+                                <div style={{ whiteSpace: "pre-wrap" }}>{entry.fu.body_text}</div>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {t("app.fbWaitingReplyHint")}
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                        {isClosed ? (
+                          <>
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                              onClick={() => openFollowupComposer(item, "comment")}
+                            >
+                              {t("app.fbReviewBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              className="kr-btn primary"
+                              style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                              onClick={() => openFollowupComposer(item, "reopen")}
+                            >
+                              {t("app.fbReopenWithLogsBtn")}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
+                            onClick={() => openFollowupComposer(item, "comment")}
+                          >
+                            {t("app.fbAddCommentBtn")}
+                          </button>
+                        )}
+                      </div>
+
+                      {isComposingThis && activeFollowup && (
+                        <form
+                          onSubmit={(e) => void handleFollowupSubmit(e, item)}
+                          onPaste={(e) => {
+                            const items = e.clipboardData?.items;
+                            if (!items) return;
+                            for (let i = 0; i < items.length; i += 1) {
+                              const it = items[i];
+                              if (it && it.type.startsWith("image/")) {
+                                const file = it.getAsFile();
+                                if (file) appendFollowupImageFile(file);
+                              }
+                            }
+                          }}
                           style={{
                             marginTop: 4,
-                            padding: "8px 10px",
+                            padding: "10px",
                             borderRadius: 8,
-                            background: "var(--accent-soft)",
-                            border: "1px solid var(--accent-border)",
-                            fontSize: 12,
-                            lineHeight: 1.55,
+                            background: "var(--bg-surface, rgba(0,0,0,0.22))",
+                            border:
+                              activeFollowup.mode === "reopen"
+                                ? "1px solid rgba(244,63,94,0.35)"
+                                : "1px solid var(--accent-border)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
                           }}
                         >
-                          <div style={{ fontWeight: 700, marginBottom: 3 }}>
-                            {rep.responder_name} · {new Date(rep.created_at_ms).toLocaleString()}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 12, fontWeight: 700 }}>
+                              {activeFollowup.mode === "reopen"
+                                ? t("app.fbComposerTitleReopen")
+                                : t("app.fbComposerTitleComment")}
+                            </span>
+                            {prevVer && (
+                              <code style={{ fontSize: 10.5, color: "var(--accent-text)" }}>
+                                {t("app.fbComposerVersionJump", { next: appVersion, prev: prevVer })}
+                              </code>
+                            )}
                           </div>
-                          <div style={{ whiteSpace: "pre-wrap" }}>{rep.body_text}</div>
-                        </div>
-                      ))
-                    ) : (
-                      <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                        {t("app.fbWaitingReplyHint")}
-                      </div>
-                    )}
-                  </div>
-                ))
+
+                          {activeFollowup.mode === "comment" && isClosed && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                {t("app.fbComposerRatingLabel")}:
+                              </span>
+                              {[1, 2, 3, 4, 5].map((star) => (
+                                <button
+                                  key={star}
+                                  type="button"
+                                  className={`kr-btn ${fuRating === star ? "primary" : ""}`}
+                                  style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11.5 }}
+                                  onClick={() => setFuRating((prev) => (prev === star ? null : star))}
+                                >
+                                  ★ {star}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          <textarea
+                            className="kr-input"
+                            rows={3}
+                            required
+                            value={fuText}
+                            onChange={(e) => setFuText(e.target.value)}
+                            placeholder={
+                              activeFollowup.mode === "reopen"
+                                ? t("app.fbComposerPlaceholderReopen", { version: appVersion })
+                                : t("app.fbComposerPlaceholderComment")
+                            }
+                            style={{ resize: "vertical", minHeight: 72, padding: "7px 9px", lineHeight: 1.5 }}
+                          />
+
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 }}>
+                            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, cursor: "pointer" }}>
+                              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={fuConsentVersion}
+                                  onChange={(e) => setFuConsentVersion(e.target.checked)}
+                                />
+                                <span>{t("app.fbConsentVersion")}</span>
+                              </span>
+                              <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>v{appVersion}</code>
+                            </label>
+
+                            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                              <input
+                                type="checkbox"
+                                checked={fuConsentSystem}
+                                onChange={(e) => setFuConsentSystem(e.target.checked)}
+                              />
+                              <span>{t("app.fbConsentSystem")}</span>
+                            </label>
+
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={fuConsentLogs}
+                                  onChange={(e) => setFuConsentLogs(e.target.checked)}
+                                />
+                                <span>{t("app.fbConsentLogs")}</span>
+                              </label>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 20 }}>
+                                <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                  {t("app.fbConsentLogsMeta", {
+                                    lines: logSnapshot?.total_lines ?? 0,
+                                    alerts: logSnapshot?.warn_error_count ?? 0,
+                                  })}
+                                </code>
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                                  onClick={() => {
+                                    if (!logSnapshot) void refreshDiagSnapshot(false);
+                                    setFuShowLogPreview((v) => !v);
+                                  }}
+                                >
+                                  {fuShowLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
+                                </button>
+                              </div>
+                              {fuShowLogPreview && (
+                                <pre
+                                  style={{
+                                    margin: "2px 0 0 20px",
+                                    padding: "6px 8px",
+                                    maxHeight: 120,
+                                    overflow: "auto",
+                                    borderRadius: 6,
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--border-subtle)",
+                                    fontSize: 10,
+                                    lineHeight: 1.4,
+                                    whiteSpace: "pre-wrap",
+                                    wordBreak: "break-all",
+                                  }}
+                                >
+                                  {logSnapshot?.log_text || "—"}
+                                </pre>
+                              )}
+                            </div>
+
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              {fuScreenshots.length < 3 && (
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
+                                  onClick={() => fuFileInputRef.current?.click()}
+                                >
+                                  {t("app.fbAddScreenshotBtn")}
+                                </button>
+                              )}
+                              <input
+                                ref={fuFileInputRef}
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                multiple
+                                style={{ display: "none" }}
+                                onChange={(e) => {
+                                  const files = Array.from(e.target.files ?? []);
+                                  files.slice(0, 3 - fuScreenshots.length).forEach(appendFollowupImageFile);
+                                  e.target.value = "";
+                                }}
+                              />
+                              {fuScreenshots.map((shot, idx) => (
+                                <span
+                                  key={idx}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    padding: "2px 6px",
+                                    borderRadius: 5,
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--border-subtle)",
+                                    fontSize: 10.5,
+                                  }}
+                                >
+                                  {shot.file_name}
+                                  <button
+                                    type="button"
+                                    style={{ border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer", padding: 0 }}
+                                    onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
+                              onClick={() => setActiveFollowup(null)}
+                            >
+                              {t("app.cancel")}
+                            </button>
+                            <button
+                              type="submit"
+                              className="kr-btn primary"
+                              style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
+                              disabled={fuSubmitting || fuText.trim().length < 2}
+                            >
+                              {fuSubmitting
+                                ? t("app.fbComposerSubmitting")
+                                : activeFollowup.mode === "reopen"
+                                ? t("app.fbComposerSubmitReopen")
+                                : t("app.fbComposerSubmitComment")}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           )}

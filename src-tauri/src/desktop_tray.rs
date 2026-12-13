@@ -229,6 +229,36 @@ fn build_tray_menu(
     Ok((menu, tooltip))
 }
 
+#[cfg(target_os = "linux")]
+fn linux_appindicator_available() -> bool {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    // On Linux (`<dlfcn.h>`), `RTLD_LAZY = 0x00001` and `RTLD_LOCAL = 0` (implicit default).
+    const RTLD_LAZY_LOCAL: c_int = 0x00001;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    const CANDIDATES: &[&CStr] = &[
+        c"libayatana-appindicator3.so.1",
+        c"libappindicator3.so.1",
+        c"libayatana-appindicator3.so",
+        c"libappindicator3.so",
+    ];
+
+    for &lib in CANDIDATES {
+        let handle = unsafe { dlopen(lib.as_ptr(), RTLD_LAZY_LOCAL) };
+        if !handle.is_null() {
+            let _ = unsafe { dlclose(handle) };
+            return true;
+        }
+    }
+    false
+}
+
 pub fn setup_desktop_tray(app: &AppHandle) {
     #[cfg(mobile)]
     {
@@ -237,6 +267,14 @@ pub fn setup_desktop_tray(app: &AppHandle) {
     #[cfg(not(mobile))]
     {
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+        #[cfg(target_os = "linux")]
+        if !linux_appindicator_available() {
+            tracing::warn!(
+                "Linux system tray disabled: neither libayatana-appindicator3 nor libappindicator3 is installed; continuing without tray icon"
+            );
+            return;
+        }
 
         let Ok((menu, tooltip)) = build_tray_menu(app) else {
             return;
@@ -330,7 +368,27 @@ pub fn setup_desktop_tray(app: &AppHandle) {
         if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
-        let _ = builder.build(app);
+        #[cfg(target_os = "linux")]
+        {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build(app))) {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        %err,
+                        "Linux system tray initialization failed; continuing without tray icon"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "Linux system tray initialization panicked (missing/broken appindicator library); continuing without tray icon"
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = builder.build(app);
+        }
     }
 }
 

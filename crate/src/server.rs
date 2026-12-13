@@ -11429,8 +11429,9 @@ impl SlidingMinRttEstimator {
 /// and adaptive 0-RTT FEC suppression.
 #[derive(Debug)]
 pub(crate) struct VideoQosController {
-    in_flight: VecDeque<(u32, Instant, usize)>,
-    recent_ooo_sent: VecDeque<(u32, Instant, usize)>,
+    in_flight: VecDeque<(u32, Instant, usize, u32)>,
+    recent_ooo_sent: VecDeque<(u32, Instant, usize, u32)>,
+    prev_sent_at: Option<Instant>,
     peer_supports_ack: bool,
     h264_active: bool,
     is_wan_default: bool,
@@ -11448,6 +11449,7 @@ pub(crate) struct VideoQosController {
     replies_after_bitrate_reduction: Option<u32>,
     samples_since_restore: Option<u8>,
     restore_hold_samples: u8,
+    restore_hold_until: Option<Instant>,
     recent_encode_times: VecDeque<Instant>,
     delay_history: VecDeque<f64>,
     old_avg_delay_ms: f64,
@@ -11492,6 +11494,7 @@ impl VideoQosController {
     const ADJUST_RATIO_INTERVAL: Duration = Duration::from_millis(3000);
     const RESTORE_GUARD_SAMPLES: u8 = 5;
     const RESTORE_HOLD_SAMPLES: u8 = 12;
+    const MIN_INTERACTIVE_FPS: u32 = 6;
     const MAX_PLI_DEFERRAL: Duration = Duration::from_millis(400);
     const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(2200);
     const CEILING_MEMORY_TTL: Duration = Duration::from_millis(2600);
@@ -11519,6 +11522,7 @@ impl VideoQosController {
         Self {
             in_flight: VecDeque::with_capacity(24),
             recent_ooo_sent: VecDeque::with_capacity(16),
+            prev_sent_at: None,
             peer_supports_ack: false,
             h264_active: false,
             is_wan_default: is_wan_or_relay,
@@ -11536,6 +11540,7 @@ impl VideoQosController {
             replies_after_bitrate_reduction: None,
             samples_since_restore: None,
             restore_hold_samples: 0,
+            restore_hold_until: None,
             recent_encode_times: VecDeque::with_capacity(16),
             delay_history: VecDeque::with_capacity(Self::HISTORY_DELAY_LEN),
             old_avg_delay_ms: 0.0,
@@ -11582,6 +11587,7 @@ impl VideoQosController {
         let now = Instant::now();
         self.in_flight.clear();
         self.recent_ooo_sent.clear();
+        self.prev_sent_at = None;
         self.h264_active = false;
         self.is_wan_default = is_wan_or_relay;
         self.current_fps = (if is_wan_or_relay { 30 } else { 60 }).min(self.fps_cap.max(1));
@@ -11595,6 +11601,7 @@ impl VideoQosController {
         self.replies_after_bitrate_reduction = None;
         self.samples_since_restore = None;
         self.restore_hold_samples = 0;
+        self.restore_hold_until = None;
         self.recent_encode_times.clear();
         self.delay_history.clear();
         self.old_avg_delay_ms = 0.0;
@@ -12021,7 +12028,7 @@ impl VideoQosController {
                 break;
             }
         }
-        while let Some(&(_, oldest_ooo, _)) = self.recent_ooo_sent.front() {
+        while let Some(&(_, oldest_ooo, ..)) = self.recent_ooo_sent.front() {
             if now.saturating_duration_since(oldest_ooo) >= Duration::from_millis(600) {
                 self.recent_ooo_sent.pop_front();
             } else {
@@ -12031,12 +12038,21 @@ impl VideoQosController {
         if !changed || encoded_bytes == 0 {
             return;
         }
+        let send_gap_ms = self
+            .prev_sent_at
+            .map(|prev| {
+                now.saturating_duration_since(prev)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32
+            })
+            .unwrap_or(0);
+        self.prev_sent_at = Some(now);
         if self.recent_encode_times.len() >= 16 {
             self.recent_encode_times.pop_front();
         }
         self.recent_encode_times.push_back(now);
 
-        while let Some(&(_, oldest, _)) = self.in_flight.front() {
+        while let Some(&(_, oldest, ..)) = self.in_flight.front() {
             if now.saturating_duration_since(oldest) >= Duration::from_millis(4500) {
                 self.in_flight.pop_front();
             } else {
@@ -12044,12 +12060,12 @@ impl VideoQosController {
             }
         }
         if let Some(pos) = self.in_flight.iter().position(|&(s, ..)| s == seq) {
-            self.in_flight[pos] = (seq, now, encoded_bytes);
+            self.in_flight[pos] = (seq, now, encoded_bytes, send_gap_ms);
         } else {
             if self.in_flight.len() >= 64 {
                 self.in_flight.pop_front();
             }
-            self.in_flight.push_back((seq, now, encoded_bytes));
+            self.in_flight.push_back((seq, now, encoded_bytes, send_gap_ms));
         }
 
         let est_bps = self.estimated_budget_bps();
@@ -12104,10 +12120,12 @@ impl VideoQosController {
                             4 => 14,
                             _ => 6,
                         };
+                        let fps_cap = self.fps_cap.clamp(1, 144);
+                        let interactive_floor = Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1);
                         self.current_fps = self
                             .current_fps
                             .min(tier_fps_cap)
-                            .clamp(1, self.fps_cap.clamp(1, 144));
+                            .clamp(interactive_floor, fps_cap);
                     }
                     if self.quality_tier >= 3 {
                         kuku_proto::record_diag(
@@ -12211,7 +12229,7 @@ impl VideoQosController {
             .iter()
             .position(|&(s, ..)| s == ack.acked_seq)
         {
-            let (_, sent_at, b_len) = self.in_flight.remove(pos).expect("pos valid");
+            let (_, sent_at, b_len, send_gap_ms) = self.in_flight.remove(pos).expect("pos valid");
             let mut idx = 0;
             while idx < self.in_flight.len() {
                 if self.in_flight[idx].0 < ack.acked_seq {
@@ -12226,23 +12244,31 @@ impl VideoQosController {
                     idx += 1;
                 }
             }
-            Some((sent_at, b_len))
+            Some((sent_at, b_len, send_gap_ms))
         } else if let Some(pos) = self
             .recent_ooo_sent
             .iter()
             .position(|&(s, ..)| s == ack.acked_seq)
         {
-            let (_, sent_at, b_len) = self.recent_ooo_sent.remove(pos).expect("pos valid");
-            Some((sent_at, b_len))
+            let (_, sent_at, b_len, send_gap_ms) =
+                self.recent_ooo_sent.remove(pos).expect("pos valid");
+            Some((sent_at, b_len, send_gap_ms))
         } else {
             None
         };
-        let Some((sent_at, _bytes)) = matched else {
+        let Some((sent_at, _bytes, send_gap_ms)) = matched else {
             return;
         };
         self.last_ack_at = Some(now);
 
-        let rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        let raw_rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        let is_dpb_hold = send_gap_ms >= 180
+            && f64::from(ack.render_delay_ms) >= (send_gap_ms as f64) * 0.65;
+        let rtt_ms = if is_dpb_hold {
+            (raw_rtt_ms - f64::from(ack.render_delay_ms.saturating_sub(32))).max(1.0)
+        } else {
+            raw_rtt_ms
+        };
         self.latest_rtt_ms = rtt_ms;
 
         // 2-sample `delay_history` (`old_avg` vs `avg_delay`) + `SlidingMinRttEstimator` (20 samples & 10s):
@@ -12264,8 +12290,12 @@ impl VideoQosController {
         self.baseline_rtt_ms = Some(base_rtt_ms);
         let queue_delay_ms = (avg_delay_ms - base_rtt_ms).max(0.0);
         let inst_queue_delay_ms = (rtt_ms - base_rtt_ms).max(0.0);
-        let render_bloat_ms = f64::from(ack.render_delay_ms.saturating_sub(16));
-        let eff_delay_ms = 25.0 + queue_delay_ms + render_bloat_ms;
+        let render_bloat_ms = if is_dpb_hold {
+            0.0
+        } else {
+            f64::from(ack.render_delay_ms.saturating_sub(16))
+        };
+        let eff_delay_ms = 25.0 + queue_delay_ms.max(render_bloat_ms);
         self.latest_eff_delay_ms = eff_delay_ms;
 
         // Trendline delay-gradient estimator for gentle pre-150ms bitrate smoothing:
@@ -12318,13 +12348,20 @@ impl VideoQosController {
         if let Some(since) = self.samples_since_restore {
             if since < Self::RESTORE_GUARD_SAMPLES && eff_delay_ms >= 150.0 {
                 self.fec.on_sustained_overuse();
+                let fps_cap = self.fps_cap.clamp(1, 144);
+                let rollback_floor = if self.is_fps_dynamic() {
+                    Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1)
+                } else {
+                    1
+                };
                 self.current_fps = self
                     .current_fps
                     .saturating_sub((self.current_fps / 4).max(1))
-                    .clamp(1, self.fps_cap.clamp(1, 144));
+                    .clamp(rollback_floor, fps_cap);
                 self.target_ratio = (self.target_ratio * 0.8).max(ratio_floor);
                 self.samples_since_restore = None;
                 self.restore_hold_samples = Self::RESTORE_HOLD_SAMPLES;
+                self.restore_hold_until = Some(now + Duration::from_millis(1500));
                 self.quick_increase_fps_count = 0;
                 self.fps_bad_samples = 0;
                 self.ratio_good_samples = 0;
@@ -12342,8 +12379,15 @@ impl VideoQosController {
             }
         }
 
+        if self.restore_hold_until.is_some_and(|u| now >= u) {
+            self.restore_hold_samples = 0;
+            self.restore_hold_until = None;
+        }
         let allow_upward_probe = if self.restore_hold_samples > 0 {
             self.restore_hold_samples -= 1;
+            if self.restore_hold_samples == 0 {
+                self.restore_hold_until = None;
+            }
             false
         } else {
             true
@@ -12420,6 +12464,7 @@ impl VideoQosController {
             let eff_ratio = self.target_ratio();
             let (min_fps, raw_normal_fps) = Self::fps_anchors_for_ratio(eff_ratio);
             let normal_fps = raw_normal_fps.min(fps_cap);
+            let interactive_floor = Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1);
 
             if eff_delay_ms < 50.0 {
                 self.fps_bad_samples = 0;
@@ -12454,6 +12499,12 @@ impl VideoQosController {
                 self.quick_increase_fps_count = 0;
                 if self.current_fps >= min_fps {
                     self.current_fps = min_fps.max(self.current_fps).min(fps_cap);
+                } else if allow_upward_probe {
+                    let prev = self.current_fps;
+                    self.current_fps = (self.current_fps + 1).min(min_fps).min(fps_cap);
+                    if self.current_fps > prev {
+                        stepped_up = true;
+                    }
                 } else {
                     self.current_fps = self.current_fps.min(fps_cap);
                 }
@@ -12478,11 +12529,15 @@ impl VideoQosController {
                     } else {
                         (((dividend_ms as f64) / eff_delay_ms).floor() as u32).min(divide_fps)
                     };
-                    let cut_floor = if eff_delay_ms < 200.0 { min_fps } else { 1 };
+                    let cut_floor = if eff_delay_ms < 200.0 {
+                        min_fps.max(interactive_floor)
+                    } else {
+                        interactive_floor
+                    };
                     self.current_fps = raw_target.max(cut_floor).min(self.current_fps);
                 }
             }
-            self.current_fps = self.current_fps.clamp(1, fps_cap.min(144));
+            self.current_fps = self.current_fps.clamp(interactive_floor, fps_cap);
         }
 
         if stepped_up {
@@ -12504,7 +12559,7 @@ impl VideoQosController {
             let active_non_stale_in_flight = self
                 .in_flight
                 .iter()
-                .filter(|&&(_, ts, _)| {
+                .filter(|&&(_, ts, ..)| {
                     now.saturating_duration_since(ts) < Self::IN_FLIGHT_SAFETY_TIMEOUT
                 })
                 .count();
@@ -12514,7 +12569,7 @@ impl VideoQosController {
             if !self.h264_active || self.in_flight.len() < 4 {
                 return true;
             }
-            return self.in_flight.front().is_some_and(|&(_, oldest, _)| {
+            return self.in_flight.front().is_some_and(|&(_, oldest, ..)| {
                 now.saturating_duration_since(oldest) >= Self::IN_FLIGHT_SAFETY_TIMEOUT
             });
         }
@@ -12527,10 +12582,10 @@ impl VideoQosController {
             let active_bytes: usize = self
                 .in_flight
                 .iter()
-                .filter(|&&(_, ts, _)| {
+                .filter(|&&(_, ts, ..)| {
                     now.saturating_duration_since(ts) < Self::IN_FLIGHT_SAFETY_TIMEOUT
                 })
-                .map(|&(_, _, b)| b)
+                .map(|&(_, _, b, _)| b)
                 .sum();
             if active_bytes < self.max_in_flight_wan_bytes()
                 && self.in_flight.len() < self.max_in_flight_wan()
@@ -12541,7 +12596,7 @@ impl VideoQosController {
             return true;
         }
         match self.in_flight.front() {
-            Some(&(_, oldest, _)) => {
+            Some(&(_, oldest, ..)) => {
                 now.saturating_duration_since(oldest) >= Self::IN_FLIGHT_SAFETY_TIMEOUT
             }
             None => true,
@@ -12569,7 +12624,7 @@ impl VideoQosController {
             && self
                 .in_flight
                 .front()
-                .is_some_and(|&(_, oldest_ts, _)| {
+                .is_some_and(|&(_, oldest_ts, ..)| {
                     now.saturating_duration_since(oldest_ts) >= stall_thresh
                 })
             && self
@@ -17466,5 +17521,165 @@ mod tests {
         );
 
         hub.remove_session(sid);
+    }
+
+    #[test]
+    fn still_mode_dpb_hold_does_not_trigger_congestion_cuts() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        let _ = qos.take_force_keyframe();
+        let t0 = Instant::now();
+
+        // Establish 30ms healthy baseline RTT
+        qos.record_frame_enqueued(1, 16_384, true, t0);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(30),
+        );
+        let baseline_fps = qos.current_fps();
+        let baseline_ratio = qos.target_ratio();
+
+        // Simulate 4 FPS still mode (`send_gap_ms = 250ms`) with Android MediaCodec 1-frame DPB hold
+        // (`render_delay_ms = 240ms`, `rtt = 270ms`): must NOT cut FPS or bitrate!
+        let mut ts = t0;
+        for seq in 2..=8u32 {
+            ts += Duration::from_millis(250);
+            qos.record_frame_enqueued(seq, 8_192, true, ts);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    render_delay_ms: 240,
+                    ..Default::default()
+                },
+                ts + Duration::from_millis(270),
+            );
+        }
+        assert!(
+            qos.current_fps() >= baseline_fps,
+            "1-frame DPB hold during 4 FPS still mode must not drop FPS (baseline={baseline_fps}, got={})",
+            qos.current_fps()
+        );
+        assert!(
+            qos.target_ratio() >= baseline_ratio - 1e-4,
+            "1-frame DPB hold during 4 FPS still mode must not cut target_ratio (baseline={baseline_ratio}, got={})",
+            qos.target_ratio()
+        );
+        assert!(qos.latest_eff_delay_ms < 100.0);
+    }
+
+    #[test]
+    fn severe_congestion_floors_interactive_fps_at_min_interactive_fps() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        let _ = qos.take_force_keyframe();
+        let t0 = Instant::now();
+
+        // Establish low baseline RTT (25ms)
+        qos.record_frame_enqueued(1, 8_192, true, t0);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                render_delay_ms: 6,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(25),
+        );
+
+        // Sustained severe congestion (`eff_delay_ms >= 500ms`) across many ACKs
+        for i in 2..=25u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 40);
+            qos.record_frame_enqueued(i, 32_768, true, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    render_delay_ms: 40,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(600),
+            );
+        }
+        assert!(qos.latest_eff_delay_ms >= 500.0);
+        assert_eq!(
+            qos.effective_stream_fps(60, true),
+            VideoQosController::MIN_INTERACTIVE_FPS,
+            "severe congestion must floor interactive FPS at 6 rather than collapsing to 1 FPS"
+        );
+        assert_eq!(qos.current_fps(), 6);
+    }
+
+    #[test]
+    fn restore_hold_expires_by_wall_clock_and_recovers_in_100_to_150ms_band() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        let _ = qos.take_force_keyframe();
+        let t0 = Instant::now();
+
+        // Establish 25ms baseline and drive 3 clean samples to step 30 -> 35 FPS and arm restore guard
+        for seq in 1..=3u32 {
+            let sent = t0 + Duration::from_millis(u64::from(seq) * 20);
+            qos.record_frame_enqueued(seq, 4_096, true, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    render_delay_ms: 6,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(25),
+            );
+        }
+        assert_eq!(qos.current_fps(), 35);
+
+        // Trigger restore rollback -> sets `restore_hold_samples = 12` and `restore_hold_until = now + 1500ms`
+        let sent4 = t0 + Duration::from_millis(100);
+        qos.record_frame_enqueued(4, 4_096, true, sent4);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 4,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            sent4 + Duration::from_millis(310),
+        );
+        assert!(qos.restore_hold_samples > 0);
+        assert!(qos.restore_hold_until.is_some());
+
+        // Drop `current_fps` below `min_fps` (`10`) manually/via congestion, then advance wall clock >= 1.5s
+        // with only 1 ACK at steady ~120ms (`[100, 150)ms` band): `restore_hold` must expire by wall clock
+        // even before 12 samples arrive, and `[100, 150)ms` must step FPS upward toward `min_fps`!
+        qos.current_fps = 6;
+        let t_after_hold = sent4 + Duration::from_millis(310 + 1550);
+        // Set baseline=25ms, send two samples at ~120ms RTT so `avg_delay_ms = 120`, `queue_delay = 95`, `eff_delay = 120ms`
+        qos.record_frame_enqueued(5, 4_096, true, t_after_hold);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 5,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            t_after_hold + Duration::from_millis(120),
+        );
+        qos.record_frame_enqueued(6, 4_096, true, t_after_hold + Duration::from_millis(180));
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 6,
+                render_delay_ms: 8,
+                ..Default::default()
+            },
+            t_after_hold + Duration::from_millis(180 + 120),
+        );
+        assert_eq!(qos.restore_hold_samples, 0);
+        assert!(qos.restore_hold_until.is_none());
+        assert!(
+            qos.current_fps() > 6,
+            "after 1.5s wall-clock hold expiry, [100, 150)ms steady delay must step FPS upward toward min_fps (got {})",
+            qos.current_fps()
+        );
     }
 }
