@@ -2285,6 +2285,52 @@ mod macos_vt {
     }
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn clamp_win_cpu_mft_dims(w: u32, h: u32, cap_720p: bool) -> (u32, u32) {
+    let mut dw = (w & !1).max(16);
+    let mut dh = (h & !1).max(16);
+    let (long_cap, short_cap) = if cap_720p { (1280u32, 720u32) } else { (1920u32, 1080u32) };
+    let (cap_w, cap_h) = if dw >= dh {
+        (long_cap, short_cap)
+    } else {
+        (short_cap, long_cap)
+    };
+    if dw > cap_w || dh > cap_h {
+        let scale_w = (cap_w as f64) / (dw as f64);
+        let scale_h = (cap_h as f64) / (dh as f64);
+        let scale = scale_w.min(scale_h);
+        dw = (((dw as f64 * scale).round() as u32) & !1).clamp(16, cap_w);
+        dh = (((dh as f64 * scale).round() as u32) & !1).clamp(16, cap_h);
+    }
+    (dw, dh)
+}
+
+/// Returns `(nominal_init_fps, runtime_fps_cap, clamped_bitrate_bps)` for Windows MFTs.
+/// Synchronous hardware MFTs (`is_sw_cpu_mft == false`) keep full hardware headroom (`144 FPS`, `60 Mbps`),
+/// while true CPU MFT (`CLSID_CMS_H264_ENCODER_MFT`, `is_sw_cpu_mft == true`) raises manual ceilings to
+/// `60 FPS` and `20 Mbps` (while keeping `<= 1920x1080` dimension safety clamp in `clamp_win_cpu_mft_dims`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_win_mft_ceilings(
+    is_sw_cpu_mft: bool,
+    fps: u32,
+    bitrate_bps: u32,
+) -> (u32, u32, u32) {
+    let fps_clamped = fps.clamp(1, 144);
+    if is_sw_cpu_mft {
+        (
+            fps.clamp(15, 60),
+            fps_clamped.min(60),
+            bitrate_bps.clamp(100_000, 20_000_000),
+        )
+    } else {
+        (
+            fps_clamped.max(15),
+            fps_clamped,
+            bitrate_bps.clamp(100_000, 60_000_000),
+        )
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_mf {
     use std::mem::ManuallyDrop;
@@ -2309,7 +2355,8 @@ mod win_mf {
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
         MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute,
+        MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
         MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -2367,6 +2414,29 @@ mod win_mf {
     static WIN_ASYNC_MFT_DISABLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    fn record_mft_warn_once(reason: &str) {
+        static LOGGED_REASONS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        > = std::sync::OnceLock::new();
+        let lock = LOGGED_REASONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let should_log = if let Ok(mut set) = lock.lock() {
+            if set.contains(reason) {
+                false
+            } else {
+                if set.len() >= 64 {
+                    set.clear();
+                }
+                set.insert(reason.to_owned());
+                true
+            }
+        } else {
+            true
+        };
+        if should_log {
+            kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.encoder", reason);
+        }
+    }
+
     struct SendEventGen(windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator);
     // SAFETY: `IMFMediaEventGenerator::GetEvent` is thread-safe across MTA threads initialized
     // with `CoInitializeEx(None, COINIT_MULTITHREADED)`.
@@ -2380,6 +2450,7 @@ mod win_mf {
         _d3d11_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
         async_event_rx: Option<std::sync::mpsc::Receiver<u32>>,
         is_async_mft: bool,
+        is_sw_cpu_mft: bool,
         cpu_720p_cap: bool,
         is_shut_down: bool,
         provides_output_samples: bool,
@@ -2481,39 +2552,11 @@ mod win_mf {
         /// fallback dimensions to `1920x1080` (proportional) so `1920x1080` encodes 1:1 unscaled
         /// and 2K/4K screens on GPU-less Windows Servers encode at crisp `1920x1080`!
         fn clamp_cpu_mft_dims(w: u32, h: u32) -> (u32, u32) {
-            let mut dw = (w & !1).max(16);
-            let mut dh = (h & !1).max(16);
-            let (cap_w, cap_h) = if dw >= dh {
-                (1920u32, 1080u32)
-            } else {
-                (1080u32, 1920u32)
-            };
-            if dw > cap_w || dh > cap_h {
-                let scale_w = (cap_w as f64) / (dw as f64);
-                let scale_h = (cap_h as f64) / (dh as f64);
-                let scale = scale_w.min(scale_h);
-                dw = (((dw as f64 * scale).round() as u32) & !1).clamp(16, cap_w);
-                dh = (((dh as f64 * scale).round() as u32) & !1).clamp(16, cap_h);
-            }
-            (dw, dh)
+            super::clamp_win_cpu_mft_dims(w, h, false)
         }
 
         fn clamp_cpu_mft_720p_dims(w: u32, h: u32) -> (u32, u32) {
-            let mut dw = (w & !1).max(16);
-            let mut dh = (h & !1).max(16);
-            let (cap_w, cap_h) = if dw >= dh {
-                (1280u32, 720u32)
-            } else {
-                (720u32, 1280u32)
-            };
-            if dw > cap_w || dh > cap_h {
-                let scale_w = (cap_w as f64) / (dw as f64);
-                let scale_h = (cap_h as f64) / (dh as f64);
-                let scale = scale_w.min(scale_h);
-                dw = (((dw as f64 * scale).round() as u32) & !1).clamp(16, cap_w);
-                dh = (((dh as f64 * scale).round() as u32) & !1).clamp(16, cap_h);
-            }
-            (dw, dh)
+            super::clamp_win_cpu_mft_dims(w, h, true)
         }
 
         unsafe fn tag_bt709_studio_color(mt: &IMFMediaType) {
@@ -2529,7 +2572,7 @@ mod win_mf {
             api: &ICodecAPI,
             dims: (u32, u32),
             bps_clamped: u32,
-            is_async_hw: bool,
+            is_hw_mft: bool,
             explicit_qp: Option<(u32, u32)>,
             prev_qp: &mut (u32, u32),
         ) {
@@ -2552,7 +2595,7 @@ mod win_mf {
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
                 let mut qp_min = raw_qmin.clamp(10, 36);
-                if !is_async_hw {
+                if !is_hw_mft {
                     qp_min = qp_min.max(18);
                 }
                 let qp_max = raw_qmax.clamp(qp_min + 4, 48);
@@ -2572,7 +2615,7 @@ mod win_mf {
             api: &ICodecAPI,
             dims: (u32, u32),
             bps_clamped: u32,
-            is_async_hw: bool,
+            is_hw_mft: bool,
             chosen_prof: u32,
             explicit_qp: Option<(u32, u32)>,
             qp_state: &mut (u32, u32),
@@ -2595,18 +2638,18 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_AVEncMPVSceneDetection, &v_zero);
                 let v_refs = make_variant_u32(2);
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_refs);
-                if is_async_hw && chosen_prof >= H264_PROFILE_MAIN {
+                if is_hw_mft && chosen_prof >= H264_PROFILE_MAIN {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
-                } else if !is_async_hw {
+                } else if !is_hw_mft {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
                 }
 
                 // QualityVsSpeed=35 on GPU MFTs (AMF/NVENC/QSV) enables full CABAC/8x8 RDO & deblocking
                 // in <2ms so ClearType text over complex desktop wallpapers stays razor-sharp;
                 // QualityVsSpeed=0 + bounded worker threads on CPU fallback cuts software CPU load >55%.
-                let v_speed = make_variant_u32(if is_async_hw { 35 } else { 0 });
+                let v_speed = make_variant_u32(if is_hw_mft { 35 } else { 0 });
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
-                let cpu_threads = if is_async_hw {
+                let cpu_threads = if is_hw_mft {
                     4u32
                 } else {
                     std::thread::available_parallelism()
@@ -2651,7 +2694,7 @@ mod win_mf {
                     api,
                     (w_px, h_px),
                     bps_clamped,
-                    is_async_hw,
+                    is_hw_mft,
                     explicit_qp,
                     qp_state,
                 );
@@ -2698,6 +2741,7 @@ mod win_mf {
                     Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
                 d3d11_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
                 is_async_mft: bool,
+                is_sw_cpu_mft: bool,
                 cpu_720p_cap: bool,
                 even_w: u32,
                 even_h: u32,
@@ -2706,11 +2750,10 @@ mod win_mf {
 
             let orig_even_w = (width & !1).max(16);
             let orig_even_h = (height & !1).max(16);
-            let fps_clamped = fps.clamp(1, 144);
-            let hw_nominal_mft_fps = fps_clamped.max(15);
-            let cpu_nominal_mft_fps = fps.clamp(15, 30);
-            let hw_bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
-            let cpu_bps_clamped = bitrate_bps.clamp(100_000, 8_000_000);
+            let (hw_nominal_mft_fps, hw_runtime_fps, hw_bps_clamped) =
+                super::compute_win_mft_ceilings(false, fps, bitrate_bps);
+            let (cpu_nominal_mft_fps, cpu_runtime_fps, cpu_bps_clamped) =
+                super::compute_win_mft_ceilings(true, fps, bitrate_bps);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2718,15 +2761,17 @@ mod win_mf {
 
                 let init_mft = |mft: &IMFTransform,
                                 is_async: bool,
+                                is_sw_cpu: bool,
                                 w_px: u32,
                                 h_px: u32|
                  -> Result<InitializedMftConfig, String> {
-                    let nominal_mft_fps = if is_async {
+                    let is_hw = !is_sw_cpu;
+                    let nominal_mft_fps = if is_hw {
                         hw_nominal_mft_fps
                     } else {
                         cpu_nominal_mft_fps
                     };
-                    let eff_bps = if is_async {
+                    let eff_bps = if is_hw {
                         hw_bps_clamped
                     } else {
                         cpu_bps_clamped
@@ -2750,7 +2795,7 @@ mod win_mf {
                             api,
                             (w_px, h_px),
                             eff_bps,
-                            is_async,
+                            is_hw,
                             H264_PROFILE_HIGH,
                             explicit_qp_bounds,
                             &mut qp_state,
@@ -2785,12 +2830,12 @@ mod win_mf {
                         1,
                     );
                     Self::tag_bt709_studio_color(&out_type);
-                    // Cascade `MF_MT_FRAME_RATE` across deduplicated `[nominal_mft_fps, 60, 30]`
-                    // so Windows 10 / Server SKUs where `mfh264enc.dll` enforces Level 4.1 `MaxMBPS`
-                    // (`1920x1080 @ 30fps` nominal media-type attribute) always accept `1920x1080`!
+                    // Cascade `MF_MT_FRAME_RATE` across deduplicated candidates so Windows 10/Server
+                    // SKUs where `mfh264enc.dll` enforces Level 4.1 `MaxMBPS` (`1920x1080 @ 30fps`)
+                    // gracefully accept `30fps` nominal media type while hardware MFTs prefer `60fps`!
                     let mut fps_candidates = [0u32; 3];
                     let mut fps_cand_len = 0usize;
-                    let out_fps_order: [u32; 3] = if is_async {
+                    let out_fps_order: [u32; 3] = if is_hw {
                         [nominal_mft_fps, 60u32, 30u32]
                     } else {
                         [nominal_mft_fps, 30u32, 15u32]
@@ -2801,14 +2846,14 @@ mod win_mf {
                             fps_cand_len += 1;
                         }
                     }
-                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU Async MFTs for
+                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU MFTs for
                     // +40% ClearType text sharpness (`0` B-frames), while preferring Baseline (`CAVLC`)
-                    // on CPU fallback (`!is_async`) to avoid costly multi-core CPU CABAC overhead!
+                    // on CPU fallback (`!is_hw`) to avoid costly multi-core CPU CABAC overhead!
                     let mut out_type_ok = false;
                     let base_prof = eAVEncH264VProfile_Base.0 as u32;
                     let mut chosen_prof = base_prof;
                     let mut accepted_fps = nominal_mft_fps;
-                    let prof_order: [u32; 3] = if is_async {
+                    let prof_order: [u32; 3] = if is_hw {
                         [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
                     } else {
                         [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
@@ -2834,7 +2879,7 @@ mod win_mf {
 
                     let mut in_fps_candidates = [0u32; 4];
                     let mut in_fps_len = 0usize;
-                    let in_fps_order: [u32; 4] = if is_async {
+                    let in_fps_order: [u32; 4] = if is_hw {
                         [accepted_fps, nominal_mft_fps, 60u32, 30u32]
                     } else {
                         [accepted_fps, nominal_mft_fps, 30u32, 15u32]
@@ -2894,7 +2939,7 @@ mod win_mf {
                             api,
                             (w_px, h_px),
                             eff_bps,
-                            is_async,
+                            is_hw,
                             chosen_prof,
                             explicit_qp_bounds,
                             &mut qp_state,
@@ -2925,91 +2970,110 @@ mod win_mf {
                 // before falling back to `CLSID_CMS_H264_ENCODER_MFT` (`<=1080p`, with `720p` safety fallback).
                 let mut selected: Option<SelectedMftInstance> = None;
 
-                if prefer_hw_mft
-                    && let Ok(candidates) = Self::enum_hw_or_sync_h264_mfts()
-                {
-                    for (act, mft, is_async) in candidates {
-                        if selected.is_some() {
-                            if let Ok(sh) = mft.cast::<IMFShutdown>() {
-                                let _ = sh.Shutdown();
-                            }
-                            let _ = act.ShutdownObject();
-                            continue;
-                        }
-                        let (mut cw, mut ch) = if is_async {
-                            (orig_even_w, orig_even_h)
-                        } else {
-                            Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h)
-                        };
-                        let mut cand_cpu_720p_cap = false;
-                        let mut bound_dxgi: Option<(
-                            windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
-                            windows::Win32::Graphics::Direct3D11::ID3D11Device,
-                        )> = None;
-                        let init_res = match init_mft(&mft, is_async, cw, ch) {
-                            Ok(cfg) => Ok(cfg),
-                            Err(first_err) if is_async => {
-                                // Dual-GPU Optimus / AMD Advantage laptops often require an
-                                // `IMFDXGIDeviceManager` bound to the MFT's target `IDXGIAdapter`
-                                // (`MFT_ENUM_ADAPTER_LUID`) before `SetOutputType` succeeds.
-                                if let Some((mgr, dev)) =
-                                    Self::try_bind_mft_dxgi_manager(&act, &mft)
-                                {
-                                    bound_dxgi = Some((mgr, dev));
-                                    init_mft(&mft, is_async, cw, ch)
-                                } else {
-                                    Err(first_err)
-                                }
-                            }
-                            Err(first_err) if !is_async && (cw > 1280 || ch > 720) => {
-                                let (cw720, ch720) =
-                                    Self::clamp_cpu_mft_720p_dims(orig_even_w, orig_even_h);
-                                if (cw720, ch720) != (cw, ch) {
-                                    match init_mft(&mft, false, cw720, ch720) {
-                                        Ok(cfg) => {
-                                            cw = cw720;
-                                            ch = ch720;
-                                            cand_cpu_720p_cap = true;
-                                            Ok(cfg)
-                                        }
-                                        Err(e720) => Err(e720),
+                if prefer_hw_mft {
+                    match Self::enum_hw_or_sync_h264_mfts() {
+                        Ok(candidates) => {
+                            let cand_count = candidates.len();
+                            for (idx, (act, mft, is_async, is_sw_cpu)) in
+                                candidates.into_iter().enumerate()
+                            {
+                                if selected.is_some() {
+                                    if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                                        let _ = sh.Shutdown();
                                     }
+                                    let _ = act.ShutdownObject();
+                                    continue;
+                                }
+                                let (mut cw, mut ch) = if !is_sw_cpu {
+                                    (orig_even_w, orig_even_h)
                                 } else {
-                                    Err(first_err)
-                                }
-                            }
-                            Err(e) => Err(e),
-                        };
-                        match init_res {
-                            Ok(cfg) => {
-                                let (dxgi_manager, d3d11_device) = match bound_dxgi {
-                                    Some((m, d)) => (Some(m), Some(d)),
-                                    None => (None, None),
+                                    Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h)
                                 };
-                                selected = Some(SelectedMftInstance {
-                                    transform: mft,
-                                    activate: Some(act),
-                                    dxgi_manager,
-                                    d3d11_device,
-                                    is_async_mft: is_async,
-                                    cpu_720p_cap: cand_cpu_720p_cap,
-                                    even_w: cw,
-                                    even_h: ch,
-                                    cfg,
-                                });
-                            }
-                            Err(_) => {
-                                if bound_dxgi.take().is_some() {
-                                    let _ = mft.ProcessMessage(
-                                        windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
-                                        0,
-                                    );
+                                let mut cand_cpu_720p_cap = false;
+                                let mut bound_dxgi: Option<(
+                                    windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
+                                    windows::Win32::Graphics::Direct3D11::ID3D11Device,
+                                )> = None;
+                                let init_res = match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
+                                    Ok(cfg) => Ok(cfg),
+                                    Err(first_err) if is_async => {
+                                        // Dual-GPU Optimus / AMD Advantage laptops often require an
+                                        // `IMFDXGIDeviceManager` bound to the MFT's target `IDXGIAdapter`
+                                        // (`MFT_ENUM_ADAPTER_LUID`) before `SetOutputType` succeeds.
+                                        if let Some((mgr, dev)) =
+                                            Self::try_bind_mft_dxgi_manager(&act, &mft)
+                                        {
+                                            bound_dxgi = Some((mgr, dev));
+                                            init_mft(&mft, is_async, is_sw_cpu, cw, ch)
+                                        } else {
+                                            Err(first_err)
+                                        }
+                                    }
+                                    Err(first_err) if is_sw_cpu && (cw > 1280 || ch > 720) => {
+                                        let (cw720, ch720) =
+                                            Self::clamp_cpu_mft_720p_dims(orig_even_w, orig_even_h);
+                                        if (cw720, ch720) != (cw, ch) {
+                                            match init_mft(&mft, false, true, cw720, ch720) {
+                                                Ok(cfg) => {
+                                                    cw = cw720;
+                                                    ch = ch720;
+                                                    cand_cpu_720p_cap = true;
+                                                    Ok(cfg)
+                                                }
+                                                Err(e720) => Err(e720),
+                                            }
+                                        } else {
+                                            Err(first_err)
+                                        }
+                                    }
+                                    Err(e) => Err(e),
+                                };
+                                match init_res {
+                                    Ok(cfg) => {
+                                        let (dxgi_manager, d3d11_device) = match bound_dxgi {
+                                            Some((m, d)) => (Some(m), Some(d)),
+                                            None => (None, None),
+                                        };
+                                        selected = Some(SelectedMftInstance {
+                                            transform: mft,
+                                            activate: Some(act),
+                                            dxgi_manager,
+                                            d3d11_device,
+                                            is_async_mft: is_async,
+                                            is_sw_cpu_mft: is_sw_cpu,
+                                            cpu_720p_cap: cand_cpu_720p_cap,
+                                            even_w: cw,
+                                            even_h: ch,
+                                            cfg,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        record_mft_warn_once(&format!(
+                                            "windows MFT candidate {idx}/{cand_count} (async={is_async} sw_cpu={is_sw_cpu} {cw}x{ch}) init failed: {err}"
+                                        ));
+                                        if bound_dxgi.take().is_some() {
+                                            let _ = mft.ProcessMessage(
+                                                windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
+                                                0,
+                                            );
+                                        }
+                                        if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                                            let _ = sh.Shutdown();
+                                        }
+                                        let _ = act.ShutdownObject();
+                                    }
                                 }
-                                if let Ok(sh) = mft.cast::<IMFShutdown>() {
-                                    let _ = sh.Shutdown();
-                                }
-                                let _ = act.ShutdownObject();
                             }
+                            if selected.is_none() {
+                                record_mft_warn_once(&format!(
+                                    "windows MFT all {cand_count} hw/sync candidates failed for {orig_even_w}x{orig_even_h}; falling back to CPU MFT"
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            record_mft_warn_once(&format!(
+                                "windows MFT enum_hw_or_sync_h264_mfts failed ({orig_even_w}x{orig_even_h}): {e}; falling back to CPU MFT"
+                            ));
                         }
                     }
                 }
@@ -3020,6 +3084,7 @@ mod win_mf {
                     dxgi_manager,
                     d3d11_device,
                     is_async_mft,
+                    is_sw_cpu_mft,
                     cpu_720p_cap,
                     even_w,
                     even_h,
@@ -3042,7 +3107,7 @@ mod win_mf {
                     let mut cpu_mft = create_cpu_mft()?;
                     let (mut cw, mut ch) = Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
                     let mut fallback_cpu_720p_cap = false;
-                    let cfg = match init_mft(&cpu_mft, false, cw, ch) {
+                    let cfg = match init_mft(&cpu_mft, false, true, cw, ch) {
                         Ok(cfg) => cfg,
                         Err(first_err) if cw > 1280 || ch > 720 => {
                             let (cw720, ch720) =
@@ -3055,7 +3120,7 @@ mod win_mf {
                                 cw = cw720;
                                 ch = ch720;
                                 fallback_cpu_720p_cap = true;
-                                init_mft(&cpu_mft, false, cw, ch)?
+                                init_mft(&cpu_mft, false, true, cw, ch)?
                             } else {
                                 return Err(first_err);
                             }
@@ -3068,6 +3133,7 @@ mod win_mf {
                         dxgi_manager: None,
                         d3d11_device: None,
                         is_async_mft: false,
+                        is_sw_cpu_mft: true,
                         cpu_720p_cap: fallback_cpu_720p_cap,
                         even_w: cw,
                         even_h: ch,
@@ -3075,7 +3141,7 @@ mod win_mf {
                     }
                 };
 
-                let eff_bps_clamped = if is_async_mft {
+                let eff_bps_clamped = if !is_sw_cpu_mft {
                     hw_bps_clamped
                 } else {
                     cpu_bps_clamped
@@ -3132,7 +3198,8 @@ mod win_mf {
                 static LAST_LOGGED_WIN_ENC_SIG: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let enc_sig = (1u64 << 63)
-                    | (u64::from(is_async_mft) << 48)
+                    | (u64::from(is_async_mft) << 49)
+                    | (u64::from(is_sw_cpu_mft) << 48)
                     | (u64::from(chosen_prof & 0xFFFF) << 32)
                     | (u64::from(even_h & 0xFFFF) << 16)
                     | u64::from(even_w & 0xFFFF);
@@ -3143,7 +3210,7 @@ mod win_mf {
                         kuku_proto::DiagLevel::Info,
                         "video.encoder",
                         &format!(
-                            "windows MFT ready hw_async={is_async_mft} prof={chosen_prof} {even_w}x{even_h}@{accepted_fps}fps bps={eff_bps_clamped}"
+                            "windows MFT ready hw_async={is_async_mft} sw_cpu={is_sw_cpu_mft} prof={chosen_prof} {even_w}x{even_h}@{accepted_fps}fps bps={eff_bps_clamped}"
                         ),
                     );
                 }
@@ -3166,6 +3233,7 @@ mod win_mf {
                     _d3d11_device: d3d11_device,
                     async_event_rx,
                     is_async_mft,
+                    is_sw_cpu_mft,
                     cpu_720p_cap,
                     is_shut_down: false,
                     provides_output_samples,
@@ -3185,10 +3253,10 @@ mod win_mf {
                     explicit_qp_bounds,
                     width: even_w,
                     height: even_h,
-                    fps: if is_async_mft {
-                        fps_clamped
+                    fps: if !is_sw_cpu_mft {
+                        hw_runtime_fps
                     } else {
-                        fps_clamped.min(30)
+                        cpu_runtime_fps
                     },
                     bitrate_bps: eff_bps_clamped,
                     frame_index: 0,
@@ -3278,7 +3346,7 @@ mod win_mf {
         }
 
         unsafe fn enum_hw_or_sync_h264_mfts(
-        ) -> Result<Vec<(IMFActivate, IMFTransform, bool)>, String> {
+        ) -> Result<Vec<(IMFActivate, IMFTransform, bool, bool)>, String> {
             use windows::Win32::Media::MediaFoundation::{
                 MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
                 MFT_ENUM_FLAG_SORTANDFILTER, MF_TRANSFORM_ASYNC,
@@ -3309,9 +3377,10 @@ mod win_mf {
                     return Err("no hardware/sync Media Foundation H.264 encoder available".into());
                 }
                 let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
-                let mut candidates: Vec<(IMFActivate, IMFTransform, bool)> = Vec::new();
+                let mut candidates: Vec<(IMFActivate, IMFTransform, bool, bool)> = Vec::new();
                 for item in slice.iter_mut() {
                     if let Some(act) = item.take() {
+                        let clsid = act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
                         match act.ActivateObject::<IMFTransform>() {
                             Ok(mft) => {
                                 let is_async = mft
@@ -3320,9 +3389,14 @@ mod win_mf {
                                     .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
                                     .unwrap_or(0)
                                     != 0;
-                                candidates.push((act, mft, is_async));
+                                let is_sw_cpu =
+                                    !is_async && clsid == Some(CLSID_CMS_H264_ENCODER_MFT);
+                                candidates.push((act, mft, is_async, is_sw_cpu));
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                record_mft_warn_once(&format!(
+                                    "windows MFT ActivateObject failed (clsid={clsid:?}): {err}"
+                                ));
                                 let _ = act.ShutdownObject();
                             }
                         }
@@ -3354,16 +3428,12 @@ mod win_mf {
         }
 
         pub fn is_hardware_accelerated(&self) -> bool {
-            self.is_async_mft
+            !self.is_sw_cpu_mft
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let max_bps = if self.is_async_mft {
-                60_000_000
-            } else {
-                8_000_000
-            };
-            let clamped = bitrate_bps.clamp(100_000, max_bps);
+            let (_, _, clamped) =
+                super::compute_win_mft_ceilings(self.is_sw_cpu_mft, self.fps, bitrate_bps);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }
@@ -3375,7 +3445,7 @@ mod win_mf {
                         api,
                         (self.width, self.height),
                         clamped,
-                        self.is_async_mft,
+                        !self.is_sw_cpu_mft,
                         self.explicit_qp_bounds,
                         &mut self.applied_qp_bounds,
                     );
@@ -3384,16 +3454,14 @@ mod win_mf {
         }
 
         pub fn set_fps(&mut self, fps: u32) {
-            self.fps = if self.is_async_mft {
-                fps.clamp(1, 144)
-            } else {
-                fps.clamp(1, 30)
-            };
+            let (_, runtime_fps, _) =
+                super::compute_win_mft_ceilings(self.is_sw_cpu_mft, fps, self.bitrate_bps);
+            self.fps = runtime_fps;
         }
 
         pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
             let mut qmin = u32::from(qp_min).clamp(10, 36);
-            if !self.is_async_mft {
+            if self.is_sw_cpu_mft {
                 qmin = qmin.max(18);
             }
             let qmax = u32::from(qp_max).clamp(qmin + 4, 48);
@@ -3656,11 +3724,11 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let prefer_hw_now = (self.is_async_mft || self.activate.is_some())
+            let prefer_hw_now = !self.is_sw_cpu_mft
                 && !WIN_ASYNC_MFT_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
             let (mut even_w, mut even_h) =
                 super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
-            if !self.is_async_mft {
+            if self.is_sw_cpu_mft {
                 (even_w, even_h) = if self.cpu_720p_cap {
                     Self::clamp_cpu_mft_720p_dims(even_w, even_h)
                 } else {
@@ -3685,7 +3753,7 @@ mod win_mf {
                     prefer_hw_now,
                     saved_qp,
                 )?;
-                if !self.is_async_mft && prev_cpu_720p_cap {
+                if self.is_sw_cpu_mft && prev_cpu_720p_cap {
                     self.cpu_720p_cap = true;
                 }
                 even_w = self.width;
@@ -4404,6 +4472,34 @@ mod cross_platform_h264_tests {
                 0, 0, 0, 1, 0x41, 0x9a, 0x55, // Recovery Intra slice
             ]
         );
+    }
+
+    #[test]
+    fn win_mft_ceilings_distinguish_true_cpu_mft_from_sync_hw_mft() {
+        // Synchronous hardware MFT (`is_sw_cpu_mft == false`): full 144 FPS and 60 Mbps headroom,
+        // no 1080p CPU dimension clamping.
+        assert_eq!(
+            compute_win_mft_ceilings(false, 144, 50_000_000),
+            (144, 144, 50_000_000)
+        );
+        assert_eq!(
+            compute_win_mft_ceilings(false, 120, 80_000_000),
+            (120, 120, 60_000_000)
+        );
+
+        // True CPU MFT (`CLSID_CMS_H264_ENCODER_MFT`, `is_sw_cpu_mft == true`):
+        // manual FPS raised to 60 (`15..=60` nominal init, `1..=60` runtime) and bitrate to 20 Mbps,
+        // while keeping `<= 1920x1080` dimension safety clamp (`<= 1280x720` when 720p-capped).
+        assert_eq!(
+            compute_win_mft_ceilings(true, 120, 45_000_000),
+            (60, 60, 20_000_000)
+        );
+        assert_eq!(
+            compute_win_mft_ceilings(true, 10, 16_000_000),
+            (15, 10, 16_000_000)
+        );
+        assert_eq!(clamp_win_cpu_mft_dims(3840, 2160, false), (1920, 1080));
+        assert_eq!(clamp_win_cpu_mft_dims(2560, 1440, true), (1280, 720));
     }
 
     #[test]

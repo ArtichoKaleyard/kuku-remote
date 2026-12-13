@@ -143,6 +143,23 @@ plist_set KukuAppGroupIdentifier string "group.com.kukuvm.remote"
 /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$APP_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$APP_DIR/Info.plist"
 
+verify_ascii_bundle_names() {
+  local plist="$1"
+  local old_lc="${LC_ALL:-}"
+  LC_ALL=C
+  local ascii_re='^[A-Za-z0-9 .-]+$'
+  local key val
+  for key in CFBundleDisplayName CFBundleName; do
+    val="$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist" 2>/dev/null || true)"
+    if [ -z "$val" ] || [[ ! "$val" =~ $ascii_re ]]; then
+      if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+      echo "ERROR: $plist :$key must be pure ASCII matching ^[A-Za-z0-9 .-]+$ (got '$val')" >&2
+      exit 1
+    fi
+  done
+  if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+}
+
 # Build & embed ReplayKit Broadcast Upload Extension (`PlugIns/KukuReplayKitBroadcast.appex`) so iOS
 # captures the ENTIRE system screen (Home Screen + all third-party apps) instead of in-app only.
 IOS_PLUGIN_DIR="$REMOTE_DIR/plugins/tauri-plugin-kuku-ios"
@@ -187,9 +204,9 @@ EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh-CN</string>
+  <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>KuKu 远程屏幕共享</string>
+  <string>KuKu Broadcast</string>
   <key>CFBundleExecutable</key>
   <string>${EXT_NAME}</string>
   <key>CFBundleIdentifier</key>
@@ -228,6 +245,8 @@ EOF
 </plist>
 EOF
   plutil -lint "$EXT_PLIST"
+  verify_ascii_bundle_names "$APP_DIR/Info.plist"
+  verify_ascii_bundle_names "$EXT_PLIST"
   plutil -convert binary1 "$EXT_PLIST"
 fi
 
@@ -333,6 +352,7 @@ if /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$APP_DIR/Info.pli
 fi
 
 plutil -lint "$APP_DIR/Info.plist"
+verify_ascii_bundle_names "$APP_DIR/Info.plist"
 plutil -convert binary1 "$APP_DIR/Info.plist"
 
 if [ -d "$REMOTE_DIR/dist" ]; then

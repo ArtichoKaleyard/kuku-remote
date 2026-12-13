@@ -620,6 +620,56 @@ export default function App() {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addDeviceModalOpen, setAddDeviceModalOpen] = useState(false);
   const [cloudNodes, setCloudNodes] = useState<MeshNodeSummary[]>([]);
+  const [cloudNodesLoaded, setCloudNodesLoaded] = useState(false);
+  const officialCloudNodesRef = useRef<MeshNodeSummary[]>([]);
+  const privateCloudNodesRef = useRef<MeshNodeSummary[]>([]);
+  const cloudSyncSeqRef = useRef(0);
+  const cloudSyncInFlightRef = useRef(false);
+  const lastCloudAccountIdentityRef = useRef<string>("");
+
+  const applyCloudNodeSources = useCallback(
+    (
+      patch: { official?: MeshNodeSummary[]; private?: MeshNodeSummary[] },
+      options?: { markLoaded?: boolean }
+    ) => {
+      if (patch.official !== undefined) {
+        officialCloudNodesRef.current = patch.official;
+      }
+      if (patch.private !== undefined) {
+        privateCloudNodesRef.current = patch.private;
+      }
+      const merged = new Map<string, MeshNodeSummary>();
+      for (const n of officialCloudNodesRef.current) {
+        merged.set(n.device_id, n);
+      }
+      for (const n of privateCloudNodesRef.current) {
+        if (!merged.has(n.device_id)) {
+          merged.set(n.device_id, n);
+        }
+      }
+      const nextNodes = Array.from(merged.values());
+      setCloudNodes((prev) => (isSameJsonArray(prev, nextNodes) ? prev : nextNodes));
+      if (options?.markLoaded !== false) {
+        setCloudNodesLoaded(true);
+      }
+    },
+    []
+  );
+
+  const cloudAccountIdentity = account?.signed_in
+    ? `${account.cloud_url ?? ""}|${account.email ?? ""}|${account.device_id ?? ""}`
+    : "";
+
+  useEffect(() => {
+    if (lastCloudAccountIdentityRef.current === cloudAccountIdentity) return;
+    const prevIdentity = lastCloudAccountIdentityRef.current;
+    lastCloudAccountIdentityRef.current = cloudAccountIdentity;
+    if (!cloudAccountIdentity || prevIdentity) {
+      cloudSyncSeqRef.current += 1;
+      setCloudNodesLoaded(false);
+      applyCloudNodeSources({ official: [] }, { markLoaded: false });
+    }
+  }, [applyCloudNodeSources, cloudAccountIdentity]);
   const [officialNodes, setOfficialNodes] = useState<OfficialRelayNodeCert[]>([]);
   const [selectedOfficialNodeId, setSelectedOfficialNodeId] = useState<string>("");
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedRelayNode[]>([]);
@@ -2031,7 +2081,9 @@ export default function App() {
     });
     void listen<{ by?: string }>("account-remotely-signed-out", (ev) => {
       void remoteApi.getAccountSession().then(setAccount).catch(() => {});
-      setCloudNodes([]);
+      cloudSyncSeqRef.current += 1;
+      setCloudNodesLoaded(false);
+      applyCloudNodeSources({ official: [] }, { markLoaded: false });
       setOfficialNodes([]);
       setHosts([]);
       setRetainedStage(null);
@@ -2089,7 +2141,10 @@ export default function App() {
       setSelfAccountAck(false);
       setPasswordInput("");
       if (sess.cloud_url) {
-        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+        void remoteApi
+          .listCloudMeshNodes()
+          .then((nodes) => applyCloudNodeSources({ official: nodes }))
+          .catch(() => {});
         void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
       }
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -2106,8 +2161,9 @@ export default function App() {
     });
     void listen<MeshNodeSummary[]>("cloud-nodes-updated", (ev) => {
       if (!Array.isArray(ev.payload)) return;
+      if (!accountLatestRef.current?.signed_in) return;
       const nextNodes = ev.payload;
-      setCloudNodes(nextNodes);
+      applyCloudNodeSources({ official: nextNodes });
       const nameMap = new Map<string, string>();
       for (const n of nextNodes) {
         const trimmed = n.display_name?.trim();
@@ -2169,7 +2225,7 @@ export default function App() {
       unlistenCloudNodes?.();
       unlistenConnectedHosts?.();
     };
-  }, [showToast, t]);
+  }, [applyCloudNodeSources, showToast, t]);
 
   // Mobile Android: auto-restore remembered host state on launch (if Accessibility is already on)
   useEffect(() => {
@@ -2231,7 +2287,9 @@ export default function App() {
           .expireTemporarySession()
           .then((fresh) => {
             setAccount(fresh);
-            setCloudNodes([]);
+            cloudSyncSeqRef.current += 1;
+            setCloudNodesLoaded(false);
+            applyCloudNodeSources({ official: [] }, { markLoaded: false });
             setOfficialNodes([]);
             setHosts([]);
             setSelectedHostId(null);
@@ -2512,12 +2570,22 @@ export default function App() {
     if (windowView.kind !== "main") return;
     const onFocus = () => {
       void refreshHosts();
+      const focusSeq = cloudSyncSeqRef.current;
       void remoteApi
         .getPrivateCloudConfig()
         .then((pc) => {
           setPrivateCloud(pc);
           if (pc.enabled) {
-            void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+            void remoteApi
+              .listPrivateCloudPeers()
+              .then((nodes) => {
+                if (focusSeq === cloudSyncSeqRef.current) {
+                  applyCloudNodeSources({ private: nodes });
+                }
+              })
+              .catch(() => {});
+          } else if (focusSeq === cloudSyncSeqRef.current) {
+            applyCloudNodeSources({ private: [] }, { markLoaded: false });
           }
         })
         .catch(() => {});
@@ -2526,14 +2594,24 @@ export default function App() {
         .then((sess) => {
           setAccount(sess);
           if (sess.signed_in && sess.cloud_url) {
-            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => {
+                if (focusSeq === cloudSyncSeqRef.current) {
+                  applyCloudNodeSources({ official: nodes });
+                }
+              })
+              .catch(() => {});
+          } else if (focusSeq === cloudSyncSeqRef.current) {
+            setCloudNodesLoaded(false);
+            applyCloudNodeSources({ official: [] }, { markLoaded: false });
           }
         })
         .catch(() => {});
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [applyHostTargetsUpdate, isStandaloneSession, refreshHosts, selectedHostId, windowView.kind]);
+  }, [applyCloudNodeSources, applyHostTargetsUpdate, isStandaloneSession, refreshHosts, selectedHostId, windowView.kind]);
 
   useEffect(() => {
     if (
@@ -2547,10 +2625,13 @@ export default function App() {
     }
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+      void remoteApi
+        .listPrivateCloudPeers()
+        .then((nodes) => applyCloudNodeSources({ private: nodes }))
+        .catch(() => {});
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [privateCloud?.enabled, account?.signed_in, isStandaloneSession, windowView.kind]);
+  }, [applyCloudNodeSources, privateCloud?.enabled, account?.signed_in, isStandaloneSession, windowView.kind]);
 
   const handleScanLan = useCallback(async () => {
     setScanning(true);
@@ -2911,6 +2992,7 @@ export default function App() {
       return;
     }
     if (windowView.kind === "settings") {
+      const bootSeq = cloudSyncSeqRef.current;
       void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       void remoteApi
@@ -2918,7 +3000,16 @@ export default function App() {
         .then((pc) => {
           setPrivateCloud(pc);
           if (pc.enabled) {
-            void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+            void remoteApi
+              .listPrivateCloudPeers()
+              .then((nodes) => {
+                if (bootSeq === cloudSyncSeqRef.current) {
+                  applyCloudNodeSources({ private: nodes });
+                }
+              })
+              .catch(() => {});
+          } else if (bootSeq === cloudSyncSeqRef.current) {
+            applyCloudNodeSources({ private: [] }, { markLoaded: false });
           }
         })
         .catch(() => {});
@@ -2934,7 +3025,17 @@ export default function App() {
           }
           setAccount(acc);
           if (acc.signed_in && acc.cloud_url) {
-            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => {
+                if (bootSeq === cloudSyncSeqRef.current) {
+                  applyCloudNodeSources({ official: nodes });
+                }
+              })
+              .catch(() => {});
+          } else if (bootSeq === cloudSyncSeqRef.current) {
+            setCloudNodesLoaded(false);
+            applyCloudNodeSources({ official: [] }, { markLoaded: false });
           }
         })
         .catch(() => {});
@@ -2968,12 +3069,22 @@ export default function App() {
         .then((next) => setAgentHostStatus((prev) => (isSameJsonValue(prev, next) ? prev : next)))
         .catch(() => {});
     }, 3000);
+    const mainBootSeq = cloudSyncSeqRef.current;
     void remoteApi
       .getPrivateCloudConfig()
       .then((pc) => {
         setPrivateCloud(pc);
         if (pc.enabled) {
-          void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+          void remoteApi
+            .listPrivateCloudPeers()
+            .then((nodes) => {
+              if (mainBootSeq === cloudSyncSeqRef.current) {
+                applyCloudNodeSources({ private: nodes });
+              }
+            })
+            .catch(() => {});
+        } else if (mainBootSeq === cloudSyncSeqRef.current) {
+          applyCloudNodeSources({ private: [] }, { markLoaded: false });
         }
       })
       .catch(() => {});
@@ -2989,8 +3100,18 @@ export default function App() {
         }
         setAccount(acc);
         if (acc.signed_in && acc.cloud_url) {
-          void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
+          void remoteApi
+            .listCloudMeshNodes()
+            .then((nodes) => {
+              if (mainBootSeq === cloudSyncSeqRef.current) {
+                applyCloudNodeSources({ official: nodes });
+              }
+            })
+            .catch((e) => showToast(String(e)));
           void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+        } else if (mainBootSeq === cloudSyncSeqRef.current) {
+          setCloudNodesLoaded(false);
+          applyCloudNodeSources({ official: [] }, { markLoaded: false });
         }
       })
       .catch(() => {});
@@ -3053,16 +3174,24 @@ export default function App() {
       unlistenUri?.();
       unlistenPkg?.();
     };
-  }, [handleScanLan, isStandaloneSession, refreshHosts, showToast, windowView.kind]);
+  }, [applyCloudNodeSources, handleScanLan, isStandaloneSession, refreshHosts, showToast, windowView.kind]);
 
   // Periodically sync Cloud Device Mesh AND zero-login Private Cloud peers so newly online Macs & phones appear automatically.
   useEffect(() => {
     if (isStandaloneSession || windowView.kind !== "main") return;
     const useOfficialCloud = Boolean(account?.signed_in && account?.cloud_url);
     const usePrivateCloud = Boolean(privateCloud?.enabled);
-    if (!useOfficialCloud && !usePrivateCloud) return;
+    if (!useOfficialCloud && !usePrivateCloud) {
+      cloudSyncSeqRef.current += 1;
+      cloudSyncInFlightRef.current = false;
+      applyCloudNodeSources({ official: [], private: [] }, { markLoaded: false });
+      return;
+    }
     const syncCloud = () => {
       if (typeof document !== "undefined" && document.hidden) return;
+      if (cloudSyncInFlightRef.current) return;
+      cloudSyncInFlightRef.current = true;
+      const reqSeq = ++cloudSyncSeqRef.current;
       if (useOfficialCloud) {
         void remoteApi
           .getAccountSession()
@@ -3075,30 +3204,55 @@ export default function App() {
           .then((next) => setPrivateCloud((prev) => (isSameJsonValue(prev, next) ? prev : next)))
           .catch(() => {});
       }
+      type CloudFetchResult =
+        | { ok: true; nodes: MeshNodeSummary[] }
+        | { ok: false };
       void Promise.all([
         useOfficialCloud
-          ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
-          : Promise.resolve([] as MeshNodeSummary[]),
+          ? remoteApi
+              .listCloudMeshNodes()
+              .then((nodes): CloudFetchResult => ({ ok: true as const, nodes }))
+              .catch((): CloudFetchResult => ({ ok: false as const }))
+          : Promise.resolve<CloudFetchResult>({ ok: true as const, nodes: [] }),
         usePrivateCloud
-          ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
-          : Promise.resolve([] as MeshNodeSummary[]),
-      ]).then(([officialPeers, privatePeers]) => {
-        const merged = new Map<string, MeshNodeSummary>();
-        for (const n of officialPeers) merged.set(n.device_id, n);
-        for (const n of privatePeers) {
-          if (!merged.has(n.device_id)) merged.set(n.device_id, n);
-        }
-        const nextNodes = Array.from(merged.values());
-        setCloudNodes((prev) => (isSameJsonArray(prev, nextNodes) ? prev : nextNodes));
-      });
+          ? remoteApi
+              .listPrivateCloudPeers()
+              .then((nodes): CloudFetchResult => ({ ok: true as const, nodes }))
+              .catch((): CloudFetchResult => ({ ok: false as const }))
+          : Promise.resolve<CloudFetchResult>({ ok: true as const, nodes: [] }),
+      ])
+        .then(([officialRes, privateRes]) => {
+          if (reqSeq !== cloudSyncSeqRef.current) return;
+          const patch: { official?: MeshNodeSummary[]; private?: MeshNodeSummary[] } = {};
+          if (!useOfficialCloud) {
+            patch.official = [];
+          } else if (officialRes.ok) {
+            patch.official = officialRes.nodes;
+          }
+          if (!usePrivateCloud) {
+            patch.private = [];
+          } else if (privateRes.ok) {
+            patch.private = privateRes.nodes;
+          }
+          const anySucceeded =
+            (useOfficialCloud && officialRes.ok) || (usePrivateCloud && privateRes.ok);
+          if (patch.official !== undefined || patch.private !== undefined) {
+            applyCloudNodeSources(patch, { markLoaded: anySucceeded });
+          }
+        })
+        .finally(() => {
+          cloudSyncInFlightRef.current = false;
+        });
     };
     const warmup = window.setTimeout(syncCloud, 120);
     const timer = window.setInterval(syncCloud, 5000);
     return () => {
       window.clearTimeout(warmup);
       window.clearInterval(timer);
+      cloudSyncSeqRef.current += 1;
+      cloudSyncInFlightRef.current = false;
     };
-  }, [account?.signed_in, account?.cloud_url, isStandaloneSession, privateCloud?.enabled, windowView.kind]);
+  }, [account?.signed_in, account?.cloud_url, applyCloudNodeSources, isStandaloneSession, privateCloud?.enabled, windowView.kind]);
 
   // Automatically scan LAN silently whenever Device List is open so users never need a manual LAN scan button.
   useEffect(() => {
@@ -3440,9 +3594,16 @@ export default function App() {
             if (!isStandaloneSessionRef.current) {
               void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
               if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
-                void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-              } else if (privateCloudLatestRef.current?.enabled) {
-                void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+                void remoteApi
+                  .listCloudMeshNodes()
+                  .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                  .catch(() => {});
+              }
+              if (privateCloudLatestRef.current?.enabled) {
+                void remoteApi
+                  .listPrivateCloudPeers()
+                  .then((nodes) => applyCloudNodeSources({ private: nodes }))
+                  .catch(() => {});
               }
             } else {
               triggerSilentDirectUpgradeRef.current?.(true);
@@ -3574,17 +3735,24 @@ export default function App() {
           }
 
           if (!reconnectedView && !kickedOrPausedByHost) {
-            const [lanPeers, freshMeshNodes] = await Promise.all([
+            const [lanPeers, freshOfficial, freshPrivate] = await Promise.all([
               remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
               accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
-                ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
-                : privateCloudLatestRef.current?.enabled
-                ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
-                : Promise.resolve([] as MeshNodeSummary[]),
+                ? remoteApi.listCloudMeshNodes().catch(() => null)
+                : Promise.resolve(null),
+              privateCloudLatestRef.current?.enabled
+                ? remoteApi.listPrivateCloudPeers().catch(() => null)
+                : Promise.resolve(null),
             ]);
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (lanPeers.length > 0) setDiscovered(lanPeers);
-            if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
+            if (freshOfficial || freshPrivate) {
+              applyCloudNodeSources({
+                ...(freshOfficial ? { official: freshOfficial } : {}),
+                ...(freshPrivate ? { private: freshPrivate } : {}),
+              });
+            }
+            const freshMeshNodes = [...(freshOfficial ?? []), ...(freshPrivate ?? [])];
 
             const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
             if (lanHit) {
@@ -8369,7 +8537,7 @@ export default function App() {
       const rect = cachedCanvasRectRef.current;
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const isRot90: CssStageRotationDeg = isMobileClient() ? cssRotated90Ref.current : 0;
+      const isRot90: CssStageRotationDeg = cssRotated90Ref.current;
       const rawNx =
         isRot90 === 90
           ? (e.clientY - rect.top) / rect.height
@@ -10151,7 +10319,38 @@ export default function App() {
   // socket send backpressure, and UDP packet loss hints without mistaking high geographic RTT
   // or static-screen frame gaps for congestion. Keep client `manual_max_height_px` / `manual_bitrate`
   // cleared (`null`) in `Auto` mode so the host never gets locked down to 360p/540p on mouse motion!
+  const lastDisplayResAppliedAtRef = useRef<number>(0);
+  const prevAutoQualityTriggerRef = useRef<{
+    streamShouldRun: boolean;
+    activeHostId: string | null;
+    activeTargetId: string | null;
+    activeHostConnected: boolean;
+    qualityPreset: StreamQualityPreset;
+    customBitrateMbps: number | null;
+    targetStreamFps: number | null;
+    userStreamFps: number | null;
+    forceNative1To1Stream: boolean;
+    viewerShort: number;
+    viewerLong: number;
+    minAutoShortPx: number;
+  } | null>(null);
   useEffect(() => {
+    const nextTrigger = {
+      streamShouldRun,
+      activeHostId,
+      activeTargetId,
+      activeHostConnected,
+      qualityPreset,
+      customBitrateMbps,
+      targetStreamFps,
+      userStreamFps,
+      forceNative1To1Stream,
+      viewerShort: viewerPhysScreen.shortPx,
+      viewerLong: viewerPhysScreen.longPx,
+      minAutoShortPx: stageStreamHint.minAutoShortPx,
+    };
+    const prevTrigger = prevAutoQualityTriggerRef.current;
+    prevAutoQualityTriggerRef.current = nextTrigger;
     if (
       !streamShouldRun ||
       !activeHostId ||
@@ -10162,13 +10361,30 @@ export default function App() {
     ) {
       return;
     }
+    const onlyMinAutoChanged =
+      prevTrigger != null &&
+      prevTrigger.streamShouldRun === nextTrigger.streamShouldRun &&
+      prevTrigger.activeHostId === nextTrigger.activeHostId &&
+      prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
+      prevTrigger.activeHostConnected === nextTrigger.activeHostConnected &&
+      prevTrigger.qualityPreset === nextTrigger.qualityPreset &&
+      prevTrigger.customBitrateMbps === nextTrigger.customBitrateMbps &&
+      prevTrigger.targetStreamFps === nextTrigger.targetStreamFps &&
+      prevTrigger.userStreamFps === nextTrigger.userStreamFps &&
+      prevTrigger.forceNative1To1Stream === nextTrigger.forceNative1To1Stream &&
+      prevTrigger.viewerShort === nextTrigger.viewerShort &&
+      prevTrigger.viewerLong === nextTrigger.viewerLong &&
+      prevTrigger.minAutoShortPx !== nextTrigger.minAutoShortPx;
+    if (onlyMinAutoChanged && Date.now() - lastDisplayResAppliedAtRef.current < 3000) {
+      return;
+    }
     const reqFps = Math.max(15, targetStreamFps || 60);
     const { wirePreset, maxHeightPx } = resolveStreamQualityWire("auto", {
       forceNative1To1: forceNative1To1Stream,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
       viewerPhysicalLongPx: viewerPhysScreen.longPx,
-      targetWidthPx: activeTargetNativeW,
-      targetHeightPx: activeTargetNativeH,
+      targetWidthPx: latestQualityWireOptionsRef.current.targetWidthPx,
+      targetHeightPx: latestQualityWireOptionsRef.current.targetHeightPx,
       minAutoShortPx: stageStreamHint.minAutoShortPx,
     });
     void remoteApi
@@ -10199,8 +10415,6 @@ export default function App() {
     forceNative1To1Stream,
     viewerPhysScreen.shortPx,
     viewerPhysScreen.longPx,
-    activeTargetNativeW,
-    activeTargetNativeH,
     stageStreamHint.minAutoShortPx,
   ]);
 
@@ -10555,6 +10769,13 @@ export default function App() {
   );
 
   const handleToggleRotateScreen = useCallback(() => {
+    if (!isMobileClient()) {
+      const curDeg = cssRotated90Ref.current;
+      const nextDeg: CssStageRotationDeg = curDeg === 0 ? 90 : curDeg === 90 ? -90 : 0;
+      cssRotated90Ref.current = nextDeg;
+      setCssRotated90(nextDeg);
+      return;
+    }
     const currentlyNativeLandscape =
       typeof window !== "undefined" && window.innerWidth > window.innerHeight;
     manualStageOrientationSessionRef.current = sessionTargetKeyRef.current;
@@ -10840,7 +11061,10 @@ export default function App() {
       setSelfAccountAck(false);
       setPasswordInput("");
       if (sess.cloud_url) {
-        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+        void remoteApi
+          .listCloudMeshNodes()
+          .then((nodes) => applyCloudNodeSources({ official: nodes }))
+          .catch(() => {});
         void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
       }
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -10908,8 +11132,10 @@ export default function App() {
       setPrivateKeyInput("");
       setAccountModalOpen(false);
       manualDisconnectIdsRef.current.clear();
-      const peers = await remoteApi.listPrivateCloudPeers().catch(() => []);
-      setCloudNodes(peers);
+      void remoteApi
+        .listPrivateCloudPeers()
+        .then((peers) => applyCloudNodeSources({ private: peers }))
+        .catch(() => {});
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       showToast(t("hosts.privateCloudSavedToast"));
     } catch (e) {
@@ -10924,9 +11150,11 @@ export default function App() {
     try {
       const pc = await remoteApi.clearPrivateCloudConfig();
       setPrivateCloud(pc);
-      if (!account?.signed_in) {
-        setCloudNodes([]);
-      }
+      cloudSyncSeqRef.current += 1;
+      applyCloudNodeSources(
+        { private: [] },
+        { markLoaded: Boolean(account?.signed_in && cloudNodesLoaded) }
+      );
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     } catch (e) {
       showToast(String(e));
@@ -12343,6 +12571,9 @@ export default function App() {
       onDirectText={handleDirectText}
       onSelectTarget={handleSelectStageTarget}
       onRefreshHosts={refreshHosts}
+      onDisplayResolutionApplied={() => {
+        lastDisplayResAppliedAtRef.current = Date.now();
+      }}
       onShowToast={showToast}
       onStartTarget={(hostId, targetId) => {
         const foundHost = hosts.find((h) => h.host_id === hostId);
@@ -12705,7 +12936,10 @@ export default function App() {
           .then((st) => {
             setAgentHostStatus(st);
             if (account?.signed_in && account.cloud_url) {
-              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+              void remoteApi
+                .listCloudMeshNodes()
+                .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                .catch(() => {});
             }
             showToast(t("kuku.deviceNameSavedToast", { name: st.host_name ?? "" }));
           })
@@ -12716,7 +12950,7 @@ export default function App() {
         if (account?.signed_in && account.cloud_url) {
           void remoteApi
             .listCloudMeshNodes()
-            .then(setCloudNodes)
+            .then((nodes) => applyCloudNodeSources({ official: nodes }))
             .catch((e) => showToast(String(e)));
         }
       }}
@@ -12725,9 +12959,14 @@ export default function App() {
           .remoteSignOutDesktopDevice(deviceId, lanAddrs)
           .then(() => {
             disconnectHostCleanly(deviceId);
-            setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
+            applyCloudNodeSources({
+              official: officialCloudNodesRef.current.filter((n) => n.device_id !== deviceId),
+            });
             if (account?.signed_in && account.cloud_url) {
-              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+              void remoteApi
+                .listCloudMeshNodes()
+                .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                .catch(() => {});
             }
             showToast(t("kuku.deviceSignedOutToast", { name: displayName }));
           })
@@ -12773,7 +13012,9 @@ export default function App() {
           .signOutAccount()
           .then((s) => {
             setAccount(s);
-            setCloudNodes([]);
+            cloudSyncSeqRef.current += 1;
+            setCloudNodesLoaded(false);
+            applyCloudNodeSources({ official: [] }, { markLoaded: false });
             setOfficialNodes([]);
             setHosts([]);
             setSelectedHostId(null);
@@ -13070,7 +13311,7 @@ export default function App() {
         cloudNodes={cloudNodes}
         onPollCloudNodes={() =>
           remoteApi.listCloudMeshNodes().then((nodes) => {
-            setCloudNodes(nodes);
+            applyCloudNodeSources({ official: nodes });
             return nodes;
           })
         }
@@ -13101,7 +13342,16 @@ export default function App() {
           void handleScanLan();
           void refreshHosts();
           if (account?.signed_in && account.cloud_url) {
-            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => applyCloudNodeSources({ official: nodes }))
+              .catch((e) => showToast(String(e)));
+          }
+          if (privateCloud?.enabled) {
+            void remoteApi
+              .listPrivateCloudPeers()
+              .then((nodes) => applyCloudNodeSources({ private: nodes }))
+              .catch((e) => showToast(String(e)));
           }
         }}
         peerIdInput={peerIdInput}
@@ -13295,7 +13545,10 @@ export default function App() {
                   manualDisconnectIdsRef.current.clear();
                   setAccountModalOpen(false);
                   if (sess.cloud_url) {
-                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                    void remoteApi
+                      .listCloudMeshNodes()
+                      .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                      .catch(() => {});
                     void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
                   }
                   void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -13538,7 +13791,10 @@ export default function App() {
                         setSelfAccountAck(false);
                         setPasswordInput("");
                         if (sess.cloud_url) {
-                          void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                          void remoteApi
+                            .listCloudMeshNodes()
+                            .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                            .catch(() => {});
                           void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
                         }
                         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -13740,7 +13996,10 @@ export default function App() {
         }}
         onConfirmed={() => {
           if (account?.signed_in && account.cloud_url) {
-            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => applyCloudNodeSources({ official: nodes }))
+              .catch(() => {});
           }
         }}
         onShowToast={showToast}
@@ -14862,6 +15121,9 @@ export default function App() {
           privateCloud={privateCloud}
           hosts={hosts}
           cloudNodes={cloudNodes}
+          cloudNodesLoading={Boolean(
+            account?.signed_in && !cloudNodesLoaded && cloudNodes.length === 0
+          )}
           discovered={discovered}
           bookmarks={bookmarks}
           thumbnails={thumbnails}
@@ -14879,12 +15141,13 @@ export default function App() {
             if (account?.signed_in && account.cloud_url) {
               void remoteApi
                 .listCloudMeshNodes()
-                .then(setCloudNodes)
+                .then((nodes) => applyCloudNodeSources({ official: nodes }))
                 .catch((e) => showToast(String(e)));
-            } else if (privateCloud?.enabled) {
+            }
+            if (privateCloud?.enabled) {
               void remoteApi
                 .listPrivateCloudPeers()
-                .then(setCloudNodes)
+                .then((nodes) => applyCloudNodeSources({ private: nodes }))
                 .catch((e) => showToast(String(e)));
             }
           }}
@@ -14908,7 +15171,10 @@ export default function App() {
               .then((st) => {
                 setAgentHostStatus(st);
                 if (account?.signed_in && account.cloud_url) {
-                  void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                  void remoteApi
+                    .listCloudMeshNodes()
+                    .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                    .catch(() => {});
                 }
                 showToast(t("kuku.deviceNameSavedToast", { name: st.host_name ?? "" }));
               })
@@ -14919,7 +15185,9 @@ export default function App() {
               .signOutAccount()
               .then((s) => {
                 setAccount(s);
-                setCloudNodes([]);
+                cloudSyncSeqRef.current += 1;
+                setCloudNodesLoaded(false);
+                applyCloudNodeSources({ official: [] }, { markLoaded: false });
                 setOfficialNodes([]);
                 setHosts([]);
                 setSelectedHostId(null);
@@ -15195,9 +15463,16 @@ export default function App() {
               void handleScanLan();
               void refreshHosts();
               if (account?.signed_in && account.cloud_url) {
-                void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
-              } else if (privateCloud?.enabled) {
-                void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch((e) => showToast(String(e)));
+                void remoteApi
+                  .listCloudMeshNodes()
+                  .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                  .catch((e) => showToast(String(e)));
+              }
+              if (privateCloud?.enabled) {
+                void remoteApi
+                  .listPrivateCloudPeers()
+                  .then((nodes) => applyCloudNodeSources({ private: nodes }))
+                  .catch((e) => showToast(String(e)));
               }
             }}
             onOpenAddModal={() => {
@@ -15272,9 +15547,14 @@ export default function App() {
                 .remoteSignOutDesktopDevice(deviceId, lanAddrs)
                 .then(() => {
                   disconnectHostCleanly(deviceId);
-                  setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
+                  applyCloudNodeSources({
+                    official: officialCloudNodesRef.current.filter((n) => n.device_id !== deviceId),
+                  });
                   if (account?.signed_in && account.cloud_url) {
-                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                    void remoteApi
+                      .listCloudMeshNodes()
+                      .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                      .catch(() => {});
                   }
                   showToast(t("hosts.deviceRemovedToast", { name: displayName }));
                 })

@@ -448,6 +448,7 @@ pub struct RemoteAppState {
     pub startup_handoff_armed: std::sync::atomic::AtomicBool,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
+    pub cloud_handle_gen: std::sync::atomic::AtomicU64,
     pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
@@ -461,6 +462,17 @@ pub struct RemoteAppState {
 }
 
 impl RemoteAppState {
+    pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
+        if let Ok(mut ch) = self.cloud_handle.lock() {
+            if let Some(prev) = ch.take() {
+                prev.shutdown();
+            }
+            *ch = next;
+            self.cloud_handle_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub fn connect_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         if let Ok(mut g) = self.connect_locks.lock() {
             return Arc::clone(
@@ -1204,6 +1216,7 @@ impl RemoteAppState {
                 }
             }
 
+        let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
         Self {
             data_dir,
             device_id,
@@ -1230,6 +1243,7 @@ impl RemoteAppState {
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
+            cloud_handle_gen: std::sync::atomic::AtomicU64::new(initial_cloud_handle_gen),
             qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
@@ -1880,12 +1894,14 @@ pub(crate) fn spawn_standalone_remote_window(
             percent_encode(&launch.to_scheme_url())
         );
 
-        let res = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
-            .title(title)
-            .inner_size(w, h)
-            .min_inner_size(320.0, 480.0)
-            .resizable(true)
-            .build()
+        let res = apply_windows_webview2_browser_args(
+            WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
+                .title(title)
+                .inner_size(w, h)
+                .min_inner_size(320.0, 480.0)
+                .resizable(true),
+        )
+        .build()
             .map(|win| {
                 attach_window_uipi_file_drop(&win);
             })
@@ -2016,11 +2032,13 @@ pub(crate) fn spawn_vm_remote_window(
                 percent_encode(target_id),
             )
         };
-        let builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
-            .title(title)
-            .inner_size(w, h)
-            .min_inner_size(420.0, 360.0)
-            .resizable(true);
+        let builder = apply_windows_webview2_browser_args(
+            WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
+                .title(title)
+                .inner_size(w, h)
+                .min_inner_size(420.0, 360.0)
+                .resizable(true),
+        );
         #[cfg(target_os = "macos")]
         let builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -2060,6 +2078,24 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
     CRASH_DIALOG_ONLY_MODE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_WV2_DEFAULT_BROWSER_ARGS: &str =
+    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays";
+
+#[cfg(not(mobile))]
+pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    #[cfg(target_os = "windows")]
+    {
+        builder.additional_browser_args(WINDOWS_WV2_DEFAULT_BROWSER_ARGS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
+    }
+}
+
 /// Builds deduplicated `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 startup,
 /// preserving any caller-supplied flags while disabling Chromium DirectComposition overlays by
 /// default (`!enable_dcomp`) to avoid blank/black WebView2 swapchain frames on Windows.
@@ -2067,7 +2103,7 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
 fn build_windows_webview2_browser_args(existing: Option<&str>, enable_dcomp: bool) -> String {
     const BASE_FLAGS: [&str; 2] = [
         "--autoplay-policy=no-user-gesture-required",
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter",
     ];
     const DISABLE_DCOMP_FLAGS: [&str; 2] = [
         "--disable-direct-composition",
@@ -2197,7 +2233,9 @@ fn try_build_main_window_once<M: tauri::Manager<tauri::Wry>>(
             .min_inner_size(380.0, 540.0)
             .resizable(true)
     };
-    builder = builder.visible(visible).focused(visible);
+    builder = apply_windows_webview2_browser_args(builder)
+        .visible(visible)
+        .focused(visible);
     if let Some(dir) = custom_data_dir {
         let _ = fs::create_dir_all(&dir);
         builder = builder.data_directory(dir);
@@ -2607,6 +2645,14 @@ pub fn run() {
                         phys_egress_v6
                     ),
                 );
+                #[cfg(target_os = "windows")]
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "webview2.init",
+                    &format!(
+                        "programmatic_additional_browser_args={WINDOWS_WV2_DEFAULT_BROWSER_ARGS}"
+                    ),
+                );
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
                     &disp_ver,
@@ -2880,17 +2926,19 @@ pub fn run() {
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
-                    let first_try = WebviewWindowBuilder::new(
-                        app,
-                        "crash-dialog",
-                        WebviewUrl::App(crash_url.clone().into()),
+                    let first_try = apply_windows_webview2_browser_args(
+                        WebviewWindowBuilder::new(
+                            app,
+                            "crash-dialog",
+                            WebviewUrl::App(crash_url.clone().into()),
+                        )
+                        .title(&win_title)
+                        .inner_size(560.0, 620.0)
+                        .min_inner_size(480.0, 520.0)
+                        .center()
+                        .always_on_top(true)
+                        .focused(true),
                     )
-                    .title(&win_title)
-                    .inner_size(560.0, 620.0)
-                    .min_inner_size(480.0, 520.0)
-                    .center()
-                    .always_on_top(true)
-                    .focused(true)
                     .build();
                     if first_try.is_err() {
                         let retry_app = app.handle().clone();
@@ -2904,17 +2952,19 @@ pub fn run() {
                                 if retry_app.get_webview_window("crash-dialog").is_some() {
                                     return;
                                 }
-                                let mut b = WebviewWindowBuilder::new(
-                                    &retry_app,
-                                    "crash-dialog",
-                                    WebviewUrl::App(crash_url.clone().into()),
-                                )
-                                .title(&win_title)
-                                .inner_size(560.0, 620.0)
-                                .min_inner_size(480.0, 520.0)
-                                .center()
-                                .always_on_top(true)
-                                .focused(true);
+                                let mut b = apply_windows_webview2_browser_args(
+                                    WebviewWindowBuilder::new(
+                                        &retry_app,
+                                        "crash-dialog",
+                                        WebviewUrl::App(crash_url.clone().into()),
+                                    )
+                                    .title(&win_title)
+                                    .inner_size(560.0, 620.0)
+                                    .min_inner_size(480.0, 520.0)
+                                    .center()
+                                    .always_on_top(true)
+                                    .focused(true),
+                                );
                                 if let Some(dir) = custom_dir {
                                     let _ = fs::create_dir_all(&dir);
                                     b = b.data_directory(dir);
@@ -3105,7 +3155,7 @@ pub fn run() {
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
-                let mut last_cloud_nodes_rev: u64 = 0;
+                let mut cloud_nodes_cursor = commands::CloudNodesWatchCursor::default();
                 let mut last_feedback_rev: u64 = 0;
                 let mut client_name_revs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
@@ -3124,7 +3174,7 @@ pub fn run() {
                         }
                         let (nodes_opt, hosts_changed) = commands::sync_remote_host_identities_tick(
                             &st,
-                            &mut last_cloud_nodes_rev,
+                            &mut cloud_nodes_cursor,
                             &mut client_name_revs,
                         );
                         if let Some(updated_nodes) = nodes_opt {
@@ -3656,9 +3706,10 @@ mod tests {
     #[test]
     fn windows_webview2_browser_args_disable_dcomp_by_default_and_deduplicate() {
         let default_args = build_windows_webview2_browser_args(None, false);
+        assert_eq!(default_args, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
         assert_eq!(
             default_args,
-            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition --disable-direct-composition-video-overlays"
+            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays"
         );
 
         let deduped = build_windows_webview2_browser_args(
@@ -3667,15 +3718,26 @@ mod tests {
         );
         assert_eq!(
             deduped,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays"
         );
 
         let with_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);
         assert_eq!(
             with_dcomp,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter"
         );
         assert!(!with_dcomp.contains("--disable-direct-composition"));
         assert!(!with_dcomp.contains("--disable-direct-composition-video-overlays"));
+    }
+
+    #[test]
+    fn tauri_conf_main_window_additional_browser_args_match_canonical_constant() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("valid tauri.conf.json");
+        let actual = conf["app"]["windows"][0]["additionalBrowserArgs"]
+            .as_str()
+            .expect("app.windows[0].additionalBrowserArgs string");
+        assert_eq!(actual, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
     }
 }

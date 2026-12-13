@@ -74,6 +74,7 @@ export interface DesktopSplitHomeProps {
   privateCloud: PrivateCloudStatusView | null;
   hosts: ConnectedHostView[];
   cloudNodes: MeshNodeSummary[];
+  cloudNodesLoading?: boolean;
   discovered: DiscoveredPeer[];
   bookmarks: SavedHostBookmark[];
   thumbnails: Record<string, string>;
@@ -229,6 +230,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     privateCloud,
     hosts,
     cloudNodes,
+    cloudNodesLoading = false,
     discovered,
     bookmarks,
     thumbnails,
@@ -1110,6 +1112,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   </div>
                 );
               })}
+
+              {!collapsedSec.my &&
+                cloudNodesLoading &&
+                myDevices.length === 0 && (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {t("drawer.loadingApps")}
+                  </div>
+                )}
 
               {!collapsedSec.my &&
                 myDevices.map((item) => {
@@ -2622,7 +2638,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 <KukuLogo size={56} />
               </div>
               <div style={{ fontSize: 18, fontWeight: 600, color: "var(--text-strong)" }}>
-                {t("proHome.emptyTitle")}
+                {cloudNodesLoading ? t("drawer.loadingApps") : t("proHome.emptyTitle")}
               </div>
               <div
                 style={{
@@ -2633,28 +2649,30 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   textAlign: "center",
                 }}
               >
-                {t("proHome.emptyDesc")}
+                {cloudNodesLoading ? t("proHome.toolbarRefresh") : t("proHome.emptyDesc")}
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 6 }}>
-                {!account?.signed_in && (
+              {!cloudNodesLoading && (
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 6 }}>
+                  {!account?.signed_in && (
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      style={{ height: 38, padding: "0 22px" }}
+                      onClick={() => onOpenAuthModal("qr")}
+                    >
+                      {t("proHome.emptyLoginBtn")}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="kr-btn primary"
-                    style={{ height: 38, padding: "0 22px" }}
-                    onClick={() => onOpenAuthModal("qr")}
+                    className="kr-btn"
+                    style={{ height: 38, padding: "0 18px" }}
+                    onClick={() => setPaneMode("assist")}
                   >
-                    {t("proHome.emptyLoginBtn")}
+                    {t("proHome.emptyHowToAdd")}
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 38, padding: "0 18px" }}
-                  onClick={() => setPaneMode("assist")}
-                >
-                  {t("proHome.emptyHowToAdd")}
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           )}
         </main>

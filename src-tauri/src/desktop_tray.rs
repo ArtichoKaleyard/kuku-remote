@@ -568,24 +568,26 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             }
                             return;
                         }
-                        let built = WebviewWindowBuilder::new(
-                            &spawn_app,
-                            HOST_GUARD_WINDOW_LABEL,
-                            WebviewUrl::App("index.html?view=host-guard".into()),
+                        let built = crate::apply_windows_webview2_browser_args(
+                            WebviewWindowBuilder::new(
+                                &spawn_app,
+                                HOST_GUARD_WINDOW_LABEL,
+                                WebviewUrl::App("index.html?view=host-guard".into()),
+                            )
+                            .title("KuKu 远程安全提示")
+                            .inner_size(target_w, target_h)
+                            .visible(false)
+                            .decorations(false)
+                            .shadow(true)
+                            .transparent(false)
+                            .background_color(tauri::window::Color(255, 255, 255, 255))
+                            .always_on_top(true)
+                            .resizable(false)
+                            .skip_taskbar(true)
+                            .focused(false)
+                            .focusable(false)
+                            .visible_on_all_workspaces(true),
                         )
-                        .title("KuKu 远程安全提示")
-                        .inner_size(target_w, target_h)
-                        .visible(false)
-                        .decorations(false)
-                        .shadow(true)
-                        .transparent(false)
-                        .background_color(tauri::window::Color(255, 255, 255, 255))
-                        .always_on_top(true)
-                        .resizable(false)
-                        .skip_taskbar(true)
-                        .focused(false)
-                        .focusable(false)
-                        .visible_on_all_workspaces(true)
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);
                         if let Ok(win) = built {

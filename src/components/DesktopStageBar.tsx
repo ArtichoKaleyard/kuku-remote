@@ -160,6 +160,7 @@ export interface DesktopStageBarProps {
     hiDpi: boolean;
     supportsHiDpi?: boolean;
   }) => void;
+  onDisplayResolutionApplied?: () => void;
   savedDisplayResPolicy?: SavedDisplayResolutionPolicy | null;
   displayModesRefreshNonce?: number;
   onRequestDisplayResolution?: (spec: DisplayResolutionRequestSpec) => void;
@@ -366,6 +367,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     hiDpiOverride,
     onChangeHiDpiOverride,
     onSyncAppliedDisplayState,
+    onDisplayResolutionApplied,
     savedDisplayResPolicy = null,
     displayModesRefreshNonce = 0,
     onRequestDisplayResolution,
@@ -602,6 +604,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             : typeof detail === "string" && detail.includes("(HiDPI)");
         const applied = fresh?.current ?? [reqW, reqH];
         onChangeHiDpiOverride?.(actualHiDpi);
+        onDisplayResolutionApplied?.();
         onSyncAppliedDisplayState?.({
           width: applied[0],
           height: applied[1],
@@ -785,6 +788,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           fresh?.current_hi_dpi !== undefined
             ? Boolean(fresh.current_hi_dpi)
             : typeof detail === "string" && detail.includes("(HiDPI)");
+        onDisplayResolutionApplied?.();
         onSyncAppliedDisplayState?.({
           width: applied[0],
           height: applied[1],
@@ -807,6 +811,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       })
       .catch(() => {
         // Fallback for older hosts: lock stream spatial ceiling to match requested resolution
+        onDisplayResolutionApplied?.();
         const shortEdge = reqW > 0 && reqH > 0 ? Math.min(reqW, reqH) : null;
         void remoteApi
           .setRemoteStreamQuality(
@@ -815,7 +820,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             shortEdge ? "ultra" : "auto",
             targetFps,
             shortEdge,
-            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            fpsAuto
           )
           .catch(() => {});
       })
@@ -2901,42 +2907,79 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
                     {isDesktopTarget && onChangeStageScaleMode && (
-                      <div
-                        className="kr-pro-seg-row"
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
-                          onClick={() => onChangeStageScaleMode("adaptive")}
+                      <>
+                        <div
+                          className="kr-pro-seg-row"
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                          }}
                         >
-                          {t("stage.scaleAdaptiveBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
-                          onClick={() => onChangeStageScaleMode("actual_1_1")}
-                        >
-                          {t("stage.scaleActual1To1Btn")}
-                        </button>
-                        <button
-                          type="button"
-                          className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
-                          onClick={() => onChangeStageScaleMode("stretch")}
-                        >
-                          {t("stage.scaleStretchBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
-                          onClick={() => onChangeStageScaleMode("custom")}
-                        >
-                          {t("stage.scaleCustomBtn")}
-                        </button>
-                      </div>
+                          <button
+                            type="button"
+                            className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("adaptive")}
+                          >
+                            {t("stage.scaleAdaptiveBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("actual_1_1")}
+                          >
+                            {t("stage.scaleActual1To1Btn")}
+                          </button>
+                          <button
+                            type="button"
+                            className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("stretch")}
+                          >
+                            {t("stage.scaleStretchBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("custom")}
+                          >
+                            {t("stage.scaleCustomBtn")}
+                          </button>
+                        </div>
+                        {stageScaleMode === "custom" && onChangeCustomPhysicalScale && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div className="kr-pro-tile-grid-3">
+                              {STAGE_CUSTOM_SCALE_PRESETS.map((preset) => {
+                                const activePreset = Math.abs(customPhysicalScale - preset) < 0.02;
+                                return (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    className={`kr-pro-chip-btn${activePreset ? " active" : ""}`}
+                                    onClick={() => onChangeCustomPhysicalScale(preset)}
+                                  >
+                                    {Math.round(preset * 100)}%
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <span style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 42 }}>
+                                {Math.round(customPhysicalScale * 100)}%
+                              </span>
+                              <input
+                                type="range"
+                                min={25}
+                                max={300}
+                                step={5}
+                                value={Math.round(customPhysicalScale * 100)}
+                                onChange={(e) =>
+                                  onChangeCustomPhysicalScale(Number(e.target.value) / 100)
+                                }
+                                style={{ flex: 1, accentColor: "#6366f1" }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
                     {isDesktopTarget && onChangePointerSpeed && (
                       <div className="kr-pro-inline-row">

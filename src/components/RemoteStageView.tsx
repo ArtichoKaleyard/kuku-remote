@@ -193,6 +193,7 @@ interface RemoteStageViewProps {
   onDirectText?: (text: string) => void;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onRefreshHosts?: () => Promise<void> | void;
+  onDisplayResolutionApplied?: () => void;
   onShowToast?: (msg: string) => void;
   onStartTarget: (hostId: string, targetId: string) => void;
   onStopTarget?: (hostId: string, targetId: string) => void;
@@ -691,6 +692,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onBackToDevices,
     stageBackHandlerRef,
     onRefreshHosts,
+    onDisplayResolutionApplied,
     onShowToast,
     pendingConnect = null,
     onCancelPendingConnect,
@@ -743,6 +745,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   } = props;
 
   const html5DragDepthRef = useRef(0);
+  const fpsAutoRef = useRef(fpsAuto);
+  fpsAutoRef.current = fpsAuto;
+  const onDisplayResolutionAppliedRef = useRef(onDisplayResolutionApplied);
+  onDisplayResolutionAppliedRef.current = onDisplayResolutionApplied;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [liveDpr, setLiveDpr] = useState<number>(() =>
@@ -1304,6 +1310,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     hiDpi: boolean;
     supportsHiDpi?: boolean;
   }) => {
+    onDisplayResolutionAppliedRef.current?.();
     syncAppliedDisplayStateForKey(activeDesktopTargetKey, info);
   };
 
@@ -1755,6 +1762,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       const fitPermanent = Boolean(
         activeDesktopSessionKey && fitWindowPermanentMap[activeDesktopSessionKey]
       );
+      onDisplayResolutionAppliedRef.current?.();
       void remoteApi
         .setRemoteDisplayResolution(hostId, targetId, reqW, reqH, fitHiDpiPref, fitPermanent)
         .then((detail) =>
@@ -1790,6 +1798,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             }
           }
           if (appliedW > 0 && appliedH > 0) {
+            onDisplayResolutionAppliedRef.current?.();
             const exactLogicalMatch =
               Math.abs(appliedW - reqW) <= 64 && Math.abs(appliedH - reqH) <= 64;
             const exactHiDpi2xMatch =
@@ -1827,6 +1836,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             onShowToast?.(localizeRemoteError(err, t));
           }
           const shortEdge = Math.min(2160, Math.min(physW, physH));
+          onDisplayResolutionAppliedRef.current?.();
           void remoteApi
             .setRemoteStreamQuality(
               hostId,
@@ -1834,7 +1844,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               "original",
               targetFps,
               shortEdge,
-              customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+              customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+              fpsAutoRef.current
             )
             .catch(() => {});
         });
@@ -2098,8 +2109,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   );
   const activeFitBox = (() => {
     if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
-      let fitAvailW = displayFrameSize.width;
-      let fitAvailH = displayFrameSize.height;
+      let fitAvailW =
+        !isMobile && isCssRotated ? displayFrameSize.height : displayFrameSize.width;
+      let fitAvailH =
+        !isMobile && isCssRotated ? displayFrameSize.width : displayFrameSize.height;
       if (useLandscapeOverlayIme) {
         const sameOrient =
           unoccludedFrameSize.width > 0 &&
@@ -2456,6 +2469,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }
 
+      onDisplayResolutionAppliedRef.current?.();
       const detail = await remoteApi.setRemoteDisplayResolution(
         hostId,
         targetId,
@@ -2515,6 +2529,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       );
       setPendingResScopeSpec(null);
     } catch (err) {
+      onDisplayResolutionAppliedRef.current?.();
       if (spec.width > 0 && spec.height > 0) {
         const shortEdge = Math.min(2160, Math.min(spec.width, spec.height));
         void remoteApi
@@ -2524,7 +2539,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             "ultra",
             targetFps,
             shortEdge,
-            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            fpsAuto
           )
           .catch(() => {});
       }
@@ -2843,6 +2859,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           hiDpiOverride={activeHiDpiOverride}
           onChangeHiDpiOverride={handleChangeHiDpiOverride}
           onSyncAppliedDisplayState={handleSyncAppliedDisplayState}
+          onDisplayResolutionApplied={onDisplayResolutionApplied}
           savedDisplayResPolicy={activeSavedResPolicy}
           displayModesRefreshNonce={displayModesRefreshNonce}
           onRequestDisplayResolution={handleRequestDisplayResolution}
@@ -3808,6 +3825,41 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   style={
                     desktopStageMetrics && displayFrameSize.width > 0
                       ? (() => {
+                          if (!isMobile && isCssRotated) {
+                            const cx =
+                              cssRotDeg === 90
+                                ? displayFrameSize.width -
+                                  (desktopStageMetrics.renderedTop +
+                                    desktopStageMetrics.renderedCssHeight / 2)
+                                : desktopStageMetrics.renderedTop +
+                                  desktopStageMetrics.renderedCssHeight / 2;
+                            const cy =
+                              cssRotDeg === 90
+                                ? desktopStageMetrics.renderedLeft +
+                                  desktopStageMetrics.renderedCssWidth / 2
+                                : displayFrameSize.height -
+                                  (desktopStageMetrics.renderedLeft +
+                                    desktopStageMetrics.renderedCssWidth / 2);
+                            const tx =
+                              Math.round(
+                                (cx - desktopStageMetrics.renderedCssWidth / 2) * liveDpr
+                              ) / liveDpr;
+                            const ty =
+                              Math.round(
+                                (cy - desktopStageMetrics.renderedCssHeight / 2) * liveDpr
+                              ) / liveDpr;
+                            return {
+                              position: "absolute" as const,
+                              left: 0,
+                              top: 0,
+                              flexShrink: 0,
+                              width: `${desktopStageMetrics.renderedCssWidth}px`,
+                              height: `${desktopStageMetrics.renderedCssHeight}px`,
+                              transform: `translate3d(${tx}px, ${ty}px, 0) rotate(${cssRotDeg}deg)`,
+                              transformOrigin: "center center",
+                              background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                            };
+                          }
                           const snappedLeft =
                             Math.round(desktopStageMetrics.renderedLeft * liveDpr) / liveDpr;
                           const snappedTop =
@@ -3828,10 +3880,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             return {
                               width: `${activeFitBox.width}px`,
                               height: `${activeFitBox.height}px`,
-                              maxWidth: "100%",
-                              maxHeight: useLandscapeOverlayIme ? "none" : "100%",
+                              maxWidth: !isMobile && isCssRotated ? "none" : "100%",
+                              maxHeight:
+                                useLandscapeOverlayIme || (!isMobile && isCssRotated)
+                                  ? "none"
+                                  : "100%",
                               flexShrink: 0,
                               overflow: isDesktopTarget ? ("visible" as const) : undefined,
+                              transform:
+                                !isMobile && isCssRotated ? `rotate(${cssRotDeg}deg)` : undefined,
+                              transformOrigin:
+                                !isMobile && isCssRotated ? "center center" : undefined,
                               background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
                               position: "relative" as const,
                             };

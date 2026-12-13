@@ -364,22 +364,44 @@ pub(crate) fn poll_feedback_update_from_cloud_handle(
     None
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CloudNodesWatchCursor {
+    pub handle_gen: u64,
+    pub handle_ptr: usize,
+    pub nodes_rev: u64,
+}
+
 /// Synchronizes live cloud node directory updates (`DirectorySnapshot` / `Registered`) and
 /// live KRP `HostIdentityUpdated` changes into connected `KrpRemoteClient`s, cached
 /// `AuthorizedSessionLease`s, and persisted `SavedHostBookmark`s.
 /// Returns `(updated_cloud_nodes_opt, any_connected_host_name_changed)`.
 pub(crate) fn sync_remote_host_identities_tick(
     state: &RemoteAppState,
-    last_nodes_rev: &mut u64,
+    cursor: &mut CloudNodesWatchCursor,
     client_name_revs: &mut std::collections::HashMap<String, u64>,
 ) -> (Option<Vec<MeshNodeSummary>>, bool) {
+    let cur_gen = state
+        .cloud_handle_gen
+        .load(std::sync::atomic::Ordering::SeqCst);
     let cloud_nodes_update = {
         let ch = state.cloud_handle.lock().ok();
         ch.and_then(|guard| {
             guard.as_ref().and_then(|handle| {
+                let cur_ptr = Arc::as_ptr(&handle.nodes) as usize;
                 let (cur_rev, nodes) = handle.latest_nodes();
-                if cur_rev != *last_nodes_rev {
-                    *last_nodes_rev = cur_rev;
+                let handle_changed =
+                    cur_gen != cursor.handle_gen || cur_ptr != cursor.handle_ptr;
+                if cur_rev == 0 {
+                    if handle_changed {
+                        cursor.handle_gen = cur_gen;
+                        cursor.handle_ptr = cur_ptr;
+                        cursor.nodes_rev = 0;
+                    }
+                    None
+                } else if handle_changed || cur_rev != cursor.nodes_rev {
+                    cursor.handle_gen = cur_gen;
+                    cursor.handle_ptr = cur_ptr;
+                    cursor.nodes_rev = cur_rev;
                     Some(nodes)
                 } else {
                     None
@@ -685,12 +707,7 @@ async fn sign_in_pioneer_account_inner(
         );
         let initial_online = handle.is_online();
         let initial_err = handle.last_error();
-        if let Ok(mut ch) = state.cloud_handle.lock() {
-            if let Some(prev) = ch.take() {
-                prev.shutdown();
-            }
-            *ch = Some(handle);
-        }
+        state.replace_cloud_handle(Some(handle));
 
         AccountSessionView {
             signed_in: true,
@@ -865,12 +882,7 @@ pub(crate) fn activate_logged_in_session(
             );
             cloud_online = handle.is_online();
             cloud_err = handle.last_error();
-            if let Ok(mut ch) = state.cloud_handle.lock() {
-                if let Some(prev) = ch.take() {
-                    prev.shutdown();
-                }
-                *ch = Some(handle);
-            }
+            state.replace_cloud_handle(Some(handle));
         }
     } else {
         #[cfg(feature = "role-agent")]
@@ -908,10 +920,7 @@ pub(crate) fn activate_logged_in_session(
 }
 
 pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
-    if let Ok(mut ch) = state.cloud_handle.lock()
-        && let Some(prev) = ch.take() {
-            prev.shutdown();
-        }
+    state.replace_cloud_handle(None);
     #[cfg(feature = "role-agent")]
     {
         state.agent_backend.set_bound_user_id(None);
@@ -1164,6 +1173,13 @@ pub async fn remote_sign_out_desktop_device(
     Ok(())
 }
 
+pub(crate) fn live_cloud_mesh_nodes_snapshot(state: &RemoteAppState) -> Option<Vec<MeshNodeSummary>> {
+    let guard = state.cloud_handle.lock().ok()?;
+    let handle = guard.as_ref()?;
+    let (cur_rev, nodes) = handle.latest_nodes();
+    (cur_rev > 0).then_some(nodes)
+}
+
 #[tauri::command]
 pub async fn list_cloud_mesh_nodes(state: State<'_, RemoteAppState>) -> Result<Vec<MeshNodeSummary>, String> {
     let (url_opt, token_opt) = state
@@ -1174,7 +1190,28 @@ pub async fn list_cloud_mesh_nodes(state: State<'_, RemoteAppState>) -> Result<V
     let (Some(url), Some(tok)) = (url_opt, token_opt) else {
         return Ok(Vec::new());
     };
-    let nodes = CloudClient::new(&url).list_nodes(&tok).await?;
+    let nodes = match CloudClient::new(&url).list_nodes(&tok).await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            if let Some(live_nodes) = live_cloud_mesh_nodes_snapshot(&state) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "cloud.nodes",
+                    &format!(
+                        "list_nodes failed transiently ({err}); falling back to {} live snapshot nodes",
+                        live_nodes.len()
+                    ),
+                );
+                return Ok(live_nodes);
+            }
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "cloud.nodes",
+                &format!("list_nodes failed ({err}) with no live cloud_handle snapshot"),
+            );
+            return Err(err);
+        }
+    };
     if let Ok(bytes) = serde_json::to_vec(&nodes) {
         let _ = std::fs::write(state.data_dir.join("mesh_peers_cache.json"), bytes);
     }
@@ -7965,11 +8002,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     apply_effective_cloud_base_url(state);
     #[cfg(feature = "role-agent")]
     if state.agent_backend.is_lan_only_mode() {
-        if let Ok(mut ch) = state.cloud_handle.lock()
-            && let Some(prev) = ch.take()
-        {
-            prev.shutdown();
-        }
+        state.replace_cloud_handle(None);
         return;
     }
     let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
@@ -8063,12 +8096,8 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         reg,
         host_backend,
         fast_initial_register,
-    ) && let Ok(mut ch) = state.cloud_handle.lock()
-    {
-        if let Some(prev) = ch.take() {
-            prev.shutdown();
-        }
-        *ch = Some(handle);
+    ) {
+        state.replace_cloud_handle(Some(handle));
     }
 }
 
@@ -8136,10 +8165,7 @@ pub(crate) fn stop_all_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
 ) -> AgentHostStatusView {
-    if let Ok(mut ch) = state.cloud_handle.lock()
-        && let Some(prev) = ch.take() {
-            prev.shutdown();
-        }
+    state.replace_cloud_handle(None);
     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
         && let Some(prev) = sh.take() {
             let _ = prev.send(true);
@@ -11902,6 +11928,7 @@ mod tests {
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(false),
             account: RwLock::new(temp_session),
             cloud_handle: Mutex::new(None),
+            cloud_handle_gen: std::sync::atomic::AtomicU64::new(0),
             qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(None),
             standby_sh_shutdown: Mutex::new(None),
@@ -12190,5 +12217,138 @@ mod tests {
             fallback_standby.as_ref().map(|n| n.id.as_str()),
             Some("private-cloud")
         );
+    }
+
+    #[test]
+    fn sync_remote_host_identities_tick_skips_uninitialized_rev0_and_emits_on_respawn_with_same_rev() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-nodes-watch-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let mut cursor = CloudNodesWatchCursor::default();
+        let mut client_name_revs = HashMap::new();
+
+        let make_reg = |dev: &str| kuku_proto::MeshDeviceRegistration {
+            device_id: dev.to_owned(),
+            display_name: "Test Mac".to_owned(),
+            os_platform: "macos".to_owned(),
+            node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            public_key_hex: "11".repeat(32),
+            krp_port: 0,
+            lan_addrs: Vec::new(),
+            wan_addrs: Vec::new(),
+            requires_pin: false,
+            targets: Vec::new(),
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        let make_node = |dev: &str, name: &str| MeshNodeSummary {
+            device_id: dev.to_owned(),
+            user_id: "user-1".to_owned(),
+            display_name: name.to_owned(),
+            os_platform: "windows".to_owned(),
+            node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: None,
+            online: true,
+            krp_port: 17560,
+            lan_addrs: Vec::new(),
+            wan_addrs: Vec::new(),
+            requires_pin: false,
+            targets: Vec::new(),
+            last_seen_ms: 1,
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+
+        // 1. Newly spawned handle at cur_rev == 0 must NOT emit [] and has no live snapshot yet.
+        let h1 = kuku_remote::spawn_cloud_mesh_agent(
+            "http://127.0.0.1:0".into(),
+            "tok-1".into(),
+            make_reg("dev-self"),
+            kuku_proto::EntitlementPolicy::default(),
+            None,
+        );
+        state.replace_cloud_handle(Some(h1));
+        assert!(live_cloud_mesh_nodes_snapshot(&state).is_none());
+        let (nodes_0, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert!(nodes_0.is_none());
+
+        // 2. First DirectorySnapshot (rev = 1) emits nodes and satisfies live snapshot fallback.
+        if let Ok(ch) = state.cloud_handle.lock()
+            && let Some(ref handle) = *ch
+        {
+            if let Ok(mut g) = handle.nodes.write() {
+                *g = vec![make_node("pc-1", "Office PC")];
+            }
+            handle
+                .nodes_rev
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        assert_eq!(
+            live_cloud_mesh_nodes_snapshot(&state).map(|v| v.len()),
+            Some(1)
+        );
+        let (nodes_1, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert_eq!(nodes_1.as_ref().map(|v| v.len()), Some(1));
+
+        // 3. Unchanged rev = 1 on same handle does not re-emit.
+        let (nodes_same, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert!(nodes_same.is_none());
+
+        // 4. Respawned handle starts at rev = 0 -> must NOT emit [].
+        let h2 = kuku_remote::spawn_cloud_mesh_agent(
+            "http://127.0.0.1:0".into(),
+            "tok-1".into(),
+            make_reg("dev-self"),
+            kuku_proto::EntitlementPolicy::default(),
+            None,
+        );
+        state.replace_cloud_handle(Some(h2));
+        let (nodes_h2_rev0, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert!(nodes_h2_rev0.is_none());
+
+        // 5. Respawned handle reaching rev = 1 MUST emit even though previous handle was also rev = 1.
+        if let Ok(ch) = state.cloud_handle.lock()
+            && let Some(ref handle) = *ch
+        {
+            if let Ok(mut g) = handle.nodes.write() {
+                *g = vec![make_node("pc-1", "Office PC"), make_node("pc-2", "Home PC")];
+            }
+            handle
+                .nodes_rev
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let (nodes_h2_rev1, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert_eq!(nodes_h2_rev1.as_ref().map(|v| v.len()), Some(2));
+
+        // 6. Respawned handle already at rev = 1 before tick also emits.
+        let h3 = kuku_remote::spawn_cloud_mesh_agent(
+            "http://127.0.0.1:0".into(),
+            "tok-1".into(),
+            make_reg("dev-self"),
+            kuku_proto::EntitlementPolicy::default(),
+            None,
+        );
+        if let Ok(mut g) = h3.nodes.write() {
+            *g = vec![make_node("pc-3", "Lab PC")];
+        }
+        h3.nodes_rev.store(1, std::sync::atomic::Ordering::SeqCst);
+        state.replace_cloud_handle(Some(h3));
+        let (nodes_h3_rev1, _) =
+            sync_remote_host_identities_tick(&state, &mut cursor, &mut client_name_revs);
+        assert_eq!(nodes_h3_rev1.as_ref().map(|v| v.len()), Some(1));
+
+        state.replace_cloud_handle(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

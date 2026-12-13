@@ -1413,8 +1413,8 @@ canvas[data-crisp-webkit="1"] {
   }
 
   /* CSS ±90deg Stage Rotation Fallback when OS/Web Portrait Orientation Lock is enabled */
-  .kr-stage-main.kr-css-rotated-90,
-  .kr-stage-main.kr-css-rotated-neg-90 {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90,
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 {
     position: fixed !important;
     top: 50% !important;
     left: 50% !important;
@@ -1427,7 +1427,7 @@ canvas[data-crisp-webkit="1"] {
     z-index: 55;
   }
 
-  .kr-stage-main.kr-css-rotated-90 {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 {
     transform: translate(-50%, -50%) rotate(90deg);
     /* Under +90deg CW rotation: physical Top->Local Left, Bottom->Local Right, Right->Local Top, Left->Local Bottom */
     --kr-stage-safe-top: max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
@@ -1436,7 +1436,7 @@ canvas[data-crisp-webkit="1"] {
     --kr-stage-safe-left: max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px));
   }
 
-  .kr-stage-main.kr-css-rotated-neg-90 {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 {
     transform: translate(-50%, -50%) rotate(-90deg);
     /* Under -90deg CCW rotation: physical Top->Local Right, Bottom->Local Left, Left->Local Top, Right->Local Bottom */
     --kr-stage-safe-top: max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
@@ -1445,8 +1445,8 @@ canvas[data-crisp-webkit="1"] {
     --kr-stage-safe-left: max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
   }
 
-  .kr-stage-main.kr-css-rotated-90 .kr-kuku-top-hud,
-  .kr-stage-main.kr-css-rotated-neg-90 .kr-kuku-top-hud {
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 .kr-kuku-top-hud,
+  .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 .kr-kuku-top-hud {
     left: calc(var(--kr-stage-safe-left) + 8px);
   }
 
@@ -2392,6 +2392,25 @@ canvas[data-crisp-webkit="1"] {
   border: none !important;
   box-shadow: none !important;
   overflow: visible !important;
+}
+
+.kr-stage-main.kr-desktop-pro-stage.kr-css-rotated-90 .kr-stage-viewport-wrap,
+.kr-stage-main.kr-desktop-pro-stage.kr-css-rotated-neg-90 .kr-stage-viewport-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #000000;
+}
+
+.kr-stage-main.kr-desktop-pro-stage.kr-css-rotated-90 .kr-stage-frame-box {
+  transform: rotate(90deg);
+  transform-origin: center center;
+}
+
+.kr-stage-main.kr-desktop-pro-stage.kr-css-rotated-neg-90 .kr-stage-frame-box {
+  transform: rotate(-90deg);
+  transform-origin: center center;
 }
 
 .kr-pro-stage-bar-wrap {

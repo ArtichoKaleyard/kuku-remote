@@ -2118,12 +2118,12 @@ fn cached_official_relay_certs(base_url: &str, max_age: Duration) -> Option<Vec<
     }
 }
 
-fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
+fn make_http_client_inner_with_pool(bypass_proxy: bool, pool_max_idle: usize) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_millis(4500))
-        .pool_max_idle_per_host(4)
-        .pool_idle_timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(pool_max_idle)
+        .pool_idle_timeout(Duration::from_secs(25))
         .tcp_nodelay(true)
         .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
     if bypass_proxy {
@@ -2143,6 +2143,14 @@ fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
         }
         fb.build().expect("pure-rust rustls HTTP client must build")
     })
+}
+
+fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
+    make_http_client_inner_with_pool(bypass_proxy, 4)
+}
+
+fn make_fresh_single_shot_http_client(bypass_proxy: bool) -> reqwest::Client {
+    make_http_client_inner_with_pool(bypass_proxy, 0)
 }
 
 fn make_fresh_http_client() -> reqwest::Client {
@@ -2813,20 +2821,54 @@ impl CloudClient {
             .map_err(|e| format!("invalid node summary JSON: {e}"))
     }
 
-    pub async fn list_nodes(&self, access_token: &str) -> Result<Vec<MeshNodeSummary>, String> {
-        let url = format!("{}/v1/mesh/nodes", self.base_url);
+    async fn list_nodes_once(
+        &self,
+        access_token: &str,
+    ) -> Result<Result<Vec<MeshNodeSummary>, String>, reqwest::Error> {
         let resp = self
-            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
-            .await
-            .map_err(|e| format!("list mesh nodes failed: {e}"))?;
+            .send_resilient_with_base(|c, base| {
+                c.get(format!("{base}/v1/mesh/nodes"))
+                    .bearer_auth(access_token)
+            })
+            .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("list mesh nodes rejected ({status}): {text}"));
+            return Ok(Err(format!("list mesh nodes rejected ({status}): {text}")));
         }
-        resp.json::<Vec<MeshNodeSummary>>()
-            .await
-            .map_err(|e| format!("invalid mesh node list: {e}"))
+        resp.json::<Vec<MeshNodeSummary>>().await.map(Ok)
+    }
+
+    pub async fn list_nodes(&self, access_token: &str) -> Result<Vec<MeshNodeSummary>, String> {
+        let is_transient_socket_err = |e: &reqwest::Error| {
+            e.is_request() || e.is_body() || e.is_connect() || e.is_timeout()
+        };
+        match self.list_nodes_once(access_token).await {
+            Ok(res) => res,
+            Err(first_err) if is_transient_socket_err(&first_err) => {
+                tracing::debug!(
+                    error = %format_reqwest_error(&first_err),
+                    "list_nodes transient socket error; retrying once with fresh connection"
+                );
+                let fresh_client = Self {
+                    base_url: self.base_url.clone(),
+                    fallback_base_urls: self.fallback_base_urls.clone(),
+                    http: make_fresh_single_shot_http_client(false),
+                    direct_http: make_fresh_single_shot_http_client(true),
+                };
+                match fresh_client.list_nodes_once(access_token).await {
+                    Ok(res) => res,
+                    Err(retry_err) => Err(format!(
+                        "list mesh nodes failed: {}",
+                        format_reqwest_error(&retry_err)
+                    )),
+                }
+            }
+            Err(e) => Err(format!(
+                "list mesh nodes failed: {}",
+                format_reqwest_error(&e)
+            )),
+        }
     }
 
     pub async fn resolve_mesh_peer(
@@ -10885,5 +10927,83 @@ mod tests {
             &my_lan_prefixes,
             &my_v6_prefixes,
         ));
+    }
+
+    #[tokio::test]
+    async fn list_nodes_retries_transient_stale_keepalive_reset_on_fresh_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Connection 1: serve first request with `Connection: keep-alive` so reqwest pools it,
+            // then wait briefly and drop the socket right as the second pooled poll arrives!
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock1.read(&mut buf).await.unwrap();
+            let resp1 = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: keep-alive\r\n\r\n",
+                "[]"
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            sock1.flush().await.unwrap();
+            // Wait until reqwest tries to reuse sock1 or closes, then close sock1 abruptly without
+            // sending a second HTTP response (triggering `is_request()` incomplete message on reuse).
+            let _ = sock1.read(&mut buf).await;
+            drop(sock1);
+
+            // Connection 2: fresh retry connection receives valid MeshNodeSummary list.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await.unwrap();
+            let body = serde_json::to_string(&vec![MeshNodeSummary {
+                device_id: "node-fresh-1".into(),
+                user_id: "user-1".into(),
+                display_name: "FreshNode".into(),
+                os_platform: "windows".into(),
+                node_kind: RemoteNodeKind::WindowsDesktop,
+                apk_flavor: None,
+                public_key_hex: None,
+                online: true,
+                krp_port: 17581,
+                lan_addrs: Vec::new(),
+                wan_addrs: Vec::new(),
+                requires_pin: false,
+                targets: Vec::new(),
+                last_seen_ms: 1000,
+                ext: Default::default(),
+            }])
+            .unwrap();
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+            sock2.flush().await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let client = CloudClient {
+            base_url: base,
+            fallback_base_urls: Vec::new(),
+            http: make_fresh_http_client(),
+            direct_http: make_fresh_direct_http_client(),
+        };
+
+        let first = client.list_nodes("tok-1").await.expect("first poll succeeds");
+        assert!(first.is_empty());
+
+        // Second poll reuses pooled keep-alive socket which resets, and transparently retries once!
+        let second = client
+            .list_nodes("tok-1")
+            .await
+            .expect("list_nodes must retry stale keep-alive reset on fresh connection");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].device_id, "node-fresh-1");
+
+        srv.await.unwrap();
     }
 }

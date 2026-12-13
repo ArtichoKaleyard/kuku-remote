@@ -2576,6 +2576,7 @@ struct SubscriberStreamSpec {
     h264_qp_max: u8,
     target_bps: u32,
     is_auto_bitrate: bool,
+    dynamic_fps: Option<bool>,
     max_height: u32,
     accepts_h264: bool,
     accepts_hevc: bool,
@@ -2686,6 +2687,48 @@ pub(crate) fn compute_effective_shared_h264_qp_bounds(
     } else {
         (qp_min, qp_max.max(qp_min))
     }
+}
+
+/// Computes `(sw_fps_cap, sw_bps_cap)` for `SharedStreamHub`'s software CPU MFT pacer.
+/// - In Auto mode (`!has_explicit_override`), caps at `<= 30 FPS` / `<= 6 Mbps` to keep CPU duty
+///   cycle conservative.
+/// - When a subscriber explicitly overrides bitrate or FPS (`!sub.is_auto_bitrate` or
+///   `sub.dynamic_fps == Some(false)`), allows up to `60 FPS` and `20 Mbps` (when `!is_auto_bps`),
+///   stepping down only when measured `ewma_sw_encode_ms > 30.0` indicates genuine CPU overload.
+#[inline]
+pub(crate) fn compute_sw_enc_caps(
+    has_explicit_override: bool,
+    is_auto_bps: bool,
+    sw_max_h: u32,
+    ewma_sw_encode_ms: f32,
+) -> (u32, u32) {
+    let sw_fps_cap = if has_explicit_override {
+        if ewma_sw_encode_ms > 30.0 {
+            (900.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
+        } else {
+            60
+        }
+    } else if ewma_sw_encode_ms > 18.3 {
+        (550.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
+    } else {
+        30
+    };
+    let sw_bps_cap = if sw_max_h <= 720 {
+        if is_auto_bps { 3_500_000 } else { 5_000_000 }
+    } else if has_explicit_override && !is_auto_bps {
+        if ewma_sw_encode_ms > 30.0 {
+            8_000_000
+        } else {
+            20_000_000
+        }
+    } else if ewma_sw_encode_ms > 22.0 {
+        if is_auto_bps { 4_800_000 } else { 6_500_000 }
+    } else if is_auto_bps {
+        6_000_000
+    } else {
+        8_000_000
+    };
+    (sw_fps_cap, sw_bps_cap)
 }
 
 impl SharedStreamHub {
@@ -3123,6 +3166,13 @@ impl SharedStreamHub {
                         .values()
                         .filter(|s| s.want_shared_sw_enc)
                         .any(|s| !s.is_auto_bitrate);
+                    let has_explicit_sw_override = st
+                        .subscribers
+                        .values()
+                        .filter(|s| s.want_shared_sw_enc)
+                        .any(|s| {
+                            !s.is_auto_bitrate || s.dynamic_fps == Some(false)
+                        });
                     let mut force_kf =
                         std::mem::replace(&mut st.force_keyframe, false) || !emitted_in_worker;
                     let ring_backlog = st.prune_consumed_and_unconsumed_backlog();
@@ -3148,6 +3198,7 @@ impl SharedStreamHub {
                         agg_eff_fps.clamp(1, 144),
                         agg_bps,
                         is_auto_bps,
+                        has_explicit_sw_override,
                         agg_qp_min,
                         agg_qp_max,
                         agg_max_h,
@@ -3162,6 +3213,7 @@ impl SharedStreamHub {
                     raw_eff_fps,
                     raw_target_bps,
                     is_auto_bps,
+                    has_explicit_sw_override,
                     qp_min,
                     qp_max,
                     max_h,
@@ -3176,24 +3228,16 @@ impl SharedStreamHub {
                 }
 
                 // Closed-loop software encoder pacer (`!is_hardware_accelerated()`, e.g. GPU-less
-                // Windows Server `CLSID_CMS_H264_ENCODER_MFT`): cap duty cycle <= 55% (`<= 30 FPS`),
-                // cap bitrate (`<= 6 Mbps` Auto / `<= 8 Mbps` manual), step down `1080p -> 720p`
-                // under sustained CPU overload with 8s hysteresis recovery, and push downscale +
-                // FPS directly into `backend` so capture downscales once and NV12 stays unscaled AVX2.
-                let sw_fps_cap = if ewma_sw_encode_ms > 18.3 {
-                    (550.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
-                } else {
-                    30
-                };
-                let sw_bps_cap = if sw_max_h <= 720 {
-                    if is_auto_bps { 3_500_000 } else { 5_000_000 }
-                } else if ewma_sw_encode_ms > 22.0 {
-                    if is_auto_bps { 4_800_000 } else { 6_500_000 }
-                } else if is_auto_bps {
-                    6_000_000
-                } else {
-                    8_000_000
-                };
+                // Windows Server `CLSID_CMS_H264_ENCODER_MFT`): cap Auto mode at `<= 30 FPS / 6 Mbps`,
+                // unlock explicit manual overrides up to `60 FPS / 20 Mbps` unless `ewma_sw_encode_ms > 30.0`
+                // indicates genuine CPU overload, step down `1080p -> 720p` under sustained overload with
+                // 8s hysteresis recovery, and push downscale + FPS directly into `backend`.
+                let (sw_fps_cap, sw_bps_cap) = compute_sw_enc_caps(
+                    has_explicit_sw_override,
+                    is_auto_bps,
+                    sw_max_h,
+                    ewma_sw_encode_ms,
+                );
                 let desired_capture_max_h = if max_h > 0 {
                     max_h.min(sw_max_h)
                 } else {
@@ -3667,11 +3711,12 @@ impl SharedStreamHub {
                                     sw_tier_changed_at = Instant::now();
                                 }
                             }
-                            let next_sw_fps_cap = if ewma_sw_encode_ms > 18.3 {
-                                (550.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
-                            } else {
-                                30
-                            };
+                            let (next_sw_fps_cap, _) = compute_sw_enc_caps(
+                                has_explicit_sw_override,
+                                is_auto_bps,
+                                sw_max_h,
+                                ewma_sw_encode_ms,
+                            );
                             eff_fps = if raw_eff_fps < 12 {
                                 raw_eff_fps.min(next_sw_fps_cap)
                             } else {
@@ -3892,6 +3937,7 @@ impl SharedStreamHub {
         qp_max: u8,
         target_bps: u32,
         is_auto_bitrate: bool,
+        dynamic_fps: Option<bool>,
         max_height: u32,
         force_kf: bool,
     ) -> (u32, u32) {
@@ -3908,6 +3954,7 @@ impl SharedStreamHub {
                     spec.qos_ratio = qos_ratio;
                     spec.h264_qp_min = qp_min;
                     spec.h264_qp_max = qp_max;
+                    spec.dynamic_fps = dynamic_fps;
                     if spec.accepts_h264 || spec.accepts_hevc {
                         spec.target_bps = target_bps;
                         spec.is_auto_bitrate = is_auto_bitrate;
@@ -5790,6 +5837,7 @@ async fn serve_krp_ws_stream(
                             h264_qp_max: qp_max,
                             target_bps,
                             is_auto_bitrate: qos.is_auto_bitrate(),
+                            dynamic_fps: qos.dynamic_fps(),
                             max_height: hw_max_h,
                             accepts_h264: client_accepts_h264,
                             accepts_hevc: client_accepts_hevc,
@@ -5867,6 +5915,7 @@ async fn serve_krp_ws_stream(
                             h264_qp_max: qp_max,
                             target_bps: 0,
                             is_auto_bitrate: qos.is_auto_bitrate(),
+                            dynamic_fps: qos.dynamic_fps(),
                             max_height: base_max_h,
                             accepts_h264: false,
                             accepts_hevc: false,
@@ -6127,6 +6176,7 @@ async fn serve_krp_ws_stream(
                                 h264_qp_max: qp_max,
                                 target_bps,
                                 is_auto_bitrate: qos.is_auto_bitrate(),
+                                dynamic_fps: qos.dynamic_fps(),
                                 max_height: hw_max_h,
                                 accepts_h264: slot_accepts_h264,
                                 accepts_hevc: slot_accepts_hevc,
@@ -6201,6 +6251,7 @@ async fn serve_krp_ws_stream(
                                 h264_qp_max: qp_max,
                                 target_bps: 0,
                                 is_auto_bitrate: qos.is_auto_bitrate(),
+                                dynamic_fps: qos.dynamic_fps(),
                                 max_height: base_max_h,
                                 accepts_h264: false,
                                 accepts_hevc: false,
@@ -7355,6 +7406,78 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::LoopbackTunnelWrite { .. }
         | KrpRpcRequest::CloseLoopbackTunnel { .. }
         | KrpRpcRequest::OpenTcpTunnel { .. } => Some("terminal_exec"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_qos_to_stream_hub_and_backend(
+    session_id: &str,
+    target_id: &str,
+    backend: &Arc<dyn RemoteHostBackend>,
+    stream_hub: &Arc<SharedStreamHub>,
+    qos: &VideoQosController,
+    effective_policy: &EntitlementPolicy,
+    policy_override: Option<&EntitlementPolicy>,
+    is_lan: bool,
+    is_relay: bool,
+    client_accepts_h264: bool,
+    client_accepts_hevc: bool,
+    target_stream_fps: u32,
+    frame_interval: &mut Duration,
+    next_frame_at: &mut tokio::time::Instant,
+    extra_stream_slots: &mut HashMap<u16, ExtraStreamSlot>,
+    force_keyframe_always: bool,
+) {
+    let is_wan_or_relay = is_relay || !is_lan;
+    let paced_fps = qos.effective_stream_fps(target_stream_fps, is_wan_or_relay);
+    *frame_interval = Duration::from_micros((1_000_000 / paced_fps.max(1) as u64).max(4_500));
+
+    let base_max_h = if !is_lan {
+        policy_override.map(|p| p.max_wan_height_px).unwrap_or(0)
+    } else {
+        0
+    };
+    let accepts_hw = client_accepts_h264 || client_accepts_hevc;
+    let req_max_h = qos.target_max_height_for_link(base_max_h, false, is_relay, is_lan, accepts_hw);
+    let raw_bps = qos.target_h264_bitrate_bps(is_relay, is_lan, client_accepts_hevc);
+    let eff_bps = effective_policy
+        .effective_bitrate_kbps((raw_bps / 1000).max(100), is_wan_or_relay)
+        .saturating_mul(1000)
+        .clamp(100_000, 60_000_000);
+    let is_auto_bps = qos.is_auto_bitrate();
+    let (qp_min, qp_max) = qos.h264_qp_bounds();
+    let force_kf = force_keyframe_always || qos.has_pending_keyframe_request();
+    let (eff_hub_max_h, eff_hub_fps) = stream_hub.update_subscriber_quality(
+        session_id,
+        target_id,
+        paced_fps,
+        qos.target_ratio(),
+        qp_min,
+        qp_max,
+        eff_bps,
+        is_auto_bps,
+        qos.dynamic_fps(),
+        req_max_h,
+        force_kf,
+    );
+    backend.set_h264_max_height(target_id, eff_hub_max_h);
+    backend.set_h264_fps(target_id, eff_hub_fps);
+    backend.set_h264_bitrate(target_id, eff_bps);
+    backend.set_h264_quality_bounds(target_id, qos.target_ratio(), qp_min, qp_max);
+    if force_kf {
+        *next_frame_at = tokio::time::Instant::now();
+        for slot_st in extra_stream_slots.values_mut() {
+            if slot_st.target_id == target_id {
+                slot_st.force_keyframe = true;
+                slot_st.next_frame_at = tokio::time::Instant::now();
+            }
+        }
+        backend.request_h264_keyframe(target_id);
+        backend.wake_capture(target_id, eff_hub_fps);
+        if let Some(notify) = backend.frame_notify() {
+            notify.notify_waiters();
+        }
+        stream_hub.request_keyframe(target_id);
     }
 }
 
@@ -9319,64 +9442,24 @@ async fn handle_rpc_text(
                 qos.set_fps_cap(eff_fps);
             }
             qos.apply_quality_preset(preset, max_height_px, bitrate_kbps);
-            let is_wan_or_relay = is_relay || !is_lan;
-            let paced_fps = qos.effective_stream_fps(*target_stream_fps, is_wan_or_relay);
-            *frame_interval =
-                Duration::from_micros((1_000_000 / paced_fps.max(1) as u64).max(4_500));
-
-            let base_max_h = if !is_lan {
-                policy_override.map(|p| p.max_wan_height_px).unwrap_or(0)
-            } else {
-                0
-            };
-            let accepts_hw = *client_accepts_h264 || *client_accepts_hevc;
-            let req_max_h = qos.target_max_height_for_link(
-                base_max_h,
-                false,
-                is_relay,
-                is_lan,
-                accepts_hw,
-            );
-            let raw_bps = qos.target_h264_bitrate_bps(is_relay, is_lan, *client_accepts_hevc);
-            let eff_bps = effective_policy
-                .effective_bitrate_kbps((raw_bps / 1000).max(100), is_wan_or_relay)
-                .saturating_mul(1000)
-                .clamp(100_000, 60_000_000);
-            let is_auto_bps = matches!(preset, StreamQualityPreset::Auto)
-                && bitrate_kbps.filter(|&k| k > 0).is_none();
-            let (qp_min, qp_max) = qos.h264_qp_bounds();
-            let force_kf = qos.has_pending_keyframe_request();
-            let (eff_hub_max_h, eff_hub_fps) = stream_hub.update_subscriber_quality(
+            sync_qos_to_stream_hub_and_backend(
                 session_id,
                 &target_id,
-                paced_fps,
-                qos.target_ratio(),
-                qp_min,
-                qp_max,
-                eff_bps,
-                is_auto_bps,
-                req_max_h,
-                force_kf,
+                backend,
+                stream_hub,
+                qos,
+                &effective_policy,
+                policy_override,
+                is_lan,
+                is_relay,
+                *client_accepts_h264,
+                *client_accepts_hevc,
+                *target_stream_fps,
+                frame_interval,
+                next_frame_at,
+                extra_stream_slots,
+                false,
             );
-            backend.set_h264_max_height(&target_id, eff_hub_max_h);
-            backend.set_h264_fps(&target_id, eff_hub_fps);
-            backend.set_h264_bitrate(&target_id, eff_bps);
-            backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
-            if force_kf {
-                *next_frame_at = tokio::time::Instant::now();
-                for slot_st in extra_stream_slots.values_mut() {
-                    if slot_st.target_id == target_id {
-                        slot_st.force_keyframe = true;
-                        slot_st.next_frame_at = tokio::time::Instant::now();
-                    }
-                }
-                backend.request_h264_keyframe(&target_id);
-                backend.wake_capture(&target_id, eff_hub_fps);
-                if let Some(notify) = backend.frame_notify() {
-                    notify.notify_waiters();
-                }
-                stream_hub.request_keyframe(&target_id);
-            }
             backend.update_controller_session_state(
                 session_id,
                 authenticated_client_id.as_deref(),
@@ -9562,9 +9645,24 @@ async fn handle_rpc_text(
                     // while preserving `Original`, custom `manual_bitrate_bps`, and restoring
                     // `Auto` when `hi_dpi: Some(false)` is explicitly toggled off.
                     qos.apply_display_resolution_qos(width, height, hi_dpi, &applied);
-                    let (qp_min, qp_max) = qos.h264_qp_bounds();
-                    backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
-                    backend.request_h264_keyframe(&target_id);
+                    sync_qos_to_stream_hub_and_backend(
+                        session_id,
+                        &target_id,
+                        backend,
+                        stream_hub,
+                        qos,
+                        &effective_policy,
+                        policy_override,
+                        is_lan,
+                        is_relay,
+                        *client_accepts_h264,
+                        *client_accepts_hevc,
+                        *target_stream_fps,
+                        frame_interval,
+                        next_frame_at,
+                        extra_stream_slots,
+                        true,
+                    );
                     let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
                     let perm_suffix = if permanent { " [permanent]" } else { "" };
                     vec![
@@ -11731,6 +11829,10 @@ impl VideoQosController {
                 .current_fps
                 .max(start_fps.min(self.fps_cap.clamp(1, 144)));
         }
+    }
+
+    pub fn dynamic_fps(&self) -> Option<bool> {
+        self.dynamic_fps_override
     }
 
     fn is_fps_dynamic(&self) -> bool {
@@ -14032,6 +14134,7 @@ mod tests {
                     h264_qp_max: 37,
                     target_bps: 12_000_000,
                     is_auto_bitrate: true,
+                    dynamic_fps: None,
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
@@ -14112,6 +14215,7 @@ mod tests {
                         h264_qp_max: 37,
                         target_bps: 8_000_000,
                         is_auto_bitrate: true,
+                        dynamic_fps: None,
                         max_height: 0,
                         accepts_h264: true,
                         accepts_hevc: false,
@@ -14612,6 +14716,7 @@ mod tests {
                 h264_qp_max: qp_max_fast,
                 target_bps: 12_000_000,
                 is_auto_bitrate: false,
+                dynamic_fps: None,
                 max_height: 0,
                 accepts_h264: true,
                 accepts_hevc: false,
@@ -14631,6 +14736,7 @@ mod tests {
                 h264_qp_max: 37,
                 target_bps: 6_000_000,
                 is_auto_bitrate: true,
+                dynamic_fps: None,
                 max_height: 1080,
                 accepts_h264: true,
                 accepts_hevc: false,
@@ -14659,6 +14765,7 @@ mod tests {
                 h264_qp_max: qp_max_slow,
                 target_bps: 650_000,
                 is_auto_bitrate: true,
+                dynamic_fps: None,
                 max_height: 1080,
                 accepts_h264: true,
                 accepts_hevc: false,
@@ -14906,6 +15013,7 @@ mod tests {
                     h264_qp_max: 37,
                     target_bps: 8_000_000,
                     is_auto_bitrate: true,
+                    dynamic_fps: None,
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
@@ -15130,6 +15238,7 @@ mod tests {
                     h264_qp_max: 37,
                     target_bps: 12_000_000,
                     is_auto_bitrate: true,
+                    dynamic_fps: None,
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
@@ -17524,6 +17633,7 @@ mod tests {
                 h264_qp_max: qp_max,
                 target_bps: 12_000_000,
                 is_auto_bitrate: true,
+                dynamic_fps: None,
                 max_height: 0,
                 accepts_h264: true,
                 accepts_hevc: false,
@@ -17753,5 +17863,177 @@ mod tests {
             "after 1.5s wall-clock hold expiry, [100, 150)ms steady delay must step FPS upward toward min_fps (got {})",
             qos.current_fps()
         );
+    }
+
+    #[test]
+    fn video_qos_sw_enc_caps_unlock_manual_fps_and_bitrate_headroom_until_cpu_overloads() {
+        // 1. Default Auto mode stays conservatively capped at <=30 FPS and <=6 Mbps (4.8 Mbps >22ms, 3.5 Mbps <=720p)
+        assert_eq!(compute_sw_enc_caps(false, true, 1080, 10.0), (30, 6_000_000));
+        assert_eq!(compute_sw_enc_caps(false, true, 1080, 25.0), (22, 4_800_000));
+        assert_eq!(compute_sw_enc_caps(false, true, 720, 10.0), (30, 3_500_000));
+
+        // 2. Explicit manual preset/bitrate (`!is_auto_bitrate`) unlocks 60 FPS and 20 Mbps when not overloaded (<=30ms)
+        assert_eq!(compute_sw_enc_caps(true, false, 1080, 0.0), (60, 20_000_000));
+        assert_eq!(compute_sw_enc_caps(true, false, 1080, 28.0), (60, 20_000_000));
+
+        // 3. Explicit manual FPS (`dynamic_fps == Some(false)`) with Auto bitrate unlocks 60 FPS while keeping Auto bitrate cap
+        assert_eq!(compute_sw_enc_caps(true, true, 1080, 14.0), (60, 6_000_000));
+        assert_eq!(compute_sw_enc_caps(true, true, 1080, 25.0), (60, 4_800_000));
+
+        // 4. Genuine CPU overload (`ewma_sw_encode_ms > 30.0` or 720p tier) steps down cleanly even in manual mode
+        assert_eq!(compute_sw_enc_caps(true, false, 1080, 36.0), (25, 8_000_000));
+        assert_eq!(compute_sw_enc_caps(true, false, 1080, 65.0), (15, 8_000_000));
+        assert_eq!(compute_sw_enc_caps(true, false, 720, 40.0), (23, 5_000_000));
+    }
+
+    #[test]
+    fn video_qos_sync_to_stream_hub_propagates_display_resolution_height_fps_and_bitrate() {
+        struct ResolutionSyncSpyHost {
+            max_h: Mutex<Vec<u32>>,
+            fps: Mutex<Vec<u32>>,
+            bps: Mutex<Vec<u32>>,
+            kf_count: std::sync::atomic::AtomicU32,
+        }
+        impl RemoteHostBackend for ResolutionSyncSpyHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("res-sync".into(), "ResSync".into(), "windows".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _: Option<&str>) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn set_h264_max_height(&self, _: &str, max_height: u32) {
+                self.max_h.lock().unwrap().push(max_height);
+            }
+            fn set_h264_fps(&self, _: &str, fps: u32) {
+                self.fps.lock().unwrap().push(fps);
+            }
+            fn set_h264_bitrate(&self, _: &str, bps: u32) {
+                self.bps.lock().unwrap().push(bps);
+            }
+            fn request_h264_keyframe(&self, _: &str) {
+                self.kf_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let spy = Arc::new(ResolutionSyncSpyHost {
+            max_h: Mutex::new(Vec::new()),
+            fps: Mutex::new(Vec::new()),
+            bps: Mutex::new(Vec::new()),
+            kf_count: std::sync::atomic::AtomicU32::new(0),
+        });
+        let backend: Arc<dyn RemoteHostBackend> = spy.clone();
+        let hub = SharedStreamHub::for_backend(&backend);
+        let sid = "sess-res";
+        let tid = "display-0";
+
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_dynamic_fps(Some(false));
+        qos.set_fps_cap(60);
+        qos.apply_quality_preset(StreamQualityPreset::Balanced, Some(1080), Some(12_000));
+        hub.sync_subscriber(
+            &backend,
+            sid,
+            tid,
+            SubscriberStreamSpec {
+                qos_fps: 60,
+                is_still: false,
+                qos_ratio: qos.target_ratio(),
+                h264_qp_min: 15,
+                h264_qp_max: 37,
+                target_bps: 12_000_000,
+                is_auto_bitrate: false,
+                dynamic_fps: Some(false),
+                max_height: 1080,
+                accepts_h264: true,
+                accepts_hevc: false,
+                want_shared_sw_enc: false,
+            },
+            false,
+        );
+
+        let applied_2k_hi = kuku_proto::AppliedDisplayResolution {
+            logical: (1920, 1080),
+            pixel: (3840, 2160),
+            hi_dpi: true,
+        };
+        qos.apply_display_resolution_qos(1920, 1080, Some(true), &applied_2k_hi);
+
+        let policy = EntitlementPolicy::default();
+        let mut frame_interval = Duration::from_millis(16);
+        let mut next_frame_at = tokio::time::Instant::now();
+        let mut extra_slots = HashMap::new();
+        sync_qos_to_stream_hub_and_backend(
+            sid,
+            tid,
+            &backend,
+            &hub,
+            &qos,
+            &policy,
+            None,
+            true,
+            false,
+            true,
+            false,
+            60,
+            &mut frame_interval,
+            &mut next_frame_at,
+            &mut extra_slots,
+            true,
+        );
+
+        assert_eq!(spy.max_h.lock().unwrap().last().copied(), Some(2160));
+        assert_eq!(spy.fps.lock().unwrap().last().copied(), Some(60));
+        assert_eq!(spy.bps.lock().unwrap().last().copied(), Some(12_000_000));
+        assert!(spy.kf_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let guard = hub.targets.lock().unwrap();
+        let st = guard.get(tid).unwrap();
+        let sub = st.subscribers.get(sid).unwrap();
+        assert_eq!(sub.max_height, 2160);
+        assert_eq!(sub.qos_fps, 60);
+        assert_eq!(sub.target_bps, 12_000_000);
+        assert_eq!(sub.dynamic_fps, Some(false));
+        assert!(st.force_keyframe);
     }
 }
