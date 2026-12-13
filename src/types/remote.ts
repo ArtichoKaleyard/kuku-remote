@@ -137,6 +137,13 @@ export type TransportPathKind = "direct_p2p" | "official_relay" | "self_hosted_r
 
 export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
 
+export type RelayConnectionMode = "auto" | "relay_only";
+
+export const OFFICIAL_RELAY_OVERRIDE_ID = "__official__";
+
+export const SELF_HOSTED_FALLBACK_CONSENT_PREFIX =
+  "SELF_HOSTED_RELAY_FALLBACK_CONSENT_REQUIRED";
+
 export interface OfficialRelayNodeCert {
   node_id: string;
   display_name: string;
@@ -158,9 +165,22 @@ export interface SelfHostedRelayNode {
   name: string;
   ws_url: string;
   https_url?: string | null;
-  link_mode?: RelayLinkMode;
+  connection_mode?: RelayConnectionMode | null;
+  link_mode?: RelayLinkMode | null;
   access_token?: string | null;
   server_pubkey_hex?: string | null;
+  updated_at_ms?: number;
+}
+
+export interface UiPreferencesView {
+  language?: string | null;
+  theme?: string | null;
+  prefer_official_relay_only?: boolean;
+  keep_connection_on_stage_exit?: boolean;
+  mobile_auto_pip_on_background?: boolean;
+  preferred_self_hosted_relay_id?: string | null;
+  relay_sync_enabled?: boolean;
+  relay_sync_include_keys?: boolean;
 }
 
 export interface PrivateCloudStatusView {

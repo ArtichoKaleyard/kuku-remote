@@ -73,7 +73,7 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     return t("errors.hostKeyChanged", { oldFp: keyChanged.oldFp, newFp: keyChanged.newFp });
   }
   if (
-    /E2EE_REQUIRED|e2ee_required|HOST_IDENTITY_MISMATCH|host_identity_mismatch|invalid_controller_signature|INVALID_CONTROLLER_SIGNATURE/i.test(
+    /E2EE_REQUIRED|e2ee_required|rejected unencrypted plaintext frame|plaintext frame rejected|HOST_IDENTITY_MISMATCH|host_identity_mismatch|invalid_controller_signature|INVALID_CONTROLLER_SIGNATURE/i.test(
       raw
     )
   ) {
@@ -83,6 +83,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   // 2. Host Shield, Routing & Session Lifecycle
   if (/AGENT_SHIELD_PAUSED|agent_shield_paused/i.test(raw)) {
     return t("errors.agentShieldPaused");
+  }
+  if (/lan_only_mode|Host is in LAN-Only Mode/i.test(raw)) {
+    return t("errors.hostLanOnlyRejected");
   }
   if (/target_hosting_disabled|TARGET_HOSTING_DISABLED/i.test(raw)) {
     return t("kuku.targetHostingDisabledToast");
@@ -213,7 +216,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     return t("webLocal.hostKeyChanged");
   }
   if (
-    /remote RPC timed out|REMOTE_RPC_TIMED_OUT|pre-auth WS upgrade timeout/i.test(raw)
+    /remote RPC timed out|REMOTE_RPC_TIMED_OUT|pre-auth WS upgrade timeout|waiting for remote host relay handshake timed out|remote host did not respond to E2EE handshake|relay_host_join_timeout|KRP handshake timed out|E2EE handshake timed out/i.test(
+      raw
+    )
   ) {
     return t("errors.rpcTimedOut");
   }

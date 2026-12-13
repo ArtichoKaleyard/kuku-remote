@@ -21,6 +21,7 @@ import {
   isHostOnLan,
   resolveHostTransportSummary,
 } from "../utils/lanTransport";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
@@ -558,7 +559,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     return [...starred, ...unstarred].slice(0, 3);
   }, [allItems, selectedItem.key]);
 
-  // Helper: ensure connected host (auto-connects cloud node on demand!)
+  // Helper: ensure connected host (auto-connects mesh node on demand via Smart Connect!)
   const ensureConnectedHostAndTarget = async (): Promise<{
     hostId: string;
     targetId: string;
@@ -575,12 +576,16 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     }
     try {
       setTelemetryLoading(true);
-      const connected = await remoteApi.connectCloudRelayNode(selectedItem.node.device_id);
+      const savedBookmarks = await remoteApi.listSavedBookmarks().catch(() => []);
+      const savedPin =
+        savedBookmarks.find((b) => b.host_id === selectedItem.node.device_id)?.security_pin ??
+        null;
+      const connected = await remoteApi.smartConnectMeshNode(selectedItem.node, savedPin);
       onRefreshDevice(selectedItem);
       const firstTg = connected.targets[0]?.id ?? activeDisplay?.id ?? "display-0";
       return { hostId: connected.host_id, targetId: firstTg };
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
       return null;
     } finally {
       setTelemetryLoading(false);
@@ -603,7 +608,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         onShowToast(t("bento.screenshotFailedToast"));
       }
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
     } finally {
       setQuickBusyLabel(null);
     }
@@ -618,7 +623,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       await remoteApi.sendRemoteKeyCombo(conn.hostId, conn.targetId, "lock_screen");
       onShowToast(t("bento.lockScreenSentToast"));
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
     } finally {
       setQuickBusyLabel(null);
     }
@@ -644,7 +649,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         })
       );
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
     } finally {
       setQuickBusyLabel(null);
     }
@@ -664,7 +669,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       onShowToast(msg || t("bento.powerCommandSentToast"));
       setPowerConfirmAction(null);
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
     } finally {
       setPowerBusy(false);
     }
@@ -680,7 +685,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       telemetryMemoryCache.set(selectedItem.deviceId, snap);
       setTelemetry(snap);
     } catch (e) {
-      onShowToast(String(e));
+      onShowToast(localizeRemoteError(e, t));
     } finally {
       setTelemetryLoading(false);
     }

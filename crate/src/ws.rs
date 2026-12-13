@@ -179,6 +179,15 @@ impl WsStream {
             _ => None,
         }
     }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            WsStream::Plain(tcp) => tcp.peer_addr().ok(),
+            WsStream::Tls(tls) => tls.get_ref().0.peer_addr().ok(),
+            WsStream::Udp(udp) => Some(udp.peer_addr),
+            WsStream::Metered { inner, .. } => inner.peer_addr(),
+        }
+    }
 }
 
 impl AsyncRead for WsStream {
@@ -253,7 +262,17 @@ pub enum WsFrame {
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
-    Close,
+    Close(Vec<u8>),
+}
+
+/// Parses an RFC 6455 Close frame payload (`2-byte big-endian code` + optional UTF-8 reason).
+pub fn parse_ws_close_payload(payload: &[u8]) -> Option<(u16, String)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    let reason = String::from_utf8_lossy(&payload[2..]).trim().to_owned();
+    Some((code, reason))
 }
 
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
@@ -301,14 +320,32 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 
 /// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns `(request_path, raw_stream)`.
 pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStream)> {
+    let (path, raw, _leftover) = accept_ws_upgrade_with_leftover(stream).await?;
+    Ok((path, raw))
+}
+
+/// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns
+/// `(request_path, raw_stream, pipelined_leftover_bytes)`.
+pub async fn accept_ws_upgrade_with_leftover(
+    stream: TcpStream,
+) -> io::Result<(String, TcpStream, Vec<u8>)> {
     configure_low_latency_tcp(&stream);
-    accept_ws_upgrade_stream(stream).await
+    accept_ws_upgrade_stream_with_leftover(stream).await
 }
 
 /// Generic HTTP/1.1 WebSocket server upgrade over any async byte stream (`TcpStream` or `UdpReliableStream`).
 pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
 ) -> io::Result<(String, S)> {
+    let (path, raw, _leftover) = accept_ws_upgrade_stream_with_leftover(stream).await?;
+    Ok((path, raw))
+}
+
+/// Generic HTTP/1.1 WebSocket server upgrade returning any pipelined post-header WebSocket frame bytes
+/// buffered inside `BufReader` after `\r\n\r\n` so pre-auth `ClientE2eeInit` frames are never lost.
+pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<(String, S, Vec<u8>)> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     let first_n = tokio::time::timeout(
@@ -352,6 +389,7 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
         ));
     }
 
+    let leftover = reader.buffer().to_vec();
     let mut raw = reader.into_inner();
     let Some(key) = ws_key else {
         let _ = raw
@@ -369,7 +407,7 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
     );
     raw.write_all(resp.as_bytes()).await?;
     raw.flush().await?;
-    Ok((path, raw))
+    Ok((path, raw, leftover))
 }
 
 fn strip_port_for_sni(authority: &str) -> &str {
@@ -1457,10 +1495,14 @@ async fn client_ws_connect_with_caps_inner(
             )
         })??;
         if status_n == 0 || !status_line.contains("101") {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("WebSocket upgrade rejected: {}", status_line.trim()),
-            ));
+            let trimmed_status = status_line.trim();
+            let err_msg = if status_n == 0 || trimmed_status.is_empty() {
+                "WebSocket upgrade rejected (connection closed by host before HTTP response)"
+                    .to_owned()
+            } else {
+                format!("WebSocket upgrade rejected: {trimmed_status}")
+            };
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, err_msg));
         }
 
         let mut got_accept = None;
@@ -1653,7 +1695,7 @@ pub fn try_pop_ws_frame_stateful(
 
         // Control frames (0x8..=0xA) can arrive interleaved between fragments per RFC 6455.
         match opcode {
-            0x8 => return Ok(Some(WsFrame::Close)),
+            0x8 => return Ok(Some(WsFrame::Close(payload))),
             0x9 => return Ok(Some(WsFrame::Ping(payload))),
             0xA => return Ok(Some(WsFrame::Pong(payload))),
             0x0 => {
@@ -2133,5 +2175,44 @@ mod tests {
         remove_relay_byte_meter("inflight-fresh-handshake", "controller");
         remove_relay_byte_meter("long-lived-active-conn", "host");
         remove_relay_byte_meter("trigger-pressure-sweep", "controller");
+    }
+
+    #[tokio::test]
+    async fn accept_ws_upgrade_with_leftover_preserves_pipelined_post_header_frames_and_decodes_close_code() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_fut = tokio::spawn(async move {
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let mut req = b"GET /krp HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+            // Coalesce a pipelined binary E2EE init frame in the exact same TCP segment!
+            req.extend_from_slice(&[0x82, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
+            cli.write_all(&req).await.unwrap();
+            cli.flush().await.unwrap();
+            cli
+        });
+
+        let (srv_sock, _) = listener.accept().await.unwrap();
+        let (path, _raw, mut leftover) = accept_ws_upgrade_with_leftover(srv_sock).await.unwrap();
+        let _cli_keep = client_fut.await.unwrap();
+        assert_eq!(path, "/krp");
+        let popped = try_pop_ws_frame(&mut leftover).unwrap();
+        assert_eq!(popped, Some(WsFrame::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF])));
+
+        let mut close_raw = Vec::new();
+        close_raw.push(0x88);
+        let mut close_body = Vec::new();
+        close_body.extend_from_slice(&4408u16.to_be_bytes());
+        close_body.extend_from_slice(b"relay_host_join_timeout");
+        close_raw.push(close_body.len() as u8);
+        close_raw.extend_from_slice(&close_body);
+        let close_frame = try_pop_ws_frame(&mut close_raw).unwrap();
+        let Some(WsFrame::Close(payload)) = close_frame else {
+            panic!("expected WsFrame::Close(payload)");
+        };
+        assert_eq!(
+            parse_ws_close_payload(&payload),
+            Some((4408, "relay_host_join_timeout".to_owned()))
+        );
     }
 }

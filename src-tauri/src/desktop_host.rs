@@ -517,6 +517,63 @@ pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
     h.max(1)
 }
 
+/// Thresholds a 32-bit ARGB cursor bitmap into a boolean visibility mask.
+///
+/// Windows 10/11 Aero cursors carry soft semi-transparent drop shadows (`alpha` ~24..95)
+/// offset by +2..+4px right/down that otherwise inflate bounding boxes, widen I-beam stems,
+/// and skew horizontal/vertical resize aspect ratios. When opaque cursor pixels (`alpha >= 128`)
+/// exist, we classify strictly on the crisp glyph silhouette (`alpha >= 128`), falling back to
+/// `alpha >= 24` only for translucent-only cursors.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn build_argb_cursor_visibility_mask(color_px: &[u32]) -> Vec<bool> {
+    let has_opaque = color_px.iter().any(|&p| (p >> 24) >= 128);
+    let threshold = if has_opaque { 128u32 } else { 24u32 };
+    color_px.iter().map(|&p| (p >> 24) >= threshold).collect()
+}
+
+/// Decision for Windows `current_cursor_shape()` given `GetCursorInfo` flags/handle and
+/// host capture state.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WinCursorPollAction {
+    /// Host video stream already embeds a visible OS cursor; controller should hide its local cursor.
+    EmbeddedInVideo,
+    /// Host explicitly has no cursor handle (`SetCursor(NULL)`).
+    Hidden,
+    /// Classify `ci.h_cursor` and emit a local CSS cursor shape to the controller.
+    ClassifyHandle,
+}
+
+/// Resolves how Windows `current_cursor_shape()` should interpret `GetCursorInfo`:
+/// - On headless PCs without a physical mouse (`SM_MOUSEPRESENT == 0`, `flags == 0`), touch/VDD
+///   cursor suppression (`CURSOR_SUPPRESSED == 0x2`), or typing vanish (`SPI_SETMOUSEVANISH`),
+///   `(flags & CURSOR_SHOWING) == 0` even while `ci.h_cursor` still tracks `IDC_IBEAM`,
+///   `IDC_SIZEWE`, `IDC_SIZENS`, etc. Returning `Hidden` would cause the controller to fall back
+///   to a frozen `"default"` arrow! Whenever `has_hcursor` is true and the OS is not visibly
+///   baking a cursor into the captured video (`!cursor_showing || !capture_embedded_cursor || host_cloaked`),
+///   we must classify `ci.h_cursor` normally.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn resolve_win_cursor_poll_action(
+    cursor_flags: u32,
+    has_hcursor: bool,
+    want_video_cursor: bool,
+    capture_embedded_cursor: bool,
+    host_cloaked: bool,
+) -> WinCursorPollAction {
+    const CURSOR_SHOWING: u32 = 0x0000_0001;
+    if want_video_cursor {
+        return WinCursorPollAction::EmbeddedInVideo;
+    }
+    if !has_hcursor {
+        return WinCursorPollAction::Hidden;
+    }
+    let cursor_showing = (cursor_flags & CURSOR_SHOWING) != 0;
+    if cursor_showing && capture_embedded_cursor && !host_cloaked {
+        return WinCursorPollAction::EmbeddedInVideo;
+    }
+    WinCursorPollAction::ClassifyHandle
+}
+
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
 /// `(hx, hy)` into a `CursorShapeKind` (`Hidden` for 0-alpha blank cursors, `Text` for I-beams,
 /// `EwResize`/`NsResize`/`NwseResize`/`NeswResize` for splitters/handles, `Crosshair`, `Pointer`,
@@ -591,8 +648,12 @@ pub(crate) fn classify_custom_cursor_mask(
     };
 
     // 1. Top-edge tip cursors (arrow vs pointing index finger hand)
-    if hy <= min_y + 3 {
-        if hx <= min_x + 3 {
+    // Scale tip tolerance with DPI (`bh / 6` capped to `3..=12` px) so 150%/200% DPI hand/arrow
+    // cursors are still recognized cleanly without capturing wide centered horizontal resize bars.
+    let tip_y_tol = (bh / 6).clamp(3, 12);
+    let tip_x_tol = (bw / 6).clamp(3, 12);
+    if hy <= min_y + tip_y_tol && bh * 10 >= bw * 8 {
+        if hx <= min_x + tip_x_tol {
             return CursorShapeKind::Default;
         }
         if bw >= 8 && bh >= 10 && hx >= min_x + (bw / 5).max(2) && hx <= min_x + (bw * 4 / 5) {
@@ -619,8 +680,11 @@ pub(crate) fn classify_custom_cursor_mask(
     let centered = (hx as f32 - cx).abs() <= (bw as f32 * 0.28).max(3.0)
         && (hy as f32 - cy).abs() <= (bh as f32 * 0.30).max(3.0);
     if centered {
-        // I-Beam (`Text`): tall narrow stem in middle third
-        if (bh >= 10 && bw <= 4) || (bh >= 11 && (bh as f32) >= (bw as f32) * 1.65) {
+        // I-Beam (`Text`): tall narrow stem in middle third.
+        // Distinguish HiDPI/outlined I-beams from vertical double-arrows (`NsResize`):
+        // an I-beam has wide flat horizontal serifs right at `min_y`/`max_y` (or a thin bar `bw <= 5`),
+        // whereas `NsResize` tapers to a narrow arrowhead point at `min_y` and `max_y`.
+        if (bh >= 10 && bw <= 5) || (bh >= 11 && (bh as f32) >= (bw as f32) * 1.50) {
             let y0 = min_y + bh / 3;
             let y1 = (max_y - bh / 3).max(y0);
             let mut stem_sum = 0f32;
@@ -630,8 +694,95 @@ pub(crate) fn classify_custom_cursor_mask(
                 stem_n += 1.0;
             }
             let stem_avg = stem_sum / stem_n.max(1.0);
-            if stem_avg <= (bw as f32 * 0.42).max(3.2) {
+            let edge_band = (bh / 10).clamp(1, 3);
+            let edge_top = (min_y..=(min_y + edge_band).min(max_y))
+                .map(&row_span)
+                .max()
+                .unwrap_or(0) as f32;
+            let edge_bot = ((max_y - edge_band).max(min_y)..=max_y)
+                .map(&row_span)
+                .max()
+                .unwrap_or(0) as f32;
+            let tip_top = row_span(min_y);
+            let tip_bot = row_span(max_y);
+            let pointed_arrow_tips = bw >= 7 && tip_top <= 3 && tip_bot <= 3;
+            let flat_serifs = !pointed_arrow_tips
+                && edge_top >= (bw as f32) * 0.65
+                && edge_bot >= (bw as f32) * 0.65;
+            let wide_125_outlined_ibeam = flat_serifs
+                && bh >= 18
+                && tip_top >= (bw - 2).max(4)
+                && tip_bot >= (bw - 2).max(4)
+                && edge_top >= stem_avg + 2.0
+                && edge_bot >= stem_avg + 2.0
+                && stem_avg <= (bw as f32 * 0.62).max(4.2);
+            if bw <= 5
+                || (flat_serifs && stem_avg <= (bw as f32 * 0.54).max(3.8))
+                || wide_125_outlined_ibeam
+                || (!pointed_arrow_tips
+                    && !flat_serifs
+                    && (bh as f32) >= (bw as f32) * 1.65
+                    && stem_avg <= (bw as f32 * 0.42).max(3.2)
+                    && tip_top as f32 >= (bw as f32) * 0.50
+                    && tip_bot as f32 >= (bw as f32) * 0.50)
+            {
                 return CursorShapeKind::Text;
+            }
+        }
+
+        // Chromium / Electron / WebView2 `col-resize` (`<||>`) and `row-resize` (`^/==/v`):
+        // Near-square sparse splitters combine a full-height/width center bar with perpendicular
+        // outer arrowheads and empty corners, which would otherwise match `+` `Crosshair`.
+        // Distinguish them BEFORE `Crosshair` by detecting narrow outer tips (`1..6px`) flaring
+        // into intermediate arrowhead barbs on one axis while the perpendicular bar ends stay flat.
+        if bw >= 11 && bh >= 11 {
+            let wing_w = (bw * 2 / 5).max(3);
+            let wing_h = (bh * 2 / 5).max(3);
+            let max_inter_col = (bh * 3 / 4).max(5);
+            let max_inter_row = (bw * 3 / 4).max(5);
+
+            let left_tip = col_span(min_x);
+            let right_tip = col_span(max_x);
+            let left_barb = ((min_x + 1)..=(min_x + wing_w).min(max_x))
+                .map(&col_span)
+                .filter(|&s| s <= max_inter_col)
+                .max()
+                .unwrap_or(0);
+            let right_barb = ((max_x - wing_w).max(min_x)..max_x)
+                .map(&col_span)
+                .filter(|&s| s <= max_inter_col)
+                .max()
+                .unwrap_or(0);
+
+            let top_tip = row_span(min_y);
+            let bot_tip = row_span(max_y);
+            let top_barb = ((min_y + 1)..=(min_y + wing_h).min(max_y))
+                .map(&row_span)
+                .filter(|&s| s <= max_inter_row)
+                .max()
+                .unwrap_or(0);
+            let bot_barb = ((max_y - wing_h).max(min_y)..max_y)
+                .map(&row_span)
+                .filter(|&s| s <= max_inter_row)
+                .max()
+                .unwrap_or(0);
+
+            let tip_cap_v = (bh / 4).clamp(3, 6);
+            let tip_cap_h = (bw / 4).clamp(3, 6);
+            let ew_arrowheads = left_tip <= tip_cap_v
+                && right_tip <= tip_cap_v
+                && left_barb >= (left_tip + 3).max(5)
+                && right_barb >= (right_tip + 3).max(5);
+            let ns_arrowheads = top_tip <= tip_cap_h
+                && bot_tip <= tip_cap_h
+                && top_barb >= (top_tip + 3).max(5)
+                && bot_barb >= (bot_tip + 3).max(5);
+
+            if ew_arrowheads && !ns_arrowheads {
+                return CursorShapeKind::EwResize;
+            }
+            if ns_arrowheads && !ew_arrowheads {
+                return CursorShapeKind::NsResize;
             }
         }
 
@@ -679,43 +830,71 @@ pub(crate) fn classify_custom_cursor_mask(
             }
         }
 
-        // Horizontal Resize (`<->` or `<|>` splitter)
+        // Horizontal Resize (`<->` double arrow or `<|>` column splitter)
         if bw >= 10 && (bw as f32) >= (bh as f32) * 1.45 {
             return CursorShapeKind::EwResize;
         }
-        if bw >= 12 && bh >= 12 {
+        if bw >= 12 && bh >= 9 {
+            let mid_y0 = min_y + bh / 3;
+            let mid_y1 = (max_y - bh / 3).max(mid_y0);
+            let mid_s = (mid_y0..=mid_y1).map(&row_span).max().unwrap_or(0) as f32;
             let qh = (bh / 4).max(1);
             let top_s = (min_y..min_y + qh).map(&row_span).max().unwrap_or(0) as f32;
             let bot_s = (max_y - qh + 1..=max_y).map(&row_span).max().unwrap_or(0) as f32;
-            let mid_s = (min_y + bh / 3..=(max_y - bh / 3).max(min_y + bh / 3))
-                .map(&row_span)
-                .max()
-                .unwrap_or(0) as f32;
             if mid_s >= (bw as f32) * 0.80
                 && top_s <= (bw as f32 * 0.36).max(4.0)
                 && bot_s <= (bw as f32 * 0.36).max(4.0)
             {
                 return CursorShapeKind::EwResize;
             }
+            // Chunky Aero/HiDPI horizontal double-arrow (`<-->`): wide horizontal shaft through
+            // middle rows, thin vertical shaft around `cx`, tapered tips at `min_x`/`max_x`.
+            if (bw as f32) >= (bh as f32) * 1.18 && mid_s >= (bw as f32) * 0.78 {
+                let cx0 = (cx.floor() as i32 - (bw / 8).max(1)).max(min_x);
+                let cx1 = (cx.ceil() as i32 + (bw / 8).max(1)).min(max_x);
+                let center_col_min = (cx0..=cx1).map(&col_span).min().unwrap_or(bh) as f32;
+                let left_tip = col_span(min_x) as f32;
+                let right_tip = col_span(max_x) as f32;
+                if center_col_min <= (bh as f32 * 0.52).max(4.0)
+                    && left_tip <= (bh as f32 * 0.55).max(4.0)
+                    && right_tip <= (bh as f32 * 0.55).max(4.0)
+                {
+                    return CursorShapeKind::EwResize;
+                }
+            }
         }
 
-        // Vertical Resize (`NS` or horizontal row splitter)
+        // Vertical Resize (`NS` double arrow or horizontal row splitter)
         if bh >= 10 && (bh as f32) >= (bw as f32) * 1.45 {
             return CursorShapeKind::NsResize;
         }
-        if bw >= 12 && bh >= 12 {
+        if bw >= 9 && bh >= 12 {
+            let mid_x0 = min_x + bw / 3;
+            let mid_x1 = (max_x - bw / 3).max(mid_x0);
+            let mid_s = (mid_x0..=mid_x1).map(&col_span).max().unwrap_or(0) as f32;
             let qw = (bw / 4).max(1);
             let left_s = (min_x..min_x + qw).map(&col_span).max().unwrap_or(0) as f32;
             let right_s = (max_x - qw + 1..=max_x).map(&col_span).max().unwrap_or(0) as f32;
-            let mid_s = (min_x + bw / 3..=(max_x - bw / 3).max(min_x + bw / 3))
-                .map(&col_span)
-                .max()
-                .unwrap_or(0) as f32;
             if mid_s >= (bh as f32) * 0.80
                 && left_s <= (bh as f32 * 0.36).max(4.0)
                 && right_s <= (bh as f32 * 0.36).max(4.0)
             {
                 return CursorShapeKind::NsResize;
+            }
+            // Chunky Aero/HiDPI vertical double-arrow (`^v`): tall vertical shaft through middle
+            // columns, thin horizontal shaft around `cy`, tapered tips at `min_y`/`max_y`.
+            if (bh as f32) >= (bw as f32) * 1.18 && mid_s >= (bh as f32) * 0.78 {
+                let cy0 = (cy.floor() as i32 - (bh / 8).max(1)).max(min_y);
+                let cy1 = (cy.ceil() as i32 + (bh / 8).max(1)).min(max_y);
+                let center_row_min = (cy0..=cy1).map(&row_span).min().unwrap_or(bw) as f32;
+                let top_tip = row_span(min_y) as f32;
+                let bot_tip = row_span(max_y) as f32;
+                if center_row_min <= (bw as f32 * 0.52).max(4.0)
+                    && top_tip <= (bw as f32 * 0.55).max(4.0)
+                    && bot_tip <= (bw as f32 * 0.55).max(4.0)
+                {
+                    return CursorShapeKind::NsResize;
+                }
             }
         }
 
@@ -1552,6 +1731,211 @@ mod tests {
         assert_eq!(
             classify_custom_cursor_mask(32, 32, 16, 16, &cross),
             kuku_proto::CursorShapeKind::Crosshair
+        );
+    }
+
+    #[test]
+    fn custom_cursor_classifier_handles_hidpi_outlined_ibeam_and_aero_resize_arrows() {
+        // 200% DPI outlined I-beam (`64x64`, `bw=15`, `bh=32`, 6px outlined stem = 40%..48% width)
+        let mut ibeam_hidpi = vec![false; 64 * 64];
+        for y in [16usize, 17, 18, 45, 46, 47] {
+            for x in 24..=38 {
+                ibeam_hidpi[y * 64 + x] = true;
+            }
+        }
+        for y in 16..=47 {
+            for x in 28..=34 {
+                ibeam_hidpi[y * 64 + x] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(64, 64, 31, 31, &ibeam_hidpi),
+            kuku_proto::CursorShapeKind::Text
+        );
+
+        // Chunky Aero horizontal resize arrow (`<-->`, `bw=21`, `bh=15`, ratio 1.40 < 1.45)
+        let mut aero_ew = vec![false; 32 * 32];
+        // Horizontal shaft: y=15..=17, x=5..=25
+        for y in 15..=17 {
+            for x in 5..=25 {
+                aero_ew[y * 32 + x] = true;
+            }
+        }
+        // Left & right arrowheads widening to y=9..=23
+        for d in 0..=7usize {
+            let x_l = 5 + d;
+            let x_r = 25 - d;
+            for y in (16 - d)..=(16 + d) {
+                aero_ew[y * 32 + x_l] = true;
+                aero_ew[y * 32 + x_r] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(32, 32, 15, 16, &aero_ew),
+            kuku_proto::CursorShapeKind::EwResize
+        );
+
+        // Chunky Aero vertical resize arrow (`^v`, `bw=15`, `bh=21`, pointed tips at top & bottom)
+        let mut aero_ns = vec![false; 32 * 32];
+        for y in 5..=25 {
+            for x in 15..=17 {
+                aero_ns[y * 32 + x] = true;
+            }
+        }
+        for d in 0..=7usize {
+            let y_t = 5 + d;
+            let y_b = 25 - d;
+            for x in (16 - d)..=(16 + d) {
+                aero_ns[y_t * 32 + x] = true;
+                aero_ns[y_b * 32 + x] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(32, 32, 16, 15, &aero_ns),
+            kuku_proto::CursorShapeKind::NsResize
+        );
+
+        // ARGB shadow stripping keeps opaque glyph (alpha=255) and drops soft Aero shadow (alpha=64)
+        let argb = vec![0x0000_0000, 0x4000_0000, 0xFF00_0000];
+        assert_eq!(build_argb_cursor_visibility_mask(&argb), vec![false, false, true]);
+        // Translucent-only cursor falls back to alpha >= 24
+        let translucent = vec![0x0800_0000, 0x30FF_FFFF];
+        assert_eq!(build_argb_cursor_visibility_mask(&translucent), vec![false, true]);
+    }
+
+    #[test]
+    fn custom_cursor_classifier_handles_125_dpi_outlined_ibeam_pointed_ns_and_chromium_splitters() {
+        // 1. 125% DPI (`40x40`) outlined I-beam (`bw = 9`, `bh = 22`, `stem = 5`, wide flat serifs)
+        let mut ibeam_125 = vec![false; 40 * 40];
+        // Top & bottom flat serifs (`x = 15..=23`, `bw = 9`; outer tip rows beveled to `x = 16..=22` = 7px = `bw - 2`)
+        for x in 16..=22 {
+            ibeam_125[9 * 40 + x] = true;
+            ibeam_125[30 * 40 + x] = true;
+        }
+        for y in [10usize, 11, 28, 29] {
+            for x in 15..=23 {
+                ibeam_125[y * 40 + x] = true;
+            }
+        }
+        // 5px outlined vertical stem (`x = 17..=21`)
+        for y in 10..=29 {
+            for x in 17..=21 {
+                ibeam_125[y * 40 + x] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(40, 40, 19, 20, &ibeam_125),
+            kuku_proto::CursorShapeKind::Text
+        );
+
+        // 2. Pointed `40x40` vertical double-arrow (`tip = 2px`, wide barbs `bw = 10`, narrow 4px shaft)
+        let mut ns_125 = vec![false; 40 * 40];
+        // Vertical shaft (`x = 18..=21` = 4px, `y = 9..=30` = 22px)
+        for y in 9..=30 {
+            for x in 18..=21 {
+                ns_125[y * 40 + x] = true;
+            }
+        }
+        // Top & bottom pointed triangles (`d = 0` -> `x = 19..=20` = 2px tip, flaring to `d = 4` -> `x = 15..=24` = 10px barbs)
+        for d in 0..=4usize {
+            let yt = 9 + d;
+            let yb = 30 - d;
+            for x in (19 - d)..=(20 + d) {
+                ns_125[yt * 40 + x] = true;
+                ns_125[yb * 40 + x] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(40, 40, 19, 19, &ns_125),
+            kuku_proto::CursorShapeKind::NsResize
+        );
+
+        // 3. Chromium / Electron / WebView2 `col-resize` (`<||>`, near-square `bw = 19`, `bh = 19`, sparse)
+        let mut col_split = vec![false; 32 * 32];
+        // Full-height double vertical bar `||` at `x = 14, 15` and `x = 17, 18` (`y = 6..=24`)
+        for y in 6..=24 {
+            for x in [14usize, 15, 17, 18] {
+                col_split[y * 32 + x] = true;
+            }
+        }
+        // Left/right horizontal shafts (`y = 15`) and arrowheads (`x = 7..=10` and `x = 22..=25`)
+        for x in 7..=13 {
+            col_split[15 * 32 + x] = true;
+        }
+        for x in 19..=25 {
+            col_split[15 * 32 + x] = true;
+        }
+        for d in 0..=3usize {
+            let xl = 7 + d;
+            let xr = 25 - d;
+            for y in (15 - d)..=(15 + d) {
+                col_split[y * 32 + xl] = true;
+                col_split[y * 32 + xr] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(32, 32, 16, 15, &col_split),
+            kuku_proto::CursorShapeKind::EwResize
+        );
+
+        // 4. Chromium / Electron / WebView2 `row-resize` (`^/==/v`, near-square `bw = 19`, `bh = 19`, sparse)
+        let mut row_split = vec![false; 32 * 32];
+        for x in 6..=24 {
+            for y in [14usize, 15, 17, 18] {
+                row_split[y * 32 + x] = true;
+            }
+        }
+        for y in 7..=13 {
+            row_split[y * 32 + 15] = true;
+        }
+        for y in 19..=25 {
+            row_split[y * 32 + 15] = true;
+        }
+        for d in 0..=3usize {
+            let yt = 7 + d;
+            let yb = 25 - d;
+            for x in (15 - d)..=(15 + d) {
+                row_split[yt * 32 + x] = true;
+                row_split[yb * 32 + x] = true;
+            }
+        }
+        assert_eq!(
+            classify_custom_cursor_mask(32, 32, 15, 16, &row_split),
+            kuku_proto::CursorShapeKind::NsResize
+        );
+    }
+
+    #[test]
+    fn windows_cursor_poll_action_classifies_headless_and_suppressed_cursors() {
+        // Headless Windows PC with no physical mouse (`flags == 0`, valid `h_cursor`): must classify!
+        assert_eq!(
+            resolve_win_cursor_poll_action(0, true, false, false, false),
+            WinCursorPollAction::ClassifyHandle
+        );
+        // `CURSOR_SUPPRESSED` (`0x2`, touch/VDD/no-mouse): must classify even if capture flagged embedded!
+        assert_eq!(
+            resolve_win_cursor_poll_action(0x2, true, false, true, false),
+            WinCursorPollAction::ClassifyHandle
+        );
+        // Visible OS cursor baked into DXGI texture (uncloaked): must use EmbeddedInVideo (avoid double cursor)
+        assert_eq!(
+            resolve_win_cursor_poll_action(0x1, true, false, true, false),
+            WinCursorPollAction::EmbeddedInVideo
+        );
+        // Host cursor cloaked (`SetHostCursorHidden(true)`): embedded cursor is blank, keep classifying!
+        assert_eq!(
+            resolve_win_cursor_poll_action(0x1, true, false, true, true),
+            WinCursorPollAction::ClassifyHandle
+        );
+        // Locked/relative mouse mode (`want_video_cursor == true`): always EmbeddedInVideo
+        assert_eq!(
+            resolve_win_cursor_poll_action(0x1, true, true, false, false),
+            WinCursorPollAction::EmbeddedInVideo
+        );
+        // Explicit `SetCursor(NULL)` (`has_hcursor == false`): Hidden
+        assert_eq!(
+            resolve_win_cursor_poll_action(0x1, false, false, false, false),
+            WinCursorPollAction::Hidden
         );
     }
 

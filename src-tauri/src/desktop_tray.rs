@@ -478,12 +478,14 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             target_w, target_h,
                         )));
                         position_guard_window(&app_clone, &win, target_w, target_h);
-                        #[cfg(target_os = "windows")]
-                        if let Ok(hwnd) = win.hwnd() {
-                            let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
-                        }
                         let _ = win.set_always_on_top(true);
                         let _ = win.show();
+                        #[cfg(target_os = "windows")]
+                        if let Ok(hwnd) = win.hwnd() {
+                            let raw_hwnd = hwnd.0 as isize;
+                            crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
+                            let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                        }
                     }
                 } else if !GUARD_SPAWNING.swap(true, Ordering::SeqCst) {
                     // CRITICAL: Never call `WebviewWindowBuilder::build()` synchronously on the
@@ -498,12 +500,14 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 tauri::LogicalSize::new(target_w, target_h),
                             ));
                             position_guard_window(&spawn_app, &existing, target_w, target_h);
-                            #[cfg(target_os = "windows")]
-                            if let Ok(hwnd) = existing.hwnd() {
-                                let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
-                            }
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
+                            #[cfg(target_os = "windows")]
+                            if let Ok(hwnd) = existing.hwnd() {
+                                let raw_hwnd = hwnd.0 as isize;
+                                crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
+                                let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                            }
                             return;
                         }
                         let built = WebviewWindowBuilder::new(
@@ -513,6 +517,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         )
                         .title("KuKu 远程安全提示")
                         .inner_size(target_w, target_h)
+                        .visible(false)
                         .decorations(false)
                         .shadow(true)
                         .transparent(false)
@@ -553,6 +558,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             if !live_show {
                                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
+                                #[cfg(target_os = "windows")]
+                                crate::desktop_host::platform::register_host_guard_hwnd(0);
                                 let _ = win.hide();
                                 return;
                             }
@@ -567,12 +574,14 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 live_w, live_h,
                             )));
                             position_guard_window(&spawn_app, &win, live_w, live_h);
-                            #[cfg(target_os = "windows")]
-                            if let Ok(hwnd) = win.hwnd() {
-                                let _ = crate::desktop_host::exclude_hwnd_from_capture(hwnd.0 as isize);
-                            }
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
+                            #[cfg(target_os = "windows")]
+                            if let Ok(hwnd) = win.hwnd() {
+                                let raw_hwnd = hwnd.0 as isize;
+                                crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
+                                let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                            }
                         }
                     });
                 }
@@ -580,6 +589,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
                 GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                #[cfg(target_os = "windows")]
+                crate::desktop_host::platform::register_host_guard_hwnd(0);
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
                     let _ = win.hide();
                 }
@@ -863,6 +874,12 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                 }
             } else {
                 position_guard_window(&app_clone, &win, next_w, next_h);
+            }
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                let raw_hwnd = hwnd.0 as isize;
+                crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
+                let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
             }
         });
     }

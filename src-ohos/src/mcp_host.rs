@@ -11,8 +11,7 @@ use std::sync::{Arc, Weak};
 use kuku_remote::{
     CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
     MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost, McpSessionTriad, McpStructuredError,
-    build_mcp_tool_definitions, load_self_hosted_relays, load_standby_self_hosted,
-    smart_connect_mesh_node,
+    build_mcp_tool_definitions, smart_connect_mesh_node,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -250,16 +249,7 @@ impl McpBackendHost for OhosMcpBackend {
                             .find(|b| b.host_id == node.device_id)
                             .and_then(|b| b.host_identity_pubkey_hex.clone())
                     });
-                    let dir = rt.current_files_dir();
-                    let chosen_sh = load_self_hosted_relays(&dir).into_iter().next().or_else(|| {
-                        load_standby_self_hosted(&dir).map(|cfg| kuku_proto::SelfHostedRelayNode {
-                            id: "private-cloud".to_owned(),
-                            name: "Private Cloud".to_owned(),
-                            ws_url: cfg.ws_url,
-                            access_token: cfg.access_token,
-                            server_pubkey_hex: None,
-                        })
-                    });
+                    let chosen_sh = rt.resolve_preferred_self_hosted_relay(None);
                     // Do NOT prematurely reject `node.requires_pin`: KRP 24h reconnect tickets,
                     // enrolled Ed25519 trusted_controllers, same-account trust, and saved PINs
                     // authenticate seamlessly inside `smart_connect_mesh_node`.

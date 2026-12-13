@@ -25,6 +25,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  RelayConnectionMode,
   RelayLinkMode,
   PublicChangelogEntry,
   RemoteActiveDragBundle,
@@ -43,7 +44,13 @@ import type {
   SelfHostedRelayNode,
   StreamQualityPreset,
   TouchSlotCommand,
+  UiPreferencesView,
 } from "../types/remote";
+import {
+  decodeRelayBundleCode,
+  encodeRelayBundleCode,
+  upsertImportedRelayNodes,
+} from "../utils/relayNodeCode";
 
 /**
  * Active localhost `frame_ws` sockets keyed by `hostId` for zero-JSON / zero-IPC binary input dispatch.
@@ -413,47 +420,57 @@ export const remoteApi = {
     });
   },
 
-  getUiPreferences(): Promise<{
-    language?: string | null;
-    theme?: string | null;
-    prefer_official_relay_only?: boolean;
-    keep_connection_on_stage_exit?: boolean;
-    mobile_auto_pip_on_background?: boolean;
-  }> {
-    return invoke<{
-      language?: string | null;
-      theme?: string | null;
-      prefer_official_relay_only?: boolean;
-      keep_connection_on_stage_exit?: boolean;
-      mobile_auto_pip_on_background?: boolean;
-    }>("get_ui_preferences");
+  getUiPreferences(): Promise<UiPreferencesView> {
+    return invoke<UiPreferencesView>("get_ui_preferences");
   },
 
   syncUiPreferences(
-    language?: string | null,
+    languageOrPatch?:
+      | string
+      | null
+      | {
+          language?: string | null;
+          theme?: string | null;
+          preferOfficialRelayOnly?: boolean | null;
+          keepConnectionOnStageExit?: boolean | null;
+          mobileAutoPipOnBackground?: boolean | null;
+          preferredSelfHostedRelayId?: string | null;
+          relaySyncEnabled?: boolean | null;
+          relaySyncIncludeKeys?: boolean | null;
+        },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
     keepConnectionOnStageExit?: boolean | null,
-    mobileAutoPipOnBackground?: boolean | null
-  ): Promise<{
-    language?: string | null;
-    theme?: string | null;
-    prefer_official_relay_only?: boolean;
-    keep_connection_on_stage_exit?: boolean;
-    mobile_auto_pip_on_background?: boolean;
-  }> {
-    return invoke<{
-      language?: string | null;
-      theme?: string | null;
-      prefer_official_relay_only?: boolean;
-      keep_connection_on_stage_exit?: boolean;
-      mobile_auto_pip_on_background?: boolean;
-    }>("sync_ui_preferences", {
-      language: language ?? null,
+    mobileAutoPipOnBackground?: boolean | null,
+    preferredSelfHostedRelayId?: string | null,
+    relaySyncEnabled?: boolean | null,
+    relaySyncIncludeKeys?: boolean | null
+  ): Promise<UiPreferencesView> {
+    if (languageOrPatch && typeof languageOrPatch === "object") {
+      return invoke<UiPreferencesView>("sync_ui_preferences", {
+        language: languageOrPatch.language ?? null,
+        theme: languageOrPatch.theme ?? null,
+        preferOfficialRelayOnly: languageOrPatch.preferOfficialRelayOnly ?? null,
+        keepConnectionOnStageExit: languageOrPatch.keepConnectionOnStageExit ?? null,
+        mobileAutoPipOnBackground: languageOrPatch.mobileAutoPipOnBackground ?? null,
+        preferredSelfHostedRelayId:
+          languageOrPatch.preferredSelfHostedRelayId !== undefined
+            ? languageOrPatch.preferredSelfHostedRelayId
+            : null,
+        relaySyncEnabled: languageOrPatch.relaySyncEnabled ?? null,
+        relaySyncIncludeKeys: languageOrPatch.relaySyncIncludeKeys ?? null,
+      });
+    }
+    return invoke<UiPreferencesView>("sync_ui_preferences", {
+      language: languageOrPatch ?? null,
       theme: theme ?? null,
       preferOfficialRelayOnly: preferOfficialRelayOnly ?? null,
       keepConnectionOnStageExit: keepConnectionOnStageExit ?? null,
       mobileAutoPipOnBackground: mobileAutoPipOnBackground ?? null,
+      preferredSelfHostedRelayId:
+        preferredSelfHostedRelayId !== undefined ? preferredSelfHostedRelayId : null,
+      relaySyncEnabled: relaySyncEnabled ?? null,
+      relaySyncIncludeKeys: relaySyncIncludeKeys ?? null,
     });
   },
 
@@ -497,7 +514,8 @@ export const remoteApi = {
     wsUrl: string,
     accessToken?: string | null,
     serverPubkeyHex?: string | null,
-    linkMode?: RelayLinkMode
+    linkMode?: RelayLinkMode,
+    connectionMode?: RelayConnectionMode
   ): Promise<SelfHostedRelayNode[]> {
     return invoke<SelfHostedRelayNode[]>("add_self_hosted_relay", {
       name,
@@ -505,7 +523,36 @@ export const remoteApi = {
       accessToken: accessToken && accessToken.trim() ? accessToken.trim() : null,
       serverPubkeyHex:
         serverPubkeyHex && serverPubkeyHex.trim() ? serverPubkeyHex.trim() : null,
-      linkMode,
+      linkMode: linkMode ?? null,
+      connectionMode: connectionMode ?? null,
+    });
+  },
+
+  updateSelfHostedRelay(params: {
+    id: string;
+    name?: string;
+    wsUrl?: string;
+    accessToken?: string | null;
+    clearAccessToken?: boolean;
+    serverPubkeyHex?: string | null;
+    connectionMode?: RelayConnectionMode;
+    linkMode?: RelayLinkMode;
+  }): Promise<SelfHostedRelayNode[]> {
+    return invoke<SelfHostedRelayNode[]>("update_self_hosted_relay", {
+      id: params.id,
+      name: params.name !== undefined ? params.name : null,
+      wsUrl: params.wsUrl !== undefined ? params.wsUrl : null,
+      accessToken:
+        params.accessToken !== undefined && params.accessToken !== null
+          ? params.accessToken.trim() || null
+          : null,
+      clearAccessToken: Boolean(params.clearAccessToken),
+      serverPubkeyHex:
+        params.serverPubkeyHex !== undefined && params.serverPubkeyHex !== null
+          ? params.serverPubkeyHex.trim() || null
+          : null,
+      connectionMode: params.connectionMode ?? null,
+      linkMode: params.linkMode ?? null,
     });
   },
 
@@ -517,6 +564,92 @@ export const remoteApi = {
       id,
       linkMode,
     });
+  },
+
+  replaceSelfHostedRelays(nodes: SelfHostedRelayNode[]): Promise<SelfHostedRelayNode[]> {
+    return invoke<SelfHostedRelayNode[]>("replace_self_hosted_relays", { nodes });
+  },
+
+  async exportSelfHostedRelayCode(
+    ids?: string[] | null,
+    passphrase?: string | null
+  ): Promise<string> {
+    const cleanIds = Array.isArray(ids) && ids.length > 0 ? ids : null;
+    const cleanPass = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    try {
+      return await invoke<string>("export_self_hosted_relay_code", {
+        ids: cleanIds,
+        passphrase: cleanPass,
+      });
+    } catch (err) {
+      if (!/export_self_hosted_relay_code|not found|unknown command|unsupported/i.test(String(err))) {
+        throw err;
+      }
+      const all = await invoke<SelfHostedRelayNode[]>("list_self_hosted_relays");
+      const subset = cleanIds ? all.filter((n) => cleanIds.includes(n.id)) : all;
+      return encodeRelayBundleCode(subset, cleanPass ?? undefined);
+    }
+  },
+
+  async importSelfHostedRelayCode(
+    code: string,
+    passphrase?: string | null
+  ): Promise<SelfHostedRelayNode[]> {
+    const cleanPass = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    try {
+      return await invoke<SelfHostedRelayNode[]>("import_self_hosted_relay_code", {
+        code,
+        passphrase: cleanPass,
+      });
+    } catch (err) {
+      if (!/import_self_hosted_relay_code|not found|unknown command|unsupported/i.test(String(err))) {
+        throw err;
+      }
+      const decoded = await decodeRelayBundleCode(code, cleanPass ?? undefined);
+      const existing = await invoke<SelfHostedRelayNode[]>("list_self_hosted_relays");
+      const merged = upsertImportedRelayNodes(existing, decoded);
+      return invoke<SelfHostedRelayNode[]>("replace_self_hosted_relays", { nodes: merged });
+    }
+  },
+
+  async getRelaySyncPassphrase(): Promise<string | null> {
+    try {
+      return await invoke<string | null>("get_relay_sync_passphrase");
+    } catch (err) {
+      if (!/get_relay_sync_passphrase|not found|unknown command|unsupported/i.test(String(err))) {
+        throw err;
+      }
+      if (typeof window !== "undefined") {
+        try {
+          return window.sessionStorage.getItem("kuku.web.v1.relay_sync_passphrase");
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  },
+
+  async setRelaySyncPassphrase(passphrase: string | null): Promise<void> {
+    const clean = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    try {
+      await invoke<void>("set_relay_sync_passphrase", { passphrase: clean });
+    } catch (err) {
+      if (!/set_relay_sync_passphrase|not found|unknown command|unsupported/i.test(String(err))) {
+        throw err;
+      }
+      if (typeof window !== "undefined") {
+        try {
+          if (clean) {
+            window.sessionStorage.setItem("kuku.web.v1.relay_sync_passphrase", clean);
+          } else {
+            window.sessionStorage.removeItem("kuku.web.v1.relay_sync_passphrase");
+          }
+        } catch {
+          // ignore sessionStorage error
+        }
+      }
+    }
   },
 
   removeSelfHostedRelay(id: string): Promise<SelfHostedRelayNode[]> {
@@ -569,7 +702,8 @@ export const remoteApi = {
     selfHostedRelayId?: string | null,
     preferredOfficialNodeId?: string | null,
     forceReconnect = false,
-    autoReconnect = false
+    autoReconnect = false,
+    allowOfficialRelayFallback?: boolean
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
@@ -582,6 +716,7 @@ export const remoteApi = {
           : null,
       forceReconnect,
       autoReconnect,
+      allowOfficialRelayFallback: allowOfficialRelayFallback ?? false,
     });
   },
 
@@ -806,11 +941,13 @@ export const remoteApi = {
 
   reconnectHostViaRelay(
     hostId: string,
-    securityPin?: string | null
+    securityPin?: string | null,
+    allowOfficialRelayFallback?: boolean
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("reconnect_host_via_relay", {
       hostId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
+      allowOfficialRelayFallback: allowOfficialRelayFallback ?? false,
     });
   },
 

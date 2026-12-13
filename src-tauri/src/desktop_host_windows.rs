@@ -134,6 +134,41 @@ struct ICONINFO {
 
 #[repr(C)]
 #[allow(clippy::upper_case_acronyms)]
+struct ICONINFOEXW {
+    cb_size: u32,
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: *mut c_void,
+    hbm_color: *mut c_void,
+    w_res_id: u16,
+    sz_mod_name: [u16; 260],
+    sz_res_name: [u16; 260],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinMouseKeys {
+    cb_size: u32,
+    dw_flags: u32,
+    i_max_speed: u32,
+    i_time_to_max_speed: u32,
+    i_ctrl_speed: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+const SM_MOUSEPRESENT: i32 = 19;
+const SPI_GETMOUSEKEYS: u32 = 0x0036;
+const SPI_SETMOUSEKEYS: u32 = 0x0037;
+const MKF_MOUSEKEYSON: u32 = 0x0000_0001;
+const MKF_AVAILABLE: u32 = 0x0000_0002;
+const MKF_INDICATOR: u32 = 0x0000_0004;
+const MKF_HOTKEYSOUND: u32 = 0x0000_0010;
+const MKF_REPLACENUMBERS: u32 = 0x0000_0080;
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
 struct BITMAP {
     bm_type: i32,
     bm_width: i32,
@@ -288,6 +323,7 @@ unsafe extern "system" {
     fn DestroyCursor(h_cursor: *mut c_void) -> i32;
     fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
     fn GetIconInfo(h_icon: *mut c_void, p_icon_info: *mut ICONINFO) -> i32;
+    fn GetIconInfoExW(h_icon: *mut c_void, p_icon_info_ex: *mut ICONINFOEXW) -> i32;
     fn SystemParametersInfoW(
         ui_action: u32,
         ui_param: u32,
@@ -443,6 +479,8 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
     fn WindowFromPoint(point: POINT) -> *mut c_void;
+    fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+    fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
@@ -453,6 +491,10 @@ unsafe extern "system" {
         action: u32,
         p_change_filter_struct: *mut c_void,
     ) -> i32;
+    #[cfg(target_pointer_width = "64")]
+    fn GetClassLongPtrW(hwnd: *mut c_void, n_index: i32) -> usize;
+    #[cfg(target_pointer_width = "32")]
+    fn GetClassLongW(hwnd: *mut c_void, n_index: i32) -> u32;
     #[cfg(target_pointer_width = "64")]
     fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
     #[cfg(target_pointer_width = "32")]
@@ -667,6 +709,8 @@ static WIN_DRAG_DOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
 static WIN_LAST_INPUT_AT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static WIN_LAST_VISUAL_INPUT_AT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 struct WinGdiCaptureCache {
     mem_dc: *mut c_void,
@@ -677,6 +721,7 @@ struct WinGdiCaptureCache {
     height: i32,
     last_hash: u64,
     has_hash: bool,
+    last_guard_rect: Option<(i32, i32, i32, i32)>,
 }
 
 // SAFETY: GDI capture cache is exclusively accessed behind a global `Mutex`.
@@ -693,6 +738,7 @@ impl WinGdiCaptureCache {
             height: 0,
             last_hash: 0,
             has_hash: false,
+            last_guard_rect: None,
         }
     }
 
@@ -715,6 +761,7 @@ impl WinGdiCaptureCache {
         self.width = 0;
         self.height = 0;
         self.has_hash = false;
+        self.last_guard_rect = None;
     }
 
     fn ensure_surface(&mut self, screen_dc: *mut c_void, w: i32, h: i32) -> bool {
@@ -808,6 +855,21 @@ fn compute_win_capture_max_h(w: u32, h: u32, raw_max_h: u32) -> u32 {
         raw_max_h
     } else {
         0
+    }
+}
+
+#[inline]
+fn is_win_max_height_upgrade(prev_max_h: u32, next_max_h: u32) -> bool {
+    prev_max_h != next_max_h && (next_max_h == 0 || (prev_max_h != 0 && next_max_h > prev_max_h))
+}
+
+#[inline]
+fn expected_win_slot_dims(mon: &DesktopMonitorInfo, raw_max_h: u32) -> (u32, u32) {
+    if mon.id == super::ALL_MONITORS_TARGET_ID {
+        super::compute_all_monitors_canvas_dims(mon.width, mon.height, raw_max_h)
+    } else {
+        let eff_cap = compute_win_capture_max_h(mon.width, mon.height, raw_max_h);
+        kuku_remote::h264_vt::compute_scaled_even_dims(mon.width, mon.height, eff_cap)
     }
 }
 
@@ -1249,11 +1311,20 @@ fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
     SUBSTRINGS.iter().any(|pat| ad_name.contains(pat))
 }
 
+/// Returns `true` when `ad_desc` is a pure CPU software rasterizer (`DXGI_ADAPTER_FLAG_SOFTWARE (2)`
+/// or `Microsoft Basic Render Driver` `0x1414:0x008c`). Never bind desktop `WinDxgiDuplicator` to
+/// software WARP on GPU-less Windows Servers (avoids >1s D3D11 init freezes and WARP staging copies).
+fn is_pure_software_warp_adapter_desc(
+    ad_desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
+) -> bool {
+    (ad_desc.Flags & 2) != 0 || (ad_desc.VendorId == 0x1414 && ad_desc.DeviceId == 0x008c)
+}
+
 fn is_indirect_or_virtual_adapter_desc(
     ad_desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
 ) -> bool {
     // `DXGI_ADAPTER_FLAG_SOFTWARE (2)` or Microsoft Basic Render Driver (`0x1414:0x008c`)
-    if (ad_desc.Flags & 2) != 0 || (ad_desc.VendorId == 0x1414 && ad_desc.DeviceId == 0x008c) {
+    if is_pure_software_warp_adapter_desc(ad_desc) {
         return true;
     }
     // Root-enumerated UMDF `IddCx` virtual display adapters carry `VendorId == 0` or non-PCI
@@ -1310,32 +1381,23 @@ fn is_windows_software_cursor_likely() -> bool {
     }
 
     const SPI_GETMOUSETRAILS: u32 = 0x005E;
-    const SPI_GETMOUSSHADOW: u32 = 0x101A;
     const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const REG_DWORD: u32 = 4;
 
+    // Only flag genuine DWM desktop-composited software cursor modes (`SPI_GETMOUSETRAILS > 1` or
+    // Accessibility `CursorIndicator > 0`). Standard `SPI_GETMOUSESHADOW` (ON by default on
+    // Win10/11) and WDDM 2.2+ / `IddCx` (`<HardwareCursor>true</HardwareCursor>`) cursors render
+    // on the hardware pointer plane rather than baking into DXGI swapchain textures.
     let mut sw = false;
     unsafe {
-        let mut shadow: i32 = 0;
+        let mut trails: i32 = 0;
         if SystemParametersInfoW(
-            SPI_GETMOUSSHADOW,
+            SPI_GETMOUSETRAILS,
             0,
-            (&mut shadow as *mut i32).cast(),
+            (&mut trails as *mut i32).cast(),
             0,
         ) != 0
-            && shadow != 0
-        {
-            sw = true;
-        }
-        let mut trails: i32 = 0;
-        if !sw
-            && SystemParametersInfoW(
-                SPI_GETMOUSETRAILS,
-                0,
-                (&mut trails as *mut i32).cast(),
-                0,
-            ) != 0
             && trails > 1
         {
             sw = true;
@@ -1372,10 +1434,7 @@ fn is_windows_software_cursor_likely() -> bool {
                         None
                     }
                 };
-                if read_dword("CursorType").is_some_and(|v| v > 0)
-                    || read_dword("CursorSize").is_some_and(|v| v > 1)
-                    || read_dword("CursorIndicator").is_some_and(|v| v > 0)
-                {
+                if read_dword("CursorIndicator").is_some_and(|v| v > 0) {
                     sw = true;
                 }
                 let _ = RegCloseKey(hkey);
@@ -1405,7 +1464,7 @@ unsafe fn draw_cursor_on_hdc(
             pt_screen_pos: POINT { x: 0, y: 0 },
         };
         if GetCursorInfo(&mut ci) == 0
-            || (ci.flags & 0x0000_0001) == 0
+            || (ci.flags & 0x0000_0003) == 0
             || ci.h_cursor.is_null()
         {
             return;
@@ -1523,7 +1582,7 @@ fn draw_cursor_onto_rgba(
             pt_screen_pos: POINT { x: 0, y: 0 },
         };
         if GetCursorInfo(&mut ci) == 0
-            || (ci.flags & 0x0000_0001) == 0
+            || (ci.flags & 0x0000_0003) == 0
             || ci.h_cursor.is_null()
         {
             return;
@@ -1682,11 +1741,8 @@ struct WinDxgiDuplicator {
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     staging_w: u32,
     staging_h: u32,
-    cross_adapter_used: bool,
     hw_pointer_visible: bool,
     saw_hw_pointer: bool,
-    last_cursor_pt: (i32, i32),
-    sw_cursor_motion_streak: u8,
     last_want_cursor: bool,
     emitted_initial: bool,
 }
@@ -1695,7 +1751,11 @@ struct WinDxgiDuplicator {
 unsafe impl Send for WinDxgiDuplicator {}
 
 impl WinDxgiDuplicator {
-    fn try_create(monitor: &DesktopMonitorInfo, allow_cross_adapter_idd: bool) -> Option<Self> {
+    fn try_create(
+        monitor: &DesktopMonitorInfo,
+        allow_cross_adapter_idd: bool,
+        allow_software_warp: bool,
+    ) -> Option<Self> {
         use windows::core::Interface;
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{
@@ -1765,10 +1825,17 @@ impl WinDxgiDuplicator {
                 }
             }
             let (adapter, output) = matched_pair.or(fallback_match)?;
-            if !allow_cross_adapter_idd
-                && let Ok(ad_desc) = adapter.GetDesc1()
-                && is_indirect_or_virtual_adapter_desc(&ad_desc)
-            {
+            let ad_desc_opt = adapter.GetDesc1().ok();
+            let is_warp_adapter = ad_desc_opt
+                .as_ref()
+                .is_some_and(is_pure_software_warp_adapter_desc);
+            let is_virtual_adapter = ad_desc_opt
+                .as_ref()
+                .is_some_and(is_indirect_or_virtual_adapter_desc);
+            if !allow_software_warp && is_warp_adapter {
+                return None;
+            }
+            if !allow_cross_adapter_idd && is_virtual_adapter {
                 return None;
             }
             let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
@@ -1807,20 +1874,32 @@ impl WinDxgiDuplicator {
                 Some((device, context, duplication))
             };
 
-            let mut cross_adapter_used = false;
-            let mut dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
+            let skip_self_virtual =
+                !allow_software_warp && allow_cross_adapter_idd && is_virtual_adapter;
+            let mut dup_triple = if skip_self_virtual {
+                None
+            } else {
+                try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN)
+            };
             if dup_triple.is_none() && allow_cross_adapter_idd {
-                cross_adapter_used = true;
-                dup_triple = try_dup_with(None, D3D_DRIVER_TYPE_HARDWARE);
+                if allow_software_warp {
+                    dup_triple = try_dup_with(None, D3D_DRIVER_TYPE_HARDWARE);
+                }
                 if dup_triple.is_none() {
                     for cand_idx in 0..8u32 {
                         let Ok(cand) = factory.EnumAdapters1(cand_idx) else {
                             break;
                         };
-                        if cand
-                            .GetDesc1()
-                            .is_ok_and(|d| d.VendorId == 0x1414 && d.DeviceId == 0x008c)
-                        {
+                        if let Ok(cand_desc) = cand.GetDesc1() {
+                            if is_pure_software_warp_adapter_desc(&cand_desc) {
+                                continue;
+                            }
+                            if !allow_software_warp
+                                && is_indirect_or_virtual_adapter_desc(&cand_desc)
+                            {
+                                continue;
+                            }
+                        } else if !allow_software_warp {
                             continue;
                         }
                         if let Ok(cand_base) = cand.cast::<IDXGIAdapter>()
@@ -1834,7 +1913,7 @@ impl WinDxgiDuplicator {
                 }
             }
             let (device, context, duplication) = dup_triple?;
-            let init_hw_pointer = !cross_adapter_used && !is_windows_software_cursor_likely();
+            let init_hw_pointer = !is_windows_software_cursor_likely();
             let init_want_cursor = super::is_cursor_capture_enabled();
             Some(Self {
                 monitor_id: monitor.id.clone(),
@@ -1851,11 +1930,8 @@ impl WinDxgiDuplicator {
                 staging: None,
                 staging_w: 0,
                 staging_h: 0,
-                cross_adapter_used,
                 hw_pointer_visible: init_hw_pointer,
                 saw_hw_pointer: false,
-                last_cursor_pt: (i32::MIN, i32::MIN),
-                sw_cursor_motion_streak: 0,
                 last_want_cursor: init_want_cursor,
                 emitted_initial: false,
             })
@@ -1888,6 +1964,58 @@ impl WinDxgiDuplicator {
                 || desc.DesktopCoordinates.top != self.origin_y
                 || w != self.width
                 || h != self.height
+        }
+    }
+
+    fn reemit_cached_staging_rgba(
+        &self,
+        monitor: &DesktopMonitorInfo,
+        want_cursor: bool,
+    ) -> Option<(u32, u32, Vec<u8>, u16)> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+        };
+        let staging = self.staging.as_ref()?;
+        if self.staging_w != monitor.width
+            || self.staging_h != monitor.height
+            || self.staging_w < 16
+            || self.staging_h < 16
+        {
+            return None;
+        }
+        let t_readback = std::time::Instant::now();
+        unsafe {
+            let mut st_desc = D3D11_TEXTURE2D_DESC::default();
+            staging.GetDesc(&mut st_desc);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+            let re_frame = {
+                let _map_guard = D3d11StagingMapGuard {
+                    context: &self.context,
+                    texture: staging,
+                    subresource: 0,
+                };
+                let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+                let max_h = compute_win_capture_max_h(st_desc.Width, st_desc.Height, raw_max_h);
+                read_d3d11_mapped_to_rgba(
+                    mapped.pData as *const u8,
+                    mapped.RowPitch as usize,
+                    st_desc.Width,
+                    st_desc.Height,
+                    st_desc.Format,
+                    max_h,
+                )
+            };
+            let (out_w, out_h, mut rgba) = re_frame?;
+            let (cursor_showing, _, _) = query_win32_cursor_on_monitor(monitor);
+            let cursor_baked_in_tex = cursor_showing && !self.hw_pointer_visible;
+            if want_cursor && cursor_showing && !cursor_baked_in_tex {
+                draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
+            }
+            let tenths = (t_readback.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
+            Some((out_w, out_h, rgba, tenths))
         }
     }
 
@@ -1935,6 +2063,16 @@ impl WinDxgiDuplicator {
                         );
                     }
                     if force_seed || !self.emitted_initial {
+                        if let Some((out_w, out_h, rgba, tenths)) =
+                            self.reemit_cached_staging_rgba(monitor, want_cursor)
+                        {
+                            self.emitted_initial = true;
+                            return (
+                                DxgiCaptureOutcome::Frame(out_w, out_h, rgba),
+                                DxgiLossReason::None,
+                                tenths,
+                            );
+                        }
                         self.emitted_initial = true;
                         return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0);
                     }
@@ -1970,36 +2108,14 @@ impl WinDxgiDuplicator {
             let t_readback = std::time::Instant::now();
             let release_frame_guard = DxgiFrameReleaseGuard(&self.duplication);
 
-            let (cursor_showing, cur_x, cur_y) = query_win32_cursor_on_monitor(monitor);
-            if frame_info.LastMouseUpdateTime != 0 {
-                if frame_info.PointerPosition.Visible.as_bool() {
-                    self.saw_hw_pointer = true;
-                    self.hw_pointer_visible = true;
-                    self.sw_cursor_motion_streak = 0;
-                } else if !self.saw_hw_pointer && cursor_showing {
-                    self.hw_pointer_visible = false;
-                }
-            } else if (frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0)
-                && !self.saw_hw_pointer
-                && cursor_showing
-            {
-                if self.last_cursor_pt != (i32::MIN, i32::MIN)
-                    && (cur_x != self.last_cursor_pt.0 || cur_y != self.last_cursor_pt.1)
-                {
-                    self.sw_cursor_motion_streak =
-                        self.sw_cursor_motion_streak.saturating_add(1);
-                    if self.sw_cursor_motion_streak >= 2 {
-                        self.hw_pointer_visible = false;
-                    }
-                }
-            } else if !self.saw_hw_pointer && is_windows_software_cursor_likely() {
-                self.hw_pointer_visible = false;
+            let (cursor_showing, _cur_x, _cur_y) = query_win32_cursor_on_monitor(monitor);
+            if frame_info.LastMouseUpdateTime != 0 && frame_info.PointerPosition.Visible.as_bool() {
+                self.saw_hw_pointer = true;
             }
-            if cursor_showing {
-                self.last_cursor_pt = (cur_x, cur_y);
-            }
-            let cursor_baked_in_tex =
-                self.cross_adapter_used || (cursor_showing && !self.hw_pointer_visible);
+            // Note: `SendInput` and cross-adapter `IddCx` VDDs (`<HardwareCursor>true</HardwareCursor>`)
+            // legitimately leave `LastMouseUpdateTime == 0` without baking the cursor into the texture.
+            self.hw_pointer_visible = self.saw_hw_pointer || !is_windows_software_cursor_likely();
+            let cursor_baked_in_tex = cursor_showing && !self.hw_pointer_visible;
             LAST_CAPTURE_EMBEDDED_CURSOR
                 .store(!want_cursor && cursor_baked_in_tex, Ordering::Release);
 
@@ -2014,7 +2130,9 @@ impl WinDxgiDuplicator {
                 let need_cursor_recomposite = !cursor_baked_in_tex
                     && ((want_cursor && cursor_showing && frame_info.LastMouseUpdateTime != 0)
                         || cursor_mode_toggled);
-                if need_cursor_recomposite && let Some(ref staging) = self.staging {
+                if (need_cursor_recomposite || force_seed || !self.emitted_initial)
+                    && let Some(ref staging) = self.staging
+                {
                     let mut st_desc = D3D11_TEXTURE2D_DESC::default();
                     staging.GetDesc(&mut st_desc);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -2045,9 +2163,10 @@ impl WinDxgiDuplicator {
                     if let Some((out_w, out_h, mut rgba)) = re_frame {
                         drop(res_opt);
                         drop(release_frame_guard);
-                        if want_cursor && cursor_showing {
+                        if want_cursor && cursor_showing && !cursor_baked_in_tex {
                             draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
                         }
+                        self.emitted_initial = true;
                         let tenths =
                             (t_readback.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
                         return (
@@ -2203,6 +2322,7 @@ struct WinWgcCapturer {
     last_cursor_enabled: bool,
     created_ms: u64,
     last_frame_ms: u64,
+    first_unanswered_input_ms: u64,
     emitted_frames: u64,
     last_hash: u64,
     has_hash: bool,
@@ -2269,8 +2389,7 @@ impl WinWgcCapturer {
             if let Ok(dxgi_adapter) = dxgi_dev.GetAdapter()
                 && let Ok(adapter1) = dxgi_adapter.cast::<IDXGIAdapter1>()
                 && let Ok(desc) = adapter1.GetDesc1()
-                && ((desc.Flags & 2) != 0
-                    || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c))
+                && is_pure_software_warp_adapter_desc(&desc)
             {
                 // Skip WGC on pure software WARP (`Microsoft Basic Render Driver`) on GPU-less
                 // Windows Servers so virtual displays use <2ms system-RAM GDI `BitBlt` directly
@@ -2336,6 +2455,7 @@ impl WinWgcCapturer {
                 last_cursor_enabled: want_cursor,
                 created_ms: now_ms,
                 last_frame_ms: now_ms,
+                first_unanswered_input_ms: 0,
                 emitted_frames: 0,
                 last_hash: 0,
                 has_hash: false,
@@ -2385,12 +2505,27 @@ impl WinWgcCapturer {
         }
         let now_ms = win_monotonic_ms();
         let Some(frame) = latest else {
-            let last_input = WIN_LAST_INPUT_AT_MS.load(Ordering::Relaxed);
-            let input_active = last_input > 0 && now_ms.saturating_sub(last_input) <= 450;
+            // When `SetIsCursorCaptureEnabled(false)` (`last_cursor_enabled == false`, default
+            // local-cursor mode), passive mouse hovering (`buttons == 0`) over static UI mutates 0
+            // desktop pixels so WGC legitimately emits 0 frames. Only check visual/mutating input
+            // (`WIN_LAST_VISUAL_INPUT_AT_MS`, 650ms window) in local-cursor mode!
+            let (last_input, stall_ms) = if self.last_cursor_enabled {
+                (WIN_LAST_INPUT_AT_MS.load(Ordering::Relaxed), 450u64)
+            } else {
+                (WIN_LAST_VISUAL_INPUT_AT_MS.load(Ordering::Relaxed), 650u64)
+            };
+            let input_active = last_input > 0 && now_ms.saturating_sub(last_input) <= stall_ms;
+            if !input_active {
+                self.first_unanswered_input_ms = 0;
+            } else if self.first_unanswered_input_ms == 0 {
+                self.first_unanswered_input_ms = now_ms;
+            }
             let init_wedge =
                 self.emitted_frames <= 1 && now_ms.saturating_sub(self.created_ms) >= 800;
-            let active_stall =
-                input_active && now_ms.saturating_sub(self.last_frame_ms) >= 450;
+            let active_stall = input_active
+                && self.first_unanswered_input_ms > 0
+                && now_ms.saturating_sub(self.first_unanswered_input_ms) >= stall_ms
+                && now_ms.saturating_sub(self.last_frame_ms) >= stall_ms;
             if init_wedge || active_stall {
                 return WgcCaptureResult::Stalled;
             }
@@ -2402,6 +2537,7 @@ impl WinWgcCapturer {
             return WgcCaptureResult::Outcome(DxgiCaptureOutcome::FallbackGdi);
         };
         self.last_frame_ms = now_ms;
+        self.first_unanswered_input_ms = 0;
         self.emitted_frames = self.emitted_frames.saturating_add(1);
         if let Ok(csz) = frame.ContentSize()
             && csz.Width > 16
@@ -2664,11 +2800,22 @@ const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
     windows::core::GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
 const AUTO_VIRTUAL_DISPLAY_MARKER: &str = "auto_virtual_display.json";
 
+static WIN_LAST_TOPOLOGY_FINGERPRINT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn current_win_monitor_topology_fingerprint() -> u64 {
+    super::hash_monitor_topology(&enumerate_sorted_monitors_win32())
+}
+
 pub fn is_screen_off_virtual_takeover_active() -> bool {
     WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
 }
 
 fn on_win_display_topology_changed() {
+    WIN_LAST_TOPOLOGY_FINGERPRINT.store(
+        current_win_monitor_topology_fingerprint(),
+        Ordering::Release,
+    );
     if let Some(mc) = WIN_MONITOR_CACHE.get()
         && let Ok(mut g) = mc.lock()
     {
@@ -2747,14 +2894,17 @@ extern "system" fn topology_watch_wnd_proc(
                 }
             }
         }
+    } else if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
+        WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
+        let cur_fp = current_win_monitor_topology_fingerprint();
+        let prev_fp = WIN_LAST_TOPOLOGY_FINGERPRINT.swap(cur_fp, Ordering::AcqRel);
+        if prev_fp != 0 && prev_fp != cur_fp {
+            on_win_display_topology_changed();
+        }
     } else if msg == WM_DISPLAYCHANGE
         || msg == WM_DPICHANGED
-        || (msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED)
         || (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)
     {
-        if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
-            WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
-        }
         on_win_display_topology_changed();
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2836,6 +2986,10 @@ fn ensure_win_display_topology_watcher() {
                     WIN_TOPOLOGY_WATCHER_STARTED.store(false, Ordering::Release);
                     return;
                 }
+                WIN_LAST_TOPOLOGY_FINGERPRINT.store(
+                    current_win_monitor_topology_fingerprint(),
+                    Ordering::Release,
+                );
                 let pwr_notify = RegisterPowerSettingNotification(
                     hwnd,
                     &GUID_CONSOLE_DISPLAY_STATE,
@@ -3118,6 +3272,14 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         }
     }
     let new_sig = super::hash_monitor_topology(&list);
+    if list.iter().any(|m| m.native_id != 0) {
+        let _ = WIN_LAST_TOPOLOGY_FINGERPRINT.compare_exchange(
+            0,
+            new_sig,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     if prev_sig != 0 && new_sig != prev_sig {
         WIN_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
         notify_win_frame_waiters();
@@ -5615,6 +5777,7 @@ unsafe extern "system" fn win_console_ctrl_cleanup_handler(ctrl_type: u32) -> i3
     // `CTRL_C_EVENT (0)`, `CTRL_BREAK_EVENT (1)`, `CTRL_CLOSE_EVENT (2)`,
     // `CTRL_LOGOFF_EVENT (5)`, `CTRL_SHUTDOWN_EVENT (6)`
     if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        ensure_headless_virtual_mouse_present(false);
         let _ = set_host_cursor_hidden("all", false);
         set_privacy_blackout(false);
         restore_all_display_resolutions();
@@ -5697,20 +5860,119 @@ pub fn has_active_remote_session_flag() -> bool {
         || std::path::Path::new(WIN_ACTIVE_SESSION_FLAG_PATH).exists()
 }
 
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// Returns the true Windows kernel build number via `ntdll!RtlGetVersion` (cached once per
+/// process). `WDA_EXCLUDEFROMCAPTURE (0x11)` requires Windows 10 Version 2004+ (`>= 19041`);
+/// earlier builds treat `0x11` identically to `WDA_MONITOR (0x01)` and paint a `#000000` black box.
+pub fn windows_build_number() -> u32 {
+    static BUILD_NUM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD_NUM.get_or_init(|| unsafe {
+        let ntdll = wide_z("ntdll.dll");
+        let hmod = GetModuleHandleW(ntdll.as_ptr());
+        if hmod.is_null() {
+            return 0;
+        }
+        let proc = GetProcAddress(hmod, c"RtlGetVersion".as_ptr());
+        if proc.is_null() {
+            return 0;
+        }
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info: RtlOsVersionInfoW = zeroed();
+        info.dw_os_version_info_size = size_of::<RtlOsVersionInfoW>() as u32;
+        if rtl_get_version(&mut info) == 0 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    })
+}
+
+static HOST_GUARD_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static HOST_GUARD_EXCLUDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_PURE_GDI_CAPTURE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_REMOTE_POINTER_INJECT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Registers (or clears with `0`) the active `host-guard-banner` `HWND` so the Windows capture
+/// pipeline and remote `SendInput` auto-dodge keep the local security banner legible and tamper-proof.
+pub fn register_host_guard_hwnd(hwnd: isize) {
+    let prev = HOST_GUARD_HWND.swap(hwnd, Ordering::AcqRel);
+    if hwnd == 0 || prev != hwnd {
+        HOST_GUARD_EXCLUDED.store(false, Ordering::Release);
+    }
+}
+
+/// Returns the epoch timestamp (`ms`) of the most recent synthetic remote pointer injection.
+pub fn last_remote_pointer_inject_ms() -> u64 {
+    LAST_REMOTE_POINTER_INJECT_MS.load(Ordering::Acquire)
+}
+
+fn sync_host_guard_for_hw_capture() {
+    let was_pure_gdi = WIN_PURE_GDI_CAPTURE_ACTIVE.swap(false, Ordering::AcqRel);
+    let ghwnd = HOST_GUARD_HWND.load(Ordering::Acquire);
+    if ghwnd != 0
+        && (was_pure_gdi || !HOST_GUARD_EXCLUDED.load(Ordering::Acquire))
+        && windows_build_number() >= 19041
+    {
+        let _ = exclude_hwnd_from_capture(ghwnd);
+    }
+}
+
+fn sync_host_guard_for_pure_gdi_capture() {
+    WIN_PURE_GDI_CAPTURE_ACTIVE.store(true, Ordering::Release);
+    let ghwnd = HOST_GUARD_HWND.load(Ordering::Acquire);
+    if ghwnd != 0 && HOST_GUARD_EXCLUDED.swap(false, Ordering::AcqRel) {
+        unsafe {
+            const WDA_NONE: u32 = 0x0000_0000;
+            let hwnd = ghwnd as *mut c_void;
+            if IsWindow(hwnd) != 0 {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            }
+        }
+    }
+}
+
 /// Excludes a local UI window (e.g. `host-guard-banner`) from DXGI Desktop Duplication / WGC
-/// capture on Windows 10 2004+ (`WDA_EXCLUDEFROMCAPTURE = 0x11`) so the security banner stays
-/// visible on the physical monitor without covering the remote desktop stream or self-dirtying
-/// DWM every second. Reverts to `WDA_NONE (0)` on RDP or pre-2004 drivers so it never renders black.
+/// capture on Windows 10 2004+ (`WDA_EXCLUDEFROMCAPTURE = 0x11`, build `>= 19041`) so the security
+/// banner stays visible on the physical monitor without covering the remote desktop stream or
+/// self-dirtying DWM every second. Reverts to `WDA_NONE (0)` on RDP, pre-19041 builds, or pure GDI
+/// capture so `win32k` never paints a `#000000` black rectangle.
 pub fn exclude_hwnd_from_capture(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
     let hwnd = hwnd_raw as *mut c_void;
+    let is_guard = hwnd_raw == HOST_GUARD_HWND.load(Ordering::Acquire);
     unsafe {
         const SM_REMOTESESSION: i32 = 0x1000;
         const WDA_NONE: u32 = 0x0000_0000;
         const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-        if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+        if IsWindow(hwnd) == 0 {
+            if is_guard {
+                HOST_GUARD_EXCLUDED.store(false, Ordering::Release);
+            }
+            return false;
+        }
+        if windows_build_number() < 19041
+            || GetSystemMetrics(SM_REMOTESESSION) != 0
+            || (is_guard && WIN_PURE_GDI_CAPTURE_ACTIVE.load(Ordering::Acquire))
+        {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            if is_guard {
+                HOST_GUARD_EXCLUDED.store(false, Ordering::Release);
+            }
             return false;
         }
         let ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
@@ -5719,9 +5981,15 @@ pub fn exclude_hwnd_from_capture(hwnd_raw: isize) -> bool {
             && GetWindowDisplayAffinity(hwnd, &mut verified) != 0
             && verified == WDA_EXCLUDEFROMCAPTURE
         {
+            if is_guard {
+                HOST_GUARD_EXCLUDED.store(true, Ordering::Release);
+            }
             true
         } else {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            if is_guard {
+                HOST_GUARD_EXCLUDED.store(false, Ordering::Release);
+            }
             false
         }
     }
@@ -5837,8 +6105,12 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     let prev_ctrl = WIN_HAS_REMOTE_CONTROLLER.swap(has_ctrl, Ordering::AcqRel);
     if has_ctrl {
         set_win_high_res_timer_active(true);
-    } else if !any_win_vblank_slot_active(win_monotonic_ms()) {
-        set_win_high_res_timer_active(false);
+        ensure_headless_virtual_mouse_present(true);
+    } else {
+        ensure_headless_virtual_mouse_present(false);
+        if !any_win_vblank_slot_active(win_monotonic_ms()) {
+            set_win_high_res_timer_active(false);
+        }
     }
     if has_ctrl != prev_ctrl && !cfg!(test) {
         let flag_path = std::path::Path::new(WIN_ACTIVE_SESSION_FLAG_PATH);
@@ -6131,6 +6403,7 @@ pub fn try_acquire_single_instance_or_signal_existing(
 }
 
 pub fn release_single_instance_mutex() {
+    ensure_headless_virtual_mouse_present(false);
     let prev =
         WIN_SINGLE_INSTANCE_MUTEX.swap(0, std::sync::atomic::Ordering::SeqCst);
     if prev != 0 {
@@ -6154,6 +6427,38 @@ impl Drop for IconInfoGuard {
     }
 }
 
+fn map_win32_std_cursor_res_id(res_id: u16) -> Option<CursorShapeKind> {
+    match res_id {
+        32512 => Some(CursorShapeKind::Default),
+        32513 => Some(CursorShapeKind::Text),
+        32514 | 32650 => Some(CursorShapeKind::Wait),
+        32515 => Some(CursorShapeKind::Crosshair),
+        32516 | 32645 | 32652 | 32655 | 32656 => Some(CursorShapeKind::NsResize),
+        32640 | 32646 | 32654 => Some(CursorShapeKind::Grab),
+        32642 => Some(CursorShapeKind::NwseResize),
+        32643 => Some(CursorShapeKind::NeswResize),
+        32644 | 32653 | 32657 | 32658 => Some(CursorShapeKind::EwResize),
+        32648 => Some(CursorShapeKind::NotAllowed),
+        32649 | 32651 | 32671 | 32672 => Some(CursorShapeKind::Pointer),
+        32663 => Some(CursorShapeKind::Grabbing),
+        _ => None,
+    }
+}
+
+fn is_win32_user32_cursor_module(sz_mod_name: &[u16]) -> bool {
+    let end = sz_mod_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(sz_mod_name.len());
+    if end == 0 {
+        return true;
+    }
+    let mod_lower = String::from_utf16_lossy(&sz_mod_name[..end]).to_ascii_lowercase();
+    mod_lower == "user32.dll"
+        || mod_lower.ends_with("\\user32.dll")
+        || mod_lower.ends_with("/user32.dll")
+}
+
 fn inspect_custom_cursor_win32(
     h_cursor: *mut c_void,
 ) -> Option<(CursorShapeKind, i32, i32)> {
@@ -6162,7 +6467,33 @@ fn inspect_custom_cursor_win32(
     }
     unsafe {
         let mut ii: ICONINFO = zeroed();
-        if GetIconInfo(h_cursor, &mut ii) == 0 {
+        let mut got_info = false;
+        if !WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire) {
+            let mut ii_ex: ICONINFOEXW = zeroed();
+            ii_ex.cb_size = size_of::<ICONINFOEXW>() as u32;
+            if GetIconInfoExW(h_cursor, &mut ii_ex) != 0 {
+                ii = ICONINFO {
+                    f_icon: ii_ex.f_icon,
+                    x_hotspot: ii_ex.x_hotspot,
+                    y_hotspot: ii_ex.y_hotspot,
+                    hbm_mask: ii_ex.hbm_mask,
+                    hbm_color: ii_ex.hbm_color,
+                };
+                got_info = true;
+                if ii_ex.w_res_id != 0
+                    && is_win32_user32_cursor_module(&ii_ex.sz_mod_name)
+                    && let Some(std_shape) = map_win32_std_cursor_res_id(ii_ex.w_res_id)
+                {
+                    let _guard = IconInfoGuard(ii);
+                    return Some((
+                        std_shape,
+                        ii_ex.x_hotspot as i32,
+                        ii_ex.y_hotspot as i32,
+                    ));
+                }
+            }
+        }
+        if !got_info && GetIconInfo(h_cursor, &mut ii) == 0 {
             return None;
         }
         let guard = IconInfoGuard(ii);
@@ -6172,7 +6503,7 @@ fn inspect_custom_cursor_win32(
         }
 
         let read_topdown_u32 = |hbm: *mut c_void, w: i32, h: i32| -> Option<Vec<u32>> {
-            if hbm.is_null() || w <= 0 || h <= 0 || w > 128 || h > 256 {
+            if hbm.is_null() || w <= 0 || h <= 0 || w > 256 || h > 512 {
                 return None;
             }
             let mut bmi = BITMAPINFO {
@@ -6217,7 +6548,7 @@ fn inspect_custom_cursor_win32(
                 if let Some(color_px) = read_topdown_u32(guard.0.hbm_color, w, h) {
                     let has_alpha = color_px.iter().any(|&p| (p >> 24) != 0);
                     let vis = if has_alpha {
-                        color_px.iter().map(|&p| (p >> 24) >= 24).collect()
+                        super::build_argb_cursor_visibility_mask(&color_px)
                     } else if let Some(mask_px) = read_topdown_u32(guard.0.hbm_mask, w, h) {
                         color_px
                             .iter()
@@ -6640,7 +6971,7 @@ impl UacBoundCaptureState {
             };
             if needs_init {
                 self.dxgi_emitted_any = false;
-                self.dxgi = WinDxgiDuplicator::try_create(&mon, true);
+                self.dxgi = WinDxgiDuplicator::try_create(&mon, true, true);
                 if self.dxgi.is_none() {
                     self.next_dxgi_retry_at =
                         Some(now + std::time::Duration::from_millis(220));
@@ -7358,6 +7689,7 @@ struct WinThreadLocalCaptureEngine {
     observed_reset_epoch: u64,
     observed_cursor_epoch: u32,
     observed_keyframe_epoch: u32,
+    observed_max_height: u32,
     was_secure_desktop: bool,
     uac_frame_delivered: bool,
     post_desktop_switch_until: Option<std::time::Instant>,
@@ -7429,7 +7761,7 @@ impl WinThreadLocalCaptureEngine {
                 return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
             }
             self.dxgi.duplicator =
-                WinDxgiDuplicator::try_create(monitor, allow_cross_adapter_idd);
+                WinDxgiDuplicator::try_create(monitor, allow_cross_adapter_idd, false);
             if self.dxgi.duplicator.is_none() {
                 let switched_to_secure =
                     !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active();
@@ -7456,6 +7788,7 @@ impl WinThreadLocalCaptureEngine {
         let Some(ref mut dup) = self.dxgi.duplicator else {
             return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
         };
+        sync_host_guard_for_hw_capture();
         let had_emitted = dup.emitted_initial && !force_seed;
         let (outcome, loss, tenths) = dup.capture_rgba(
             monitor,
@@ -7539,6 +7872,7 @@ impl WinThreadLocalCaptureEngine {
         let Some(ref mut cap) = self.wgc.capturer else {
             return DxgiCaptureOutcome::FallbackGdi;
         };
+        sync_host_guard_for_hw_capture();
         match cap.capture_rgba(want_cursor, &mut self.last_logged_tier) {
             WgcCaptureResult::Outcome(out) => out,
             WgcCaptureResult::Stalled => {
@@ -7568,7 +7902,12 @@ impl WinThreadLocalCaptureEngine {
         let t_gdi = std::time::Instant::now();
         let w = monitor.width.clamp(320, 7680) as i32;
         let h = monitor.height.clamp(240, 4320) as i32;
+        let hw_capture_active = self.dxgi.duplicator.is_some() || self.wgc.capturer.is_some();
+        let ghwnd_raw = HOST_GUARD_HWND.load(Ordering::Acquire);
+        let guard_excluded = ghwnd_raw != 0 && HOST_GUARD_EXCLUDED.load(Ordering::Acquire);
         unsafe {
+            const WDA_NONE: u32 = 0x0000_0000;
+            const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
                 return None;
@@ -7577,6 +7916,17 @@ impl WinThreadLocalCaptureEngine {
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return None;
             }
+            let ghwnd = ghwnd_raw as *mut c_void;
+            let temp_unmasked_guard = if force_emit
+                && guard_excluded
+                && windows_build_number() >= 19041
+                && IsWindow(ghwnd) != 0
+                && IsWindowVisible(ghwnd) != 0
+            {
+                SetWindowDisplayAffinity(ghwnd, WDA_NONE) != 0
+            } else {
+                false
+            };
             let _ = CAPTUREBLT;
             let blt_ok = BitBlt(
                 self.gdi.mem_dc,
@@ -7589,6 +7939,9 @@ impl WinThreadLocalCaptureEngine {
                 monitor.origin_y,
                 SRCCOPY,
             );
+            if temp_unmasked_guard {
+                let _ = SetWindowDisplayAffinity(ghwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
             ReleaseDC(ptr::null_mut(), screen_dc);
             if blt_ok == 0 {
                 return None;
@@ -7597,12 +7950,49 @@ impl WinThreadLocalCaptureEngine {
                 LAST_CAPTURE_EMBEDDED_CURSOR.store(false, Ordering::Release);
             }
             let total = (w as usize) * (h as usize) * 4;
+            let mut cur_masked_guard_rect: Option<(i32, i32, i32, i32)> = None;
+            if !force_emit
+                && hw_capture_active
+                && guard_excluded
+                && IsWindow(ghwnd) != 0
+                && IsWindowVisible(ghwnd) != 0
+            {
+                let mut gr: RECT = zeroed();
+                if GetWindowRect(ghwnd, &mut gr) != 0 {
+                    let x0 = (gr.left.saturating_sub(2) - monitor.origin_x).clamp(0, w);
+                    let y0 = (gr.top.saturating_sub(2) - monitor.origin_y).clamp(0, h);
+                    let x1 = (gr.right.saturating_add(2) - monitor.origin_x).clamp(0, w);
+                    let y1 = (gr.bottom.saturating_add(2) - monitor.origin_y).clamp(0, h);
+                    if x1 > x0 && y1 > y0 {
+                        let raw_mut =
+                            std::slice::from_raw_parts_mut(self.gdi.bits as *mut u8, total);
+                        let row_stride = (w as usize) * 4;
+                        let col_start = (x0 as usize) * 4;
+                        let col_end = (x1 as usize) * 4;
+                        for row in (y0 as usize)..(y1 as usize) {
+                            let base = row * row_stride;
+                            raw_mut[base + col_start..base + col_end].fill(0);
+                        }
+                        cur_masked_guard_rect = Some((x0, y0, x1, y1));
+                    }
+                }
+            }
             let hash = {
                 let raw_bgra = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
                 super::fast_hash_frame_u64(raw_bgra)
             };
             if !force_emit {
+                if hw_capture_active
+                    && guard_excluded
+                    && self.gdi.last_guard_rect != cur_masked_guard_rect
+                {
+                    self.gdi.last_guard_rect = cur_masked_guard_rect;
+                    self.gdi.last_hash = hash;
+                    self.gdi.has_hash = true;
+                    return None;
+                }
                 if !self.gdi.has_hash {
+                    self.gdi.last_guard_rect = cur_masked_guard_rect;
                     self.gdi.last_hash = hash;
                     self.gdi.has_hash = true;
                     return None;
@@ -7611,6 +8001,7 @@ impl WinThreadLocalCaptureEngine {
                     return None;
                 }
             }
+            self.gdi.last_guard_rect = cur_masked_guard_rect;
             self.gdi.last_hash = hash;
             self.gdi.has_hash = true;
             if want_cursor {
@@ -7807,40 +8198,51 @@ impl WinThreadLocalCaptureEngine {
                         && since_dxgi_frame >= 360
                         && since_probe >= 220)
                         || (since_dxgi_frame >= 15_000 && since_probe >= 15_000);
-                    if should_probe_gdi {
-                        self.dxgi.last_stall_probe_ms = now_ms;
-                        if let Some((out_w, out_h, rgba, tenths)) =
-                            self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
-                        {
-                            record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
-                            self.dxgi.duplicator = None;
-                            self.dxgi.last_init_fail = None;
-                            if self.dxgi.loss_monitor_id == monitor.id {
-                                self.dxgi.silent_stall_streak =
-                                    self.dxgi.silent_stall_streak.saturating_add(1);
-                            } else {
-                                self.dxgi.loss_monitor_id = monitor.id.clone();
-                                self.dxgi.silent_stall_streak = 1;
+                        if should_probe_gdi {
+                            self.dxgi.last_stall_probe_ms = now_ms;
+                            if let Some((out_w, out_h, rgba, tenths)) =
+                                self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
+                            {
+                                self.dxgi.duplicator = None;
+                                self.dxgi.last_init_fail = None;
+                                if self.dxgi.loss_monitor_id == monitor.id {
+                                    self.dxgi.silent_stall_streak =
+                                        self.dxgi.silent_stall_streak.saturating_add(1);
+                                } else {
+                                    self.dxgi.loss_monitor_id = monitor.id.clone();
+                                    self.dxgi.silent_stall_streak = 1;
+                                }
+                                if !allow_cross_first && self.dxgi.silent_stall_streak >= 2 {
+                                    self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
+                                }
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "video.capture",
+                                    &format!(
+                                        "windows DXGI silent stall on {} (idle={}ms streak={}); recovered via GDI diff + rebind",
+                                        monitor.id, since_dxgi_frame, self.dxgi.silent_stall_streak
+                                    ),
+                                );
+                                if HOST_GUARD_EXCLUDED.load(Ordering::Acquire) {
+                                    // Never stream the GDI probe frame with a zeroed/black `host-guard-banner`
+                                    // cutout; immediately trigger a fresh DXGI/WGC hardware capture instead!
+                                    return_pooled_rgba_vec(rgba);
+                                    if let Ok(mut ready) = wake_pair.0.lock() {
+                                        *ready = true;
+                                    }
+                                    return WinStepResult::Unchanged {
+                                        blocked_in_dxgi: true,
+                                    };
+                                }
+                                record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
+                                return WinStepResult::Frame {
+                                    width: out_w,
+                                    height: out_h,
+                                    rgba,
+                                    capture_tenths_ms: tenths,
+                                };
                             }
-                            if !allow_cross_first && self.dxgi.silent_stall_streak >= 2 {
-                                self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
-                            }
-                            kuku_proto::record_diag(
-                                kuku_proto::DiagLevel::Warn,
-                                "video.capture",
-                                &format!(
-                                    "windows DXGI silent stall on {} (idle={}ms streak={}); recovered via GDI diff + rebind",
-                                    monitor.id, since_dxgi_frame, self.dxgi.silent_stall_streak
-                                ),
-                            );
-                            return WinStepResult::Frame {
-                                width: out_w,
-                                height: out_h,
-                                rgba,
-                                capture_tenths_ms: tenths,
-                            };
                         }
-                    }
                     return WinStepResult::Unchanged { blocked_in_dxgi };
                 }
             }
@@ -7922,6 +8324,13 @@ impl WinThreadLocalCaptureEngine {
 
         // Tier 3: Cached GDI DIB `BitBlt(SRCCOPY)` fallback (guarantees immediate static-screen seed
         // whenever `force_seed` is true, and serves Frame 1 on completely idle DXGI screens)
+        if self.dxgi.duplicator.is_none() && self.wgc.capturer.is_none() {
+            sync_host_guard_for_pure_gdi_capture();
+        } else if !force_seed && HOST_GUARD_EXCLUDED.load(Ordering::Acquire) {
+            return WinStepResult::Unchanged {
+                blocked_in_dxgi: false,
+            };
+        }
         if let Some((out_w, out_h, rgba, tenths)) =
             self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, force_seed)
         {
@@ -7986,6 +8395,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         observed_reset_epoch: WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire),
         observed_cursor_epoch: WIN_CURSOR_CONFIG_EPOCH.load(Ordering::Acquire),
         observed_keyframe_epoch: WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire),
+        observed_max_height: WIN_TARGET_MAX_HEIGHT.load(Ordering::Acquire),
         was_secure_desktop: false,
         uac_frame_delivered: false,
         post_desktop_switch_until: None,
@@ -8076,22 +8486,34 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 144);
         let mon_hz = mon.refresh_rate.clamp(30, 240);
 
-        let has_live_frame = slot.latest_seq.load(Ordering::Acquire) > 0
-            && slot
-                .latest
+        let cur_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Acquire);
+        let max_h_upgraded = is_win_max_height_upgrade(eng.observed_max_height, cur_max_h);
+        eng.observed_max_height = cur_max_h;
+        let (exp_w, exp_h) = expected_win_slot_dims(&mon, cur_max_h);
+
+        let (has_live_frame, slot_downscaled) = if slot.latest_seq.load(Ordering::Acquire) > 0 {
+            slot.latest
                 .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false);
+                .map(|g| match g.as_ref() {
+                    Some(f) => (true, f.width < exp_w || f.height < exp_h),
+                    None => (false, false),
+                })
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         let cur_kf_ep = WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire);
         let kf_requested = cur_kf_ep != eng.observed_keyframe_epoch;
+        let need_upscale_recapture =
+            has_live_frame && slot_downscaled && (max_h_upgraded || kf_requested);
         let mut wgc_live_preserved = false;
-        if kf_requested {
+        if kf_requested || need_upscale_recapture {
             eng.observed_keyframe_epoch = cur_kf_ep;
             if let Some(ref mut wgc) = eng.wgc.capturer {
-                if wgc.emitted_frames > 0 && has_live_frame {
+                if wgc.emitted_frames > 0 && has_live_frame && !need_upscale_recapture {
                     // `SharedStreamHub` re-encodes `slot.latest` directly as an IDR keyframe;
                     // keep `wgc.has_hash = true` so `WinWgcCapturer` never spin-sleeps 20ms and
-                    // oscillates `WGC <-> GDI` on static screens.
+                    // oscillates `WGC <-> GDI` on static screens unless resolution just upgraded.
                     wgc_live_preserved = true;
                 } else {
                     wgc.has_hash = false;
@@ -8101,7 +8523,8 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 eng.gdi.has_hash = false;
             }
         }
-        let effective_has_live = has_live_frame && (!kf_requested || wgc_live_preserved);
+        let effective_has_live =
+            has_live_frame && !need_upscale_recapture && (!kf_requested || wgc_live_preserved);
 
         // 3. When QoS target_fps < monitor refresh rate (and a live frame is already seeded),
         //    sleep until 1.5ms before due time (interruptible in 0µs by `wake_capture`), then
@@ -8179,8 +8602,9 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             }
             WinStepResult::Unchanged { blocked_in_dxgi } => {
                 if !blocked_in_dxgi {
+                    let target_frame_ms = (1_000 / target_fps.max(1)).max(vblank_wait_ms);
                     let rem_ms =
-                        vblank_wait_ms.saturating_sub(t_step.elapsed().as_millis() as u32);
+                        target_frame_ms.saturating_sub(t_step.elapsed().as_millis() as u32);
                     if rem_ms > 0 {
                         let mut g = slot.wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
                         if !*g {
@@ -8673,6 +9097,9 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
 }
 
 pub fn stop_capture() {
+    if !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+        ensure_headless_virtual_mouse_present(false);
+    }
     LAST_CAPTURE_EMBEDDED_CURSOR.store(false, Ordering::Release);
     WIN_CAPTURE_RESET_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut to_recycle: Vec<std::sync::Arc<Vec<u8>>> = Vec::new();
@@ -8707,7 +9134,35 @@ pub fn set_h264_mode(_enabled: bool) {}
 pub fn set_hevc_mode(_enabled: bool) {}
 pub fn set_h264_bitrate(_bitrate_bps: u32) {}
 pub fn set_max_height(max_h: u32) {
-    WIN_TARGET_MAX_HEIGHT.store(max_h, Ordering::Relaxed);
+    let prev = WIN_TARGET_MAX_HEIGHT.swap(max_h, Ordering::AcqRel);
+    if is_win_max_height_upgrade(prev, max_h) {
+        let mut to_recycle: Vec<std::sync::Arc<Vec<u8>>> = Vec::new();
+        if let Some(map_lk) = WIN_VBLANK_SLOTS.get()
+            && let Ok(map) = map_lk.lock()
+        {
+            for slot in map.values() {
+                let mon = slot
+                    .monitor
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let (exp_w, exp_h) = expected_win_slot_dims(&mon, max_h);
+                if let Ok(mut g) = slot.latest.lock()
+                    && g.as_ref()
+                        .is_some_and(|f| f.width < exp_w || f.height < exp_h)
+                {
+                    slot.latest_seq.store(0, Ordering::Release);
+                    if let Some(old) = g.take() {
+                        to_recycle.push(old.rgba);
+                    }
+                }
+            }
+        }
+        for arc in to_recycle {
+            recycle_rgba_arc(arc);
+        }
+        request_h264_keyframe();
+    }
 }
 pub fn set_capture_fps(fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
@@ -9158,6 +9613,74 @@ fn is_secure_desktop_active_cached() -> bool {
     is_secure_desktop_active()
 }
 
+/// Synchronously dodges `host-guard-banner` to the opposite vertical work-area corner whenever a
+/// synthetic remote pointer event targets `[rect.left - 8, rect.right + 8] × [rect.top - 8, rect.bottom + 8]`,
+/// ensuring remote `SendInput` never clicks `[同意]`, `[立即断开]`, or drags the local guard banner.
+fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
+    if cfg!(test) {
+        return;
+    }
+    let ghwnd_raw = HOST_GUARD_HWND.load(Ordering::Acquire);
+    if ghwnd_raw == 0 {
+        return;
+    }
+    let ghwnd = ghwnd_raw as *mut c_void;
+    unsafe {
+        if IsWindow(ghwnd) == 0 || IsWindowVisible(ghwnd) == 0 {
+            return;
+        }
+        let mut rect: RECT = zeroed();
+        if GetWindowRect(ghwnd, &mut rect) == 0 {
+            return;
+        }
+        if sx < rect.left.saturating_sub(8)
+            || sx > rect.right.saturating_add(8)
+            || sy < rect.top.saturating_sub(8)
+            || sy > rect.bottom.saturating_add(8)
+        {
+            return;
+        }
+        const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        let hwnd_topmost = (-1isize) as *mut c_void;
+        let win_w = (rect.right - rect.left).max(80);
+        let win_h = (rect.bottom - rect.top).max(24);
+        let hmon = MonitorFromWindow(ghwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFOEXW = zeroed();
+        mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+        let rc_work = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            mi.rc_work
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640),
+                bottom: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480),
+            }
+        };
+        let mid_y = rc_work.top + (rc_work.bottom - rc_work.top) / 2;
+        let center_y = rect.top + win_h / 2;
+        let new_y = if center_y >= mid_y {
+            rc_work.top + 48
+        } else {
+            (rc_work.bottom - win_h - 16).max(rc_work.top + 8)
+        };
+        let min_x = rc_work.left + 16;
+        let max_x = (rc_work.right - win_w - 16).max(min_x);
+        let new_x = rect.left.clamp(min_x, max_x);
+        let _ = SetWindowPos(
+            ghwnd,
+            hwnd_topmost,
+            new_x,
+            new_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn send_inputs(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() || cfg!(test) {
         return true;
@@ -9180,6 +9703,28 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
     }
 }
 
+fn is_visual_mutating_input_packet(packet: &KrpInputPacket, prev_buttons: u8) -> bool {
+    match packet {
+        KrpInputPacket::PointerMouse { buttons, .. } => {
+            *buttons != 0 || *buttons != prev_buttons
+        }
+        KrpInputPacket::WheelScroll {
+            line_units, dx, dy, ..
+        } => {
+            let (v_opt, h_opt) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
+            v_opt.is_some() || h_opt.is_some()
+        }
+        KrpInputPacket::Multitouch { slots, .. } => {
+            slots.iter().any(|s| s.tracking_id >= 0 && s.pressure > 0) || prev_buttons != 0
+        }
+        KrpInputPacket::HidKey { .. } => true,
+        KrpInputPacket::TextCommit(text) => !text.is_empty(),
+        KrpInputPacket::TrackpadGesture { .. } => true,
+        KrpInputPacket::NavAction(_) => true,
+        _ => false,
+    }
+}
+
 pub fn dispatch_input(
     monitor: &DesktopMonitorInfo,
     state: &mut DesktopInputState,
@@ -9187,7 +9732,11 @@ pub fn dispatch_input(
 ) -> Result<(), String> {
     enter_per_monitor_dpi_v2_thread();
     if !matches!(packet, KrpInputPacket::ReleaseAll) {
-        WIN_LAST_INPUT_AT_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+        let now_in_ms = win_monotonic_ms();
+        WIN_LAST_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
+        if is_visual_mutating_input_packet(packet, state.last_buttons) {
+            WIN_LAST_VISUAL_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
+        }
     }
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         if is_secure_desktop_active_cached() {
@@ -9215,10 +9764,30 @@ pub fn dispatch_input(
             x_or_dx,
             y_or_dy,
         } => {
+            if !cfg!(test)
+                && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed)
+                && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+                && unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } == 0
+            {
+                ensure_headless_virtual_mouse_present(true);
+            }
+            LAST_REMOTE_POINTER_INJECT_MS.store(kuku_remote::now_epoch_ms(), Ordering::Release);
             let mut flags = 0u32;
-            let (dx, dy) = if *relative {
+            let ((dx, dy), (inject_sx, inject_sy)) = if *relative {
                 flags |= MOUSEEVENTF_MOVE;
-                (*x_or_dx, *y_or_dy)
+                let mut cur_pt = POINT { x: 0, y: 0 };
+                if !cfg!(test) {
+                    unsafe {
+                        let _ = GetCursorPos(&mut cur_pt);
+                    }
+                }
+                (
+                    (*x_or_dx, *y_or_dy),
+                    (
+                        cur_pt.x.saturating_add(*x_or_dx),
+                        cur_pt.y.saturating_add(*y_or_dy),
+                    ),
+                )
             } else {
                 let resolve_rect = |mon: &DesktopMonitorInfo| -> Option<RECT> {
                     if mon.native_id == 0 {
@@ -9283,8 +9852,9 @@ pub fn dispatch_input(
                 let ax = (((rel_x * 65_536) + 32_768 + (vw - 1)) / vw).clamp(0, 65_535) as i32;
                 let ay = (((rel_y * 65_536) + 32_768 + (vh - 1)) / vh).clamp(0, 65_535) as i32;
                 flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                (ax, ay)
+                ((ax, ay), (target_x as i32, target_y as i32))
             };
+            maybe_dodge_host_guard_from_remote_pointer(inject_sx, inject_sy);
             let prev = state.last_buttons;
             let cur = *buttons;
             let changed = prev ^ cur;
@@ -10303,14 +10873,21 @@ fn send_vk_chord(vks: &[u16]) -> bool {
     send_inputs(&batch)
 }
 
-static WIN_STD_CURSORS: std::sync::OnceLock<[(usize, CursorShapeKind); 25]> =
+struct WinStdCursorsState {
+    table: [(usize, CursorShapeKind); 25],
+    last_refresh_ms: u64,
+}
+
+static WIN_STD_CURSORS_STATE: std::sync::OnceLock<std::sync::Mutex<WinStdCursorsState>> =
     std::sync::OnceLock::new();
 type WinCursorLru = std::collections::VecDeque<(usize, CursorShapeSync)>;
 static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinCursorLru>> =
     std::sync::OnceLock::new();
+static WIN_CURSOR_CLOAKED_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-fn win_std_cursors() -> &'static [(usize, CursorShapeKind); 25] {
-    WIN_STD_CURSORS.get_or_init(|| unsafe {
+fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 25] {
+    unsafe {
         [
             (LoadCursorW(ptr::null_mut(), 32512) as usize, CursorShapeKind::Default),    // IDC_ARROW
             (LoadCursorW(ptr::null_mut(), 32649) as usize, CursorShapeKind::Pointer),    // IDC_HAND
@@ -10338,7 +10915,78 @@ fn win_std_cursors() -> &'static [(usize, CursorShapeKind); 25] {
             (LoadCursorW(ptr::null_mut(), 32658) as usize, CursorShapeKind::EwResize),   // Autoscroll E
             (LoadCursorW(ptr::null_mut(), 32663) as usize, CursorShapeKind::Grabbing),   // OLE Drag Hand
         ]
-    })
+    }
+}
+
+fn clear_win_cursor_lru_cache() {
+    if let Some(cache) = WIN_LAST_CURSOR_CACHE.get()
+        && let Ok(mut q) = cache.lock()
+    {
+        q.clear();
+    }
+}
+
+fn invalidate_win_cursor_caches(refresh_std: bool) {
+    clear_win_cursor_lru_cache();
+    if refresh_std && !WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire) {
+        let store = WIN_STD_CURSORS_STATE.get_or_init(|| {
+            std::sync::Mutex::new(WinStdCursorsState {
+                table: load_win_std_cursors_table(),
+                last_refresh_ms: win_monotonic_ms(),
+            })
+        });
+        if let Ok(mut guard) = store.lock() {
+            guard.table = load_win_std_cursors_table();
+            guard.last_refresh_ms = win_monotonic_ms();
+        }
+    }
+}
+
+fn lookup_win_std_cursor(hc_key: usize, allow_refresh: bool) -> Option<CursorShapeKind> {
+    let store = WIN_STD_CURSORS_STATE.get_or_init(|| {
+        std::sync::Mutex::new(WinStdCursorsState {
+            table: load_win_std_cursors_table(),
+            last_refresh_ms: win_monotonic_ms(),
+        })
+    });
+    let mut table_changed = false;
+    let found = {
+        let Ok(mut guard) = store.lock() else {
+            return None;
+        };
+        if hc_key == 0 {
+            return None;
+        }
+        if let Some(shape) = guard
+            .table
+            .iter()
+            .find_map(|&(k, s)| (k != 0 && k == hc_key).then_some(s))
+        {
+            Some(shape)
+        } else if allow_refresh {
+            let now_ms = win_monotonic_ms();
+            if now_ms.saturating_sub(guard.last_refresh_ms) >= 500 {
+                guard.last_refresh_ms = now_ms;
+                let fresh = load_win_std_cursors_table();
+                if fresh != guard.table {
+                    guard.table = fresh;
+                    table_changed = true;
+                }
+                guard
+                    .table
+                    .iter()
+                    .find_map(|&(k, s)| (k != 0 && k == hc_key).then_some(s))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if table_changed {
+        clear_win_cursor_lru_cache();
+    }
+    found
 }
 
 const WIN_OCR_SLOTS: [u32; 16] = [
@@ -10350,6 +10998,12 @@ static WIN_BLANK_CURSOR_MASTER: std::sync::OnceLock<usize> = std::sync::OnceLock
 static WIN_CURSOR_CLOAKED: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
 static WIN_CURSOR_WATCHDOG_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
     std::sync::OnceLock::new();
+static WIN_HEADLESS_MOUSEKEYS_ORIG_FLAGS: std::sync::Mutex<Option<u32>> =
+    std::sync::Mutex::new(None);
+static WIN_HEADLESS_MOUSEKEYS_LAST_TRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_NON_DEFAULT_RESIZE_SHAPE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 fn win_cursor_cloak_lock_path() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -10358,6 +11012,163 @@ fn win_cursor_cloak_lock_path() -> std::path::PathBuf {
         .or_else(|| WIN_USER_DATA_DIR.get().cloned())
         .unwrap_or_else(std::env::temp_dir);
     base.join("KuKuRemote").join("cursor_cloak.lock")
+}
+
+fn win_headless_mousekeys_lock_path() -> std::path::PathBuf {
+    win_cursor_cloak_lock_path().with_file_name("mouse_keys_virtual.lock")
+}
+
+fn parse_headless_mousekeys_lock(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split(':');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let orig_flags = parts.next()?.parse::<u32>().ok()?;
+    (pid > 0).then_some((pid, orig_flags))
+}
+
+fn compute_headless_mousekeys_active_flags(orig_flags: u32) -> u32 {
+    (orig_flags | MKF_MOUSEKEYSON | MKF_AVAILABLE)
+        & !(MKF_INDICATOR | MKF_HOTKEYSOUND | MKF_REPLACENUMBERS)
+}
+
+fn recover_crashed_headless_mousekeys() {
+    let mk_lock_path = win_headless_mousekeys_lock_path();
+    let Ok(raw) = std::fs::read_to_string(&mk_lock_path) else {
+        return;
+    };
+    if let Some((pid, orig_flags)) = parse_headless_mousekeys_lock(&raw) {
+        if pid != std::process::id() && !is_windows_pid_alive(pid) {
+            unsafe {
+                let mut mk: WinMouseKeys = zeroed();
+                mk.cb_size = size_of::<WinMouseKeys>() as u32;
+                if SystemParametersInfoW(
+                    SPI_GETMOUSEKEYS,
+                    mk.cb_size,
+                    (&mut mk as *mut WinMouseKeys).cast(),
+                    0,
+                ) != 0
+                {
+                    mk.dw_flags = orig_flags;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETMOUSEKEYS,
+                        mk.cb_size,
+                        (&mut mk as *mut WinMouseKeys).cast(),
+                        0,
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&mk_lock_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&mk_lock_path);
+    }
+}
+
+/// Session-scoped volatile (`fWinIni = 0`) `SPI_SETMOUSEKEYS` virtual pointer activation when a
+/// headless Windows + VDD PC has no physical/HID mouse attached (`GetSystemMetrics(SM_MOUSEPRESENT) == 0`).
+/// Without a virtual mouse present, `win32kfull` leaves GUI thread queues at `iCursorLevel = -1`,
+/// causing `GetCursorInfo` to return `flags = 0` and `h_cursor = NULL`.
+fn ensure_headless_virtual_mouse_present(want_active: bool) {
+    if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        return;
+    }
+    if !want_active {
+        WIN_HEADLESS_MOUSEKEYS_LAST_TRY_MS.store(0, Ordering::Relaxed);
+        if cfg!(test) {
+            return;
+        }
+        let mut guard = WIN_HEADLESS_MOUSEKEYS_ORIG_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(orig_flags) = guard.take() {
+            unsafe {
+                let mut mk: WinMouseKeys = zeroed();
+                mk.cb_size = size_of::<WinMouseKeys>() as u32;
+                if SystemParametersInfoW(
+                    SPI_GETMOUSEKEYS,
+                    mk.cb_size,
+                    (&mut mk as *mut WinMouseKeys).cast(),
+                    0,
+                ) != 0
+                {
+                    mk.dw_flags = orig_flags;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETMOUSEKEYS,
+                        mk.cb_size,
+                        (&mut mk as *mut WinMouseKeys).cast(),
+                        0,
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(win_headless_mousekeys_lock_path());
+        }
+        return;
+    }
+
+    if cfg!(test) {
+        return;
+    }
+    if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0 {
+        return;
+    }
+    let now_ms = win_monotonic_ms();
+    let last_try = WIN_HEADLESS_MOUSEKEYS_LAST_TRY_MS.load(Ordering::Relaxed);
+    if last_try > 0 && now_ms.saturating_sub(last_try) < 2_000 {
+        return;
+    }
+    WIN_HEADLESS_MOUSEKEYS_LAST_TRY_MS.store(now_ms.max(1), Ordering::Relaxed);
+
+    let mut guard = WIN_HEADLESS_MOUSEKEYS_ORIG_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if GetSystemMetrics(SM_MOUSEPRESENT) != 0 {
+            return;
+        }
+        let mut mk: WinMouseKeys = zeroed();
+        mk.cb_size = size_of::<WinMouseKeys>() as u32;
+        if SystemParametersInfoW(
+            SPI_GETMOUSEKEYS,
+            mk.cb_size,
+            (&mut mk as *mut WinMouseKeys).cast(),
+            0,
+        ) == 0
+        {
+            return;
+        }
+        if let Some(orig_flags) = *guard {
+            if (mk.dw_flags & MKF_MOUSEKEYSON) == 0 {
+                mk.dw_flags = compute_headless_mousekeys_active_flags(orig_flags);
+                let _ = SystemParametersInfoW(
+                    SPI_SETMOUSEKEYS,
+                    mk.cb_size,
+                    (&mut mk as *mut WinMouseKeys).cast(),
+                    0,
+                );
+            }
+            return;
+        }
+        if (mk.dw_flags & MKF_MOUSEKEYSON) == 0 {
+            let orig_flags = mk.dw_flags;
+            let mk_lock_path = win_headless_mousekeys_lock_path();
+            if let Some(parent) = mk_lock_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let pid = std::process::id();
+            let _ = std::fs::write(&mk_lock_path, format!("{pid}:{orig_flags}"));
+            mk.dw_flags = compute_headless_mousekeys_active_flags(orig_flags);
+            if SystemParametersInfoW(
+                SPI_SETMOUSEKEYS,
+                mk.cb_size,
+                (&mut mk as *mut WinMouseKeys).cast(),
+                0,
+            ) != 0
+            {
+                *guard = Some(orig_flags);
+            } else {
+                let _ = std::fs::remove_file(&mk_lock_path);
+            }
+        }
+    }
 }
 
 fn is_windows_pid_alive(pid: u32) -> bool {
@@ -10441,22 +11252,22 @@ pub fn startup_recover_host_cursor_cloak() {
         return;
     }
     let lock_path = win_cursor_cloak_lock_path();
-    let Ok(raw) = std::fs::read_to_string(&lock_path) else {
-        return;
-    };
-    let pid = raw
-        .trim()
-        .split(':')
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let cur_pid = std::process::id();
-    if pid != cur_pid && !is_windows_pid_alive(pid) {
-        unsafe {
-            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
+    if let Ok(raw) = std::fs::read_to_string(&lock_path) {
+        let pid = raw
+            .trim()
+            .split(':')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let cur_pid = std::process::id();
+        if pid != cur_pid && !is_windows_pid_alive(pid) {
+            unsafe {
+                let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
+            }
+            let _ = std::fs::remove_file(&lock_path);
         }
-        let _ = std::fs::remove_file(&lock_path);
     }
+    recover_crashed_headless_mousekeys();
 }
 
 pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), String> {
@@ -10464,7 +11275,7 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
         return Ok(());
     }
     // CRITICAL SAFETY: cache default system cursor handles BEFORE any SetSystemCursor override!
-    let _ = win_std_cursors();
+    let _ = lookup_win_std_cursor(0, false);
 
     let state = WIN_CURSOR_CLOAKED.get_or_init(|| std::sync::Mutex::new(false));
     let mut cloaked = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10526,6 +11337,8 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
             return Err("WIN_CURSOR_CLOAK_FAILED: SetSystemCursor failed for all OCR slots".into());
         }
         *cloaked = true;
+        WIN_CURSOR_CLOAKED_FLAG.store(true, Ordering::Release);
+        invalidate_win_cursor_caches(false);
     } else {
         if *cloaked || lock_path.exists() {
             unsafe {
@@ -10535,8 +11348,278 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
         }
         kill_win_cursor_cloak_watchdog();
         *cloaked = false;
+        WIN_CURSOR_CLOAKED_FLAG.store(false, Ordering::Release);
+        invalidate_win_cursor_caches(true);
+        if !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+            ensure_headless_virtual_mouse_present(false);
+        }
     }
     Ok(())
+}
+
+fn encode_latched_resize_shape(shape: CursorShapeKind) -> u8 {
+    match shape {
+        CursorShapeKind::EwResize => 1,
+        CursorShapeKind::NsResize => 2,
+        CursorShapeKind::NwseResize => 3,
+        CursorShapeKind::NeswResize => 4,
+        CursorShapeKind::Grab => 5,
+        CursorShapeKind::Grabbing => 6,
+        _ => 0,
+    }
+}
+
+fn decode_latched_resize_shape(code: u8) -> Option<CursorShapeKind> {
+    match code {
+        1 => Some(CursorShapeKind::EwResize),
+        2 => Some(CursorShapeKind::NsResize),
+        3 => Some(CursorShapeKind::NwseResize),
+        4 => Some(CursorShapeKind::NeswResize),
+        5 => Some(CursorShapeKind::Grab),
+        6 => Some(CursorShapeKind::Grabbing),
+        _ => None,
+    }
+}
+
+fn map_wm_nchittest_to_cursor_shape(hit: i32) -> Option<CursorShapeKind> {
+    match hit {
+        10 | 11 => Some(CursorShapeKind::EwResize),   // HTLEFT | HTRIGHT
+        12 | 15 => Some(CursorShapeKind::NsResize),   // HTTOP | HTBOTTOM
+        13 | 17 => Some(CursorShapeKind::NwseResize), // HTTOPLEFT | HTBOTTOMRIGHT
+        14 | 16 => Some(CursorShapeKind::NeswResize), // HTTOPRIGHT | HTBOTTOMLEFT
+        21 => Some(CursorShapeKind::Pointer),         // HTHELP
+        _ => None,
+    }
+}
+
+fn infer_uipi_window_border_resize_shape(
+    pt_x: i32,
+    pt_y: i32,
+    rc: RECT,
+    border_px: i32,
+) -> Option<CursorShapeKind> {
+    if rc.right - rc.left < border_px * 3 || rc.bottom - rc.top < border_px * 3 {
+        return None;
+    }
+    if pt_x < rc.left - 2
+        || pt_x > rc.right + 2
+        || pt_y < rc.top - 2
+        || pt_y > rc.bottom + 2
+    {
+        return None;
+    }
+    let on_left = pt_x < rc.left + border_px;
+    let on_right = pt_x >= rc.right - border_px;
+    let on_top = pt_y < rc.top + border_px;
+    let on_bottom = pt_y >= rc.bottom - border_px;
+    if !(on_left || on_right || on_top || on_bottom) {
+        return None;
+    }
+    let corner_px = border_px * 2;
+    let near_left = pt_x < rc.left + corner_px;
+    let near_right = pt_x >= rc.right - corner_px;
+    let near_top = pt_y < rc.top + corner_px;
+    let near_bottom = pt_y >= rc.bottom - corner_px;
+    if (on_left && near_top)
+        || (on_top && near_left)
+        || (on_right && near_bottom)
+        || (on_bottom && near_right)
+    {
+        Some(CursorShapeKind::NwseResize)
+    } else if (on_right && near_top)
+        || (on_top && near_right)
+        || (on_left && near_bottom)
+        || (on_bottom && near_left)
+    {
+        Some(CursorShapeKind::NeswResize)
+    } else if on_left || on_right {
+        Some(CursorShapeKind::EwResize)
+    } else {
+        Some(CursorShapeKind::NsResize)
+    }
+}
+
+fn is_text_input_window_class_name(cls: &str) -> bool {
+    if cls.eq_ignore_ascii_case("Edit") {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.contains("richedit") || lower.contains("scintilla")
+}
+
+unsafe fn get_window_class_cursor_handle(hwnd: *mut c_void) -> *mut c_void {
+    const GCLP_HCURSOR: i32 = -12;
+    #[cfg(target_pointer_width = "64")]
+    {
+        (unsafe { GetClassLongPtrW(hwnd, GCLP_HCURSOR) }) as *mut c_void
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        (unsafe { GetClassLongW(hwnd, GCLP_HCURSOR) } as usize) as *mut c_void
+    }
+}
+
+fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> CursorShapeSync {
+    let hc_key = hc as usize;
+    if hc_key == 0 {
+        return CursorShapeSync::default();
+    }
+    let cache = WIN_LAST_CURSOR_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    if let Ok(mut q) = cache.lock()
+        && let Some(pos) = q.iter().position(|(k, _)| *k == hc_key)
+    {
+        let pair = q.remove(pos).unwrap_or((hc_key, CursorShapeSync::default()));
+        let base = pair.1;
+        q.push_front(pair);
+        return base;
+    }
+
+    let (base_sync, cacheable) =
+        if let Some(std_shape) = lookup_win_std_cursor(hc_key, !host_cloaked) {
+            let (hx, hy) = cursor_hotspot_win32(hc);
+            (
+                CursorShapeSync {
+                    shape: std_shape,
+                    visible: true,
+                    hot_x: hx.clamp(0, 255) as u16,
+                    hot_y: hy.clamp(0, 255) as u16,
+                },
+                true,
+            )
+        } else if let Some((custom_shape, hx, hy)) = inspect_custom_cursor_win32(hc) {
+            (
+                CursorShapeSync {
+                    shape: custom_shape,
+                    visible: custom_shape != CursorShapeKind::Hidden,
+                    hot_x: hx.clamp(0, 255) as u16,
+                    hot_y: hy.clamp(0, 255) as u16,
+                },
+                true,
+            )
+        } else {
+            let (hx, hy) = cursor_hotspot_win32(hc);
+            (
+                CursorShapeSync {
+                    shape: CursorShapeKind::Default,
+                    visible: true,
+                    hot_x: hx.clamp(0, 255) as u16,
+                    hot_y: hy.clamp(0, 255) as u16,
+                },
+                false,
+            )
+        };
+
+    if cacheable && let Ok(mut q) = cache.lock() {
+        while q.len() >= 64 {
+            q.pop_back();
+        }
+        q.push_front((hc_key, base_sync));
+    }
+    base_sync
+}
+
+unsafe fn infer_cursor_shape_from_point_win32(pt: POINT) -> Option<CursorShapeKind> {
+    if (unsafe { GetAsyncKeyState(0x01) } as u16 & 0x8000) != 0 {
+        let mut gti: GUITHREADINFO = unsafe { zeroed() };
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        if unsafe { GetGUIThreadInfo(0, &mut gti) } != 0
+            && (gti.flags & 0x0002 /* GUI_INMOVESIZE */) != 0
+            && let Some(latched) =
+                decode_latched_resize_shape(LAST_NON_DEFAULT_RESIZE_SHAPE.load(Ordering::Relaxed))
+        {
+            return Some(if latched == CursorShapeKind::Grab {
+                CursorShapeKind::Grabbing
+            } else {
+                latched
+            });
+        }
+    }
+
+    let mut hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_null() {
+        return None;
+    }
+
+    const WM_NCHITTEST: u32 = 0x0084;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    let lparam = (((pt.y as i16 as u16 as usize) << 16) | (pt.x as i16 as u16 as usize)) as isize;
+    let mut cur_hwnd = hwnd;
+    let mut hit_raw: usize = 0;
+    let mut smto_ok = false;
+    for _ in 0..8 {
+        hit_raw = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                cur_hwnd,
+                WM_NCHITTEST,
+                0,
+                lparam,
+                SMTO_ABORTIFHUNG,
+                12,
+                &mut hit_raw,
+            )
+        };
+        if ok == 0 {
+            smto_ok = false;
+            break;
+        }
+        smto_ok = true;
+        if (hit_raw as i32) != -1 {
+            hwnd = cur_hwnd;
+            break;
+        }
+        let parent = unsafe { GetParent(cur_hwnd) };
+        if parent.is_null() || parent == cur_hwnd {
+            break;
+        }
+        cur_hwnd = parent;
+    }
+
+    if smto_ok && let Some(hit_shape) = map_wm_nchittest_to_cursor_shape(hit_raw as i32) {
+        return Some(hit_shape);
+    }
+
+    // UIPI elevated / non-responsive window border fallback (`8px` resize frame on non-maximized `WS_THICKFRAME`)
+    if !smto_ok {
+        const GA_ROOT: u32 = 2;
+        const GWL_STYLE: i32 = -16;
+        const WS_MAXIMIZE_OR_THICKFRAME: u32 = 0x0104_0000;
+        const WS_THICKFRAME: u32 = 0x0004_0000;
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let target_root = if root.is_null() { hwnd } else { root };
+        let style = (unsafe { GetWindowLongW(target_root, GWL_STYLE) }) as u32;
+        if (style & WS_MAXIMIZE_OR_THICKFRAME) == WS_THICKFRAME {
+            let mut rc: RECT = unsafe { zeroed() };
+            if unsafe { GetWindowRect(target_root, &mut rc) } != 0
+                && let Some(border_shape) = infer_uipi_window_border_resize_shape(pt.x, pt.y, rc, 8)
+            {
+                return Some(border_shape);
+            }
+        }
+    }
+
+    // Client area Edit / RichEdit / Scintilla & `GCLP_HCURSOR` window-class cursor fallback
+    if !smto_ok || (hit_raw as i32) == 1 {
+        let mut cls_buf = [0u16; 96];
+        let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+        if cls_len > 0 {
+            let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if is_text_input_window_class_name(&cls_name) {
+                return Some(CursorShapeKind::Text);
+            }
+        }
+        let h_cls_cur = unsafe { get_window_class_cursor_handle(hwnd) };
+        if !h_cls_cur.is_null() {
+            let host_cloaked = WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire);
+            let sync = classify_win_cursor_handle_cached(h_cls_cur, host_cloaked);
+            if sync.visible && sync.shape != CursorShapeKind::Hidden {
+                return Some(sync.shape);
+            }
+        }
+    }
+
+    None
 }
 
 pub fn current_cursor_shape() -> CursorShapeSync {
@@ -10552,8 +11635,40 @@ pub fn current_cursor_shape() -> CursorShapeSync {
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
         return CursorShapeSync::default();
     }
-    let embedded = want_video_cursor || LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
+    enter_per_monitor_dpi_v2_thread();
+    let host_cloaked = WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire);
+    let capture_embedded = LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
     unsafe {
+        let finalize_shape = |mut sync: CursorShapeSync| -> CursorShapeSync {
+            let lmb_down = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+            if sync.shape == CursorShapeKind::Grab && lmb_down {
+                sync.shape = CursorShapeKind::Grabbing;
+            } else if sync.shape == CursorShapeKind::Default && lmb_down {
+                let mut gti: GUITHREADINFO = zeroed();
+                gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+                if GetGUIThreadInfo(0, &mut gti) != 0
+                    && (gti.flags & 0x0002 /* GUI_INMOVESIZE */) != 0
+                    && let Some(latched) = decode_latched_resize_shape(
+                        LAST_NON_DEFAULT_RESIZE_SHAPE.load(Ordering::Relaxed),
+                    )
+                {
+                    sync.shape = if latched == CursorShapeKind::Grab {
+                        CursorShapeKind::Grabbing
+                    } else {
+                        latched
+                    };
+                    sync.visible = true;
+                }
+            }
+            let code = encode_latched_resize_shape(sync.shape);
+            if code != 0 {
+                LAST_NON_DEFAULT_RESIZE_SHAPE.store(code, Ordering::Relaxed);
+            } else if !lmb_down {
+                LAST_NON_DEFAULT_RESIZE_SHAPE.store(0, Ordering::Relaxed);
+            }
+            sync
+        };
+
         let mut ci = CURSORINFO {
             cb_size: size_of::<CURSORINFO>() as u32,
             flags: 0,
@@ -10561,7 +11676,29 @@ pub fn current_cursor_shape() -> CursorShapeSync {
             pt_screen_pos: POINT { x: 0, y: 0 },
         };
         if GetCursorInfo(&mut ci) == 0 {
-            if embedded {
+            if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+                let _ = sync_calling_thread_to_input_desktop();
+            }
+            if GetCursorInfo(&mut ci) == 0 {
+                if capture_embedded && !host_cloaked {
+                    return CursorShapeSync {
+                        shape: CursorShapeKind::EmbeddedInVideo,
+                        visible: true,
+                        hot_x: 0,
+                        hot_y: 0,
+                    };
+                }
+                return CursorShapeSync::default();
+            }
+        }
+        match super::resolve_win_cursor_poll_action(
+            ci.flags,
+            !ci.h_cursor.is_null(),
+            want_video_cursor,
+            capture_embedded,
+            host_cloaked,
+        ) {
+            super::WinCursorPollAction::EmbeddedInVideo => {
                 return CursorShapeSync {
                     shape: CursorShapeKind::EmbeddedInVideo,
                     visible: true,
@@ -10569,84 +11706,46 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                     hot_y: 0,
                 };
             }
-            return CursorShapeSync::default();
+            super::WinCursorPollAction::Hidden => {
+                // Distinguish headless no-mouse (`SM_MOUSEPRESENT == 0`) or touch/VDD suppression
+                // (`CURSOR_SUPPRESSED == 0x2`) from an app intentionally hiding its cursor via
+                // `SetCursor(NULL)` while a physical mouse is present.
+                if GetSystemMetrics(SM_MOUSEPRESENT) == 0 || (ci.flags & 0x0000_0002) != 0 {
+                    if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed) {
+                        ensure_headless_virtual_mouse_present(true);
+                    }
+                    let shape = infer_cursor_shape_from_point_win32(ci.pt_screen_pos)
+                        .unwrap_or(CursorShapeKind::Default);
+                    return finalize_shape(CursorShapeSync {
+                        shape,
+                        visible: true,
+                        hot_x: 0,
+                        hot_y: 0,
+                    });
+                }
+                return finalize_shape(CursorShapeSync {
+                    shape: CursorShapeKind::Hidden,
+                    visible: false,
+                    hot_x: 0,
+                    hot_y: 0,
+                });
+            }
+            super::WinCursorPollAction::ClassifyHandle => {}
         }
-        if (ci.flags & 0x0000_0001) == 0 {
-            return CursorShapeSync {
-                shape: CursorShapeKind::Hidden,
-                visible: false,
-                hot_x: 0,
-                hot_y: 0,
-            };
-        }
-        if embedded {
-            return CursorShapeSync {
-                shape: CursorShapeKind::EmbeddedInVideo,
-                visible: true,
-                hot_x: 0,
-                hot_y: 0,
-            };
-        }
-        let hc = ci.h_cursor;
-        let hc_key = hc as usize;
-        let finalize_shape = |mut sync: CursorShapeSync| -> CursorShapeSync {
-            if sync.shape == CursorShapeKind::Grab
-                && (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
+
+        let mut base_sync = classify_win_cursor_handle_cached(ci.h_cursor, host_cloaked);
+        if (ci.flags & 0x0000_0001) == 0 && base_sync.shape == CursorShapeKind::Default {
+            if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed)
+                && GetSystemMetrics(SM_MOUSEPRESENT) == 0
             {
-                sync.shape = CursorShapeKind::Grabbing;
+                ensure_headless_virtual_mouse_present(true);
             }
-            sync
-        };
-
-        let cache = WIN_LAST_CURSOR_CACHE
-            .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
-        if hc_key != 0
-            && let Ok(mut q) = cache.lock()
-            && let Some(pos) = q.iter().position(|(k, _)| *k == hc_key)
-        {
-            let pair = q.remove(pos).unwrap_or((hc_key, CursorShapeSync::default()));
-            let base = pair.1;
-            q.push_front(pair);
-            return finalize_shape(base);
-        }
-
-        let std_table = win_std_cursors();
-
-        let base_sync = if let Some(std_shape) = std_table
-            .iter()
-            .find_map(|&(k, s)| (k != 0 && k == hc_key).then_some(s))
-        {
-            let (hx, hy) = cursor_hotspot_win32(hc);
-            CursorShapeSync {
-                shape: std_shape,
-                visible: true,
-                hot_x: hx.clamp(0, 255) as u16,
-                hot_y: hy.clamp(0, 255) as u16,
+            if let Some(inferred) = infer_cursor_shape_from_point_win32(ci.pt_screen_pos)
+                && inferred != CursorShapeKind::Default
+            {
+                base_sync.shape = inferred;
+                base_sync.visible = inferred != CursorShapeKind::Hidden;
             }
-        } else if let Some((custom_shape, hx, hy)) = inspect_custom_cursor_win32(hc) {
-            CursorShapeSync {
-                shape: custom_shape,
-                visible: custom_shape != CursorShapeKind::Hidden,
-                hot_x: hx.clamp(0, 255) as u16,
-                hot_y: hy.clamp(0, 255) as u16,
-            }
-        } else {
-            let (hx, hy) = cursor_hotspot_win32(hc);
-            CursorShapeSync {
-                shape: CursorShapeKind::Default,
-                visible: true,
-                hot_x: hx.clamp(0, 255) as u16,
-                hot_y: hy.clamp(0, 255) as u16,
-            }
-        };
-
-        if hc_key != 0
-            && let Ok(mut q) = cache.lock()
-        {
-            while q.len() >= 64 {
-                q.pop_back();
-            }
-            q.push_front((hc_key, base_sync));
         }
         finalize_shape(base_sync)
     }
@@ -12359,17 +13458,18 @@ pub fn set_privacy_blackout(enabled: bool) {
                         break;
                     }
 
+                    let build_num = windows_build_number();
                     let layered_ok = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != 0;
-                    let affinity_set =
-                        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+                    let affinity_set = build_num >= 19041
+                        && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
                     let mut verified_affinity: u32 = 0;
                     let affinity_verified = affinity_set
                         && GetWindowDisplayAffinity(hwnd, &mut verified_affinity) != 0
                         && verified_affinity == WDA_EXCLUDEFROMCAPTURE;
 
                     if !layered_ok || !affinity_verified {
-                        // Older pre-2004 build or unsupported display driver cannot exclude the
-                        // curtain from capture or guarantee layered click-through; destroy the
+                        // Older pre-2004 build (<19041) or unsupported display driver cannot exclude
+                        // the curtain from capture or guarantee layered click-through; destroy the
                         // still-hidden HWND immediately so the remote stream is NEVER blinded.
                         let _ = DestroyWindow(hwnd);
                         if !black_brush.is_null() {
@@ -12379,7 +13479,7 @@ pub fn set_privacy_blackout(enabled: bool) {
                             kuku_proto::DiagLevel::Warn,
                             "video.privacy",
                             &format!(
-                                "privacy blackout unsupported on host (layered_ok={layered_ok} affinity_verified={affinity_verified})"
+                                "privacy blackout unsupported on host (build={build_num} layered_ok={layered_ok} affinity_verified={affinity_verified})"
                             ),
                         );
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
@@ -13002,5 +14102,117 @@ mod win_unit_tests {
                 .unwrap_or(0);
             assert!(best_h >= 64, "1px horizontal stroke dropped out at max_h={max_h}");
         }
+    }
+
+    #[test]
+    fn headless_mousekeys_hittest_res_ids_and_visual_input_filter_behave_deterministically() {
+        // 1. Win32 `MOUSEKEYS` struct ABI layout & silent virtual-mouse flags
+        assert_eq!(size_of::<WinMouseKeys>(), 28);
+        assert_eq!(parse_headless_mousekeys_lock("1234:98"), Some((1234, 98)));
+        assert_eq!(parse_headless_mousekeys_lock("0:98"), None);
+        assert_eq!(parse_headless_mousekeys_lock("malformed"), None);
+        let active_flags = compute_headless_mousekeys_active_flags(
+            MKF_INDICATOR | MKF_HOTKEYSOUND | MKF_REPLACENUMBERS | 0x20,
+        );
+        assert_eq!(active_flags, MKF_MOUSEKEYSON | MKF_AVAILABLE | 0x20);
+
+        // 2. `GetIconInfoExW` standard cursor resource ID & `user32.dll` module matcher
+        assert_eq!(map_win32_std_cursor_res_id(32512), Some(CursorShapeKind::Default));
+        assert_eq!(map_win32_std_cursor_res_id(32513), Some(CursorShapeKind::Text));
+        assert_eq!(map_win32_std_cursor_res_id(32642), Some(CursorShapeKind::NwseResize));
+        assert_eq!(map_win32_std_cursor_res_id(32643), Some(CursorShapeKind::NeswResize));
+        assert_eq!(map_win32_std_cursor_res_id(32644), Some(CursorShapeKind::EwResize));
+        assert_eq!(map_win32_std_cursor_res_id(32645), Some(CursorShapeKind::NsResize));
+        assert_eq!(map_win32_std_cursor_res_id(32649), Some(CursorShapeKind::Pointer));
+        assert_eq!(map_win32_std_cursor_res_id(32663), Some(CursorShapeKind::Grabbing));
+        assert_eq!(map_win32_std_cursor_res_id(999), None);
+        assert!(is_win32_user32_cursor_module(&[0]));
+        assert!(is_win32_user32_cursor_module(&wide_z(r"C:\Windows\System32\USER32.dll")));
+        assert!(is_win32_user32_cursor_module(&wide_z("user32.dll")));
+        assert!(!is_win32_user32_cursor_module(&wide_z(r"C:\App\chrome.dll")));
+
+        // 3. Win32 `WM_NCHITTEST`, UIPI window-border fallback, Edit classes, and drag latch
+        assert_eq!(map_wm_nchittest_to_cursor_shape(10), Some(CursorShapeKind::EwResize));
+        assert_eq!(map_wm_nchittest_to_cursor_shape(15), Some(CursorShapeKind::NsResize));
+        assert_eq!(map_wm_nchittest_to_cursor_shape(13), Some(CursorShapeKind::NwseResize));
+        assert_eq!(map_wm_nchittest_to_cursor_shape(16), Some(CursorShapeKind::NeswResize));
+        assert_eq!(map_wm_nchittest_to_cursor_shape(21), Some(CursorShapeKind::Pointer));
+        assert_eq!(map_wm_nchittest_to_cursor_shape(1), None);
+
+        let rc = RECT {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 600,
+        };
+        assert_eq!(
+            infer_uipi_window_border_resize_shape(102, 203, rc, 8),
+            Some(CursorShapeKind::NwseResize)
+        );
+        assert_eq!(
+            infer_uipi_window_border_resize_shape(496, 203, rc, 8),
+            Some(CursorShapeKind::NeswResize)
+        );
+        assert_eq!(
+            infer_uipi_window_border_resize_shape(103, 400, rc, 8),
+            Some(CursorShapeKind::EwResize)
+        );
+        assert_eq!(
+            infer_uipi_window_border_resize_shape(300, 596, rc, 8),
+            Some(CursorShapeKind::NsResize)
+        );
+        assert_eq!(infer_uipi_window_border_resize_shape(250, 350, rc, 8), None);
+
+        assert!(is_text_input_window_class_name("Edit"));
+        assert!(is_text_input_window_class_name("RICHEDIT50W"));
+        assert!(is_text_input_window_class_name("Scintilla"));
+        assert!(!is_text_input_window_class_name("Chrome_RenderWidgetHostHWND"));
+
+        for shape in [
+            CursorShapeKind::EwResize,
+            CursorShapeKind::NsResize,
+            CursorShapeKind::NwseResize,
+            CursorShapeKind::NeswResize,
+            CursorShapeKind::Grab,
+            CursorShapeKind::Grabbing,
+        ] {
+            assert_eq!(decode_latched_resize_shape(encode_latched_resize_shape(shape)), Some(shape));
+        }
+
+        // 4. Visual-input filter excludes passive mouse hovering (`buttons == 0 && prev == 0`)
+        let hover = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0,
+            x_or_dx: 10_000,
+            y_or_dy: 20_000,
+        };
+        let down = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 1,
+            x_or_dx: 10_000,
+            y_or_dy: 20_000,
+        };
+        assert!(!is_visual_mutating_input_packet(&hover, 0));
+        assert!(is_visual_mutating_input_packet(&down, 0));
+        assert!(is_visual_mutating_input_packet(&down, 1));
+        assert!(is_visual_mutating_input_packet(&hover, 1));
+        assert!(!is_visual_mutating_input_packet(
+            &KrpInputPacket::WheelScroll {
+                line_units: false,
+                dx: 0.0,
+                dy: 0.0,
+                phase_flags: 0,
+            },
+            0
+        ));
+        assert!(is_visual_mutating_input_packet(
+            &KrpInputPacket::WheelScroll {
+                line_units: false,
+                dx: 0.0,
+                dy: -120.0,
+                phase_flags: 0,
+            },
+            0
+        ));
     }
 }

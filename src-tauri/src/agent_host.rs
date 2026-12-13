@@ -50,7 +50,7 @@ fn collect_clean_local_lan_ips() -> Vec<String> {
         if let Some(ip) = ip_opt
             && !ip.is_loopback()
             && !ip.is_unspecified()
-            && kuku_remote::is_lan_or_private_ip(ip)
+            && kuku_remote::is_lan_only_allowed_ip(ip)
         {
             let s = ip.to_string();
             if !out.contains(&s) {
@@ -1298,7 +1298,7 @@ impl LocalAgentHostBackend {
         if let Ok(mut pending) = self.pending_approvals.lock() {
             let mut idx = 0;
             while idx < pending.len() {
-                if !kuku_remote::is_lan_or_private_peer_desc(&pending[idx].view.peer_addr) {
+                if !kuku_remote::is_lan_only_allowed_peer_desc(&pending[idx].view.peer_addr) {
                     let slot = pending.remove(idx);
                     let _ = slot.tx.send(false);
                     rejected_pending = true;
@@ -1311,9 +1311,8 @@ impl LocalAgentHostBackend {
         let (removed_ids, became_empty) = if let Ok(mut list) = self.active_controllers.write() {
             let mut removed = Vec::new();
             list.retain(|s| {
-                let is_lan = s.is_lan
-                    && !s.is_relay
-                    && kuku_remote::is_lan_or_private_peer_desc(&s.peer_addr);
+                let is_lan = !s.is_relay
+                    && (s.is_lan || kuku_remote::is_lan_only_allowed_peer_desc(&s.peer_addr));
                 if is_lan {
                     true
                 } else {
@@ -3403,7 +3402,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         is_relay: bool,
     ) {
         let now = now_epoch_ms();
-        let is_lan = kuku_remote::is_endpoint_on_local_lan(peer_desc, is_relay);
+        let is_lan = !is_relay
+            && (kuku_remote::is_endpoint_on_local_lan(peer_desc, false)
+                || kuku_remote::is_lan_only_allowed_peer_desc(peer_desc));
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
             client_name: if client_name.trim().is_empty() {
@@ -9453,7 +9454,7 @@ mod tests {
         assert!(!backend.is_lan_only_mode());
         assert_eq!(backend.current_guard_banner_mode(), "lan_silent");
 
-        // Connect one LAN direct controller and one WAN/Relay controller
+        // Connect physical LAN, WAN, Relay, and cross-subnet EasyTier virtual-LAN controllers
         backend.on_controller_connected(
             "sess-lan-1",
             "Office Laptop",
@@ -9475,14 +9476,29 @@ mod tests {
             "192.168.1.99:50000",
             true,
         );
+        backend.on_controller_connected(
+            "sess-easytier-4",
+            "Home Win PC",
+            "windows",
+            "192.168.0.88:54322",
+            false,
+        );
 
         let before = backend.status_view();
-        assert_eq!(before.active_controllers.len(), 3);
+        assert_eq!(before.active_controllers.len(), 4);
         assert!(
             before
                 .active_controllers
                 .iter()
                 .find(|c| c.session_id == "sess-lan-1")
+                .unwrap()
+                .is_lan
+        );
+        assert!(
+            before
+                .active_controllers
+                .iter()
+                .find(|c| c.session_id == "sess-easytier-4")
                 .unwrap()
                 .is_lan
         );
@@ -9515,9 +9531,19 @@ mod tests {
         let after = backend.status_view();
         assert!(after.lan_only_mode);
         assert_eq!(after.guard_banner_mode, "lan_silent");
-        assert_eq!(after.active_controllers.len(), 1);
-        assert_eq!(after.active_controllers[0].session_id, "sess-lan-1");
-        assert!(after.active_controllers[0].is_lan);
+        assert_eq!(after.active_controllers.len(), 2);
+        assert!(
+            after
+                .active_controllers
+                .iter()
+                .any(|c| c.session_id == "sess-lan-1" && c.is_lan)
+        );
+        assert!(
+            after
+                .active_controllers
+                .iter()
+                .any(|c| c.session_id == "sess-easytier-4" && c.is_lan)
+        );
 
         // Reload from disk to verify persistence
         let reloaded = LocalAgentHostBackend::new(

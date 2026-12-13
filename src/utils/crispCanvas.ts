@@ -43,6 +43,14 @@ export class CrispFrameRenderer {
   private readonly glLayout = { targetW: 0, targetH: 0, vx: 0, vy: 0, vw: 0, vh: 0 };
   private resizeObserver: ResizeObserver | null = null;
   private resizeRaf = 0;
+  private resizeSettleTimer = 0;
+  private last2dFrameW = 0;
+  private last2dFrameH = 0;
+  private offscreen2dHasFrame = false;
+  private offscreen2dDirtyFromMain = false;
+  private lastOffscreen2dBlitAt = 0;
+  private fast2dFrameStreak = 0;
+  private last2dFrameArriveAt = 0;
   private glFailed = false;
   private webglTainted = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
@@ -86,19 +94,30 @@ export class CrispFrameRenderer {
         if (entry) {
           const nextW = entry.contentRect.width;
           const nextH = entry.contentRect.height;
-          if (Math.abs(nextW - this.cssW) > 0.5 || Math.abs(nextH - this.cssH) > 0.5) {
+          const sizeChanged =
+            Math.abs(nextW - this.cssW) > 0.25 || Math.abs(nextH - this.cssH) > 0.25;
+          if (sizeChanged) {
             this.lastCssResizeAt =
               typeof performance !== "undefined" ? performance.now() : Date.now();
           }
           this.cssW = nextW;
           this.cssH = nextH;
-          if (this.texW > 0 && this.texH > 0 && !this.resizeRaf) {
+          const hasResidentGl = this.texW > 0 && this.texH > 0;
+          const hasResident2d = this.last2dFrameW > 0 && this.last2dFrameH > 0;
+          if ((hasResidentGl || hasResident2d) && !this.resizeRaf) {
             this.resizeRaf = window.requestAnimationFrame(() => {
               this.resizeRaf = 0;
-              if (this.texW > 0 && this.texH > 0) {
-                this.redrawResidentWebGLTexture(true);
-              }
+              this.redrawResidentFrame(false);
             });
+          }
+          if (sizeChanged && (hasResidentGl || hasResident2d)) {
+            if (this.resizeSettleTimer) {
+              window.clearTimeout(this.resizeSettleTimer);
+            }
+            this.resizeSettleTimer = window.setTimeout(() => {
+              this.resizeSettleTimer = 0;
+              this.redrawResidentFrame(true);
+            }, 110);
           }
         }
       });
@@ -157,8 +176,8 @@ export class CrispFrameRenderer {
       }
     }
     this.syncWebGLFilter(pixelated);
-    if (prev !== pixelated && this.texW > 0 && this.texH > 0) {
-      this.redrawResidentWebGLTexture(true);
+    if (prev !== pixelated) {
+      this.redrawResidentFrame(true);
     }
   }
 
@@ -204,41 +223,51 @@ export class CrispFrameRenderer {
   private compute2dBackingSize(
     w: number,
     h: number,
-    isPix: boolean
+    isPix: boolean,
+    forceExact = false
   ): { targetW: number; targetH: number } {
     const dpr =
       typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
     const rect = this.getCachedCssSize();
-    const physW = rect.width > 0 ? Math.round(rect.width * dpr) : w;
-    const physH = rect.height > 0 ? Math.round(rect.height * dpr) : h;
+    const physW = rect.width > 0 ? Math.max(1, Math.round(rect.width * dpr)) : w;
+    const physH = rect.height > 0 ? Math.max(1, Math.round(rect.height * dpr)) : h;
+    const fitFill = this.canvas.dataset.fitFill === "1";
 
     let targetW: number;
     let targetH: number;
-    if (isPix || rect.width <= 0 || rect.height <= 0) {
+    if (isPix || rect.width <= 0 || rect.height <= 0 || (physW >= w && physH >= h)) {
       targetW = w;
       targetH = h;
     } else {
-      const scale = Math.min(physW / w, physH / h);
-      if (scale >= 0.96) {
-        targetW = w;
-        targetH = h;
+      let idealW: number;
+      let idealH: number;
+      if (fitFill) {
+        idealW = Math.max(64, physW);
+        idealH = Math.max(64, physH);
       } else {
-        const idealW = Math.max(64, Math.round(w * scale) & ~1);
-        const idealH = Math.max(64, Math.round(h * scale) & ~1);
-        const now =
-          typeof performance !== "undefined" ? performance.now() : Date.now();
-        if (
-          now - this.lastCssResizeAt < 90 &&
-          this.canvas.width >= 64 &&
-          Math.abs(this.canvas.width - idealW) < 48 &&
-          Math.abs(this.canvas.height - idealH) < 48
-        ) {
-          targetW = this.canvas.width;
-          targetH = this.canvas.height;
+        const scale = Math.min(physW / w, physH / h);
+        if (scale >= 1) {
+          idealW = w;
+          idealH = h;
         } else {
-          targetW = idealW;
-          targetH = idealH;
+          idealW = Math.max(64, Math.round(w * scale));
+          idealH = Math.max(64, Math.round(h * scale));
         }
+      }
+      const now =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (
+        !forceExact &&
+        now - this.lastCssResizeAt < 90 &&
+        this.canvas.width >= 64 &&
+        Math.abs(this.canvas.width - idealW) < 48 &&
+        Math.abs(this.canvas.height - idealH) < 48
+      ) {
+        targetW = this.canvas.width;
+        targetH = this.canvas.height;
+      } else {
+        targetW = idealW;
+        targetH = idealH;
       }
     }
 
@@ -361,6 +390,105 @@ export class CrispFrameRenderer {
     this.drawWebGLQuad(gl, w, h, isPix, sharpen);
   }
 
+  private ensureOffscreen2dSurface(w: number, h: number): CanvasRenderingContext2D | null {
+    if (typeof document === "undefined" || w <= 0 || h <= 0) return null;
+    if (!this.offscreen2dCanvas) {
+      this.offscreen2dCanvas = document.createElement("canvas");
+      this.offscreen2dCtx =
+        (this.offscreen2dCanvas.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.offscreen2dCanvas.getContext("2d");
+    }
+    if (this.offscreen2dCanvas.width !== w || this.offscreen2dCanvas.height !== h) {
+      this.offscreen2dCanvas.width = w;
+      this.offscreen2dCanvas.height = h;
+      this.offscreen2dHasFrame = false;
+    }
+    return this.offscreen2dCtx;
+  }
+
+  private redrawResident2dCanvas(forceExact = false): void {
+    const w = this.last2dFrameW;
+    const h = this.last2dFrameH;
+    if (w <= 0 || h <= 0) return;
+
+    if (
+      this.offscreen2dDirtyFromMain &&
+      !this.isAndroid &&
+      !this.isIos &&
+      this.canvas.width === w &&
+      this.canvas.height === h
+    ) {
+      const offCtx = this.ensureOffscreen2dSurface(w, h);
+      if (offCtx && this.offscreen2dCanvas) {
+        try {
+          offCtx.drawImage(this.canvas, 0, 0, w, h);
+          this.offscreen2dHasFrame = true;
+          this.offscreen2dDirtyFromMain = false;
+        } catch {
+          // ignore transient canvas snapshot error
+        }
+      }
+    }
+
+    if (
+      !this.offscreen2dHasFrame ||
+      !this.offscreen2dCanvas ||
+      this.offscreen2dCanvas.width <= 0 ||
+      this.offscreen2dCanvas.height <= 0
+    ) {
+      if (this.lastRgbaSnapshot && this.lastRgbaSnapshot.w === w && this.lastRgbaSnapshot.h === h) {
+        const snap = this.lastRgbaSnapshot;
+        this.render(snap.data.buffer as ArrayBuffer, snap.data.byteOffset, snap.w, snap.h, true);
+      }
+      return;
+    }
+
+    const isPix = this.resolveIsPixelated();
+    const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix, forceExact);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+      this.reusableImageData = null;
+    }
+    if (!this.ctx2d) {
+      this.ctx2d =
+        (this.canvas.getContext("2d", {
+          alpha: false,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.canvas.getContext("2d");
+    }
+    if (!this.ctx2d) return;
+    this.ctx2d.imageSmoothingEnabled = !isPix;
+    if (!isPix) {
+      this.ctx2d.imageSmoothingQuality = "high";
+    }
+    try {
+      this.ctx2d.drawImage(this.offscreen2dCanvas, 0, 0, targetW, targetH);
+    } catch {
+      // ignore transient draw error
+    }
+  }
+
+  private redrawResidentFrame(forceExact2d: boolean): void {
+    if (
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      this.program &&
+      this.texture &&
+      this.texW > 0 &&
+      this.texH > 0
+    ) {
+      this.redrawResidentWebGLTexture(true);
+      return;
+    }
+    if (this.last2dFrameW > 0 && this.last2dFrameH > 0) {
+      this.redrawResident2dCanvas(forceExact2d);
+    }
+  }
+
   private blitMinimapFromSource(
     source: CanvasImageSource,
     srcW: number,
@@ -468,6 +596,14 @@ export class CrispFrameRenderer {
       const snap = this.lastRgbaSnapshot;
       nextRenderer.render(snap.data.buffer as ArrayBuffer, snap.data.byteOffset, snap.w, snap.h, sharpen);
       return true;
+    }
+    if (
+      this.offscreen2dHasFrame &&
+      this.offscreen2dCanvas &&
+      this.offscreen2dCanvas.width > 0 &&
+      this.offscreen2dCanvas.height > 0
+    ) {
+      return nextRenderer.drawFromCanvas(this.offscreen2dCanvas);
     }
     if (this.canvas.width > 0 && this.canvas.height > 0) {
       return nextRenderer.drawFromCanvas(this.canvas);
@@ -713,6 +849,8 @@ export class CrispFrameRenderer {
       return;
     }
 
+    this.last2dFrameW = w;
+    this.last2dFrameH = h;
     const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
@@ -744,25 +882,23 @@ export class CrispFrameRenderer {
         }
         this.reusableImageData.data.set(src);
         ctx.putImageData(this.reusableImageData, 0, 0);
+        if (!this.isAndroid && !this.isIos) {
+          this.offscreen2dDirtyFromMain = true;
+        }
       } else if (!iosExceeds4k) {
-        if (!this.offscreen2dCanvas) {
-          this.offscreen2dCanvas = document.createElement("canvas");
-          this.offscreen2dCtx = this.offscreen2dCanvas.getContext("2d", { alpha: false });
-        }
-        if (this.offscreen2dCanvas.width !== w || this.offscreen2dCanvas.height !== h) {
-          this.offscreen2dCanvas.width = w;
-          this.offscreen2dCanvas.height = h;
-        }
-        if (this.offscreen2dCtx) {
+        const offCtx = this.ensureOffscreen2dSurface(w, h);
+        if (offCtx && this.offscreen2dCanvas) {
           if (
             !this.reusableImageData ||
             this.reusableImageData.width !== w ||
             this.reusableImageData.height !== h
           ) {
-            this.reusableImageData = this.offscreen2dCtx.createImageData(w, h);
+            this.reusableImageData = offCtx.createImageData(w, h);
           }
           this.reusableImageData.data.set(src);
-          this.offscreen2dCtx.putImageData(this.reusableImageData, 0, 0);
+          offCtx.putImageData(this.reusableImageData, 0, 0);
+          this.offscreen2dHasFrame = true;
+          this.offscreen2dDirtyFromMain = false;
           ctx.imageSmoothingEnabled = !isPix;
           if (!isPix) {
             ctx.imageSmoothingQuality = "high";
@@ -840,6 +976,8 @@ export class CrispFrameRenderer {
       !this.program ||
       !this.texture
     ) {
+      this.last2dFrameW = w;
+      this.last2dFrameH = h;
       const { targetW, targetH } = this.compute2dBackingSize(w, h, isPix);
       if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
         this.canvas.width = targetW;
@@ -855,9 +993,39 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = this.isWindows ? "medium" : "high";
+          this.ctx2d.imageSmoothingQuality = "high";
         }
         this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
+      }
+      if (!this.isAndroid && !this.isIos) {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const dt = now - this.last2dFrameArriveAt;
+        this.last2dFrameArriveAt = now;
+        this.fast2dFrameStreak = dt < 40 ? this.fast2dFrameStreak + 1 : 0;
+        const dimsChanged =
+          !this.offscreen2dCanvas ||
+          this.offscreen2dCanvas.width !== w ||
+          this.offscreen2dCanvas.height !== h;
+        if (targetW === w && targetH === h && !dimsChanged && this.offscreen2dHasFrame) {
+          this.offscreen2dDirtyFromMain = true;
+        } else if (
+          dimsChanged ||
+          !this.offscreen2dHasFrame ||
+          this.fast2dFrameStreak < 4 ||
+          now - this.lastOffscreen2dBlitAt >= 65
+        ) {
+          const offCtx = this.ensureOffscreen2dSurface(w, h);
+          if (offCtx) {
+            try {
+              offCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+              this.offscreen2dHasFrame = true;
+              this.offscreen2dDirtyFromMain = false;
+              this.lastOffscreen2dBlitAt = now;
+            } catch {
+              // ignore transient offscreen copy failure
+            }
+          }
+        }
       }
       return;
     }
@@ -944,10 +1112,30 @@ export class CrispFrameRenderer {
       window.cancelAnimationFrame(this.resizeRaf);
       this.resizeRaf = 0;
     }
+    if (this.resizeSettleTimer) {
+      window.clearTimeout(this.resizeSettleTimer);
+      this.resizeSettleTimer = 0;
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    if (this.offscreen2dCanvas) {
+      this.offscreen2dCanvas.width = 0;
+      this.offscreen2dCanvas.height = 0;
+      this.offscreen2dCanvas = null;
+      this.offscreen2dCtx = null;
+    }
+    if (this.minimapRgbaStagingCanvas) {
+      this.minimapRgbaStagingCanvas.width = 0;
+      this.minimapRgbaStagingCanvas.height = 0;
+      this.minimapRgbaStagingCanvas = null;
+      this.minimapRgbaStagingCtx = null;
+    }
+    this.offscreen2dHasFrame = false;
+    this.offscreen2dDirtyFromMain = false;
+    this.last2dFrameW = 0;
+    this.last2dFrameH = 0;
     if (this.onContextLostBound) {
       this.canvas.removeEventListener("webglcontextlost", this.onContextLostBound, false);
       this.onContextLostBound = null;

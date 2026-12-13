@@ -115,19 +115,32 @@ import {
   type ThemePreferencesV2,
 } from "./theme/themeEngine";
 import {
+  buildSyncedSelfHostedRelaysEnvelope,
+  loadRelayTombstones,
   mergeDeviceUserMetaMaps,
+  mergeSelfHostedRelayLists,
   parseCloudClientPreferences,
+  recordRelayTombstone,
   saveDeviceUserMetaMap,
+  saveRelayTombstones,
   serializeCloudClientPreferences,
   useDeviceUserMetadata,
   type DeviceUserMetaMap,
 } from "./utils/deviceMetadata";
+import {
+  decodeRelayBundleCode,
+  decodeRelayQuickCodeSync,
+  isEncryptedRelayBundleCode,
+  parseFallbackConsentError,
+} from "./utils/relayNodeCode";
 import {
   AddDeviceModal,
   type AddDeviceTab,
   HostKeyChangedModal,
   type HostKeyChangedPromptState,
   PinPromptModal,
+  SelfHostedFallbackConsentModal,
+  type SelfHostedFallbackPromptState,
   VmSwitchGuardModal,
   type LivePendingAuthState,
   type VmSwitchGuardState,
@@ -144,6 +157,8 @@ import {
   computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
+  resolveInitialStageDisplayPrefs,
+  saveStageDisplayPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
@@ -153,7 +168,7 @@ import {
   type StageShortcutPreferences,
 } from "./utils/stageViewportPreferences";
 import {
-  DEFAULT_STAGE_VIEWPORT_STATE,
+  clampPhysicalScale,
   projectClientToStageNorm,
   stepCustomPhysicalScale,
   stepLockedEdgeAutoPan,
@@ -200,8 +215,12 @@ import type {
   SavedHostBookmark,
   SelfHostedRelayNode,
   StreamQualityPreset,
+  UiPreferencesView,
 } from "./types/remote";
-import { resolveStreamQualityWire } from "./types/remote";
+import {
+  OFFICIAL_RELAY_OVERRIDE_ID,
+  resolveStreamQualityWire,
+} from "./types/remote";
 import {
   computeClipboardContentSignature,
   evaluateSmartClipboardEntrySync,
@@ -424,22 +443,87 @@ export default function App() {
   );
   const cloudPrefsPushTimerRef = useRef<number | null>(null);
   const lastAppliedCloudPrefsRef = useRef<string>("");
+  const [relaySyncEnabled, setRelaySyncEnabled] = useState<boolean>(false);
+  const [relaySyncIncludeKeys, setRelaySyncIncludeKeys] = useState<boolean>(false);
+  const [relaySyncPassphrase, setRelaySyncPassphraseState] = useState<string | null>(null);
+  const [cloudE2eeNeedsUnlock, setCloudE2eeNeedsUnlock] = useState<boolean>(false);
+  const [hasCloudRelaySyncEnvelope, setHasCloudRelaySyncEnvelope] = useState<boolean>(false);
+  const [fallbackConsentPrompt, setFallbackConsentPrompt] =
+    useState<SelfHostedFallbackPromptState | null>(null);
+  const [fallbackConsentBusy, setFallbackConsentBusy] = useState<boolean>(false);
+  const relaySyncEnabledRef = useRef<boolean>(false);
+  relaySyncEnabledRef.current = relaySyncEnabled;
+  const relaySyncIncludeKeysRef = useRef<boolean>(false);
+  relaySyncIncludeKeysRef.current = relaySyncIncludeKeys;
+  const relaySyncPassphraseRef = useRef<string | null>(null);
+  relaySyncPassphraseRef.current = relaySyncPassphrase;
+  const selfHostedNodesLatestRef = useRef<SelfHostedRelayNode[]>([]);
+  const themePrefsLatestRef = useRef<ThemePreferencesV2>(themePrefs);
+  themePrefsLatestRef.current = themePrefs;
+  const deviceMetaLatestRef = useRef<DeviceUserMetaMap>({});
+  const localRelaySyncOptOutRef = useRef<boolean>(
+    typeof window !== "undefined" &&
+      window.localStorage.getItem("kuku-remote-relay-sync-local-optout") === "1"
+  );
+
+  const pushCloudPrefsNow = useCallback(
+    async (overrides?: {
+      theme?: ThemePreferencesV2;
+      devices?: DeviceUserMetaMap;
+      nodes?: SelfHostedRelayNode[];
+      syncEnabled?: boolean;
+      includeKeys?: boolean;
+      passphrase?: string | null;
+    }) => {
+      if (!account?.signed_in || account.trust_mode === "temporary") return;
+      const wantSync = overrides?.syncEnabled ?? relaySyncEnabledRef.current;
+      const wantKeys = overrides?.includeKeys ?? relaySyncIncludeKeysRef.current;
+      const pass =
+        overrides?.passphrase !== undefined
+          ? overrides.passphrase
+          : relaySyncPassphraseRef.current;
+      const nodesToSync = overrides?.nodes ?? selfHostedNodesLatestRef.current;
+      const relayEnvelope = wantSync
+        ? await buildSyncedSelfHostedRelaysEnvelope({
+            enabled: true,
+            includeKeys: wantKeys,
+            nodes: nodesToSync,
+            syncPassphrase: pass,
+            deletedIds: loadRelayTombstones(),
+          })
+        : undefined;
+      const json = serializeCloudClientPreferences(
+        overrides?.theme ?? themePrefsLatestRef.current,
+        overrides?.devices ?? deviceMetaLatestRef.current,
+        relayEnvelope
+      );
+      lastAppliedCloudPrefsRef.current = json;
+      const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
+      setAccount(nextAcc);
+      setHasCloudRelaySyncEnvelope(Boolean(relayEnvelope?.enabled));
+    },
+    [account?.signed_in, account?.trust_mode]
+  );
 
   const scheduleCloudPrefsUpload = useCallback(
-    (nextTheme: ThemePreferencesV2, nextDevices: DeviceUserMetaMap) => {
+    (
+      nextTheme?: ThemePreferencesV2,
+      nextDevices?: DeviceUserMetaMap,
+      nextNodes?: SelfHostedRelayNode[]
+    ) => {
       if (typeof window === "undefined") return;
+      if (nextTheme) themePrefsLatestRef.current = nextTheme;
+      if (nextDevices) deviceMetaLatestRef.current = nextDevices;
+      if (nextNodes) selfHostedNodesLatestRef.current = nextNodes;
       if (cloudPrefsPushTimerRef.current !== null) {
         window.clearTimeout(cloudPrefsPushTimerRef.current);
       }
       cloudPrefsPushTimerRef.current = window.setTimeout(() => {
         cloudPrefsPushTimerRef.current = null;
-        if (!account?.signed_in || account.trust_mode === "temporary") return;
-        const json = serializeCloudClientPreferences(nextTheme, nextDevices);
-        lastAppliedCloudPrefsRef.current = json;
-        void remoteApi.updateAccountProfile({ clientPrefsJson: json }).catch(() => {});
+        void pushCloudPrefsNow().catch(() => {});
       }, 650);
     },
-    [account?.signed_in, account?.trust_mode]
+    [pushCloudPrefsNow]
   );
 
   const {
@@ -448,8 +532,9 @@ export default function App() {
     setDeviceRemark,
     toggleDeviceFavorite,
   } = useDeviceUserMetadata((nextDevices) => {
-    scheduleCloudPrefsUpload(themePrefs, nextDevices);
+    scheduleCloudPrefsUpload(themePrefsLatestRef.current, nextDevices);
   });
+  deviceMetaLatestRef.current = deviceMetaMap;
 
   const handleChangeThemePrefs = useCallback(
     (next: ThemePreferencesV2) => {
@@ -538,7 +623,34 @@ export default function App() {
   const [officialNodes, setOfficialNodes] = useState<OfficialRelayNodeCert[]>([]);
   const [selectedOfficialNodeId, setSelectedOfficialNodeId] = useState<string>("");
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedRelayNode[]>([]);
+  selfHostedNodesLatestRef.current = selfHostedNodes;
   const [selectedSelfHostedId, setSelectedSelfHostedId] = useState<string>("");
+
+  const handleChangeSelectedSelfHostedId = useCallback((nextId: string) => {
+    setSelectedSelfHostedId(nextId);
+    void remoteApi
+      .syncUiPreferences({ preferredSelfHostedRelayId: nextId || "" })
+      .catch(() => {});
+  }, []);
+
+  const effectiveSelfHostedRelayId = useMemo<string | null>(() => {
+    if (selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID) {
+      return OFFICIAL_RELAY_OVERRIDE_ID;
+    }
+    if (
+      selectedSelfHostedId &&
+      selfHostedNodes.some((n) => n.id === selectedSelfHostedId)
+    ) {
+      return selectedSelfHostedId;
+    }
+    if (selfHostedNodes.length > 0) {
+      const withKey = selfHostedNodes.find((n) =>
+        Boolean(n.access_token && n.access_token.trim())
+      );
+      return withKey?.id ?? selfHostedNodes[0].id;
+    }
+    return null;
+  }, [selectedSelfHostedId, selfHostedNodes]);
   const [shNameInput, setShNameInput] = useState("");
   const [shUrlInput, setShUrlInput] = useState("");
   const [shLinkModeInput, setShLinkModeInput] = useState<"auto" | "https_stream" | "https_poll">("auto");
@@ -622,11 +734,21 @@ export default function App() {
   const [stickyModifiers, setStickyModifiers] = useState<number>(0);
   const stickyModifiersRef = useRef<number>(0);
   const heldHidUsagesRef = useRef<Map<string, number>>(new Map());
-  const [stageViewportState, setStageViewportState] = useState<StageViewportState>(
-    DEFAULT_STAGE_VIEWPORT_STATE
-  );
-  const stageViewportStateRef = useRef<StageViewportState>(DEFAULT_STAGE_VIEWPORT_STATE);
+  const [initialStageDisplayPrefs] = useState(() => {
+    const bootHostId =
+      windowView.kind === "vm"
+        ? windowView.hostId
+        : parseQueryLaunchUri()?.host ?? null;
+    return resolveInitialStageDisplayPrefs(bootHostId);
+  });
+  const [stageViewportState, setStageViewportState] = useState<StageViewportState>(() => ({
+    scaleMode: initialStageDisplayPrefs.scaleMode,
+    customPhysicalScale: initialStageDisplayPrefs.customPhysicalScale,
+    panOffset: { x: 0, y: 0 },
+  }));
+  const stageViewportStateRef = useRef<StageViewportState>(stageViewportState);
   stageViewportStateRef.current = stageViewportState;
+  const lastZoomKeyframeReqAtRef = useRef<number>(0);
   const stageMetricsRef = useRef<StageViewportMetrics | null>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeRendererRef = useRef<CrispFrameRenderer | null>(null);
@@ -718,9 +840,15 @@ export default function App() {
     touchActionMode: "idle",
     directStartNorm: { nx: 0.5, ny: 0.5 },
   });
-  const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
-  const [userStreamFps, setTargetStreamFps] = useState<number | null>(null);
-  const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
+  const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>(
+    () => initialStageDisplayPrefs.qualityPreset
+  );
+  const [userStreamFps, setTargetStreamFps] = useState<number | null>(
+    () => initialStageDisplayPrefs.userStreamFps
+  );
+  const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(
+    () => initialStageDisplayPrefs.customBitrateMbps
+  );
   const [viewerPhysScreen, setViewerPhysScreen] = useState<{ shortPx: number; longPx: number }>(
     () => measureViewerPhysicalScreen()
   );
@@ -1256,7 +1384,14 @@ export default function App() {
 
   useEffect(() => {
     const raw = account?.client_prefs_json;
-    if (!account?.signed_in || !raw || raw === lastAppliedCloudPrefsRef.current) return;
+    if (!account?.signed_in || account.trust_mode === "temporary" || !raw) {
+      if (!account?.signed_in) {
+        setCloudE2eeNeedsUnlock(false);
+        setHasCloudRelaySyncEnvelope(false);
+      }
+      return;
+    }
+    if (raw === lastAppliedCloudPrefsRef.current) return;
     lastAppliedCloudPrefsRef.current = raw;
     const remotePrefs = parseCloudClientPreferences(raw);
     if (!remotePrefs) return;
@@ -1278,7 +1413,120 @@ export default function App() {
         setDeviceMetaMap(merged);
       }
     }
-  }, [account?.client_prefs_json, account?.signed_in, deviceMetaMap, setDeviceMetaMap, themePrefs.updatedAtMs]);
+
+    const remoteRelayEnv = remotePrefs.selfHostedRelays;
+    setHasCloudRelaySyncEnvelope(Boolean(remoteRelayEnv?.enabled));
+    if (!remoteRelayEnv || !remoteRelayEnv.enabled) {
+      setCloudE2eeNeedsUnlock(false);
+      return;
+    }
+
+    void (async () => {
+      if (remoteRelayEnv.mode === "e2ee") {
+        if (!remoteRelayEnv.encryptedBundle) {
+          setCloudE2eeNeedsUnlock(false);
+          if (!relaySyncEnabledRef.current) return;
+          const curLocal = await remoteApi
+            .listSelfHostedRelays()
+            .catch(() => selfHostedNodesLatestRef.current);
+          const { merged, mergedDeletedIds, changedLocal } = mergeSelfHostedRelayLists(
+            curLocal,
+            [],
+            remoteRelayEnv.deletedIds,
+            loadRelayTombstones()
+          );
+          saveRelayTombstones(mergedDeletedIds);
+          if (changedLocal) {
+            const saved = await remoteApi.replaceSelfHostedRelays(merged);
+            setSelfHostedNodes(saved);
+          }
+          return;
+        }
+
+        const pass =
+          relaySyncPassphraseRef.current ??
+          (await remoteApi.getRelaySyncPassphrase().catch(() => null));
+        if (!pass || !pass.trim()) {
+          setCloudE2eeNeedsUnlock(true);
+          return;
+        }
+        if (!relaySyncPassphraseRef.current) {
+          setRelaySyncPassphraseState(pass);
+        }
+        try {
+          const decodedRemote = await decodeRelayBundleCode(
+            remoteRelayEnv.encryptedBundle,
+            pass
+          );
+          setCloudE2eeNeedsUnlock(false);
+          if (!relaySyncEnabledRef.current && !localRelaySyncOptOutRef.current) {
+            setRelaySyncEnabled(true);
+            setRelaySyncIncludeKeys(true);
+            void remoteApi
+              .syncUiPreferences({
+                relaySyncEnabled: true,
+                relaySyncIncludeKeys: true,
+              })
+              .catch(() => {});
+          }
+          const curLocal = await remoteApi
+            .listSelfHostedRelays()
+            .catch(() => selfHostedNodesLatestRef.current);
+          const { merged, mergedDeletedIds, changedLocal } = mergeSelfHostedRelayLists(
+            curLocal,
+            decodedRemote,
+            remoteRelayEnv.deletedIds,
+            loadRelayTombstones()
+          );
+          saveRelayTombstones(mergedDeletedIds);
+          if (changedLocal) {
+            const saved = await remoteApi.replaceSelfHostedRelays(merged);
+            setSelfHostedNodes(saved);
+          }
+        } catch {
+          setCloudE2eeNeedsUnlock(true);
+        }
+        return;
+      }
+
+      // `mode === "metadata_only"`
+      setCloudE2eeNeedsUnlock(false);
+      if (!relaySyncEnabledRef.current && localRelaySyncOptOutRef.current) {
+        return;
+      }
+      if (!relaySyncEnabledRef.current) {
+        setRelaySyncEnabled(true);
+        setRelaySyncIncludeKeys(false);
+        void remoteApi
+          .syncUiPreferences({
+            relaySyncEnabled: true,
+            relaySyncIncludeKeys: false,
+          })
+          .catch(() => {});
+      }
+      const curLocal = await remoteApi
+        .listSelfHostedRelays()
+        .catch(() => selfHostedNodesLatestRef.current);
+      const { merged, mergedDeletedIds, changedLocal } = mergeSelfHostedRelayLists(
+        curLocal,
+        (remoteRelayEnv.nodes ?? []) as SelfHostedRelayNode[],
+        remoteRelayEnv.deletedIds,
+        loadRelayTombstones()
+      );
+      saveRelayTombstones(mergedDeletedIds);
+      if (changedLocal) {
+        const saved = await remoteApi.replaceSelfHostedRelays(merged);
+        setSelfHostedNodes(saved);
+      }
+    })();
+  }, [
+    account?.client_prefs_json,
+    account?.signed_in,
+    account?.trust_mode,
+    deviceMetaMap,
+    setDeviceMetaMap,
+    themePrefs.updatedAtMs,
+  ]);
 
   useEffect(() => {
     saveScreenWallConfig(screenWallConfig);
@@ -1701,6 +1949,7 @@ export default function App() {
     let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
     let unlistenProfileUpdated: (() => void) | undefined;
+    let unlistenUiPrefs: (() => void) | undefined;
     let unlistenSsoApproved: (() => void) | undefined;
     let unlistenCloudNodes: (() => void) | undefined;
     let unlistenConnectedHosts: (() => void) | undefined;
@@ -1804,6 +2053,21 @@ export default function App() {
     }).then((fn) => {
       unlistenProfileUpdated = fn;
     });
+    void listen<UiPreferencesView>("kuku-ui-preferences-updated", (ev) => {
+      const prefs = ev.payload;
+      if (!prefs) return;
+      if (prefs.preferred_self_hosted_relay_id !== undefined) {
+        setSelectedSelfHostedId(prefs.preferred_self_hosted_relay_id ?? "");
+      }
+      if (typeof prefs.relay_sync_enabled === "boolean") {
+        setRelaySyncEnabled(prefs.relay_sync_enabled);
+      }
+      if (typeof prefs.relay_sync_include_keys === "boolean") {
+        setRelaySyncIncludeKeys(prefs.relay_sync_include_keys);
+      }
+    }).then((fn) => {
+      unlistenUiPrefs = fn;
+    });
     void listen<AppSsoChallengeView>("account-sso-approved", (ev) => {
       const res = ev.payload;
       if (!res || res.status !== "approved" || !res.session) return;
@@ -1888,6 +2152,7 @@ export default function App() {
       unlistenNavSection?.();
       unlistenSignOut?.();
       unlistenProfileUpdated?.();
+      unlistenUiPrefs?.();
       unlistenSsoApproved?.();
       unlistenCloudNodes?.();
       unlistenConnectedHosts?.();
@@ -2661,6 +2926,20 @@ export default function App() {
           }
         })
         .catch(() => {});
+      void remoteApi
+        .getUiPreferences()
+        .then((prefs) => {
+          if (prefs?.preferred_self_hosted_relay_id) {
+            setSelectedSelfHostedId(prefs.preferred_self_hosted_relay_id);
+          }
+          setRelaySyncEnabled(Boolean(prefs?.relay_sync_enabled));
+          setRelaySyncIncludeKeys(Boolean(prefs?.relay_sync_include_keys));
+        })
+        .catch(() => {});
+      void remoteApi
+        .getRelaySyncPassphrase()
+        .then((pass) => setRelaySyncPassphraseState(pass))
+        .catch(() => {});
       void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
       void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
       return;
@@ -2702,6 +2981,20 @@ export default function App() {
           void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
         }
       })
+      .catch(() => {});
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        if (prefs?.preferred_self_hosted_relay_id) {
+          setSelectedSelfHostedId(prefs.preferred_self_hosted_relay_id);
+        }
+        setRelaySyncEnabled(Boolean(prefs?.relay_sync_enabled));
+        setRelaySyncIncludeKeys(Boolean(prefs?.relay_sync_include_keys));
+      })
+      .catch(() => {});
+    void remoteApi
+      .getRelaySyncPassphrase()
+      .then((pass) => setRelaySyncPassphraseState(pass))
       .catch(() => {});
     void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
     void remoteApi.listSavedBookmarks().then(setBookmarks).catch(() => {});
@@ -2851,7 +3144,7 @@ export default function App() {
         .smartConnectMeshNode(
           node,
           "",
-          selectedSelfHostedId || null,
+          effectiveSelfHostedRelayId,
           selectedOfficialNodeId || null,
           false,
           true
@@ -2875,7 +3168,7 @@ export default function App() {
     cloudNodes,
     hosts,
     isStandaloneSession,
-    selectedSelfHostedId,
+    effectiveSelfHostedRelayId,
     selectedOfficialNodeId,
     refreshHosts,
     windowView.kind,
@@ -3083,8 +3376,8 @@ export default function App() {
   privateCloudLatestRef.current = privateCloud;
   const cloudNodesLatestRef = useRef(cloudNodes);
   cloudNodesLatestRef.current = cloudNodes;
-  const selectedSelfHostedLatestRef = useRef(selectedSelfHostedId);
-  selectedSelfHostedLatestRef.current = selectedSelfHostedId;
+  const selectedSelfHostedLatestRef = useRef<string | null>(effectiveSelfHostedRelayId);
+  selectedSelfHostedLatestRef.current = effectiveSelfHostedRelayId;
   const selectedOfficialLatestRef = useRef(selectedOfficialNodeId);
   selectedOfficialLatestRef.current = selectedOfficialNodeId;
   const pinInputLatestRef = useRef(pinInput);
@@ -3430,7 +3723,7 @@ export default function App() {
     !isMobileClient() &&
     (stageViewportState.scaleMode === "actual_1_1" ||
       (stageViewportState.scaleMode === "custom" &&
-        stageViewportState.customPhysicalScale >= 0.95));
+        stageViewportState.customPhysicalScale >= 0.75));
   const mobileZoomForce1To1 = isMobileClient() && viewport.zoom >= 1.35;
   const forceNative1To1Stream =
     desktopScaleForce1To1 || mobileZoomForce1To1 || stageStreamHint.forceNative1To1;
@@ -3483,6 +3776,15 @@ export default function App() {
   liveActiveHostRef.current = liveActiveHost;
   const activeTargetObjRef = useRef(activeTarget);
   activeTargetObjRef.current = activeTarget;
+
+  const requestScaleUpgradeKeyframe = useCallback((throttleMs = 0) => {
+    const hid = activeHostIdRef.current;
+    if (!hid || !activeHostObjRef.current?.connected) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (throttleMs > 0 && now - lastZoomKeyframeReqAtRef.current < throttleMs) return;
+    lastZoomKeyframeReqAtRef.current = now;
+    void remoteApi.requestRemoteKeyframe(hid).catch(() => {});
+  }, []);
   const smartMacWinMapRef = useRef(smartMacWinMap);
   smartMacWinMapRef.current = smartMacWinMap;
   const tFuncRef = useRef(t);
@@ -5249,6 +5551,11 @@ export default function App() {
               });
               stageViewportStateRef.current = nextState;
               setStageViewportState(nextState);
+              saveStageDisplayPreferences(activeHostIdRef.current, {
+                scaleMode: "custom",
+                customPhysicalScale: nextState.customPhysicalScale,
+              });
+              requestScaleUpgradeKeyframe(120);
               showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
               return;
             }
@@ -5263,6 +5570,10 @@ export default function App() {
               });
               stageViewportStateRef.current = nextState;
               setStageViewportState(nextState);
+              saveStageDisplayPreferences(activeHostIdRef.current, {
+                scaleMode: "custom",
+                customPhysicalScale: nextState.customPhysicalScale,
+              });
               showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
               return;
             }
@@ -5275,6 +5586,10 @@ export default function App() {
               };
               stageViewportStateRef.current = nextState;
               setStageViewportState(nextState);
+              saveStageDisplayPreferences(activeHostIdRef.current, {
+                scaleMode: "actual_1_1",
+              });
+              requestScaleUpgradeKeyframe(0);
               showStageHudToast("1:1 (100%)", 650);
               return;
             }
@@ -5287,6 +5602,9 @@ export default function App() {
               };
               stageViewportStateRef.current = nextState;
               setStageViewportState(nextState);
+              saveStageDisplayPreferences(activeHostIdRef.current, {
+                scaleMode: "adaptive",
+              });
               showStageHudToast(tNow("stage.scaleAdaptiveBtn"), 650);
               return;
             }
@@ -5807,7 +6125,8 @@ export default function App() {
       const anchorViewX = clientX - wrapRect.left;
       const anchorViewY = clientY - wrapRect.top;
       const factor = Math.max(0.5, Math.min(2.0, 1 + magDelta));
-      const nextScale = metrics.effectivePhysicalScale * factor;
+      const prevScale = metrics.effectivePhysicalScale;
+      const nextScale = prevScale * factor;
       const nextState = zoomStageAtAnchor({
         prevMetrics: metrics,
         nextPhysicalScale: nextScale,
@@ -5816,6 +6135,13 @@ export default function App() {
       });
       stageViewportStateRef.current = nextState;
       setStageViewportState(nextState);
+      saveStageDisplayPreferences(activeHostIdRef.current, {
+        scaleMode: "custom",
+        customPhysicalScale: nextState.customPhysicalScale,
+      });
+      if (nextState.customPhysicalScale > prevScale + 0.005) {
+        requestScaleUpgradeKeyframe(180);
+      }
     };
 
     const dispatchTrackpadGestureToHost = (
@@ -6652,8 +6978,44 @@ export default function App() {
       if (virtualCursorDomRef.current) {
         virtualCursorDomRef.current.style.transform = "scale(1)";
       }
-      stageViewportStateRef.current = DEFAULT_STAGE_VIEWPORT_STATE;
-      setStageViewportState(DEFAULT_STAGE_VIEWPORT_STATE);
+      const savedDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostId);
+      const nextViewportState: StageViewportState = {
+        scaleMode: savedDisplayPrefs.scaleMode,
+        customPhysicalScale: savedDisplayPrefs.customPhysicalScale,
+        panOffset: { x: 0, y: 0 },
+      };
+      stageViewportStateRef.current = nextViewportState;
+      setStageViewportState(nextViewportState);
+      if (activeHostId) {
+        const isDynFps =
+          savedDisplayPrefs.userStreamFps == null || savedDisplayPrefs.userStreamFps <= 0;
+        const autoCeilFps = Math.min(
+          144,
+          Math.max(60, activeTargetRefreshRef.current || 60)
+        );
+        const resolvedFps = isDynFps
+          ? autoCeilFps
+          : savedDisplayPrefs.userStreamFps!;
+        latestQualityConfigRef.current = {
+          qualityPreset: savedDisplayPrefs.qualityPreset,
+          customBitrateMbps: savedDisplayPrefs.customBitrateMbps,
+          userStreamFps: isDynFps ? null : savedDisplayPrefs.userStreamFps,
+          targetStreamFps: resolvedFps,
+        };
+        const savedForce1To1 =
+          !isMobileClient() &&
+          (savedDisplayPrefs.scaleMode === "actual_1_1" ||
+            (savedDisplayPrefs.scaleMode === "custom" &&
+              savedDisplayPrefs.customPhysicalScale >= 0.75));
+        latestQualityWireOptionsRef.current = {
+          ...latestQualityWireOptionsRef.current,
+          forceNative1To1: savedForce1To1,
+          minAutoShortPx: 0,
+        };
+        setQualityPreset(savedDisplayPrefs.qualityPreset);
+        setTargetStreamFps(isDynFps ? null : savedDisplayPrefs.userStreamFps);
+        setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
+      }
       setStageStreamHint({ forceNative1To1: false, minAutoShortPx: 0 });
       setHandToolActive(false);
       handToolActiveRef.current = false;
@@ -7131,6 +7493,10 @@ export default function App() {
         setStreamStale((prev) => (prev ? false : prev));
         h264Decoder?.resetForResubscribe();
       }
+      const { wirePreset: initWirePreset, maxHeightPx: initMaxHeightPx } =
+        resolveStreamQualityWire(qCfg.qualityPreset, latestQualityWireOptionsRef.current);
+      const initCustomBitrateKbps =
+        qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null;
       void remoteApi
         .subscribeRemoteStream(
           activeHostId,
@@ -7172,6 +7538,17 @@ export default function App() {
               .catch(() => {});
           }
         })
+        .catch(() => {});
+      void remoteApi
+        .setRemoteStreamQuality(
+          activeHostId,
+          targetIdToSub,
+          initWirePreset,
+          reqFps,
+          initMaxHeightPx,
+          initCustomBitrateKbps,
+          autoFpsActive
+        )
         .catch(() => {});
     };
 
@@ -7261,6 +7638,26 @@ export default function App() {
           if (virtualCursorDomRef.current) {
             virtualCursorDomRef.current.style.visibility =
               nextCss === "none" && !hostCursorHiddenRef.current ? "hidden" : "visible";
+          }
+          const cv = canvasRef.current;
+          if (cv && cv.dataset.desktopCursorMode === "remote") {
+            const effectiveCursor =
+              !hostCursorHiddenRef.current && nextCss === "none"
+                ? "none"
+                : nextCss && nextCss !== "none"
+                ? nextCss
+                : "default";
+            if (cv.style.cursor !== effectiveCursor) {
+              cv.style.cursor = effectiveCursor;
+            }
+            const wrap = cv.closest<HTMLElement>(".kr-stage-viewport-wrap");
+            if (
+              wrap &&
+              wrap.dataset.desktopCursorMode === "remote" &&
+              wrap.style.cursor !== effectiveCursor
+            ) {
+              wrap.style.cursor = effectiveCursor;
+            }
           }
           setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
           return;
@@ -8050,6 +8447,21 @@ export default function App() {
         };
         const effectiveModifiers = stickyModifiersRef.current | heldEdgeModifiersRef.current;
         const clickBtnMask = rightClickModeHeldRef.current ? 2 : 1;
+        const projectDesktopTouchClientNorm = (cx: number, cy: number) => {
+          const dm = !isMobileClient() ? stageMetricsRef.current : null;
+          return dm
+            ? projectClientToStageNorm({
+                clientX: cx,
+                clientY: cy,
+                viewportClientLeft: wrapRect.left,
+                viewportClientTop: wrapRect.top,
+                viewportClientWidth: wrapRect.width,
+                viewportClientHeight: wrapRect.height,
+                metrics: dm,
+                cssRotated90: isRot90,
+              })
+            : clientToRemoteNorm(cx, cy, stageRect, viewportRef.current, isRot90);
+        };
 
         // Detect external tablet/phone hardware trackpads (e.g. Vivo Pad5 Pro Magic Keyboard,
         // Android `TouchpadInputMapper`) where hover moves arrive as `pointerType === "mouse"`,
@@ -8189,12 +8601,9 @@ export default function App() {
                 // Direct Touch mode: defer button-down until tap release or unzoomed drag so
                 // 1-finger drag when zoomed (or keyboard-occluded) cleanly pans the screen 1:1
                 // while Virtual Mouse ("大鼠标") handles remote mouse cursor drag!
-                const { nx: rx, ny: ry } = clientToRemoteNorm(
+                const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
                   e.clientX,
-                  e.clientY,
-                  stageRect,
-                  viewportRef.current,
-                  isRot90
+                  e.clientY
                 );
                 const px = Math.round(rx * 65535);
                 const py = Math.round(ry * 65535);
@@ -8300,7 +8709,7 @@ export default function App() {
               const anchor =
                 desktopTouchMode === "trackpad" && virtualCursorRef.current.visible
                   ? { nx: virtualCursorRef.current.x, ny: virtualCursorRef.current.y }
-                  : clientToRemoteNorm(midX, midY, stageRect, viewportRef.current, isRot90);
+                  : projectDesktopTouchClientNorm(midX, midY);
               setVp(
                 pinchZoomAround(
                   viewportRef.current,
@@ -8433,12 +8842,9 @@ export default function App() {
                 return;
               }
               if (!viewOnlyModeRef.current && g.directDownActive) {
-                const { nx: rx, ny: ry } = clientToRemoteNorm(
+                const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
                   e.clientX,
-                  e.clientY,
-                  stageRect,
-                  viewportRef.current,
-                  isRot90
+                  e.clientY
                 );
                 const px = Math.round(rx * 65535);
                 const py = Math.round(ry * 65535);
@@ -8528,12 +8934,9 @@ export default function App() {
           } else if (g.directDownActive) {
             g.directDownActive = false;
             g.touchActionMode = "idle";
-            const { nx: rx, ny: ry } = clientToRemoteNorm(
+            const { nx: rx, ny: ry } = projectDesktopTouchClientNorm(
               e.clientX,
-              e.clientY,
-              stageRect,
-              viewportRef.current,
-              isRot90
+              e.clientY
             );
             const px = Math.round(rx * 65535);
             const py = Math.round(ry * 65535);
@@ -9312,9 +9715,16 @@ export default function App() {
   }, [selectedHostId, activeHostConnected]);
 
   const triggerZeroFrameRelayFailover = useCallback(
-    (hostId: string, preferredTargetId?: string | null): Promise<boolean> => {
+    (
+      hostId: string,
+      preferredTargetId?: string | null,
+      allowOfficialFallback = false
+    ): Promise<boolean> => {
       if (!hostId) return Promise.resolve(false);
-      if (zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId) {
+      if (
+        !allowOfficialFallback &&
+        zeroFrameRelayFailoverPromiseRef.current?.hostId === hostId
+      ) {
         return zeroFrameRelayFailoverPromiseRef.current.promise;
       }
       zeroFrameRelayFailoverHostRef.current = hostId;
@@ -9326,7 +9736,7 @@ export default function App() {
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
       const promise = remoteApi
-        .reconnectHostViaRelay(hostId, savedPin)
+        .reconnectHostViaRelay(hostId, savedPin, allowOfficialFallback)
         .then(async (nextView) => {
           if (!nextView || !nextView.connected) {
             return false;
@@ -9406,6 +9816,21 @@ export default function App() {
           return true;
         })
         .catch((err) => {
+          const fb = parseFallbackConsentError(err);
+          if (fb && !allowOfficialFallback) {
+            setFallbackConsentPrompt({
+              relayName: fb.relayName,
+              detail: fb.detail,
+              targetLabel: curHost?.host_name,
+              onApproveOnce: () => {
+                void remoteApi
+                  .reconnectHostViaRelay(hostId, savedPin, true)
+                  .then(() => refreshHosts())
+                  .catch((retryErr) => showToast(localizeRemoteError(retryErr, t)));
+              },
+            });
+            return false;
+          }
           logDiag(
             "warn",
             "video.failover",
@@ -9422,7 +9847,7 @@ export default function App() {
       zeroFrameRelayFailoverPromiseRef.current = { hostId, promise };
       return promise;
     },
-    []
+    [refreshHosts, showToast, t]
   );
   triggerZeroFrameRelayFailoverRef.current = triggerZeroFrameRelayFailover;
 
@@ -9858,7 +10283,8 @@ export default function App() {
             const anchorViewX = e.clientX - wrapRect.left;
             const anchorViewY = e.clientY - wrapRect.top;
             const factor = Math.exp(-e.deltaY * 0.0045);
-            const nextScale = metrics.effectivePhysicalScale * factor;
+            const prevScale = metrics.effectivePhysicalScale;
+            const nextScale = prevScale * factor;
             const nextState = zoomStageAtAnchor({
               prevMetrics: metrics,
               nextPhysicalScale: nextScale,
@@ -9867,6 +10293,13 @@ export default function App() {
             });
             stageViewportStateRef.current = nextState;
             setStageViewportState(nextState);
+            saveStageDisplayPreferences(activeHostIdRef.current, {
+              scaleMode: "custom",
+              customPhysicalScale: nextState.customPhysicalScale,
+            });
+            if (nextState.customPhysicalScale > prevScale + 0.005) {
+              requestScaleUpgradeKeyframe(180);
+            }
             return;
           }
         }
@@ -9902,8 +10335,14 @@ export default function App() {
     }
     committedViewportRef.current = DEFAULT_VIEWPORT;
     setViewport(DEFAULT_VIEWPORT);
-    stageViewportStateRef.current = DEFAULT_STAGE_VIEWPORT_STATE;
-    setStageViewportState(DEFAULT_STAGE_VIEWPORT_STATE);
+    setStageViewportState((prev) => {
+      const next: StageViewportState = {
+        ...prev,
+        panOffset: { x: 0, y: 0 },
+      };
+      stageViewportStateRef.current = next;
+      return next;
+    });
   }, []);
 
   const handleSelectStageTarget = useCallback(
@@ -10137,6 +10576,11 @@ export default function App() {
       if (nextFps !== undefined) {
         setTargetStreamFps(isDynamicFps ? null : nextFps);
       }
+      saveStageDisplayPreferences(activeHost?.host_id ?? activeHostIdRef.current, {
+        qualityPreset: preset,
+        customBitrateMbps: customMbps,
+        userStreamFps: resolvedUserFps,
+      });
       if (!activeHost || !activeTarget) return;
       const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
         preset,
@@ -10472,10 +10916,6 @@ export default function App() {
     targetMenu?: SettingsMenuSection,
     opts?: { toggleIfActive?: boolean }
   ) => {
-    if (isMobileClient()) {
-      setActiveSection("settings");
-      return;
-    }
     const validMenu = typeof targetMenu === "string" ? targetMenu : undefined;
     if (validMenu) {
       setSettingsMenuRequest((prev) => ({
@@ -10483,12 +10923,225 @@ export default function App() {
         seq: prev.seq + 1,
       }));
     }
+    if (isMobileClient()) {
+      setActiveSection("settings");
+      return;
+    }
     if (activeSection === "settings" && opts?.toggleIfActive && !validMenu) {
       setActiveSection(prevNonSettingsSectionRef.current || "devices");
       return;
     }
     setActiveSection("settings");
   };
+
+  const handleUpdateRelaySyncSettings = useCallback(
+    async (opts: {
+      enabled?: boolean;
+      includeKeys?: boolean;
+      passphrase?: string | null;
+      wipeCloudCopy?: boolean;
+    }) => {
+      if (opts.wipeCloudCopy) {
+        setRelaySyncEnabled(false);
+        relaySyncEnabledRef.current = false;
+        setCloudE2eeNeedsUnlock(false);
+        localRelaySyncOptOutRef.current = true;
+        try {
+          window.localStorage.setItem("kuku-remote-relay-sync-local-optout", "1");
+        } catch {
+          // ignore storage error
+        }
+        await remoteApi
+          .syncUiPreferences({ relaySyncEnabled: false })
+          .catch(() => {});
+        await pushCloudPrefsNow({ syncEnabled: false }).catch((err) =>
+          showToast(String(err))
+        );
+        setHasCloudRelaySyncEnvelope(false);
+        showToast(t("relaySync.cloudCopyWipedToast"));
+        return;
+      }
+
+      const nextEnabled =
+        opts.enabled !== undefined ? opts.enabled : relaySyncEnabledRef.current;
+      const nextIncludeKeys =
+        opts.includeKeys !== undefined
+          ? opts.includeKeys
+          : relaySyncIncludeKeysRef.current;
+      let nextPass = relaySyncPassphraseRef.current;
+
+      if (opts.passphrase !== undefined) {
+        const cleanPass = opts.passphrase && opts.passphrase.trim() ? opts.passphrase.trim() : null;
+        await remoteApi.setRelaySyncPassphrase(cleanPass);
+        setRelaySyncPassphraseState(cleanPass);
+        relaySyncPassphraseRef.current = cleanPass;
+        nextPass = cleanPass;
+        if (cleanPass) {
+          showToast(t("relaySync.passphraseSavedToast"));
+        }
+      }
+
+      setRelaySyncEnabled(nextEnabled);
+      relaySyncEnabledRef.current = nextEnabled;
+      setRelaySyncIncludeKeys(nextIncludeKeys);
+      relaySyncIncludeKeysRef.current = nextIncludeKeys;
+
+      if (!nextEnabled) {
+        localRelaySyncOptOutRef.current = true;
+        try {
+          window.localStorage.setItem("kuku-remote-relay-sync-local-optout", "1");
+        } catch {
+          // ignore storage error
+        }
+      } else {
+        localRelaySyncOptOutRef.current = false;
+        try {
+          window.localStorage.removeItem("kuku-remote-relay-sync-local-optout");
+        } catch {
+          // ignore storage error
+        }
+      }
+
+      await remoteApi
+        .syncUiPreferences({
+          relaySyncEnabled: nextEnabled,
+          relaySyncIncludeKeys: nextIncludeKeys,
+        })
+        .catch(() => {});
+
+      if (!nextEnabled) {
+        return;
+      }
+
+      // Before pushing local nodes on opt-in, merge any existing cloud envelope first so
+      // turning sync ON on a second device never clobbers nodes uploaded by Device A.
+      let mergedNodes = selfHostedNodesLatestRef.current;
+      const existingEnv = parseCloudClientPreferences(
+        accountLatestRef.current?.client_prefs_json
+      )?.selfHostedRelays;
+      if (existingEnv?.enabled) {
+        if (existingEnv.mode === "e2ee" && existingEnv.encryptedBundle) {
+          if (nextPass) {
+            try {
+              const decoded = await decodeRelayBundleCode(
+                existingEnv.encryptedBundle,
+                nextPass
+              );
+              const { merged, mergedDeletedIds, changedLocal } =
+                mergeSelfHostedRelayLists(
+                  mergedNodes,
+                  decoded,
+                  existingEnv.deletedIds,
+                  loadRelayTombstones()
+                );
+              saveRelayTombstones(mergedDeletedIds);
+              if (changedLocal) {
+                mergedNodes = await remoteApi.replaceSelfHostedRelays(merged);
+                setSelfHostedNodes(mergedNodes);
+              }
+              setCloudE2eeNeedsUnlock(false);
+            } catch {
+              setCloudE2eeNeedsUnlock(true);
+              return;
+            }
+          } else if (nextIncludeKeys) {
+            setCloudE2eeNeedsUnlock(true);
+            return;
+          }
+        } else if (existingEnv.mode === "metadata_only" && existingEnv.nodes) {
+          const { merged, mergedDeletedIds, changedLocal } =
+            mergeSelfHostedRelayLists(
+              mergedNodes,
+              existingEnv.nodes as SelfHostedRelayNode[],
+              existingEnv.deletedIds,
+              loadRelayTombstones()
+            );
+          saveRelayTombstones(mergedDeletedIds);
+          if (changedLocal) {
+            mergedNodes = await remoteApi.replaceSelfHostedRelays(merged);
+            setSelfHostedNodes(mergedNodes);
+          }
+        }
+      }
+
+      if (nextIncludeKeys && !nextPass) {
+        return;
+      }
+      await pushCloudPrefsNow({
+        nodes: mergedNodes,
+        syncEnabled: true,
+        includeKeys: nextIncludeKeys,
+        passphrase: nextPass,
+      }).catch((err) => showToast(String(err)));
+    },
+    [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUnlockCloudRelaySync = useCallback(
+    async (passphrase: string): Promise<boolean> => {
+      const cleanPass = passphrase.trim();
+      if (!cleanPass) return false;
+      const env = parseCloudClientPreferences(
+        accountLatestRef.current?.client_prefs_json
+      )?.selfHostedRelays;
+      if (!env?.enabled || !env.encryptedBundle) {
+        await remoteApi.setRelaySyncPassphrase(cleanPass);
+        setRelaySyncPassphraseState(cleanPass);
+        relaySyncPassphraseRef.current = cleanPass;
+        setCloudE2eeNeedsUnlock(false);
+        return true;
+      }
+      try {
+        const remoteNodes = await decodeRelayBundleCode(
+          env.encryptedBundle,
+          cleanPass
+        );
+        await remoteApi.setRelaySyncPassphrase(cleanPass);
+        setRelaySyncPassphraseState(cleanPass);
+        relaySyncPassphraseRef.current = cleanPass;
+        setCloudE2eeNeedsUnlock(false);
+        setRelaySyncEnabled(true);
+        relaySyncEnabledRef.current = true;
+        setRelaySyncIncludeKeys(true);
+        relaySyncIncludeKeysRef.current = true;
+        localRelaySyncOptOutRef.current = false;
+        try {
+          window.localStorage.removeItem("kuku-remote-relay-sync-local-optout");
+        } catch {
+          // ignore
+        }
+        await remoteApi
+          .syncUiPreferences({
+            relaySyncEnabled: true,
+            relaySyncIncludeKeys: true,
+          })
+          .catch(() => {});
+
+        const curLocal = await remoteApi
+          .listSelfHostedRelays()
+          .catch(() => selfHostedNodesLatestRef.current);
+        const { merged, mergedDeletedIds } = mergeSelfHostedRelayLists(
+          curLocal,
+          remoteNodes,
+          env.deletedIds,
+          loadRelayTombstones()
+        );
+        saveRelayTombstones(mergedDeletedIds);
+        const saved = await remoteApi.replaceSelfHostedRelays(merged);
+        setSelfHostedNodes(saved);
+        if (saved.length > remoteNodes.length) {
+          scheduleCloudPrefsUpload(undefined, undefined, saved);
+        }
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        showToast(t("relaySync.unlockedSyncedToast", { count: saved.length }));
+        return true;
+      } catch {
+        showToast(t("relaySync.errDecryptFailed"));
+        return false;
+      }
+    },
+    [scheduleCloudPrefsUpload, showToast, t]
+  );
 
   const handleToggleWallPin = useCallback(
     (item: {
@@ -10516,7 +11169,7 @@ export default function App() {
       if (wallConnectingHostIds.has(hostId)) return;
       manualDisconnectIdsRef.current.delete(hostId);
 
-      const attemptWallConnect = async (pinOverride?: string) => {
+      const attemptWallConnect = async (pinOverride?: string, allowFallback = false) => {
         setWallConnectingHostIds((prev) => {
           if (prev.has(hostId)) return prev;
           const next = new Set(prev);
@@ -10528,8 +11181,11 @@ export default function App() {
             const view = await remoteApi.smartConnectMeshNode(
               tile.cloudNode,
               pinOverride ?? "",
-              selectedSelfHostedId || null,
-              selectedOfficialNodeId || null
+              effectiveSelfHostedRelayId,
+              selectedOfficialNodeId || null,
+              false,
+              false,
+              allowFallback
             );
             setPinPrompt(null);
             setPinPromptError(null);
@@ -10556,13 +11212,25 @@ export default function App() {
           const bms = await remoteApi.listSavedBookmarks();
           setBookmarks(bms);
         } catch (err) {
+          const fb = parseFallbackConsentError(err);
+          if (fb && !allowFallback) {
+            setFallbackConsentPrompt({
+              relayName: fb.relayName,
+              detail: fb.detail,
+              targetLabel: tile.displayTitle,
+              onApproveOnce: () => {
+                void attemptWallConnect(pinOverride, true);
+              },
+            });
+            return;
+          }
           if (isPinAuthError(err)) {
             setPinPromptInput("");
             setPinPromptError(pinOverride ? formatConnectError(err) : null);
             setPinPrompt({
               label: tile.displayTitle,
               retryWithPin: (enteredPin) => {
-                void attemptWallConnect(enteredPin);
+                void attemptWallConnect(enteredPin, allowFallback);
               },
             });
             return;
@@ -10582,10 +11250,10 @@ export default function App() {
     },
     [
       activateConnectedHost,
+      effectiveSelfHostedRelayId,
       formatConnectError,
       isPinAuthError,
       selectedOfficialNodeId,
-      selectedSelfHostedId,
       showToast,
       wallConnectingHostIds,
     ]
@@ -10698,7 +11366,8 @@ export default function App() {
     node: MeshNodeSummary,
     targetId?: string,
     dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window",
-    viewOnly = false
+    viewOnly = false,
+    allowOfficialFallback = false
   ) => {
     setViewOnlyMode(viewOnly);
     try {
@@ -10744,8 +11413,11 @@ export default function App() {
       .smartConnectMeshNode(
         node,
         "",
-        selectedSelfHostedId || null,
-        selectedOfficialNodeId || null
+        effectiveSelfHostedRelayId,
+        selectedOfficialNodeId || null,
+        false,
+        false,
+        allowOfficialFallback
       )
       .then((view) => {
         if (mySeq !== connectSeqRef.current) {
@@ -10762,6 +11434,18 @@ export default function App() {
         setPendingStageConnect(null);
         if (immediateToStage) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+        }
+        const fb = parseFallbackConsentError(e);
+        if (fb && !allowOfficialFallback) {
+          setFallbackConsentPrompt({
+            relayName: fb.relayName,
+            detail: fb.detail,
+            targetLabel: node.display_name,
+            onApproveOnce: () => {
+              handleConnectCloudMesh(node, targetId, dest, viewOnly, true);
+            },
+          });
+          return;
         }
         if (isPinAuthError(e) || isRateLimitedAuthError(e)) {
           setPinInput("");
@@ -10807,7 +11491,7 @@ export default function App() {
   );
 
   const handleEnableAndConnectSecondDisplay = useCallback(
-    async (params: WirelessSecondDisplayLaunchParams) => {
+    async (params: WirelessSecondDisplayLaunchParams, allowOfficialFallback = false) => {
       setWirelessSecondDisplayBusy(true);
       try {
         let hostView: ConnectedHostView;
@@ -10817,8 +11501,11 @@ export default function App() {
           hostView = await remoteApi.smartConnectMeshNode(
             params.option.cloudNode,
             "",
-            selectedSelfHostedId || null,
-            selectedOfficialNodeId || null
+            effectiveSelfHostedRelayId,
+            selectedOfficialNodeId || null,
+            false,
+            false,
+            allowOfficialFallback
           );
         } else {
           throw new Error("Host is not connected");
@@ -10888,16 +11575,28 @@ export default function App() {
         setActiveSection("stage");
         showToast(t("secondDisplay.connectedToast", { name: hostView.host_name }));
       } catch (err) {
+        const fb = parseFallbackConsentError(err);
+        if (fb && !allowOfficialFallback) {
+          setFallbackConsentPrompt({
+            relayName: fb.relayName,
+            detail: fb.detail,
+            targetLabel: params.option.cloudNode?.display_name,
+            onApproveOnce: () => {
+              void handleEnableAndConnectSecondDisplay(params, true);
+            },
+          });
+          return;
+        }
         showToast(localizeRemoteError(err, t));
       } finally {
         setWirelessSecondDisplayBusy(false);
       }
     },
     [
+      effectiveSelfHostedRelayId,
       handleSelectStageTarget,
       refreshHosts,
       selectedOfficialNodeId,
-      selectedSelfHostedId,
       showToast,
       t,
       trackCreatedVirtualDisplay,
@@ -11770,7 +12469,7 @@ export default function App() {
       stageViewportState={stageViewportState}
       stageMetricsRef={stageMetricsRef}
       minimapCanvasRef={minimapCanvasRef}
-      onChangeStageScaleMode={(mode) => {
+      onChangeStageScaleMode={(mode, opts) => {
         setStageViewportState((prev) => {
           const next: StageViewportState = {
             ...prev,
@@ -11780,13 +12479,24 @@ export default function App() {
           stageViewportStateRef.current = next;
           return next;
         });
+        if (!opts?.transient) {
+          saveStageDisplayPreferences(activeHostIdRef.current, {
+            scaleMode: mode,
+          });
+        }
+        if (mode === "actual_1_1" || mode === "stretch") {
+          requestScaleUpgradeKeyframe(0);
+        }
       }}
       onChangeCustomPhysicalScale={(nextScale) => {
+        const clampedScale = clampPhysicalScale(nextScale);
         const metrics = stageMetricsRef.current;
+        const prevEffScale =
+          metrics?.effectivePhysicalScale ?? stageViewportStateRef.current.customPhysicalScale;
         if (metrics) {
           const next = zoomStageAtAnchor({
             prevMetrics: metrics,
-            nextPhysicalScale: nextScale,
+            nextPhysicalScale: clampedScale,
             anchorViewX: metrics.displayWidth * 0.5,
             anchorViewY: metrics.displayHeight * 0.5,
           });
@@ -11797,11 +12507,18 @@ export default function App() {
             const next: StageViewportState = {
               ...prev,
               scaleMode: "custom",
-              customPhysicalScale: nextScale,
+              customPhysicalScale: clampedScale,
             };
             stageViewportStateRef.current = next;
             return next;
           });
+        }
+        saveStageDisplayPreferences(activeHostIdRef.current, {
+          scaleMode: "custom",
+          customPhysicalScale: clampedScale,
+        });
+        if (clampedScale > prevEffScale + 0.005) {
+          requestScaleUpgradeKeyframe(120);
         }
       }}
       onChangeStagePanOffset={(nextPan) => {
@@ -12001,7 +12718,7 @@ export default function App() {
       selfHostedNodes={selfHostedNodes}
       selectedSelfHostedId={selectedSelfHostedId}
       setSelectedSelfHostedId={(val) => {
-        setSelectedSelfHostedId(val);
+        handleChangeSelectedSelfHostedId(val);
         window.setTimeout(() => {
           void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
         }, 120);
@@ -12202,11 +12919,17 @@ export default function App() {
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       }}
       onRemoveSelfHostedRelay={(id) => {
+        recordRelayTombstone(id);
         void remoteApi
           .removeSelfHostedRelay(id)
           .then((next) => {
             setSelfHostedNodes(next);
-            if (selectedSelfHostedId === id) setSelectedSelfHostedId("");
+            if (selectedSelfHostedId === id) {
+              handleChangeSelectedSelfHostedId("");
+            }
+            if (relaySyncEnabledRef.current) {
+              scheduleCloudPrefsUpload(undefined, undefined, next);
+            }
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
           .catch((e) => showToast(String(e)));
@@ -12216,24 +12939,77 @@ export default function App() {
           .updateSelfHostedRelayLinkMode(id, linkMode)
           .then((next) => {
             setSelfHostedNodes(next);
+            if (relaySyncEnabledRef.current) {
+              scheduleCloudPrefsUpload(undefined, undefined, next);
+            }
           })
           .catch((e) => showToast(String(e)));
       }}
-      onAddSelfHostedRelay={async ({ name, wsUrl, accessToken, serverPubkeyHex, linkMode }) => {
+      onUpdateSelfHostedRelay={(patch) => {
+        void remoteApi
+          .updateSelfHostedRelay(patch)
+          .then((next) => {
+            setSelfHostedNodes(next);
+            if (relaySyncEnabledRef.current) {
+              scheduleCloudPrefsUpload(undefined, undefined, next);
+            }
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+          })
+          .catch((e) => showToast(String(e)));
+      }}
+      onAddSelfHostedRelay={async ({
+        name,
+        wsUrl,
+        accessToken,
+        serverPubkeyHex,
+        linkMode,
+        connectionMode,
+      }) => {
         const next = await remoteApi.addSelfHostedRelay(
           name,
           wsUrl,
           accessToken,
           serverPubkeyHex,
-          linkMode
+          linkMode,
+          connectionMode
         );
         setSelfHostedNodes(next);
-        if (next.length > 0) {
-          setSelectedSelfHostedId(next[next.length - 1].id);
+        const created = next.length > 0 ? next[next.length - 1] : undefined;
+        if (created) {
+          handleChangeSelectedSelfHostedId(created.id);
+        }
+        if (relaySyncEnabledRef.current) {
+          scheduleCloudPrefsUpload(undefined, undefined, next);
         }
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
         showToast(t("relayDeploy.addedNodeToast"));
+        return created;
       }}
+      onImportRelayBundleCode={async (code, passphrase) => {
+        const next = await remoteApi.importSelfHostedRelayCode(code, passphrase);
+        setSelfHostedNodes(next);
+        if (
+          !selectedSelfHostedId &&
+          next.length > 0
+        ) {
+          handleChangeSelectedSelfHostedId(next[next.length - 1].id);
+        }
+        if (relaySyncEnabledRef.current) {
+          scheduleCloudPrefsUpload(undefined, undefined, next);
+        }
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        return next;
+      }}
+      onExportRelayBundleCode={(ids, passphrase) =>
+        remoteApi.exportSelfHostedRelayCode(ids, passphrase)
+      }
+      relaySyncEnabled={relaySyncEnabled}
+      relaySyncIncludeKeys={relaySyncIncludeKeys}
+      hasRelaySyncPassphrase={Boolean(relaySyncPassphrase && relaySyncPassphrase.trim())}
+      cloudE2eeNeedsUnlock={cloudE2eeNeedsUnlock}
+      hasCloudRelaySyncEnvelope={hasCloudRelaySyncEnvelope}
+      onUpdateRelaySyncSettings={handleUpdateRelaySyncSettings}
+      onUnlockCloudRelaySync={handleUnlockCloudRelaySync}
       onShowToast={showToast}
       onOpenAddModal={() => {
         setAddDeviceInitialTab("lan");
@@ -12311,7 +13087,7 @@ export default function App() {
         setSelectedOfficialNodeId={setSelectedOfficialNodeId}
         selfHostedNodes={selfHostedNodes}
         selectedSelfHostedId={selectedSelfHostedId}
-        setSelectedSelfHostedId={setSelectedSelfHostedId}
+        setSelectedSelfHostedId={handleChangeSelectedSelfHostedId}
         shNameInput={shNameInput}
         setShNameInput={setShNameInput}
         shUrlInput={shUrlInput}
@@ -12379,10 +13155,22 @@ export default function App() {
         onAddSelfHosted={() => {
           if (!shUrlInput.trim()) return;
           void remoteApi
-            .addSelfHostedRelay(shNameInput, shUrlInput, shKeyInput, shPubkeyInput, shLinkModeInput)
+            .addSelfHostedRelay(
+              shNameInput,
+              shUrlInput,
+              shKeyInput,
+              shPubkeyInput,
+              shLinkModeInput,
+              "auto"
+            )
             .then((next) => {
               setSelfHostedNodes(next);
-              if (next.length > 0) setSelectedSelfHostedId(next[next.length - 1].id);
+              if (next.length > 0) {
+                handleChangeSelectedSelfHostedId(next[next.length - 1].id);
+              }
+              if (relaySyncEnabledRef.current) {
+                scheduleCloudPrefsUpload(undefined, undefined, next);
+              }
               setShNameInput("");
               setShUrlInput("");
               setShKeyInput("");
@@ -12393,7 +13181,9 @@ export default function App() {
             .catch((e) => showToast(String(e)));
         }}
         onConnectSelfHostedRoom={() => {
-          const picked = selfHostedNodes.find((s) => s.id === selectedSelfHostedId);
+          const picked = selfHostedNodes.find(
+            (s) => s.id === (effectiveSelfHostedRelayId ?? selectedSelfHostedId)
+          );
           const wsUrl = picked?.ws_url ?? shUrlInput.trim();
           const tok = picked?.access_token ?? shKeyInput;
           const roomVal = shRoomInput.trim();
@@ -12586,7 +13376,23 @@ export default function App() {
                     <input
                       className="kr-input"
                       value={privateNodeInput}
-                      onChange={(e) => setPrivateNodeInput(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (isEncryptedRelayBundleCode(nextVal)) {
+                          showToast(t("relaySync.errEncryptedUseImportBtn"));
+                          return;
+                        }
+                        const parsed = decodeRelayQuickCodeSync(nextVal);
+                        if (parsed && parsed.length > 0) {
+                          setPrivateNodeInput(parsed[0].ws_url);
+                          if (parsed[0].access_token) {
+                            setPrivateKeyInput(parsed[0].access_token);
+                          }
+                          showToast(t("relayDeploy.codeParsedToast"));
+                          return;
+                        }
+                        setPrivateNodeInput(nextVal);
+                      }}
                       placeholder={t("hosts.privateNodePlaceholder")}
                     />
                     <input
@@ -13081,51 +13887,89 @@ export default function App() {
           } else if (target.meshNode) {
             const n = target.meshNode;
             const dest = target.meshDest ?? "window";
-            const mySeq = ++connectSeqRef.current;
-            setConnecting(true);
-            setPendingStageConnect({
-              seq: mySeq,
-              hostId: n.device_id,
-              label: n.display_name,
-              subtitle: n.os_platform,
-              dest,
-            });
-            const immediateToStage =
-              dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux";
-            if (immediateToStage) {
-              selectedHostIdRef.current = null;
-              setSelectedHostId(null);
-              setSelectedTargetId(null);
-              setActiveSection("stage");
-            }
-            void remoteApi
-              .smartConnectMeshNode(
-                n,
-                pin,
-                selectedSelfHostedId || null,
-                selectedOfficialNodeId || null
-              )
-              .then((view) => {
-                if (mySeq !== connectSeqRef.current) return;
-                setPendingStageConnect(null);
-                return activateConnectedHost(view, target.meshTargetId, dest);
-              })
-              .catch((err) => {
-                if (mySeq !== connectSeqRef.current) return;
-                setPendingStageConnect(null);
-                if (immediateToStage) {
-                  setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
-                }
-                if (isPinAuthError(err)) {
-                  setPinPromptInput("");
-                  setPinPrompt(target);
-                }
-                showToast(formatConnectError(err));
-              })
-              .finally(() => {
-                if (mySeq === connectSeqRef.current) setConnecting(false);
+            const runPinnedMeshConnect = (allowFallback: boolean) => {
+              const mySeq = ++connectSeqRef.current;
+              setConnecting(true);
+              setPendingStageConnect({
+                seq: mySeq,
+                hostId: n.device_id,
+                label: n.display_name,
+                subtitle: n.os_platform,
+                dest,
               });
+              const immediateToStage =
+                dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux";
+              if (immediateToStage) {
+                selectedHostIdRef.current = null;
+                setSelectedHostId(null);
+                setSelectedTargetId(null);
+                setActiveSection("stage");
+              }
+              void remoteApi
+                .smartConnectMeshNode(
+                  n,
+                  pin,
+                  effectiveSelfHostedRelayId,
+                  selectedOfficialNodeId || null,
+                  false,
+                  false,
+                  allowFallback
+                )
+                .then((view) => {
+                  if (mySeq !== connectSeqRef.current) return;
+                  setPendingStageConnect(null);
+                  return activateConnectedHost(view, target.meshTargetId, dest);
+                })
+                .catch((err) => {
+                  if (mySeq !== connectSeqRef.current) return;
+                  setPendingStageConnect(null);
+                  if (immediateToStage) {
+                    setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+                  }
+                  const fb = parseFallbackConsentError(err);
+                  if (fb && !allowFallback) {
+                    setFallbackConsentPrompt({
+                      relayName: fb.relayName,
+                      detail: fb.detail,
+                      targetLabel: n.display_name,
+                      onApproveOnce: () => runPinnedMeshConnect(true),
+                    });
+                    return;
+                  }
+                  if (isPinAuthError(err)) {
+                    setPinPromptInput("");
+                    setPinPrompt(target);
+                  }
+                  showToast(formatConnectError(err));
+                })
+                .finally(() => {
+                  if (mySeq === connectSeqRef.current) setConnecting(false);
+                });
+            };
+            runPinnedMeshConnect(false);
           }
+        }}
+        t={t}
+      />
+
+      <SelfHostedFallbackConsentModal
+        prompt={fallbackConsentPrompt}
+        busy={fallbackConsentBusy}
+        onCancel={() => {
+          setFallbackConsentBusy(false);
+          setFallbackConsentPrompt(null);
+        }}
+        onOpenRelaySettings={() => {
+          setFallbackConsentBusy(false);
+          setFallbackConsentPrompt(null);
+          openSettings("private_net");
+        }}
+        onApproveOnce={() => {
+          const cur = fallbackConsentPrompt;
+          if (!cur) return;
+          setFallbackConsentBusy(false);
+          setFallbackConsentPrompt(null);
+          cur.onApproveOnce();
         }}
         t={t}
       />
@@ -13452,12 +14296,34 @@ export default function App() {
             await remoteApi.smartConnectMeshNode(
               matchedNode,
               pinInput,
-              selectedSelfHostedId || null,
+              effectiveSelfHostedRelayId,
               selectedOfficialNodeId || null
             );
             await refreshHosts();
             return true;
-          } catch {
+          } catch (err) {
+            const fb = parseFallbackConsentError(err);
+            if (fb) {
+              setFallbackConsentPrompt({
+                relayName: fb.relayName,
+                detail: fb.detail,
+                targetLabel: matchedNode.display_name,
+                onApproveOnce: () => {
+                  void remoteApi
+                    .smartConnectMeshNode(
+                      matchedNode,
+                      pinInput,
+                      effectiveSelfHostedRelayId,
+                      selectedOfficialNodeId || null,
+                      false,
+                      false,
+                      true
+                    )
+                    .then(() => refreshHosts())
+                    .catch((retryErr) => showToast(localizeRemoteError(retryErr, t)));
+                },
+              });
+            }
             return false;
           }
         }

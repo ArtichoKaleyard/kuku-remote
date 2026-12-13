@@ -22,9 +22,14 @@ import {
   clampFloatingBallPosition,
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
+  DEFAULT_STAGE_DISPLAY_PREFS,
   DEFAULT_STAGE_SHORTCUT_PREFS,
   isDesktopTopBarEffectivelyPinned,
+  loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
+  MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  resolveInitialStageDisplayPrefs,
+  saveStageDisplayPreferences,
   saveStageShortcutPreferences,
 } from "./stageViewportPreferences.ts";
 
@@ -189,5 +194,98 @@ void describe("stageViewportPreferences top bar anti-misclick modes", () => {
     });
     assert.equal(leftEdge.right, 1222);
     assert.equal(leftEdge.snappedLeft, true);
+  });
+});
+
+void describe("stageViewportPreferences per-host & global stage display persistence", () => {
+  void it("falls back from per-host -> globalDefault -> built-in adaptive default across simulated window reopens", () => {
+    installMockWindow();
+
+    // Fresh boot with no saved prefs -> built-in default
+    assert.deepEqual(resolveInitialStageDisplayPrefs("host-alpha"), DEFAULT_STAGE_DISPLAY_PREFS);
+    assert.deepEqual(resolveInitialStageDisplayPrefs(null), DEFAULT_STAGE_DISPLAY_PREFS);
+
+    // User switches host-alpha to Actual 1:1 + Original quality + 120 FPS
+    saveStageDisplayPreferences(
+      "host-alpha",
+      {
+        scaleMode: "actual_1_1",
+        qualityPreset: "original",
+        userStreamFps: 120,
+      },
+      1000
+    );
+
+    // Reopening host-alpha in a dedicated `?view=vm&hostId=host-alpha` window restores exact per-host prefs
+    const alphaReopened = resolveInitialStageDisplayPrefs("host-alpha");
+    assert.equal(alphaReopened.scaleMode, "actual_1_1");
+    assert.equal(alphaReopened.qualityPreset, "original");
+    assert.equal(alphaReopened.userStreamFps, 120);
+    assert.equal(alphaReopened.customBitrateMbps, null);
+
+    // Connecting to a brand-new host-beta inherits the user's latest globalDefault preference
+    const betaFirstOpen = resolveInitialStageDisplayPrefs("host-beta");
+    assert.equal(betaFirstOpen.scaleMode, "actual_1_1");
+    assert.equal(betaFirstOpen.qualityPreset, "original");
+    assert.equal(betaFirstOpen.userStreamFps, 120);
+
+    // Customizing host-beta to Stretch + 1080p + 12 Mbps does NOT overwrite host-alpha's per-host Actual 1:1!
+    saveStageDisplayPreferences(
+      "host-beta",
+      {
+        scaleMode: "stretch",
+        qualityPreset: "p1080",
+        customBitrateMbps: 12.5,
+        userStreamFps: null,
+      },
+      2000
+    );
+
+    const alphaAfterBeta = resolveInitialStageDisplayPrefs("host-alpha");
+    assert.equal(alphaAfterBeta.scaleMode, "actual_1_1");
+    assert.equal(alphaAfterBeta.qualityPreset, "original");
+    assert.equal(alphaAfterBeta.userStreamFps, 120);
+
+    const betaReopened = resolveInitialStageDisplayPrefs("host-beta");
+    assert.equal(betaReopened.scaleMode, "stretch");
+    assert.equal(betaReopened.qualityPreset, "p1080");
+    assert.equal(betaReopened.customBitrateMbps, 12.5);
+    assert.equal(betaReopened.userStreamFps, null);
+
+    // Brand-new host-gamma inherits latest globalDefault ("stretch", "p1080", 12.5 Mbps)
+    const gammaFirstOpen = resolveInitialStageDisplayPrefs("host-gamma");
+    assert.equal(gammaFirstOpen.scaleMode, "stretch");
+    assert.equal(gammaFirstOpen.qualityPreset, "p1080");
+    assert.equal(gammaFirstOpen.customBitrateMbps, 12.5);
+  });
+
+  void it("clamps customPhysicalScale and prunes per-host map via 128-entry LRU", () => {
+    installMockWindow();
+
+    for (let i = 1; i <= 135; i++) {
+      saveStageDisplayPreferences(
+        `host-${i}`,
+        {
+          scaleMode: "custom",
+          customPhysicalScale: 0.5 + (i % 10) * 0.1,
+        },
+        10_000 + i
+      );
+    }
+
+    const store = loadStageDisplayPreferencesStore();
+    const keys = Object.keys(store.byHost);
+    assert.equal(keys.length, MAX_STAGE_DISPLAY_HOST_ENTRIES);
+    assert.equal("host-1" in store.byHost, false);
+    assert.equal("host-7" in store.byHost, false);
+    assert.equal("host-8" in store.byHost, true);
+    assert.equal("host-135" in store.byHost, true);
+
+    // Out-of-range scale values are safely clamped to [0.25, 4.0]
+    const clamped = saveStageDisplayPreferences("host-135", {
+      scaleMode: "custom",
+      customPhysicalScale: 99,
+    });
+    assert.equal(clamped.customPhysicalScale, 4.0);
   });
 });

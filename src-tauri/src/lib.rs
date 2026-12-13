@@ -1427,6 +1427,12 @@ pub struct UiPreferencesView {
     pub keep_connection_on_stage_exit: bool,
     #[serde(default = "ui_pref_default_true")]
     pub mobile_auto_pip_on_background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_self_hosted_relay_id: Option<String>,
+    #[serde(default)]
+    pub relay_sync_enabled: bool,
+    #[serde(default)]
+    pub relay_sync_include_keys: bool,
 }
 
 impl Default for UiPreferencesView {
@@ -1437,6 +1443,9 @@ impl Default for UiPreferencesView {
             prefer_official_relay_only: false,
             keep_connection_on_stage_exit: true,
             mobile_auto_pip_on_background: true,
+            preferred_self_hosted_relay_id: None,
+            relay_sync_enabled: false,
+            relay_sync_include_keys: false,
         }
     }
 }
@@ -1456,6 +1465,24 @@ fn sanitize_pref_token(raw: &str) -> Option<String> {
     }
 }
 
+fn sanitize_relay_pref_id(raw: &str) -> Option<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("__auto__") {
+        return Some(None);
+    }
+    if trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
+    {
+        Some(Some(trimmed.to_owned()))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
     fs::read_to_string(data_dir.join("ui_preferences.json"))
         .ok()
@@ -1463,6 +1490,7 @@ pub(crate) fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_ui_preferences(
     data_dir: &Path,
     language: Option<&str>,
@@ -1470,6 +1498,9 @@ pub(crate) fn save_ui_preferences(
     prefer_official_relay_only: Option<bool>,
     keep_connection_on_stage_exit: Option<bool>,
     mobile_auto_pip_on_background: Option<bool>,
+    preferred_self_hosted_relay_id: Option<&str>,
+    relay_sync_enabled: Option<bool>,
+    relay_sync_include_keys: Option<bool>,
 ) -> UiPreferencesView {
     let mut prefs = load_ui_preferences(data_dir);
     if let Some(lang) = language.and_then(sanitize_pref_token) {
@@ -1487,6 +1518,15 @@ pub(crate) fn save_ui_preferences(
     }
     if let Some(auto_pip) = mobile_auto_pip_on_background {
         prefs.mobile_auto_pip_on_background = auto_pip;
+    }
+    if let Some(next_relay_id) = preferred_self_hosted_relay_id.and_then(sanitize_relay_pref_id) {
+        prefs.preferred_self_hosted_relay_id = next_relay_id;
+    }
+    if let Some(sync_en) = relay_sync_enabled {
+        prefs.relay_sync_enabled = sync_en;
+    }
+    if let Some(sync_keys) = relay_sync_include_keys {
+        prefs.relay_sync_include_keys = sync_keys;
     }
     if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let tmp = data_dir.join("ui_preferences.json.tmp");
@@ -3148,6 +3188,13 @@ pub fn run() {
             commands::list_official_relay_nodes,
             commands::list_self_hosted_relays,
             commands::add_self_hosted_relay,
+            commands::update_self_hosted_relay,
+            commands::update_self_hosted_relay_link_mode,
+            commands::replace_self_hosted_relays,
+            commands::export_self_hosted_relay_code,
+            commands::import_self_hosted_relay_code,
+            commands::get_relay_sync_passphrase,
+            commands::set_relay_sync_passphrase,
             commands::remove_self_hosted_relay,
             commands::connect_self_hosted_room_node,
             commands::get_private_cloud_config,

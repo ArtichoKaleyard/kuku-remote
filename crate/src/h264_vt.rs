@@ -1849,6 +1849,10 @@ mod macos_vt {
             self.is_hevc
         }
 
+        pub fn is_hardware_accelerated(&self) -> bool {
+            true
+        }
+
         fn configure_properties(&mut self) -> Result<(), String> {
             unsafe {
                 let _ = VTSessionSetProperty(
@@ -2523,13 +2527,14 @@ mod win_mf {
 
         unsafe fn apply_rate_and_qp_props(
             api: &ICodecAPI,
-            w_px: u32,
-            h_px: u32,
+            dims: (u32, u32),
             bps_clamped: u32,
+            is_async_hw: bool,
             explicit_qp: Option<(u32, u32)>,
             prev_qp: &mut (u32, u32),
         ) {
             unsafe {
+                let (w_px, h_px) = dims;
                 let v_bps = make_variant_u32(bps_clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
                 // Tight 1.25x peak cap prevents multi-frame VBR bursts from queueing on WAN/Relay.
@@ -2545,7 +2550,12 @@ mod win_mf {
 
                 let (auto_qmin, auto_qmax, quality_pct) =
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
-                let (qp_min, qp_max) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
+                let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
+                let mut qp_min = raw_qmin.clamp(10, 36);
+                if !is_async_hw {
+                    qp_min = qp_min.max(18);
+                }
+                let qp_max = raw_qmax.clamp(qp_min + 4, 48);
                 let v_qual = make_variant_u32(quality_pct);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                 if *prev_qp != (qp_min, qp_max) {
@@ -2639,9 +2649,9 @@ mod win_mf {
                 *qp_state = (0, 0);
                 Self::apply_rate_and_qp_props(
                     api,
-                    w_px,
-                    h_px,
+                    (w_px, h_px),
                     bps_clamped,
+                    is_async_hw,
                     explicit_qp,
                     qp_state,
                 );
@@ -2697,9 +2707,10 @@ mod win_mf {
             let orig_even_w = (width & !1).max(16);
             let orig_even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
-            let nominal_mft_fps = fps_clamped.max(15);
+            let hw_nominal_mft_fps = fps_clamped.max(15);
+            let cpu_nominal_mft_fps = fps.clamp(15, 30);
             let hw_bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
-            let cpu_bps_clamped = bitrate_bps.clamp(100_000, 16_000_000);
+            let cpu_bps_clamped = bitrate_bps.clamp(100_000, 8_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2710,6 +2721,11 @@ mod win_mf {
                                 w_px: u32,
                                 h_px: u32|
                  -> Result<InitializedMftConfig, String> {
+                    let nominal_mft_fps = if is_async {
+                        hw_nominal_mft_fps
+                    } else {
+                        cpu_nominal_mft_fps
+                    };
                     let eff_bps = if is_async {
                         hw_bps_clamped
                     } else {
@@ -2774,7 +2790,12 @@ mod win_mf {
                     // (`1920x1080 @ 30fps` nominal media-type attribute) always accept `1920x1080`!
                     let mut fps_candidates = [0u32; 3];
                     let mut fps_cand_len = 0usize;
-                    for &cand_fps in &[nominal_mft_fps, 60u32, 30u32] {
+                    let out_fps_order: [u32; 3] = if is_async {
+                        [nominal_mft_fps, 60u32, 30u32]
+                    } else {
+                        [nominal_mft_fps, 30u32, 15u32]
+                    };
+                    for &cand_fps in &out_fps_order {
                         if !fps_candidates[..fps_cand_len].contains(&cand_fps) {
                             fps_candidates[fps_cand_len] = cand_fps;
                             fps_cand_len += 1;
@@ -2813,7 +2834,12 @@ mod win_mf {
 
                     let mut in_fps_candidates = [0u32; 4];
                     let mut in_fps_len = 0usize;
-                    for &cand_fps in &[accepted_fps, nominal_mft_fps, 60u32, 30u32] {
+                    let in_fps_order: [u32; 4] = if is_async {
+                        [accepted_fps, nominal_mft_fps, 60u32, 30u32]
+                    } else {
+                        [accepted_fps, nominal_mft_fps, 30u32, 15u32]
+                    };
+                    for &cand_fps in &in_fps_order {
                         if !in_fps_candidates[..in_fps_len].contains(&cand_fps) {
                             in_fps_candidates[in_fps_len] = cand_fps;
                             in_fps_len += 1;
@@ -3159,7 +3185,11 @@ mod win_mf {
                     explicit_qp_bounds,
                     width: even_w,
                     height: even_h,
-                    fps: fps_clamped,
+                    fps: if is_async_mft {
+                        fps_clamped
+                    } else {
+                        fps_clamped.min(30)
+                    },
                     bitrate_bps: eff_bps_clamped,
                     frame_index: 0,
                     next_pts_100ns: 0,
@@ -3323,11 +3353,15 @@ mod win_mf {
             false
         }
 
+        pub fn is_hardware_accelerated(&self) -> bool {
+            self.is_async_mft
+        }
+
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
             let max_bps = if self.is_async_mft {
                 60_000_000
             } else {
-                16_000_000
+                8_000_000
             };
             let clamped = bitrate_bps.clamp(100_000, max_bps);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
@@ -3339,9 +3373,9 @@ mod win_mf {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     Self::apply_rate_and_qp_props(
                         api,
-                        self.width,
-                        self.height,
+                        (self.width, self.height),
                         clamped,
+                        self.is_async_mft,
                         self.explicit_qp_bounds,
                         &mut self.applied_qp_bounds,
                     );
@@ -3350,11 +3384,18 @@ mod win_mf {
         }
 
         pub fn set_fps(&mut self, fps: u32) {
-            self.fps = fps.clamp(1, 144);
+            self.fps = if self.is_async_mft {
+                fps.clamp(1, 144)
+            } else {
+                fps.clamp(1, 30)
+            };
         }
 
         pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
-            let qmin = u32::from(qp_min).clamp(10, 36);
+            let mut qmin = u32::from(qp_min).clamp(10, 36);
+            if !self.is_async_mft {
+                qmin = qmin.max(18);
+            }
             let qmax = u32::from(qp_max).clamp(qmin + 4, 48);
             self.explicit_qp_bounds = Some((qmin, qmax));
             if self.applied_qp_bounds == (qmin, qmax) {
@@ -4003,6 +4044,10 @@ mod stub_vt {
         }
 
         pub fn is_hevc(&self) -> bool {
+            false
+        }
+
+        pub fn is_hardware_accelerated(&self) -> bool {
             false
         }
 

@@ -495,7 +495,7 @@ impl PendingKrpHandshake {
                     WsFrame::Ping(p) => {
                         let _ = write_ws_frame(&mut self.writer, 0xA, &p, true).await;
                     }
-                    WsFrame::Close => {
+                    WsFrame::Close(_) => {
                         let err_msg = "远控连接在等待授权期间已关闭".to_owned();
                         if let Some(tx) = pending_submit_reply.take() {
                             let _ = tx.send(Err(err_msg.clone()));
@@ -2393,20 +2393,44 @@ impl KrpRemoteClient {
         let mut security_pin = security_pin;
         let t_hello = std::time::Instant::now();
 
-        let is_lan_endpoint = !via_relay && {
-            let host_str = endpoint
-                .trim()
-                .trim_start_matches("ws://")
-                .trim_start_matches("wss://")
-                .trim_start_matches("udp://")
-                .trim_start_matches("tcp://")
-                .split(['/', '?'])
-                .next()
-                .unwrap_or("");
-            crate::discovery::is_endpoint_on_local_lan(host_str, false)
+        let host_str = endpoint
+            .trim()
+            .trim_start_matches("ws://")
+            .trim_start_matches("wss://")
+            .trim_start_matches("udp://")
+            .trim_start_matches("tcp://")
+            .split(['/', '?'])
+            .next()
+            .unwrap_or("");
+        let is_physical_lan_endpoint = !via_relay && {
+            let resolved_ip = connected_peer_addr.map(|sa| sa.ip()).or_else(|| {
+                host_str
+                    .parse::<std::net::SocketAddr>()
+                    .map(|sa| sa.ip())
+                    .ok()
+                    .or_else(|| host_str.parse::<std::net::IpAddr>().ok())
+            });
+            match resolved_ip {
+                Some(std::net::IpAddr::V4(v4)) => {
+                    v4.is_loopback()
+                        || crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                }
+                Some(std::net::IpAddr::V6(v6)) => {
+                    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                        mapped_v4.is_loopback()
+                            || crate::discovery::find_local_physical_lan_bind_v4(mapped_v4)
+                                .is_some()
+                    } else {
+                        v6.is_loopback()
+                            || crate::discovery::is_endpoint_on_local_lan(host_str, false)
+                    }
+                }
+                None => crate::discovery::is_endpoint_on_local_lan(host_str, false),
+            }
         };
+        let is_lan_endpoint = is_physical_lan_endpoint;
         let e2ee_wait = if via_relay {
-            Duration::from_secs(15)
+            Duration::from_secs(8)
         } else if is_lan_endpoint {
             Duration::from_secs(4)
         } else {
@@ -2417,20 +2441,33 @@ impl KrpRemoteClient {
             write_ws_frame(&mut writer, 0x2, &init_frame, true)
                 .await
                 .map_err(|e| format!("E2EE handshake init send error: {e}"))?;
+            let mut saw_any_peer_frame = false;
             let wait_res = tokio::time::timeout(e2ee_wait, async {
                 loop {
                     while let Some(frame) =
                         try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag).map_err(|e| e.to_string())?
                     {
                         match frame {
-                            WsFrame::Binary(b) => return Ok::<Vec<u8>, String>(b),
+                            WsFrame::Binary(b) => {
+                                saw_any_peer_frame = true;
+                                return Ok::<Vec<u8>, String>(b);
+                            }
+                            WsFrame::Text(_) => {
+                                return Err(
+                                    "E2EE_REQUIRED: rejected unencrypted plaintext frame during E2EE handshake"
+                                        .to_owned(),
+                                );
+                            }
                             WsFrame::Ping(p) => {
                                 let _ = write_ws_frame(&mut writer, 0xA, &p, true).await;
                             }
-                            WsFrame::Close => {
-                                return Err("peer closed before E2EE handshake completed".into());
+                            WsFrame::Pong(_) => {}
+                            WsFrame::Close(payload) => {
+                                return Err(classify_ws_close_during_handshake(
+                                    &payload,
+                                    "E2EE handshake",
+                                ));
                             }
-                            _ => {}
                         }
                     }
                     let n = reader.read(&mut chunk).await.map_err(|e| e.to_string())?;
@@ -2456,8 +2493,29 @@ impl KrpRemoteClient {
                     if let Some(ref mut raw_secret) = security_pin {
                         crate::e2ee::zeroize_string(raw_secret);
                     }
+                    let saw_peer_traffic =
+                        saw_any_peer_frame || rx_frag.is_some() || !rx_buf.is_empty();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "net.connect",
+                        &format!(
+                            "E2EE handshake wait expired via_relay={via_relay} saw_peer_frame={saw_peer_traffic} endpoint={host_str}"
+                        ),
+                    );
+                    if !saw_peer_traffic {
+                        if via_relay {
+                            return Err(
+                                "REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out"
+                                    .to_owned(),
+                            );
+                        }
+                        return Err(
+                            "REMOTE_RPC_TIMED_OUT: remote host did not respond to E2EE handshake"
+                                .to_owned(),
+                        );
+                    }
                     return Err(
-                        "E2EE handshake timed out (plaintext KRP fallback is strictly forbidden)"
+                        "E2EE_REQUIRED: E2EE handshake timed out after partial/non-handshake traffic (plaintext KRP fallback is strictly forbidden)"
                             .to_owned(),
                     );
                 }
@@ -2590,8 +2648,11 @@ impl KrpRemoteClient {
                         WsFrame::Ping(p) => {
                             let _ = write_ws_frame(&mut writer, 0xA, &p, true).await;
                         }
-                        WsFrame::Close => {
-                            return Err("connection closed by host during handshake".into());
+                        WsFrame::Close(payload) => {
+                            return Err(classify_ws_close_during_handshake(
+                                &payload,
+                                "KRP handshake",
+                            ));
                         }
                         WsFrame::Binary(b) if e2ee_rx.is_some() => {
                             let (inner_op, plain) = e2ee_rx
@@ -2605,13 +2666,11 @@ impl KrpRemoteClient {
                                 return Ok::<KrpRpcMessage, String>(parsed);
                             }
                         }
-                        WsFrame::Text(t) if e2ee_rx.is_none() => {
-                            let parsed: KrpRpcMessage =
-                                serde_json::from_str(&t).map_err(|e| e.to_string())?;
-                            return Ok::<KrpRpcMessage, String>(parsed);
-                        }
-                        WsFrame::Text(_) if e2ee_rx.is_some() => {
-                            return Err("rejected unencrypted text frame on E2EE relay session".into());
+                        WsFrame::Text(_) => {
+                            return Err(
+                                "E2EE_REQUIRED: rejected unencrypted text frame on E2EE relay session"
+                                    .into(),
+                            );
                         }
                         _ => {}
                     }
@@ -2624,7 +2683,7 @@ impl KrpRemoteClient {
             }
         })
         .await
-        .map_err(|_| "KRP handshake timed out".to_owned())??;
+        .map_err(|_| "REMOTE_RPC_TIMED_OUT: KRP handshake timed out".to_owned())??;
         let handshake_rtt_ms = t_hello.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
         match first_msg {
@@ -3626,7 +3685,7 @@ impl KrpRemoteClient {
                                     WsFrame::Ping(p) => {
                                         let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
                                     }
-                                    WsFrame::Close => return false,
+                                    WsFrame::Close(_) => return false,
                                     _ => {}
                                 }
                             }
@@ -3657,7 +3716,7 @@ impl KrpRemoteClient {
                                 Ordering::Relaxed,
                             );
                             match raw_f {
-                                WsFrame::Close => return,
+                                WsFrame::Close(_) => return,
                                 WsFrame::Ping(p) => {
                                     let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
                                 }
@@ -3716,7 +3775,7 @@ impl KrpRemoteClient {
                     };
                     last_rx_r.store(session_started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     let ws_frame = match raw_ws_frame {
-                        WsFrame::Close => {
+                        WsFrame::Close(_) => {
                             client_reader.connected.store(false, Ordering::SeqCst);
                             let _ = client_reader.close_local_port_forward(None);
                             client_reader.abort_all_tunnel_streams();
@@ -3767,7 +3826,7 @@ impl KrpRemoteClient {
                         }
                     };
                     match ws_frame {
-                        WsFrame::Close | WsFrame::Ping(_) => {}
+                        WsFrame::Close(_) | WsFrame::Ping(_) => {}
                         WsFrame::Binary(bin) => {
                             if bin.first() == Some(&OP_CURSOR_SHAPE_SYNC) {
                                 if let Ok(cur) = CursorShapeSync::decode(&bin) {
@@ -3783,6 +3842,13 @@ impl KrpRemoteClient {
                                             .frames
                                             .seq_tx
                                             .send_modify(|v| *v = v.wrapping_add(1));
+                                        if let Ok(stores) = client_reader.slot_frames.lock() {
+                                            for store in stores.values() {
+                                                store
+                                                    .seq_tx
+                                                    .send_modify(|v| *v = v.wrapping_add(1));
+                                            }
+                                        }
                                     }
                                 }
                             } else if bin.first() == Some(&OP_INPUT_ACK) {
@@ -7819,13 +7885,31 @@ fn ingest_inbound_audio_packet(client: &KrpRemoteClient, bin: &[u8]) {
     client.audio_notify.send_modify(|v| *v = v.wrapping_add(1));
 }
 
-fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketAddr> {
-    match stream {
-        crate::ws::WsStream::Plain(tcp) => tcp.peer_addr().ok(),
-        crate::ws::WsStream::Tls(tls) => tls.get_ref().0.peer_addr().ok(),
-        crate::ws::WsStream::Udp(udp) => Some(udp.peer_addr),
-        crate::ws::WsStream::Metered { inner, .. } => ws_stream_peer_addr(inner),
+fn classify_ws_close_during_handshake(payload: &[u8], phase: &str) -> String {
+    if let Some((code, reason)) = crate::ws::parse_ws_close_payload(payload) {
+        let lower = reason.to_ascii_lowercase();
+        if code == 4402 || lower.contains("points") || lower.contains("quota") {
+            let detail = if reason.is_empty() {
+                "relay_points_exhausted"
+            } else {
+                reason.as_str()
+            };
+            return format!("RELAY_QUOTA_EXCEEDED: {detail}");
+        }
+        if code == 4408 || lower.contains("relay_host_join_timeout") {
+            return "REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out"
+                .to_owned();
+        }
+        if reason.is_empty() {
+            return format!("peer closed before {phase} completed (code {code})");
+        }
+        return format!("peer closed before {phase} completed (code {code}: {reason})");
     }
+    format!("peer closed before {phase} completed")
+}
+
+fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketAddr> {
+    stream.peer_addr()
 }
 
 fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
@@ -8822,5 +8906,56 @@ mod tests {
         let nalus5 = split_annex_b_nalus(&payload5);
         assert_eq!(nalus5[0], &[0x67, 0x64, 0x00, 0x32]);
         assert_eq!(nalus5[1], &[0x68, 0xee, 0x06, 0xf2]);
+    }
+
+    #[tokio::test]
+    async fn e2ee_handshake_fails_fast_on_plaintext_and_classifies_close_4402_4408() {
+        // 1. Unit verify close code classification
+        let mut p_4402 = 4402u16.to_be_bytes().to_vec();
+        p_4402.extend_from_slice(b"relay_points_exhausted");
+        assert_eq!(
+            classify_ws_close_during_handshake(&p_4402, "E2EE handshake"),
+            "RELAY_QUOTA_EXCEEDED: relay_points_exhausted"
+        );
+
+        let mut p_4408 = 4408u16.to_be_bytes().to_vec();
+        p_4408.extend_from_slice(b"relay_host_join_timeout");
+        assert_eq!(
+            classify_ws_close_during_handshake(&p_4408, "E2EE handshake"),
+            "REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out"
+        );
+
+        // 2. Live fail-fast rejection (0ms, << 1s) if a misbehaving peer sends plaintext Text during E2EE wait
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (_path, mut raw, _leftover) =
+                crate::ws::accept_ws_upgrade_with_leftover(sock).await.unwrap();
+            let _ = crate::ws::write_ws_frame(&mut raw, 0x1, b"{\"type\":\"welcome\"}", false).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let t0 = Instant::now();
+        let err = KrpRemoteClient::connect_with_account(
+            &addr.to_string(),
+            "TestCtrl",
+            "macos",
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("plaintext frame during E2EE handshake must fail immediately");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "plaintext downgrade attempt must fail fast without waiting for timeout"
+        );
+        assert!(
+            err.contains("E2EE_REQUIRED: rejected unencrypted plaintext frame during E2EE handshake"),
+            "unexpected error: {err}"
+        );
+        srv.abort();
     }
 }

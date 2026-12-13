@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
-import type {
-  AccountSessionView,
-  ConnectedHostView,
-  DeviceEnrollTokenView,
-  DiscoveredPeer,
-  MeshNodeSummary,
-  OfficialRelayNodeCert,
-  PrivateCloudStatusView,
-  RelayLinkMode,
-  RemoteTargetSummary,
-  SelfHostedRelayNode,
+import {
+  decodeRelayQuickCodeSync,
+  isEncryptedRelayBundleCode,
+} from "../utils/relayNodeCode";
+import {
+  OFFICIAL_RELAY_OVERRIDE_ID,
+  type AccountSessionView,
+  type ConnectedHostView,
+  type DeviceEnrollTokenView,
+  type DiscoveredPeer,
+  type MeshNodeSummary,
+  type OfficialRelayNodeCert,
+  type PrivateCloudStatusView,
+  type RelayLinkMode,
+  type RemoteTargetSummary,
+  type SelfHostedRelayNode,
 } from "../types/remote";
 
 export type AddDeviceTab = "peer_id" | "linux" | "lan" | "account";
@@ -874,7 +880,23 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   <input
                     className="kr-input"
                     value={privateNodeInput}
-                    onChange={(e) => setPrivateNodeInput(e.target.value)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      if (isEncryptedRelayBundleCode(nextVal)) {
+                        onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
+                        return;
+                      }
+                      const parsed = decodeRelayQuickCodeSync(nextVal);
+                      if (parsed && parsed.length > 0) {
+                        setPrivateNodeInput(parsed[0].ws_url);
+                        if (parsed[0].access_token) {
+                          setPrivateKeyInput(parsed[0].access_token);
+                        }
+                        onShowToast?.(t("relayDeploy.codeParsedToast"));
+                        return;
+                      }
+                      setPrivateNodeInput(nextVal);
+                    }}
                     placeholder={t("hosts.privateNodePlaceholder")}
                   />
                   <div style={{ display: "flex", gap: 6 }}>
@@ -909,6 +931,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                         language={language}
                         syncedAccessKey={privateKeyInput}
                         onSyncAccessKey={setPrivateKeyInput}
+                        onSyncWsUrl={setPrivateNodeInput}
                         onShowToast={onShowToast}
                         compact
                       />
@@ -1066,15 +1089,37 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 )}
                 <select
                   className="kr-input"
-                  value={selectedSelfHostedId}
+                  value={
+                    selfHostedNodes.length === 0
+                      ? ""
+                      : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
+                        ? OFFICIAL_RELAY_OVERRIDE_ID
+                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
+                          ? selectedSelfHostedId
+                          : (selfHostedNodes.find((s) => s.access_token)?.id ??
+                            selfHostedNodes[0]?.id ??
+                            "")
+                  }
                   onChange={(e) => setSelectedSelfHostedId(e.target.value)}
                 >
-                  <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-                  {selfHostedNodes.map((sh) => (
-                    <option key={sh.id} value={sh.id}>
-                      {sh.name} ({sh.link_mode && sh.link_mode !== "auto" && sh.https_url ? sh.https_url : sh.ws_url})
-                    </option>
-                  ))}
+                  {selfHostedNodes.length === 0 ? (
+                    <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
+                  ) : (
+                    <>
+                      {selfHostedNodes.map((sh) => (
+                        <option key={sh.id} value={sh.id}>
+                          {sh.name} (
+                          {sh.link_mode && sh.link_mode !== "auto" && sh.https_url
+                            ? sh.https_url
+                            : sh.ws_url}
+                          )
+                        </option>
+                      ))}
+                      <option value={OFFICIAL_RELAY_OVERRIDE_ID}>
+                        {t("hosts.selfHostedOfficialOverrideOpt")}
+                      </option>
+                    </>
+                  )}
                 </select>
                 <details
                   style={{
@@ -1094,6 +1139,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       language={language}
                       syncedAccessKey={shKeyInput}
                       onSyncAccessKey={setShKeyInput}
+                      onSyncWsUrl={setShUrlInput}
                       onShowToast={onShowToast}
                       compact
                     />
@@ -1110,6 +1156,28 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   value={shUrlInput}
                   onChange={(e) => {
                     const nextVal = e.target.value;
+                    if (isEncryptedRelayBundleCode(nextVal)) {
+                      onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
+                      return;
+                    }
+                    const parsed = decodeRelayQuickCodeSync(nextVal);
+                    if (parsed && parsed.length > 0) {
+                      const first = parsed[0];
+                      setShNameInput(first.name || "");
+                      setShUrlInput(first.ws_url || "");
+                      if (first.access_token) setShKeyInput(first.access_token);
+                      if (first.server_pubkey_hex) setShPubkeyInput(first.server_pubkey_hex);
+                      if (
+                        setShLinkModeInput &&
+                        (first.link_mode === "https_stream" ||
+                          first.link_mode === "https_poll" ||
+                          first.link_mode === "auto")
+                      ) {
+                        setShLinkModeInput(first.link_mode);
+                      }
+                      onShowToast?.(t("relayDeploy.codeParsedToast"));
+                      return;
+                    }
                     setShUrlInput(nextVal);
                     if (
                       setShLinkModeInput &&
@@ -1611,4 +1679,125 @@ export function HostKeyChangedModal({
       </div>
     </div>
   );
+}
+
+export interface SelfHostedFallbackPromptState {
+  relayName: string;
+  detail: string;
+  targetLabel?: string;
+  onApproveOnce: () => void;
+}
+
+interface SelfHostedFallbackConsentModalProps {
+  prompt: SelfHostedFallbackPromptState | null;
+  busy?: boolean;
+  onApproveOnce: () => void;
+  onOpenRelaySettings: () => void;
+  onCancel: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}
+
+/**
+ * Explicit user consent modal displayed when Direct P2P and the user's prioritized self-hosted
+ * relay fail to connect. Never silently degrades to official/community relays without approval.
+ */
+export function SelfHostedFallbackConsentModal({
+  prompt,
+  busy = false,
+  onApproveOnce,
+  onOpenRelaySettings,
+  onCancel,
+  t,
+}: SelfHostedFallbackConsentModalProps) {
+  if (!prompt) return null;
+
+  const node = (
+    <div className="kr-modal-backdrop" onClick={busy ? undefined : onCancel}>
+      <div
+        className="kr-card"
+        role="alertdialog"
+        aria-modal="true"
+        style={{
+          width: 450,
+          maxWidth: "94vw",
+          padding: 18,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ fontSize: 15.5, fontWeight: 700 }}>
+          {t("relayFallback.modalTitle")}
+        </div>
+
+        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          {t("relayFallback.modalDesc", {
+            relay: prompt.relayName,
+            target: prompt.targetLabel || t("relayFallback.defaultTargetLabel"),
+          })}
+        </div>
+
+        {prompt.detail && (
+          <div
+            style={{
+              padding: "9px 11px",
+              borderRadius: 9,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              fontSize: 11.5,
+              color: "var(--text-secondary)",
+              lineHeight: 1.45,
+              wordBreak: "break-all",
+              maxHeight: 96,
+              overflowY: "auto",
+            }}
+          >
+            {prompt.detail}
+          </div>
+        )}
+
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+          {t("relayFallback.e2eeSafetyNote")}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
+          <button
+            type="button"
+            className="kr-btn primary"
+            disabled={busy}
+            onClick={onApproveOnce}
+          >
+            {busy ? t("hosts.connectingBtn") : t("relayFallback.approveOnceBtn")}
+          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ flex: 1 }}
+              disabled={busy}
+              onClick={onOpenRelaySettings}
+            >
+              {t("relayFallback.openSettingsBtn")}
+            </button>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ flex: 1 }}
+              disabled={busy}
+              onClick={onCancel}
+            >
+              {t("app.cancel")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(node, document.body);
+  }
+  return node;
 }

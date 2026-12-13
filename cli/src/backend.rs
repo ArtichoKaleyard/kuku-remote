@@ -412,8 +412,47 @@ impl McpBackendHost for HeadlessCliMcpHost {
                 ws_url: cfg.ws_url.clone(),
                 access_token: cfg.access_token.clone(),
                 server_pubkey_hex: None,
+                connection_mode: None,
+                link_mode: None,
+                updated_at_ms: 0,
             });
-            let chosen_sh = sh_list.first().cloned().or(standby_sh);
+            let pref_relay_id: Option<String> =
+                std::fs::read_to_string(self.data_dir.join("ui_preferences.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("preferred_self_hosted_relay_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    });
+            let chosen_sh = if pref_relay_id.as_deref()
+                == Some(kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID)
+            {
+                None
+            } else {
+                pref_relay_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        if pid == "private-cloud" {
+                            standby_sh.clone()
+                        } else {
+                            sh_list.iter().find(|n| n.id == pid).cloned()
+                        }
+                    })
+                    .or_else(|| {
+                        sh_list
+                            .iter()
+                            .find(|n| {
+                                n.access_token
+                                    .as_deref()
+                                    .is_some_and(|t| !t.trim().is_empty())
+                            })
+                            .cloned()
+                    })
+                    .or_else(|| sh_list.first().cloned())
+                    .or(standby_sh)
+            };
 
             // 1. Saved bookmark direct dial (if direct endpoint succeeds; otherwise fall through to mesh!)
             let mut last_direct_err: Option<String> = None;

@@ -1121,7 +1121,9 @@ async fn download_ota_parallel_ranges(
     tmp_path: &Path,
     on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
 ) -> Result<(), String> {
-    const RANGE_WORKERS: u64 = 4;
+    const RANGE_CHUNK_BYTES: u64 = 1_572_864; // 1.5 MiB dynamic work-queue chunks
+    const MAX_RANGE_WORKERS: u64 = 6;
+    const MAX_CHUNK_ATTEMPTS: u32 = 3;
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
 
     let tmp_init = tmp_path.to_path_buf();
@@ -1141,107 +1143,172 @@ async fn download_ota_parallel_ranges(
         .map_err(|e| format!("预分配任务异常: {e}"))??;
 
     on_progress(0, total_bytes, 0);
+    let chunk_count = total_bytes.div_ceil(RANGE_CHUNK_BYTES).max(1);
+    let worker_count = chunk_count.min(MAX_RANGE_WORKERS);
+    let next_chunk_idx = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let max_reported_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_emit_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let direct_client = build_ota_http_client(true).ok();
     let started = std::time::Instant::now();
-    let chunk_span = total_bytes.div_ceil(RANGE_WORKERS);
 
     let mut workers = tokio::task::JoinSet::new();
-    for idx in 0..RANGE_WORKERS {
-        let start = idx.saturating_mul(chunk_span);
-        if start >= total_bytes {
-            break;
-        }
-        let end = ((idx + 1).saturating_mul(chunk_span)).min(total_bytes) - 1;
-        let expected_part_len = end - start + 1;
+    for _ in 0..worker_count {
         let cli = client.clone();
+        let direct_cli_opt = direct_client.clone();
         let target_url = url.to_owned();
         let file_ref = std::sync::Arc::clone(&shared_file);
+        let next_idx_ref = std::sync::Arc::clone(&next_chunk_idx);
         let dl_ref = std::sync::Arc::clone(&downloaded);
+        let max_rep_ref = std::sync::Arc::clone(&max_reported_bytes);
         let emit_ref = std::sync::Arc::clone(&last_emit_ms);
         let prog_cb = std::sync::Arc::clone(&on_progress);
 
         workers.spawn(async move {
-            let mut resp = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                cli.get(&target_url)
-                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                    .send(),
-            )
-            .await
-            .map_err(|_| format!("并发分片 #{idx} 请求超时"))?
-            .map_err(|e| format!("并发分片 #{idx} 请求失败: {e}"))?;
-            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(format!(
-                    "并发分片 #{idx} 未返回 206 Partial Content (实际 {})",
-                    resp.status()
-                ));
-            }
-            let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
-            let mut write_offset = start;
-            let mut part_received = 0u64;
-
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("读取并发分片 #{idx} 数据失败: {e}"))?
-            {
-                if chunk.is_empty() {
-                    continue;
+            loop {
+                let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= chunk_count {
+                    break;
                 }
-                part_received = part_received.saturating_add(chunk.len() as u64);
-                if part_received > expected_part_len {
-                    return Err(format!("并发分片 #{idx} 超出预期字节边界"));
+                let start = idx.saturating_mul(RANGE_CHUNK_BYTES);
+                if start >= total_bytes {
+                    break;
                 }
-                buf.extend_from_slice(&chunk);
-                let cur_dl = dl_ref
-                    .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(chunk.len() as u64);
+                let end = ((idx + 1).saturating_mul(RANGE_CHUNK_BYTES)).min(total_bytes) - 1;
+                let expected_part_len = end - start + 1;
 
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let prev_ms = emit_ref.load(std::sync::atomic::Ordering::Relaxed);
-                if elapsed_ms.saturating_sub(prev_ms) >= 80
-                    && emit_ref
-                        .compare_exchange(
-                            prev_ms,
-                            elapsed_ms,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::Relaxed,
+                let mut last_err = String::new();
+                let mut chunk_ok = false;
+                for attempt in 0..MAX_CHUNK_ATTEMPTS {
+                    if attempt > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            250 * u64::from(attempt),
+                        ))
+                        .await;
+                    }
+                    let active_cli = if attempt >= 1 {
+                        direct_cli_opt.as_ref().unwrap_or(&cli)
+                    } else {
+                        &cli
+                    };
+                    let mut attempt_added = 0u64;
+                    let attempt_res: Result<(), String> = async {
+                        let mut resp = tokio::time::timeout(
+                            std::time::Duration::from_secs(20),
+                            active_cli
+                                .get(&target_url)
+                                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                                .send(),
                         )
-                        .is_ok()
-                {
-                    let speed_bps = cur_dl
-                        .saturating_mul(1000)
-                        .checked_div(elapsed_ms)
-                        .unwrap_or(0);
-                    prog_cb(cur_dl.min(total_bytes), total_bytes, speed_bps);
-                }
-
-                if buf.len() >= FLUSH_CHUNK_BYTES {
-                    let to_write = std::mem::replace(
-                        &mut buf,
-                        Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536),
-                    );
-                    let off = write_offset;
-                    write_offset += to_write.len() as u64;
-                    let f_clone = std::sync::Arc::clone(&file_ref);
-                    tokio::task::spawn_blocking(move || write_slice_at_offset(&f_clone, off, &to_write))
                         .await
-                        .map_err(|e| format!("分片落盘线程异常: {e}"))??;
-                }
-            }
+                        .map_err(|_| format!("并发分片 #{idx} 请求超时"))?
+                        .map_err(|e| format!("并发分片 #{idx} 请求失败: {e}"))?;
+                        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                            return Err(format!(
+                                "并发分片 #{idx} 未返回 206 Partial Content (实际 {})",
+                                resp.status()
+                            ));
+                        }
+                        let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
+                        let mut write_offset = start;
+                        let mut part_received = 0u64;
 
-            if !buf.is_empty() {
-                let off = write_offset;
-                let f_clone = std::sync::Arc::clone(&file_ref);
-                tokio::task::spawn_blocking(move || write_slice_at_offset(&f_clone, off, &buf))
-                    .await
-                    .map_err(|e| format!("分片尾块落盘线程异常: {e}"))??;
-            }
-            if part_received != expected_part_len {
-                return Err(format!(
-                    "并发分片 #{idx} 字节不完整 ({part_received}/{expected_part_len})"
-                ));
+                        while let Some(chunk) = resp
+                            .chunk()
+                            .await
+                            .map_err(|e| format!("读取并发分片 #{idx} 数据失败: {e}"))?
+                        {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let c_len = chunk.len() as u64;
+                            part_received = part_received.saturating_add(c_len);
+                            if part_received > expected_part_len {
+                                return Err(format!("并发分片 #{idx} 超出预期字节边界"));
+                            }
+                            buf.extend_from_slice(&chunk);
+                            attempt_added = attempt_added.saturating_add(c_len);
+                            let cur_dl = dl_ref
+                                .fetch_add(c_len, std::sync::atomic::Ordering::Relaxed)
+                                .saturating_add(c_len)
+                                .min(total_bytes);
+                            let reported = max_rep_ref
+                                .fetch_max(cur_dl, std::sync::atomic::Ordering::Relaxed)
+                                .max(cur_dl);
+
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let prev_ms = emit_ref.load(std::sync::atomic::Ordering::Relaxed);
+                            if elapsed_ms.saturating_sub(prev_ms) >= 80
+                                && emit_ref
+                                    .compare_exchange(
+                                        prev_ms,
+                                        elapsed_ms,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                let speed_bps = reported
+                                    .saturating_mul(1000)
+                                    .checked_div(elapsed_ms)
+                                    .unwrap_or(0);
+                                prog_cb(reported, total_bytes, speed_bps);
+                            }
+
+                            if buf.len() >= FLUSH_CHUNK_BYTES {
+                                let to_write = std::mem::replace(
+                                    &mut buf,
+                                    Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536),
+                                );
+                                let off = write_offset;
+                                write_offset += to_write.len() as u64;
+                                let f_clone = std::sync::Arc::clone(&file_ref);
+                                tokio::task::spawn_blocking(move || {
+                                    write_slice_at_offset(&f_clone, off, &to_write)
+                                })
+                                .await
+                                .map_err(|e| format!("分片落盘线程异常: {e}"))??;
+                            }
+                        }
+
+                        if !buf.is_empty() {
+                            let off = write_offset;
+                            let f_clone = std::sync::Arc::clone(&file_ref);
+                            tokio::task::spawn_blocking(move || {
+                                write_slice_at_offset(&f_clone, off, &buf)
+                            })
+                            .await
+                            .map_err(|e| format!("分片尾块落盘线程异常: {e}"))??;
+                        }
+                        if part_received != expected_part_len {
+                            return Err(format!(
+                                "并发分片 #{idx} 字节不完整 ({part_received}/{expected_part_len})"
+                            ));
+                        }
+                        Ok(())
+                    }
+                    .await;
+
+                    match attempt_res {
+                        Ok(()) => {
+                            chunk_ok = true;
+                            break;
+                        }
+                        Err(err) => {
+                            if attempt_added > 0 {
+                                dl_ref.fetch_sub(
+                                    attempt_added,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            last_err = err;
+                        }
+                    }
+                }
+
+                if !chunk_ok {
+                    return Err(last_err);
+                }
             }
             Ok::<(), String>(())
         });
@@ -1396,10 +1463,11 @@ async fn stream_ota_single_response_to_file(
     Ok(())
 }
 
-/// Downloads and SHA-256-verifies an OTA or installer artifact with multi-stream HTTP `Range`
-/// acceleration (`4` workers for `>= 2 MiB` when the server confirms both `206 Partial Content`
-/// and `Accept-Ranges: bytes`), gracefully falling back to single-stream download whenever a CDN
-/// or proxy returns `200 OK`, omits `Accept-Ranges: bytes`, rejects `Range`, or drops a sub-range.
+/// Downloads and SHA-256-verifies an OTA or installer artifact with dynamic-chunk HTTP `Range`
+/// acceleration (`6` workers pulling `1.5 MiB` chunks with up to `3` per-chunk retries & `no_proxy`
+/// failover for `>= 2 MiB` when the server confirms both `206 Partial Content` and
+/// `Accept-Ranges: bytes`), gracefully falling back to single-stream download whenever a CDN or
+/// proxy returns `200 OK`, omits `Accept-Ranges: bytes`, rejects `Range`, or fails all retries.
 #[cfg(any(
     test,
     not(any(
@@ -3384,6 +3452,7 @@ mod tests {
         #[derive(Clone, Copy)]
         enum MockCdnMode {
             FullRange206,
+            TransientTruncateFirstSubRange,
             IgnoreRangeReturn200,
             OmitAcceptRangesHeader,
             SubRangeWorkerReturns200,
@@ -3392,9 +3461,11 @@ mod tests {
         async fn spawn_mock_cdn(payload: std::sync::Arc<Vec<u8>>, mode: MockCdnMode) -> u16 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
+            let dropped_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let data = std::sync::Arc::clone(&payload);
+                    let drop_flag = std::sync::Arc::clone(&dropped_once);
                     tokio::spawn(async move {
                         let mut req_buf = Vec::new();
                         let mut b = [0u8; 1024];
@@ -3404,7 +3475,7 @@ mod tests {
                             };
                             if n == 0 {
                                 return;
-                            }
+                            };
                             req_buf.extend_from_slice(&b[..n]);
                             if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
                                 break;
@@ -3442,6 +3513,18 @@ mod tests {
                                 let start = s_str.parse::<usize>().unwrap_or(0).min(total - 1);
                                 let end = e_str.parse::<usize>().unwrap_or(total - 1).min(total - 1);
                                 let slice = &data[start..=end];
+                                if matches!(m, MockCdnMode::TransientTruncateFirstSubRange)
+                                    && r != "bytes=0-0"
+                                    && !drop_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        slice.len()
+                                    );
+                                    let _ = sock.write_all(hdr.as_bytes()).await;
+                                    let _ = sock.write_all(&slice[..slice.len() / 3]).await;
+                                    return;
+                                }
                                 let accept_hdr = if matches!(m, MockCdnMode::OmitAcceptRangesHeader) {
                                     ""
                                 } else {
@@ -3471,6 +3554,7 @@ mod tests {
 
         for (idx, mode) in [
             MockCdnMode::FullRange206,
+            MockCdnMode::TransientTruncateFirstSubRange,
             MockCdnMode::IgnoreRangeReturn200,
             MockCdnMode::OmitAcceptRangesHeader,
             MockCdnMode::SubRangeWorkerReturns200,

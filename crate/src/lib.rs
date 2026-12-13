@@ -17,6 +17,7 @@ pub mod net_profile;
 pub mod portmap;
 pub mod preflight;
 pub mod pty;
+pub mod relay_bundle;
 pub mod server;
 pub mod shortcut;
 pub mod udp_fast;
@@ -75,7 +76,8 @@ pub use client::{
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
-    PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter, StandbySelfHostedConfig,
+    OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter,
+    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig,
     active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
     connect_self_hosted_room, connect_self_hosted_room_relay_only, http_base_to_ws_signal,
     init_cloud_authority_cache_dir,
@@ -86,7 +88,8 @@ pub use cloud::{
     register_trusted_self_hosted_ws_urls, reset_network_transports, save_cloud_session,
     save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
     set_active_cloud_lease, set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey,
-    smart_connect_mesh_node, smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
+    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
+    smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
     spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
     trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
 };
@@ -129,11 +132,18 @@ pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
     execute_udp_preflight, invalidate_udp_preflight_cache, probe_multi_edge_udp_and_nat,
 };
+pub use relay_bundle::{
+    RELAY_BUNDLE_AAD, RELAY_BUNDLE_ENC_PREFIX, RELAY_BUNDLE_PBKDF2_ITERATIONS,
+    RELAY_BUNDLE_QUICK_PREFIX, RELAY_CODE_DECRYPT_FAILED_MSG, RELAY_CODE_PASSPHRASE_REQUIRED,
+    base64url_nopad_decode, base64url_nopad_encode, decode_relay_bundle_code,
+    encode_relay_bundle_code, load_relay_sync_passphrase, normalize_relay_connection_mode,
+    normalize_relay_link_mode, normalize_self_hosted_relay_node, save_relay_sync_passphrase,
+};
 pub use server::{
     AuthBruteForceGuard, RemoteHostBackend, clear_host_auth_brute_force_lockout,
     compress_rgba_fast, connect_host_to_relay_ws, connect_host_to_relay_ws_with_paired_notify,
-    is_lan_or_private_ip, is_lan_or_private_peer_desc, rotate_host_reconnect_secret_epoch,
-    spawn_krp_host_server,
+    is_lan_only_allowed_ip, is_lan_only_allowed_peer_desc, is_lan_or_private_ip,
+    is_lan_or_private_peer_desc, rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,

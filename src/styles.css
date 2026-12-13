@@ -949,6 +949,14 @@ select {
   -webkit-user-select: none;
 }
 
+.kr-stage-viewport-wrap .kr-kuku-floating-ctl:not(button) {
+  cursor: default;
+}
+
+.kr-stage-viewport-wrap button.kr-kuku-floating-ctl {
+  cursor: pointer;
+}
+
 .kr-stage-frame-box {
   position: relative;
   display: flex;

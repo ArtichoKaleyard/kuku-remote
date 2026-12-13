@@ -1,7 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { copyTextSafe, isWebControllerRuntime } from "../api/remote";
-import type { RelayLinkMode } from "../types/remote";
+import {
+  copyTextSafe,
+  isWebControllerRuntime,
+  pasteTextSafe,
+} from "../api/remote";
+import type {
+  RelayConnectionMode,
+  RelayLinkMode,
+  SelfHostedRelayNode,
+} from "../types/remote";
+import {
+  decodeRelayBundleCode,
+  decodeRelayQuickCodeSync,
+  encodeRelayBundleCode,
+  encodeRelayQuickCode,
+  isEncryptedRelayBundleCode,
+  isRelayBundleCode,
+} from "../utils/relayNodeCode";
 
 export type RelayDeployMode = "systemd" | "docker" | "upgrade";
 export type RelayScriptMirror = "cn" | "github";
@@ -41,11 +57,63 @@ function generateRandomRelayKey(): string {
   return `kuku_${hex}`;
 }
 
+export function buildWsUrlFromHostAndPort(rawHost: string, port: number): string {
+  const trimmed = rawHost.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  const defaultScheme =
+    isWebControllerRuntime() &&
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:"
+      ? "wss"
+      : "ws";
+
+  const schemeMatch = /^(wss?|https?):\/\/(.+)$/i.exec(trimmed);
+  if (schemeMatch) {
+    const rawScheme = schemeMatch[1].toLowerCase();
+    const wsScheme = rawScheme === "https" || rawScheme === "wss" ? "wss" : "ws";
+    const rest = schemeMatch[2].replace(/\/.*$/, "").trim();
+    if (!rest) return "";
+    const hasPort = /:[0-9]{1,5}$/.test(rest) && (!rest.includes("[") || /\]:[0-9]{1,5}$/.test(rest));
+    return hasPort ? `${wsScheme}://${rest}` : `${wsScheme}://${rest}:${port}`;
+  }
+
+  const hostOnly = trimmed.replace(/\/.*$/, "").trim();
+  if (!hostOnly) return "";
+  const colonCount = (hostOnly.match(/:/g) ?? []).length;
+  if (colonCount > 1 && !hostOnly.startsWith("[")) {
+    return `${defaultScheme}://[${hostOnly}]:${port}`;
+  }
+  const hasExplicitPort =
+    /:[0-9]{1,5}$/.test(hostOnly) &&
+    (!hostOnly.startsWith("[") || /\]:[0-9]{1,5}$/.test(hostOnly));
+  return hasExplicitPort
+    ? `${defaultScheme}://${hostOnly}`
+    : `${defaultScheme}://${hostOnly}:${port}`;
+}
+
+function formatRelayCodeDecodeError(
+  err: unknown,
+  t: (key: string, params?: Record<string, string | number>) => string
+): string {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (msg.includes("RELAY_CODE_PASSPHRASE_REQUIRED")) {
+    return t("relaySync.errPassphraseRequired");
+  }
+  if (msg.includes("RELAY_CODE_DECRYPT_FAILED")) {
+    return t("relaySync.errDecryptFailed");
+  }
+  if (msg.includes("RELAY_CODE_EMPTY_NODES")) {
+    return t("relaySync.errEmptyNodes");
+  }
+  return t("relaySync.errInvalidCode");
+}
+
 export interface SelfHostedRelayQuickDeployCardProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   language?: string;
   syncedAccessKey?: string;
   onSyncAccessKey?: (nextKey: string) => void;
+  onSyncWsUrl?: (wsUrl: string) => void;
   onShowToast?: (msg: string) => void;
   compact?: boolean;
 }
@@ -60,6 +128,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     language = "zh-CN",
     syncedAccessKey = "",
     onSyncAccessKey,
+    onSyncWsUrl,
     onShowToast,
     compact = false,
   } = props;
@@ -68,10 +137,12 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [mirror, setMirror] = useState<RelayScriptMirror>(() =>
     language.toLowerCase().startsWith("zh-cn") ? "cn" : "github"
   );
+  const [hostInput, setHostInput] = useState<string>("");
   const [portInput, setPortInput] = useState<string>(DEFAULT_RELAY_PORT);
   const [publicPortInput, setPublicPortInput] = useState<string>("");
   const [embedKey, setEmbedKey] = useState<boolean>(false);
   const [copiedJustNow, setCopiedJustNow] = useState<boolean>(false);
+  const [copiedQuickCode, setCopiedQuickCode] = useState<boolean>(false);
 
   useEffect(() => {
     setMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "github");
@@ -79,8 +150,36 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
 
   const effectivePort = parseValidPort(portInput) ?? 17690;
   const effectivePublicPort = parseValidPort(publicPortInput);
+  const dialPort = effectivePublicPort ?? effectivePort;
   const trimmedKey = syncedAccessKey.trim();
   const keyValidForScript = isValidRelayScriptKey(trimmedKey);
+
+  const derivedWsUrl = useMemo(
+    () => buildWsUrlFromHostAndPort(hostInput, dialPort),
+    [hostInput, dialPort]
+  );
+
+  const liveQuickCode = useMemo(() => {
+    if (!derivedWsUrl || trimmedKey.length < 8) return "";
+    try {
+      const cleanLabel = hostInput
+        .trim()
+        .replace(/^(wss?|https?):\/\//i, "")
+        .replace(/\/.*$/, "");
+      return encodeRelayQuickCode([
+        {
+          id: "",
+          name: cleanLabel || derivedWsUrl,
+          ws_url: derivedWsUrl,
+          connection_mode: "auto",
+          link_mode: "auto",
+          access_token: trimmedKey,
+        },
+      ]);
+    } catch {
+      return "";
+    }
+  }, [derivedWsUrl, hostInput, trimmedKey]);
 
   const generatedCommand = useMemo(() => {
     const base = mirror === "cn" ? CN_RELAY_SCRIPT_BASE : GITHUB_RELAY_SCRIPT_BASE;
@@ -112,11 +211,27 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     });
   }, [generatedCommand, onShowToast, t]);
 
+  const handleCopyLiveQuickCode = useCallback(() => {
+    if (!liveQuickCode) return;
+    void copyTextSafe(liveQuickCode).then((ok) => {
+      if (ok) {
+        setCopiedQuickCode(true);
+        onShowToast?.(t("relayDeploy.quickCodeCopiedToast"));
+      }
+    });
+  }, [liveQuickCode, onShowToast, t]);
+
   useEffect(() => {
     if (!copiedJustNow) return;
     const timer = window.setTimeout(() => setCopiedJustNow(false), 2000);
     return () => window.clearTimeout(timer);
   }, [copiedJustNow]);
+
+  useEffect(() => {
+    if (!copiedQuickCode) return;
+    const timer = window.setTimeout(() => setCopiedQuickCode(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedQuickCode]);
 
   const handleGenerateAndSyncKey = useCallback(() => {
     const nextKey = generateRandomRelayKey();
@@ -212,6 +327,26 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
 
       {deployMode !== "upgrade" && (
         <>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
+              {t("relayDeploy.serverHostLabel")}
+            </span>
+            <input
+              className="kr-input"
+              style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
+              value={hostInput}
+              onChange={(e) => {
+                const nextHost = e.target.value;
+                setHostInput(nextHost);
+                const nextWs = buildWsUrlFromHostAndPort(nextHost, dialPort);
+                if (nextWs) {
+                  onSyncWsUrl?.(nextWs);
+                }
+              }}
+              placeholder={t("relayDeploy.serverHostPlaceholder")}
+            />
+          </div>
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
               <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
@@ -222,7 +357,15 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                 style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
                 inputMode="numeric"
                 value={portInput}
-                onChange={(e) => setPortInput(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))}
+                onChange={(e) => {
+                  const nextPortRaw = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
+                  setPortInput(nextPortRaw);
+                  if (hostInput.trim()) {
+                    const p = effectivePublicPort ?? parseValidPort(nextPortRaw) ?? 17690;
+                    const nextWs = buildWsUrlFromHostAndPort(hostInput, p);
+                    if (nextWs) onSyncWsUrl?.(nextWs);
+                  }
+                }}
                 placeholder="17690"
               />
             </div>
@@ -235,9 +378,15 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                 style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
                 inputMode="numeric"
                 value={publicPortInput}
-                onChange={(e) =>
-                  setPublicPortInput(e.target.value.replace(/[^0-9]/g, "").slice(0, 5))
-                }
+                onChange={(e) => {
+                  const nextPubRaw = e.target.value.replace(/[^0-9]/g, "").slice(0, 5);
+                  setPublicPortInput(nextPubRaw);
+                  if (hostInput.trim()) {
+                    const p = parseValidPort(nextPubRaw) ?? effectivePort;
+                    const nextWs = buildWsUrlFromHostAndPort(hostInput, p);
+                    if (nextWs) onSyncWsUrl?.(nextWs);
+                  }
+                }}
                 placeholder={t("relayDeploy.publicPortPlaceholder")}
               />
             </div>
@@ -319,7 +468,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         <span style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4, flex: 1, minWidth: 180 }}>
           {deployMode === "upgrade"
             ? t("relayDeploy.upgradeHint")
-            : t("relayDeploy.firewallHint", { port: effectivePublicPort ?? effectivePort })}
+            : t("relayDeploy.firewallHint", { port: dialPort })}
         </span>
         <button
           type="button"
@@ -330,6 +479,58 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
           {copiedJustNow ? `✓ ${t("relayDeploy.copiedBtn")}` : t("relayDeploy.copyCmdBtn")}
         </button>
       </div>
+
+      {deployMode !== "upgrade" && liveQuickCode && (
+        <div
+          style={{
+            marginTop: 2,
+            padding: "9px 10px",
+            borderRadius: 9,
+            background: "var(--accent-soft)",
+            border: "1px solid var(--accent-border)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-strong)" }}>
+              {t("relayDeploy.liveQuickCodeTitle")}
+            </span>
+            <button
+              type="button"
+              className="kr-btn primary"
+              style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+              onClick={handleCopyLiveQuickCode}
+            >
+              {copiedQuickCode
+                ? `✓ ${t("relayDeploy.copiedBtn")}`
+                : t("relayDeploy.copyQuickCodeBtn")}
+            </button>
+          </div>
+          <div
+            style={{
+              fontSize: 11,
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              color: "var(--text-secondary)",
+              wordBreak: "break-all",
+              maxHeight: 54,
+              overflowY: "auto",
+              userSelect: "all",
+            }}
+          >
+            {liveQuickCode}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -345,57 +546,161 @@ export interface AddSelfHostedRelayModalProps {
     accessToken: string;
     serverPubkeyHex: string;
     linkMode: RelayLinkMode;
-  }) => Promise<void>;
+    connectionMode: RelayConnectionMode;
+  }) => Promise<SelfHostedRelayNode | void>;
+  onImportCode?: (
+    code: string,
+    passphrase?: string | null
+  ) => Promise<SelfHostedRelayNode[]>;
   onShowToast?: (msg: string) => void;
 }
 
 /**
- * Dedicated modal opened by `+ 添加自建节点` in `SettingsCenterView`, combining
- * 1-click `kuku-relay` deployment commands with the client node configuration form.
+ * Dedicated modal opened by `+ Add Self-Hosted Node` in `SettingsCenterView`, combining
+ * quick-code paste import, 1-click `kuku-relay` deployment commands, node creation form,
+ * and post-creation 1-click import-code copy state.
  */
 export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
-  const { open, onClose, t, language = "zh-CN", onSubmit, onShowToast } = props;
+  const {
+    open,
+    onClose,
+    t,
+    language = "zh-CN",
+    onSubmit,
+    onImportCode,
+    onShowToast,
+  } = props;
 
   const [nameInput, setNameInput] = useState("");
   const [urlInput, setUrlInput] = useState("");
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [pubkeyInput, setPubkeyInput] = useState("");
+  const [connectionModeInput, setConnectionModeInput] =
+    useState<RelayConnectionMode>("auto");
   const [linkModeInput, setLinkModeInput] = useState<RelayLinkMode>("auto");
   const [submitting, setSubmitting] = useState(false);
+
+  const [quickCodeInput, setQuickCodeInput] = useState("");
+  const [quickCodePassphrase, setQuickCodePassphrase] = useState("");
+  const [quickCodeBusy, setQuickCodeBusy] = useState(false);
+
+  const [createdNode, setCreatedNode] = useState<SelfHostedRelayNode | null>(null);
+  const [postCreatePassphrase, setPostCreatePassphrase] = useState("");
+  const [postCopiedKind, setPostCopiedKind] = useState<"v1" | "enc1" | null>(null);
+
+  const resetFormState = useCallback(() => {
+    setNameInput("");
+    setUrlInput("");
+    setKeyInput("");
+    setShowKey(false);
+    setPubkeyInput("");
+    setConnectionModeInput("auto");
+    setLinkModeInput("auto");
+    setQuickCodeInput("");
+    setQuickCodePassphrase("");
+    setCreatedNode(null);
+    setPostCreatePassphrase("");
+    setPostCopiedKind(null);
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      resetFormState();
+    }
+  }, [open, resetFormState]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) {
+      if (e.key === "Escape" && !submitting && !quickCodeBusy) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, submitting]);
+  }, [open, onClose, submitting, quickCodeBusy]);
+
+  useEffect(() => {
+    if (!postCopiedKind) return;
+    const timer = window.setTimeout(() => setPostCopiedKind(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [postCopiedKind]);
 
   if (!open) return null;
+
+  const populateFormFromNode = (node: SelfHostedRelayNode) => {
+    setNameInput(node.name || "");
+    setUrlInput(node.ws_url || "");
+    setKeyInput(node.access_token || "");
+    setPubkeyInput(node.server_pubkey_hex || "");
+    setConnectionModeInput(node.connection_mode === "relay_only" ? "relay_only" : "auto");
+    setLinkModeInput(
+      node.link_mode === "https_stream" || node.link_mode === "https_poll"
+        ? node.link_mode
+        : "auto"
+    );
+  };
+
+  const isQuickEncrypted = isEncryptedRelayBundleCode(quickCodeInput);
+
+  const handleParseOrImportQuickBar = async (directSave: boolean) => {
+    const raw = quickCodeInput.trim();
+    if (!raw || quickCodeBusy) return;
+    setQuickCodeBusy(true);
+    try {
+      const decoded = await decodeRelayBundleCode(
+        raw,
+        isQuickEncrypted ? quickCodePassphrase : undefined
+      );
+      if (directSave && onImportCode) {
+        const saved = await onImportCode(
+          raw,
+          isQuickEncrypted ? quickCodePassphrase : null
+        );
+        onShowToast?.(
+          t("relaySync.importedCountToast", { count: decoded.length || saved.length })
+        );
+        onClose();
+        return;
+      }
+      if (decoded.length > 0) {
+        populateFormFromNode(decoded[0]);
+        setQuickCodeInput("");
+        setQuickCodePassphrase("");
+        onShowToast?.(t("relayDeploy.codeParsedToast"));
+      }
+    } catch (err) {
+      onShowToast?.(formatRelayCodeDecodeError(err, t));
+    } finally {
+      setQuickCodeBusy(false);
+    }
+  };
 
   const handleSave = async () => {
     const trimmedUrl = urlInput.trim();
     if (!trimmedUrl || submitting) return;
     setSubmitting(true);
     try {
-      await onSubmit({
+      const created = await onSubmit({
         name: nameInput.trim(),
         wsUrl: trimmedUrl,
         accessToken: keyInput.trim(),
         serverPubkeyHex: pubkeyInput.trim(),
         linkMode: linkModeInput,
+        connectionMode: connectionModeInput,
       });
-      setNameInput("");
-      setUrlInput("");
-      setKeyInput("");
-      setPubkeyInput("");
-      setLinkModeInput("auto");
-      setShowKey(false);
-      onClose();
+      const resolvedCreated: SelfHostedRelayNode = created ?? {
+        id: "",
+        name: nameInput.trim() || trimmedUrl,
+        ws_url: trimmedUrl,
+        connection_mode: connectionModeInput,
+        link_mode: linkModeInput,
+        access_token: keyInput.trim() || null,
+        server_pubkey_hex: pubkeyInput.trim() || null,
+        updated_at_ms: Date.now(),
+      };
+      setCreatedNode(resolvedCreated);
     } catch (err) {
       onShowToast?.(String(err));
     } finally {
@@ -403,18 +708,20 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
     }
   };
 
+  const createdQuickCode = createdNode ? encodeRelayQuickCode([createdNode]) : "";
+
   const modalNode = (
     <div
       className="kr-modal-backdrop"
       onClick={() => {
-        if (!submitting) onClose();
+        if (!submitting && !quickCodeBusy) onClose();
       }}
     >
       <div
         className="kr-card"
         style={{
           width: "100%",
-          maxWidth: 520,
+          maxWidth: 540,
           maxHeight: "90vh",
           overflowY: "auto",
           padding: 18,
@@ -432,128 +739,406 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
             gap: 8,
           }}
         >
-          <div style={{ fontSize: 15.5, fontWeight: 700 }}>{t("relayDeploy.modalTitle")}</div>
+          <div style={{ fontSize: 15.5, fontWeight: 700 }}>
+            {createdNode
+              ? t("relayDeploy.createdSuccessTitle")
+              : t("relayDeploy.modalTitle")}
+          </div>
           <button
             type="button"
             className="kr-btn"
-            disabled={submitting}
+            disabled={submitting || quickCodeBusy}
             onClick={onClose}
           >
-            {t("app.cancel")}
+            {createdNode ? t("relayDeploy.doneBtn") : t("app.cancel")}
           </button>
         </div>
 
-        {/* Step 1: One-Click Server Deployment Command */}
-        <SelfHostedRelayQuickDeployCard
-          t={t}
-          language={language}
-          syncedAccessKey={keyInput}
-          onSyncAccessKey={(nextKey) => {
-            setKeyInput(nextKey);
-            setShowKey(true);
-          }}
-          onShowToast={onShowToast}
-        />
-
-        {/* Step 2: Add Deployed Node to Client */}
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            paddingTop: 4,
-            borderTop: "1px solid var(--border-subtle)",
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("relayDeploy.addFormTitle")}
-          </div>
-
-          <input
-            className="kr-input"
-            value={nameInput}
-            onChange={(e) => setNameInput(e.target.value)}
-            placeholder={t("hosts.selfHostedNamePlaceholder")}
-          />
-
-          <input
-            className="kr-input"
-            value={urlInput}
-            onChange={(e) => {
-              const nextVal = e.target.value;
-              setUrlInput(nextVal);
-              if (
-                isWebControllerRuntime() &&
-                nextVal.trim().toLowerCase().startsWith("https://") &&
-                linkModeInput === "auto"
-              ) {
-                setLinkModeInput("https_stream");
-              }
-            }}
-            placeholder={t("hosts.selfHostedUrlPlaceholder")}
-          />
-
-          {isWebControllerRuntime() && (
-            <select
-              className="kr-input"
-              value={linkModeInput}
-              onChange={(e) => setLinkModeInput(e.target.value as RelayLinkMode)}
+        {createdNode ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div
+              style={{
+                padding: "11px 12px",
+                borderRadius: 10,
+                background: "rgba(16, 185, 129, 0.10)",
+                border: "1px solid rgba(16, 185, 129, 0.35)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
             >
-              <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
-              <option value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</option>
-              <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
-            </select>
-          )}
+              <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--online-text)" }}>
+                ✓ {createdNode.name}
+              </div>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  wordBreak: "break-all",
+                }}
+              >
+                {createdNode.ws_url}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                {t("relayDeploy.createdSuccessDesc")}
+              </div>
+            </div>
 
-          <div style={{ display: "flex", gap: 6 }}>
-            <input
-              className="kr-input"
-              style={{ flex: 1 }}
-              type={showKey ? "text" : "password"}
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              placeholder={t("relayDeploy.accessKeyPlaceholder")}
+            {/* Option A: 1-Click Quick Import Code (`kuku-relay://v1/...`) */}
+            <div
+              style={{
+                padding: "11px 12px",
+                borderRadius: 10,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                {t("relayDeploy.postQuickCodeLabel")}
+              </div>
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 11,
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  color: "var(--text-secondary)",
+                  wordBreak: "break-all",
+                  maxHeight: 68,
+                  overflowY: "auto",
+                  userSelect: "all",
+                }}
+              >
+                {createdQuickCode}
+              </div>
+              <button
+                type="button"
+                className="kr-btn primary"
+                onClick={() => {
+                  void copyTextSafe(createdQuickCode).then((ok) => {
+                    if (ok) {
+                      setPostCopiedKind("v1");
+                      onShowToast?.(t("relayDeploy.quickCodeCopiedToast"));
+                    }
+                  });
+                }}
+              >
+                {postCopiedKind === "v1"
+                  ? `✓ ${t("relayDeploy.copiedBtn")}`
+                  : t("relayDeploy.copyQuickV1Btn")}
+              </button>
+            </div>
+
+            {/* Option B: Passphrase-Protected Encrypted Import Code (`kuku-relay://enc1/...`) */}
+            <div
+              style={{
+                padding: "11px 12px",
+                borderRadius: 10,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                {t("relayDeploy.postEncCodeLabel")}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                {t("relayDeploy.postEncCodeHint")}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <input
+                  className="kr-input"
+                  type="password"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={postCreatePassphrase}
+                  onChange={(e) => setPostCreatePassphrase(e.target.value)}
+                  placeholder={t("relaySync.passphrasePlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="kr-btn"
+                  disabled={!postCreatePassphrase.trim()}
+                  onClick={() => {
+                    const pass = postCreatePassphrase.trim();
+                    if (!pass || !createdNode) return;
+                    void encodeRelayBundleCode([createdNode], pass)
+                      .then((encCode) => copyTextSafe(encCode))
+                      .then((ok) => {
+                        if (ok) {
+                          setPostCopiedKind("enc1");
+                          onShowToast?.(t("relaySync.encryptedCodeCopiedToast"));
+                        }
+                      })
+                      .catch((err) => onShowToast?.(String(err)));
+                  }}
+                >
+                  {postCopiedKind === "enc1"
+                    ? `✓ ${t("relayDeploy.copiedBtn")}`
+                    : t("relayDeploy.copyEncryptedEnc1Btn")}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={resetFormState}
+              >
+                + {t("relayDeploy.addAnotherBtn")}
+              </button>
+              <button
+                type="button"
+                className="kr-btn primary"
+                onClick={onClose}
+              >
+                {t("relayDeploy.doneBtn")}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Quick Paste Import Bar (`kuku-relay://v1|enc1/...`) */}
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent-border)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("relayDeploy.quickImportBarTitle")}
+                </span>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                  onClick={() => {
+                    void pasteTextSafe().then((clip) => {
+                      if (clip && clip.trim()) {
+                        setQuickCodeInput(clip.trim());
+                      }
+                    });
+                  }}
+                >
+                  {t("relaySync.pasteClipboardBtn")}
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <input
+                  className="kr-input"
+                  style={{
+                    flex: 1,
+                    minWidth: 200,
+                    fontSize: 12,
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                  value={quickCodeInput}
+                  onChange={(e) => setQuickCodeInput(e.target.value)}
+                  placeholder={t("relayDeploy.quickImportBarPlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="kr-btn"
+                  disabled={
+                    quickCodeBusy ||
+                    !isRelayBundleCode(quickCodeInput) ||
+                    (isQuickEncrypted && !quickCodePassphrase.trim())
+                  }
+                  onClick={() => void handleParseOrImportQuickBar(false)}
+                >
+                  {t("relayDeploy.quickImportFillBtn")}
+                </button>
+                {onImportCode && (
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    disabled={
+                      quickCodeBusy ||
+                      !isRelayBundleCode(quickCodeInput) ||
+                      (isQuickEncrypted && !quickCodePassphrase.trim())
+                    }
+                    onClick={() => void handleParseOrImportQuickBar(true)}
+                  >
+                    {t("relayDeploy.quickImportDirectBtn")}
+                  </button>
+                )}
+              </div>
+              {isQuickEncrypted && (
+                <input
+                  className="kr-input"
+                  type="password"
+                  value={quickCodePassphrase}
+                  onChange={(e) => setQuickCodePassphrase(e.target.value)}
+                  placeholder={t("relaySync.passphraseUnlockPlaceholder")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && quickCodePassphrase.trim()) {
+                      void handleParseOrImportQuickBar(Boolean(onImportCode));
+                    }
+                  }}
+                />
+              )}
+            </div>
+
+            {/* Step 1: One-Click Server Deployment Command */}
+            <SelfHostedRelayQuickDeployCard
+              t={t}
+              language={language}
+              syncedAccessKey={keyInput}
+              onSyncAccessKey={(nextKey) => {
+                setKeyInput(nextKey);
+                setShowKey(true);
+              }}
+              onSyncWsUrl={(nextWsUrl) => {
+                setUrlInput(nextWsUrl);
+              }}
+              onShowToast={onShowToast}
             />
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ flexShrink: 0, padding: "0 10px", fontSize: 12 }}
-              onClick={() => setShowKey((prev) => !prev)}
-            >
-              {showKey ? t("relayDeploy.hideKeyBtn") : t("relayDeploy.showKeyBtn")}
-            </button>
-          </div>
 
-          <input
-            className="kr-input"
-            value={pubkeyInput}
-            onChange={(e) => setPubkeyInput(e.target.value)}
-            placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
-          />
-
-          <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-            {t("hosts.selfHostedPrivacyHint")}
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-            <button
-              type="button"
-              className="kr-btn"
-              disabled={submitting}
-              onClick={onClose}
+            {/* Step 2: Add Deployed Node to Client */}
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                paddingTop: 4,
+                borderTop: "1px solid var(--border-subtle)",
+              }}
             >
-              {t("app.cancel")}
-            </button>
-            <button
-              type="button"
-              className="kr-btn primary"
-              disabled={submitting || !urlInput.trim()}
-              onClick={() => void handleSave()}
-            >
-              + {t("hosts.addSelfHostedBtn")}
-            </button>
-          </div>
-        </div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                {t("relayDeploy.addFormTitle")}
+              </div>
+
+              <input
+                className="kr-input"
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder={t("hosts.selfHostedNamePlaceholder")}
+              />
+
+              <input
+                className="kr-input"
+                value={urlInput}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  if (isEncryptedRelayBundleCode(nextVal)) {
+                    setQuickCodeInput(nextVal.trim());
+                    setUrlInput("");
+                    onShowToast?.(t("relaySync.errPassphraseRequired"));
+                    return;
+                  }
+                  const parsedV1 = decodeRelayQuickCodeSync(nextVal);
+                  if (parsedV1 && parsedV1.length > 0) {
+                    populateFormFromNode(parsedV1[0]);
+                    onShowToast?.(t("relayDeploy.codeParsedToast"));
+                    return;
+                  }
+                  setUrlInput(nextVal);
+                  if (
+                    isWebControllerRuntime() &&
+                    nextVal.trim().toLowerCase().startsWith("https://") &&
+                    linkModeInput === "auto"
+                  ) {
+                    setLinkModeInput("https_stream");
+                  }
+                }}
+                placeholder={t("hosts.selfHostedUrlPlaceholder")}
+              />
+
+              <select
+                className="kr-input"
+                value={connectionModeInput}
+                onChange={(e) =>
+                  setConnectionModeInput(e.target.value as RelayConnectionMode)
+                }
+              >
+                <option value="auto">{t("hosts.relayConnModeAuto")}</option>
+                <option value="relay_only">{t("hosts.relayConnModeRelayOnly")}</option>
+              </select>
+
+              {isWebControllerRuntime() && (
+                <select
+                  className="kr-input"
+                  value={linkModeInput}
+                  onChange={(e) => setLinkModeInput(e.target.value as RelayLinkMode)}
+                >
+                  <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
+                  <option value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</option>
+                  <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
+                </select>
+              )}
+
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="kr-input"
+                  style={{ flex: 1 }}
+                  type={showKey ? "text" : "password"}
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder={t("relayDeploy.accessKeyPlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ flexShrink: 0, padding: "0 10px", fontSize: 12 }}
+                  onClick={() => setShowKey((prev) => !prev)}
+                >
+                  {showKey ? t("relayDeploy.hideKeyBtn") : t("relayDeploy.showKeyBtn")}
+                </button>
+              </div>
+
+              <input
+                className="kr-input"
+                value={pubkeyInput}
+                onChange={(e) => setPubkeyInput(e.target.value)}
+                placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
+              />
+
+              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                {t("hosts.selfHostedPrivacyHint")}
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  disabled={submitting}
+                  onClick={onClose}
+                >
+                  {t("app.cancel")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-btn primary"
+                  disabled={submitting || !urlInput.trim()}
+                  onClick={() => void handleSave()}
+                >
+                  + {t("hosts.addSelfHostedBtn")}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -562,4 +1147,427 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
     return createPortal(modalNode, document.body);
   }
   return modalNode;
+}
+
+export interface RelayBundleImportModalProps {
+  open: boolean;
+  onClose: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  onImport: (code: string, passphrase?: string | null) => Promise<SelfHostedRelayNode[]>;
+  onShowToast?: (msg: string) => void;
+}
+
+export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
+  const { open, onClose, t, onImport, onShowToast } = props;
+  const [codeInput, setCodeInput] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setCodeInput("");
+      setPassphrase("");
+      setErrorMsg(null);
+      setBusy(false);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const isEncrypted = isEncryptedRelayBundleCode(codeInput);
+
+  const handleImport = async () => {
+    if (!isRelayBundleCode(codeInput) || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const decodedPreview = await decodeRelayBundleCode(
+        codeInput,
+        isEncrypted ? passphrase : undefined
+      );
+      await onImport(codeInput, isEncrypted ? passphrase : null);
+      onShowToast?.(
+        t("relaySync.importedCountToast", { count: decodedPreview.length })
+      );
+      onClose();
+    } catch (err) {
+      setErrorMsg(formatRelayCodeDecodeError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modal = (
+    <div
+      className="kr-modal-backdrop"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div
+        className="kr-card"
+        style={{
+          width: "100%",
+          maxWidth: 480,
+          padding: 18,
+          display: "flex",
+          flexDirection: "column",
+          gap: 11,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div style={{ fontSize: 15, fontWeight: 700 }}>
+            {t("relaySync.importModalTitle")}
+          </div>
+          <button
+            type="button"
+            className="kr-btn"
+            style={{ height: 27, minHeight: 27, padding: "0 9px", fontSize: 11.5 }}
+            disabled={busy}
+            onClick={() => {
+              void pasteTextSafe().then((clip) => {
+                if (clip && clip.trim()) {
+                  setCodeInput(clip.trim());
+                  setErrorMsg(null);
+                }
+              });
+            }}
+          >
+            {t("relaySync.pasteClipboardBtn")}
+          </button>
+        </div>
+
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          {t("relaySync.importModalDesc")}
+        </div>
+
+        <textarea
+          className="kr-input"
+          rows={4}
+          style={{
+            height: "auto",
+            minHeight: 88,
+            padding: "8px 10px",
+            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+            fontSize: 11.5,
+            lineHeight: 1.5,
+            resize: "vertical",
+          }}
+          value={codeInput}
+          onChange={(e) => {
+            setCodeInput(e.target.value);
+            if (errorMsg) setErrorMsg(null);
+          }}
+          placeholder={t("relayDeploy.quickImportBarPlaceholder")}
+        />
+
+        {isEncrypted && (
+          <input
+            className="kr-input"
+            type="password"
+            autoFocus
+            value={passphrase}
+            onChange={(e) => {
+              setPassphrase(e.target.value);
+              if (errorMsg) setErrorMsg(null);
+            }}
+            placeholder={t("relaySync.passphraseUnlockPlaceholder")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && passphrase.trim() && !busy) {
+                void handleImport();
+              }
+            }}
+          />
+        )}
+
+        {errorMsg && (
+          <div
+            style={{
+              padding: "7px 10px",
+              borderRadius: 8,
+              background: "var(--danger-soft, rgba(239, 68, 68, 0.12))",
+              border: "1px solid var(--danger-border, rgba(239, 68, 68, 0.35))",
+              color: "var(--danger-text, #ef4444)",
+              fontSize: 12,
+            }}
+          >
+            {errorMsg}
+          </div>
+        )}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <button
+            type="button"
+            className="kr-btn"
+            disabled={busy}
+            onClick={onClose}
+          >
+            {t("app.cancel")}
+          </button>
+          <button
+            type="button"
+            className="kr-btn primary"
+            disabled={
+              busy ||
+              !isRelayBundleCode(codeInput) ||
+              (isEncrypted && !passphrase.trim())
+            }
+            onClick={() => void handleImport()}
+          >
+            {t("relaySync.importConfirmBtn")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(modal, document.body);
+  }
+  return modal;
+}
+
+export interface RelayBundleExportModalProps {
+  open: boolean;
+  onClose: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  nodes: SelfHostedRelayNode[];
+  initialSelectedIds?: string[] | null;
+  onExportCode: (
+    ids: string[],
+    passphrase?: string | null
+  ) => Promise<string>;
+  onShowToast?: (msg: string) => void;
+}
+
+export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
+  const {
+    open,
+    onClose,
+    t,
+    nodes,
+    initialSelectedIds,
+    onExportCode,
+    onShowToast,
+  } = props;
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [passphrase, setPassphrase] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [generatedCode, setGeneratedCode] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    const init =
+      initialSelectedIds && initialSelectedIds.length > 0
+        ? initialSelectedIds
+        : nodes.map((n) => n.id);
+    setSelectedIds(init);
+    setPassphrase("");
+    setGeneratedCode("");
+    setBusy(false);
+  }, [open, initialSelectedIds, nodes]);
+
+  if (!open) return null;
+
+  const toggleId = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+    setGeneratedCode("");
+  };
+
+  const handleCopyExport = async (encrypted: boolean) => {
+    if (selectedIds.length === 0 || busy) return;
+    if (encrypted && !passphrase.trim()) return;
+    setBusy(true);
+    try {
+      const code = await onExportCode(
+        selectedIds,
+        encrypted ? passphrase.trim() : null
+      );
+      setGeneratedCode(code);
+      const copied = await copyTextSafe(code);
+      if (copied) {
+        onShowToast?.(
+          t(
+            encrypted
+              ? "relaySync.encryptedCodeCopiedToast"
+              : "relayDeploy.quickCodeCopiedToast"
+          )
+        );
+      }
+    } catch (err) {
+      onShowToast?.(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modal = (
+    <div
+      className="kr-modal-backdrop"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div
+        className="kr-card"
+        style={{
+          width: "100%",
+          maxWidth: 490,
+          maxHeight: "90vh",
+          overflowY: "auto",
+          padding: 18,
+          display: "flex",
+          flexDirection: "column",
+          gap: 11,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div style={{ fontSize: 15, fontWeight: 700 }}>
+            {t("relaySync.exportModalTitle")}
+          </div>
+          <button
+            type="button"
+            className="kr-btn"
+            disabled={busy}
+            onClick={onClose}
+          >
+            {t("relayDeploy.doneBtn")}
+          </button>
+        </div>
+
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          {t("relaySync.exportModalDesc")}
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            maxHeight: 160,
+            overflowY: "auto",
+            padding: "8px 10px",
+            borderRadius: 9,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          {nodes.map((node) => (
+            <label
+              key={node.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={selectedIds.includes(node.id)}
+                onChange={() => toggleId(node.id)}
+              />
+              <span style={{ fontWeight: 600, color: "var(--text-strong)" }}>
+                {node.name}
+              </span>
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--text-muted)",
+                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {node.ws_url}
+              </span>
+            </label>
+          ))}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+            {t("relaySync.exportPassphraseLabel")}
+          </span>
+          <input
+            className="kr-input"
+            type="password"
+            value={passphrase}
+            onChange={(e) => {
+              setPassphrase(e.target.value);
+              setGeneratedCode("");
+            }}
+            placeholder={t("relaySync.passphrasePlaceholder")}
+          />
+        </div>
+
+        {generatedCode && (
+          <div
+            style={{
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--accent-border)",
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              fontSize: 11,
+              color: "var(--text-secondary)",
+              wordBreak: "break-all",
+              maxHeight: 84,
+              overflowY: "auto",
+              userSelect: "all",
+            }}
+          >
+            {generatedCode}
+          </div>
+        )}
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <button
+            type="button"
+            className="kr-btn primary"
+            disabled={busy || selectedIds.length === 0 || !passphrase.trim()}
+            onClick={() => void handleCopyExport(true)}
+          >
+            {t("relayDeploy.copyEncryptedEnc1Btn")}
+          </button>
+          <button
+            type="button"
+            className="kr-btn"
+            disabled={busy || selectedIds.length === 0}
+            onClick={() => void handleCopyExport(false)}
+          >
+            {t("relayDeploy.copyQuickV1Btn")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(modal, document.body);
+  }
+  return modal;
 }

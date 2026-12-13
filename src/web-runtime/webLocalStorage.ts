@@ -23,6 +23,7 @@ const KEY_SELF_HOSTED_RELAYS = `${WEB_KEY_PREFIX}self_hosted_relays`;
 const KEY_PRIVATE_CLOUD = `${WEB_KEY_PREFIX}private_cloud`;
 const KEY_TRANSPORT_MODE = `${WEB_KEY_PREFIX}transport_mode`;
 const KEY_FALLBACK_VAULT_KEY = `${WEB_KEY_PREFIX}vault_fallback_k`;
+const KEY_RELAY_SYNC_PASSPHRASE = `${WEB_KEY_PREFIX}relay_sync_passphrase`;
 
 export type WebTransportMode = "auto" | "https_stream" | "https_poll";
 
@@ -77,6 +78,9 @@ export interface WebUiPreferences {
   prefer_official_relay_only: boolean;
   keep_connection_on_stage_exit: boolean;
   mobile_auto_pip_on_background: boolean;
+  preferred_self_hosted_relay_id: string | null;
+  relay_sync_enabled: boolean;
+  relay_sync_include_keys: boolean;
 }
 
 export interface WebPrivateCloudConfig {
@@ -257,6 +261,13 @@ export function loadWebUiPreferences(): WebUiPreferences {
       typeof parsed?.mobile_auto_pip_on_background === "boolean"
         ? parsed.mobile_auto_pip_on_background
         : true,
+    preferred_self_hosted_relay_id:
+      typeof parsed?.preferred_self_hosted_relay_id === "string" &&
+      parsed.preferred_self_hosted_relay_id.trim()
+        ? parsed.preferred_self_hosted_relay_id.trim()
+        : null,
+    relay_sync_enabled: Boolean(parsed?.relay_sync_enabled),
+    relay_sync_include_keys: Boolean(parsed?.relay_sync_include_keys),
   };
 }
 
@@ -277,9 +288,49 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
       partial.mobile_auto_pip_on_background !== undefined
         ? Boolean(partial.mobile_auto_pip_on_background)
         : cur.mobile_auto_pip_on_background,
+    preferred_self_hosted_relay_id:
+      partial.preferred_self_hosted_relay_id !== undefined
+        ? partial.preferred_self_hosted_relay_id &&
+          partial.preferred_self_hosted_relay_id.trim()
+          ? partial.preferred_self_hosted_relay_id.trim()
+          : null
+        : cur.preferred_self_hosted_relay_id,
+    relay_sync_enabled:
+      partial.relay_sync_enabled !== undefined
+        ? Boolean(partial.relay_sync_enabled)
+        : cur.relay_sync_enabled,
+    relay_sync_include_keys:
+      partial.relay_sync_include_keys !== undefined
+        ? Boolean(partial.relay_sync_include_keys)
+        : cur.relay_sync_include_keys,
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;
+}
+
+export function loadWebRelaySyncPassphrase(): string | null {
+  const ss = safeGetStorage("session");
+  try {
+    const raw = ss?.getItem(KEY_RELAY_SYNC_PASSPHRASE);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveWebRelaySyncPassphrase(passphrase: string | null): void {
+  const ss = safeGetStorage("session");
+  if (!ss) return;
+  try {
+    const clean = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    if (clean) {
+      ss.setItem(KEY_RELAY_SYNC_PASSPHRASE, clean);
+    } else {
+      ss.removeItem(KEY_RELAY_SYNC_PASSPHRASE);
+    }
+  } catch {
+    // ignore sessionStorage error
+  }
 }
 
 export function getWebTransportMode(): WebTransportMode {

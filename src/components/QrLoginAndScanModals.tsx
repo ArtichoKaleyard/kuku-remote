@@ -9,6 +9,61 @@ import type {
 import { buildQrSvgPath, encodeQrMatrix } from "../utils/qrCodeSvg";
 import { ControlCenterSsoSection } from "./ControlCenterSsoSection";
 
+type JsQrDecoder = typeof import("jsqr").default;
+
+interface WebBarcodeDetectorInstance {
+  detect: (source: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
+}
+
+interface WebBarcodeDetectorConstructor {
+  new (options?: { formats?: string[] }): WebBarcodeDetectorInstance;
+  getSupportedFormats?: () => Promise<string[]>;
+}
+
+let jsQrPromise: Promise<JsQrDecoder | null> | null = null;
+
+function loadJsQr(): Promise<JsQrDecoder | null> {
+  if (!jsQrPromise) {
+    jsQrPromise = import("jsqr")
+      .then((mod) => mod.default)
+      .catch(() => {
+        jsQrPromise = null;
+        return null;
+      });
+  }
+  return jsQrPromise;
+}
+
+function decodeCanvasWithJsQr(
+  jsQR: JsQrDecoder,
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number
+): string | null {
+  if (w <= 0 || h <= 0) return null;
+  const img = ctx.getImageData(0, 0, w, h);
+  const hit = jsQR(img.data, w, h, { inversionAttempts: "attemptBoth" });
+  return hit?.data?.trim() || null;
+}
+
+async function createQrBarcodeDetector(): Promise<WebBarcodeDetectorInstance | null> {
+  const DetectorCtor = (
+    window as unknown as { BarcodeDetector?: WebBarcodeDetectorConstructor }
+  ).BarcodeDetector;
+  if (!DetectorCtor) return null;
+  try {
+    if (typeof DetectorCtor.getSupportedFormats === "function") {
+      const formats = await DetectorCtor.getSupportedFormats();
+      if (!Array.isArray(formats) || !formats.includes("qr_code")) {
+        return null;
+      }
+    }
+    return new DetectorCtor({ formats: ["qr_code"] });
+  } catch {
+    return null;
+  }
+}
+
 interface DesktopQrLoginPanelProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   onSuccess: (session: AccountSessionView, trustMode: string, ticketId?: string) => void;
@@ -95,11 +150,12 @@ export function DesktopQrLoginPanel({
       <div
         style={{
           position: "relative",
-          width: 204,
-          height: 204,
+          width: 236,
+          height: 236,
           borderRadius: 16,
           background: "#ffffff",
-          padding: 10,
+          border: "1px solid rgba(15, 23, 42, 0.08)",
+          padding: 12,
           boxShadow: "0 8px 28px rgba(0,0,0,0.18)",
           display: "flex",
           alignItems: "center",
@@ -130,8 +186,8 @@ export function DesktopQrLoginPanel({
         ) : (
           <svg
             viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-            width="184"
-            height="184"
+            width="212"
+            height="212"
             shapeRendering="crispEdges"
           >
             <rect width={qrSvg.viewBoxSize} height={qrSvg.viewBoxSize} fill="#ffffff" />
@@ -284,32 +340,6 @@ export function MobileQrScannerModal({
     return btoa(bin);
   };
 
-  const decodeCanvasViaNativeOrBarcode = async (canvas: HTMLCanvasElement): Promise<string | null> => {
-    const DetectorCtor = (
-      window as unknown as {
-        BarcodeDetector?: new (opts: { formats: string[] }) => {
-          detect: (el: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
-        };
-      }
-    ).BarcodeDetector;
-    if (DetectorCtor) {
-      try {
-        const detector = new DetectorCtor({ formats: ["qr_code"] });
-        const codes = await detector.detect(canvas);
-        if (codes.length > 0 && codes[0].rawValue) {
-          return codes[0].rawValue;
-        }
-      } catch {
-        // Fall through to native CoreImage QR decoder
-      }
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const b64 = encodeRgbaToBase64(imgData.data);
-    return remoteApi.decodeQrRgbaFrame(canvas.width, canvas.height, b64).catch(() => null);
-  };
-
   const handlePickQrPhoto = async (file: File | null) => {
     if (!file) return;
     const url = URL.createObjectURL(file);
@@ -320,17 +350,80 @@ export function MobileQrScannerModal({
         el.onerror = reject;
         el.src = url;
       });
-      const maxDim = 960;
-      const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
-      const w = Math.max(16, Math.round(img.naturalWidth * scale));
-      const h = Math.max(16, Math.round(img.naturalHeight * scale));
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) {
+        onShowToast(t("kuku.qrPhotoNotFound"));
+        return;
+      }
+
+      const maxDim = 1280;
+      const scale = Math.min(1, maxDim / Math.max(1, nw, nh));
+      const fullW = Math.max(16, Math.round(nw * scale));
+      const fullH = Math.max(16, Math.round(nh * scale));
       const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d");
+      canvas.width = fullW;
+      canvas.height = fullH;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
       if (!ctx) return;
-      ctx.drawImage(img, 0, 0, w, h);
-      const decoded = await decodeCanvasViaNativeOrBarcode(canvas);
+      ctx.drawImage(img, 0, 0, fullW, fullH);
+
+      let decoded: string | null = null;
+
+      // 1. Offline pure-JS jsQR high-res pass (full image + 70% center crop)
+      const jsQR = await loadJsQr();
+      if (jsQR) {
+        decoded = decodeCanvasWithJsQr(jsQR, ctx, fullW, fullH);
+        if (!decoded) {
+          const cropSide = Math.max(16, Math.min(nw, nh, Math.floor(Math.min(nw, nh) * 0.7)));
+          const sx = Math.max(0, Math.floor((nw - cropSide) / 2));
+          const sy = Math.max(0, Math.floor((nh - cropSide) / 2));
+          const outSide = Math.min(1024, cropSide);
+          const cropCanvas = document.createElement("canvas");
+          cropCanvas.width = outSide;
+          cropCanvas.height = outSide;
+          const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+          if (cropCtx) {
+            cropCtx.drawImage(img, sx, sy, cropSide, cropSide, 0, 0, outSide, outSide);
+            decoded = decodeCanvasWithJsQr(jsQR, cropCtx, outSide, outSide);
+          }
+        }
+      }
+
+      // 2. Native WebView BarcodeDetector fallback (if qr_code format is genuinely supported)
+      if (!decoded) {
+        const detector = await createQrBarcodeDetector();
+        if (detector) {
+          try {
+            const codes = await detector.detect(canvas);
+            decoded = codes.find((c) => Boolean(c.rawValue?.trim()))?.rawValue?.trim() || null;
+          } catch {
+            // Fall through to native host QR decoder
+          }
+        }
+      }
+
+      // 3. Host RGBA QR decoder fallback (iOS CoreImage CIDetector perspective-skewed photos)
+      if (!decoded) {
+        const ipcMaxDim = 960;
+        let ipcW = fullW;
+        let ipcH = fullH;
+        if (Math.max(fullW, fullH) > ipcMaxDim) {
+          const ipcScale = ipcMaxDim / Math.max(fullW, fullH);
+          ipcW = Math.max(16, Math.round(fullW * ipcScale));
+          ipcH = Math.max(16, Math.round(fullH * ipcScale));
+          canvas.width = ipcW;
+          canvas.height = ipcH;
+          ctx.drawImage(img, 0, 0, ipcW, ipcH);
+        }
+        const imgData = ctx.getImageData(0, 0, ipcW, ipcH);
+        const b64 = encodeRgbaToBase64(imgData.data);
+        decoded = await remoteApi
+          .decodeQrRgbaFrame(ipcW, ipcH, b64)
+          .then((res) => res?.trim() || null)
+          .catch(() => null);
+      }
+
       if (decoded) {
         handleDetectedRaw(decoded);
       } else {
@@ -406,15 +499,41 @@ export function MobileQrScannerModal({
 
     void (async () => {
       try {
+        void loadJsQr();
         await remoteApi.ensureMobileCameraPermission().catch(() => false);
         if (!navigator.mediaDevices?.getUserMedia) {
           setCameraError(t("kuku.qrCameraUnsupported"));
           return;
         }
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" } },
-          audio: false,
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: "environment" } },
+            audio: false,
+          });
+        }
+        if (cancelled) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
+        const track = stream.getVideoTracks()[0];
+        if (track && typeof track.applyConstraints === "function") {
+          try {
+            await track.applyConstraints({
+              advanced: [{ focusMode: "continuous" } as MediaTrackConstraintSet],
+            });
+          } catch {
+            // ignore unsupported continuous focus constraint
+          }
+        }
         if (cancelled) {
           stream.getTracks().forEach((tr) => tr.stop());
           return;
@@ -423,52 +542,86 @@ export function MobileQrScannerModal({
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
         }
-        const DetectorCtor = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => { detect: (el: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>> } }).BarcodeDetector;
-        if (DetectorCtor) {
-          const detector = new DetectorCtor({ formats: ["qr_code"] });
-          scanTimer = window.setInterval(() => {
-            const v = videoRef.current;
-            if (!v || v.readyState < 2) return;
-            void detector
-              .detect(v)
-              .then((codes) => {
-                if (!cancelled && codes.length > 0 && codes[0].rawValue) {
-                  handleDetectedRaw(codes[0].rawValue);
+
+        const nativeDetector = await createQrBarcodeDetector();
+        let jsQrFn = await loadJsQr();
+        if (cancelled) return;
+
+        const scanCanvas = document.createElement("canvas");
+        const scanCtx = scanCanvas.getContext("2d", { willReadFrequently: true });
+        let busy = false;
+        let nativeFailStreak = 0;
+        let nativeDetectorBroken = nativeDetector === null;
+
+        scanTimer = window.setInterval(() => {
+          if (busy || cancelled || handlingScanRef.current) return;
+          const v = videoRef.current;
+          if (!v || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+          busy = true;
+          void (async () => {
+            try {
+              // 1. Optional Fast Native Pass (falls through to jsQR whenever empty or broken)
+              if (nativeDetector && !nativeDetectorBroken) {
+                try {
+                  const codes = await nativeDetector.detect(v);
+                  nativeFailStreak = 0;
+                  const rawHit = codes.find((c) => Boolean(c.rawValue?.trim()))?.rawValue?.trim();
+                  if (rawHit) {
+                    if (!cancelled) {
+                      handleDetectedRaw(rawHit);
+                    }
+                    return;
+                  }
+                } catch {
+                  nativeFailStreak += 1;
+                  if (nativeFailStreak >= 2) {
+                    nativeDetectorBroken = true;
+                  }
                 }
-              })
-              .catch(() => {});
-          }, 320);
-        } else {
-          // iOS WKWebView fallback: sample inline video frames into native CoreImage CIDetectorTypeQRCode
-          const probeCanvas = document.createElement("canvas");
-          let inFlight = false;
-          scanTimer = window.setInterval(() => {
-            if (inFlight || cancelled) return;
-            const v = videoRef.current;
-            if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
-            const scale = Math.min(1, 360 / Math.max(v.videoWidth, v.videoHeight));
-            const w = Math.max(32, Math.round(v.videoWidth * scale));
-            const h = Math.max(32, Math.round(v.videoHeight * scale));
-            probeCanvas.width = w;
-            probeCanvas.height = h;
-            const ctx = probeCanvas.getContext("2d");
-            if (!ctx) return;
-            ctx.drawImage(v, 0, 0, w, h);
-            const imgData = ctx.getImageData(0, 0, w, h);
-            inFlight = true;
-            void remoteApi
-              .decodeQrRgbaFrame(w, h, encodeRgbaToBase64(imgData.data))
-              .then((raw) => {
-                if (!cancelled && raw) {
-                  handleDetectedRaw(raw);
+              }
+
+              if (cancelled || !scanCtx) return;
+
+              // 2. Mandatory Offline jsQR Dual-Pass Decoder (100% GMS-independent)
+              const jsQR = jsQrFn ?? (await loadJsQr());
+              if (!jsQR || cancelled) return;
+              jsQrFn = jsQR;
+
+              const vw = v.videoWidth;
+              const vh = v.videoHeight;
+
+              // Pass 1: Native 1:1 High-Res Center ROI Crop (72% square, capped at 640px)
+              const cropSide = Math.max(32, Math.min(vw, vh, Math.floor(Math.min(vw, vh) * 0.72)));
+              const sx = Math.max(0, Math.floor((vw - cropSide) / 2));
+              const sy = Math.max(0, Math.floor((vh - cropSide) / 2));
+              const outSide = Math.min(640, cropSide);
+              scanCanvas.width = outSide;
+              scanCanvas.height = outSide;
+              scanCtx.drawImage(v, sx, sy, cropSide, cropSide, 0, 0, outSide, outSide);
+              const roiDecoded = decodeCanvasWithJsQr(jsQR, scanCtx, outSide, outSide);
+              if (roiDecoded) {
+                if (!cancelled) {
+                  handleDetectedRaw(roiDecoded);
                 }
-              })
-              .catch(() => {})
-              .finally(() => {
-                inFlight = false;
-              });
-          }, 380);
-        }
+                return;
+              }
+
+              // Pass 2: Full-Frame Overview (maxDim = 640) for off-center / close-up QR codes
+              const fullScale = Math.min(1, 640 / Math.max(vw, vh));
+              const fw = Math.max(32, Math.round(vw * fullScale));
+              const fh = Math.max(32, Math.round(vh * fullScale));
+              scanCanvas.width = fw;
+              scanCanvas.height = fh;
+              scanCtx.drawImage(v, 0, 0, fw, fh);
+              const fullDecoded = decodeCanvasWithJsQr(jsQR, scanCtx, fw, fh);
+              if (fullDecoded && !cancelled) {
+                handleDetectedRaw(fullDecoded);
+              }
+            } finally {
+              busy = false;
+            }
+          })();
+        }, 220);
       } catch (e) {
         if (!cancelled) {
           setCameraError(String(e));
@@ -507,7 +660,7 @@ export function MobileQrScannerModal({
     <div className="kr-modal-backdrop" onClick={onClose}>
       <div
         className="kr-card"
-        style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
+        style={{ width: "100%", maxWidth: 440, padding: 16, display: "flex", flexDirection: "column", gap: 12 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -598,7 +751,8 @@ export function MobileQrScannerModal({
               style={{
                 width: "100%",
                 aspectRatio: "1 / 1",
-                maxHeight: 250,
+                maxHeight: "min(62vh, 360px)",
+                minHeight: 280,
                 borderRadius: 14,
                 overflow: "hidden",
                 background: "#09090b",
@@ -619,14 +773,65 @@ export function MobileQrScannerModal({
               <div
                 style={{
                   position: "absolute",
-                  width: 168,
-                  height: 168,
-                  border: "2px solid rgba(56, 189, 248, 0.85)",
-                  borderRadius: 16,
-                  boxShadow: "0 0 0 999px rgba(0,0,0,0.38)",
+                  width: "74%",
+                  maxWidth: 264,
+                  aspectRatio: "1 / 1",
+                  border: "1.5px solid rgba(56, 189, 248, 0.48)",
+                  borderRadius: 18,
+                  boxShadow: "0 0 0 999px rgba(0, 0, 0, 0.42)",
                   pointerEvents: "none",
                 }}
-              />
+              >
+                <span
+                  style={{
+                    position: "absolute",
+                    top: -1,
+                    left: -1,
+                    width: 24,
+                    height: 24,
+                    borderTop: "3.5px solid #38bdf8",
+                    borderLeft: "3.5px solid #38bdf8",
+                    borderTopLeftRadius: 18,
+                  }}
+                />
+                <span
+                  style={{
+                    position: "absolute",
+                    top: -1,
+                    right: -1,
+                    width: 24,
+                    height: 24,
+                    borderTop: "3.5px solid #38bdf8",
+                    borderRight: "3.5px solid #38bdf8",
+                    borderTopRightRadius: 18,
+                  }}
+                />
+                <span
+                  style={{
+                    position: "absolute",
+                    bottom: -1,
+                    left: -1,
+                    width: 24,
+                    height: 24,
+                    borderBottom: "3.5px solid #38bdf8",
+                    borderLeft: "3.5px solid #38bdf8",
+                    borderTopLeftRadius: 0,
+                    borderBottomLeftRadius: 18,
+                  }}
+                />
+                <span
+                  style={{
+                    position: "absolute",
+                    bottom: -1,
+                    right: -1,
+                    width: 24,
+                    height: 24,
+                    borderBottom: "3.5px solid #38bdf8",
+                    borderRight: "3.5px solid #38bdf8",
+                    borderBottomRightRadius: 18,
+                  }}
+                />
+              </div>
               {cameraError && (
                 <div
                   style={{

@@ -18,25 +18,27 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePalettePopover";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
-import type {
-  AccountSessionView,
-  AgentHostStatusView,
-  BuildFlavorInfo,
-  ConnectedHostView,
-  DesktopPermissionStatus,
-  DynamicNetworkProfile,
-  EntitlementPolicy,
-  MacosPreloginStatus,
-  MeshNodeSummary,
-  OfficialRelayNodeCert,
-  PrivateCloudStatusView,
-  PublicChangelogEntry,
-  RelayLinkMode,
-  RemoteMcpGatewayStatus,
-  SecurityAuditRecord,
-  SelfHostedRelayNode,
-  TrustedControllerEntry,
-  WindowsPreloginStatus,
+import {
+  OFFICIAL_RELAY_OVERRIDE_ID,
+  type AccountSessionView,
+  type AgentHostStatusView,
+  type BuildFlavorInfo,
+  type ConnectedHostView,
+  type DesktopPermissionStatus,
+  type DynamicNetworkProfile,
+  type EntitlementPolicy,
+  type MacosPreloginStatus,
+  type MeshNodeSummary,
+  type OfficialRelayNodeCert,
+  type PrivateCloudStatusView,
+  type PublicChangelogEntry,
+  type RelayConnectionMode,
+  type RelayLinkMode,
+  type RemoteMcpGatewayStatus,
+  type SecurityAuditRecord,
+  type SelfHostedRelayNode,
+  type TrustedControllerEntry,
+  type WindowsPreloginStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
 import {
@@ -47,8 +49,15 @@ import {
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import {
   AddSelfHostedRelayModal,
+  RelayBundleExportModal,
+  RelayBundleImportModal,
   SelfHostedRelayQuickDeployCard,
 } from "./SelfHostedRelayDeployModal";
+import {
+  decodeRelayQuickCodeSync,
+  encodeRelayQuickCode,
+  isEncryptedRelayBundleCode,
+} from "../utils/relayNodeCode";
 import {
   computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
@@ -156,13 +165,44 @@ interface SettingsCenterViewProps {
   onRefreshAgentStatus: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onUpdateSelfHostedRelayLinkMode?: (id: string, linkMode: RelayLinkMode) => void;
+  onUpdateSelfHostedRelay?: (params: {
+    id: string;
+    name?: string;
+    wsUrl?: string;
+    accessToken?: string | null;
+    clearAccessToken?: boolean;
+    serverPubkeyHex?: string | null;
+    connectionMode?: RelayConnectionMode;
+    linkMode?: RelayLinkMode;
+  }) => Promise<void> | void;
   onAddSelfHostedRelay?: (params: {
     name: string;
     wsUrl: string;
     accessToken: string;
     serverPubkeyHex: string;
     linkMode: RelayLinkMode;
-  }) => Promise<void>;
+    connectionMode: RelayConnectionMode;
+  }) => Promise<SelfHostedRelayNode | void>;
+  onImportRelayBundleCode?: (
+    code: string,
+    passphrase?: string | null
+  ) => Promise<SelfHostedRelayNode[]>;
+  onExportRelayBundleCode?: (
+    ids: string[],
+    passphrase?: string | null
+  ) => Promise<string>;
+  relaySyncEnabled?: boolean;
+  relaySyncIncludeKeys?: boolean;
+  hasRelaySyncPassphrase?: boolean;
+  cloudE2eeNeedsUnlock?: boolean;
+  hasCloudRelaySyncEnvelope?: boolean;
+  onUpdateRelaySyncSettings?: (opts: {
+    enabled?: boolean;
+    includeKeys?: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<void> | void;
+  onUnlockCloudRelaySync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
@@ -255,7 +295,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
     onRemoveSelfHostedRelay,
     onUpdateSelfHostedRelayLinkMode,
+    onUpdateSelfHostedRelay,
     onAddSelfHostedRelay,
+    onImportRelayBundleCode,
+    onExportRelayBundleCode,
+    relaySyncEnabled = false,
+    relaySyncIncludeKeys = false,
+    hasRelaySyncPassphrase = false,
+    cloudE2eeNeedsUnlock = false,
+    hasCloudRelaySyncEnvelope = false,
+    onUpdateRelaySyncSettings,
+    onUnlockCloudRelaySync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -267,6 +317,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
+  const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
+  const [exportRelayModalOpen, setExportRelayModalOpen] = useState(false);
+  const [exportSelectedNodeIds, setExportSelectedNodeIds] = useState<string[] | null>(null);
+  const [editingKeyNodeId, setEditingKeyNodeId] = useState<string | null>(null);
+  const [editingKeyDraft, setEditingKeyDraft] = useState<string>("");
+  const [syncPassphraseDraft, setSyncPassphraseDraft] = useState<string>("");
+  const [unlockPassphraseDraft, setUnlockPassphraseDraft] = useState<string>("");
+  const [unlockBusy, setUnlockBusy] = useState<boolean>(false);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection ? props.initialMenuSection : null
   );
@@ -283,7 +341,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     if (isMobile || !onCloseSettings) return;
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape" || ev.defaultPrevented) return;
-      if (addSelfHostedModalOpen) return;
+      if (addSelfHostedModalOpen || importRelayModalOpen || exportRelayModalOpen) return;
       if (
         document.querySelector(
           '.kr-modal-backdrop, .kr-pro-popover, .kr-pro-dropdown, .kr-kuku-sheet, [role="dialog"], [aria-modal="true"]'
@@ -309,7 +367,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isMobile, onCloseSettings, addSelfHostedModalOpen]);
+  }, [
+    isMobile,
+    onCloseSettings,
+    addSelfHostedModalOpen,
+    importRelayModalOpen,
+    exportRelayModalOpen,
+  ]);
 
   const openMobileSubpage = (sec: SettingsMenuSection) => {
     triggerHapticSafe("light");
@@ -1643,7 +1707,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <input
                       className="kr-input"
                       value={privateNodeInput}
-                      onChange={(e) => setPrivateNodeInput(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (isEncryptedRelayBundleCode(nextVal)) {
+                          onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
+                          return;
+                        }
+                        const parsed = decodeRelayQuickCodeSync(nextVal);
+                        if (parsed && parsed.length > 0) {
+                          setPrivateNodeInput(parsed[0].ws_url);
+                          if (parsed[0].access_token) {
+                            setPrivateKeyInput(parsed[0].access_token);
+                          }
+                          onShowToast?.(t("relayDeploy.codeParsedToast"));
+                          return;
+                        }
+                        setPrivateNodeInput(nextVal);
+                      }}
                       placeholder={t("hosts.privateNodePlaceholder")}
                     />
                     <input
@@ -1684,6 +1764,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           language={language}
                           syncedAccessKey={privateKeyInput}
                           onSyncAccessKey={setPrivateKeyInput}
+                          onSyncWsUrl={setPrivateNodeInput}
                           onShowToast={onShowToast}
                           compact
                         />
@@ -1693,19 +1774,670 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </div>
 
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
                   <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meRelaySection")}</span>
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    onClick={() => setAddSelfHostedModalOpen(true)}
-                  >
-                    + {t("hosts.addSelfHostedBtn")}
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      onClick={() => setImportRelayModalOpen(true)}
+                    >
+                      {t("relaySync.importCodeBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      disabled={selfHostedNodes.length === 0}
+                      onClick={() => {
+                        setExportSelectedNodeIds(null);
+                        setExportRelayModalOpen(true);
+                      }}
+                    >
+                      {t("relaySync.exportCodeBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      onClick={() => setAddSelfHostedModalOpen(true)}
+                    >
+                      + {t("hosts.addSelfHostedBtn")}
+                    </button>
+                  </div>
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {/* Same-Account Multi-Device Opt-in Sync Panel */}
+                {!account?.signed_in || account.trust_mode === "temporary" ? (
+                  <div
+                    style={{
+                      padding: "9px 11px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {t("relaySync.offlineHint")}
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    {cloudE2eeNeedsUnlock && (
+                      <div
+                        style={{
+                          padding: "9px 10px",
+                          borderRadius: 8,
+                          background: "var(--accent-soft)",
+                          border: "1px solid var(--accent-border)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 7,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-strong)" }}>
+                          {t("relaySync.unlockBannerTitle")}
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <input
+                            className="kr-input"
+                            type="password"
+                            style={{ flex: 1, minWidth: 160, height: 32, minHeight: 32, fontSize: 12 }}
+                            value={unlockPassphraseDraft}
+                            onChange={(e) => setUnlockPassphraseDraft(e.target.value)}
+                            placeholder={t("relaySync.passphraseUnlockPlaceholder")}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === "Enter" &&
+                                unlockPassphraseDraft.trim() &&
+                                !unlockBusy &&
+                                onUnlockCloudRelaySync
+                              ) {
+                                setUnlockBusy(true);
+                                void onUnlockCloudRelaySync(unlockPassphraseDraft.trim())
+                                  .then((ok) => {
+                                    if (ok) setUnlockPassphraseDraft("");
+                                  })
+                                  .finally(() => setUnlockBusy(false));
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="kr-btn primary"
+                            style={{ height: 32, minHeight: 32, fontSize: 12 }}
+                            disabled={unlockBusy || !unlockPassphraseDraft.trim()}
+                            onClick={() => {
+                              if (!onUnlockCloudRelaySync || !unlockPassphraseDraft.trim()) return;
+                              setUnlockBusy(true);
+                              void onUnlockCloudRelaySync(unlockPassphraseDraft.trim())
+                                .then((ok) => {
+                                  if (ok) setUnlockPassphraseDraft("");
+                                })
+                                .finally(() => setUnlockBusy(false));
+                            }}
+                          >
+                            {t("relaySync.unlockBtn")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        cursor: "pointer",
+                        userSelect: "none",
+                      }}
+                    >
+                      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                          {t("relaySync.enableTitle")}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                          {t("relaySync.enableDesc")}
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={relaySyncEnabled}
+                        onChange={(e) => {
+                          void onUpdateRelaySyncSettings?.({ enabled: e.target.checked });
+                        }}
+                        style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }}
+                      />
+                    </label>
+
+                    {relaySyncEnabled && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          paddingTop: 6,
+                          borderTop: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            cursor: "pointer",
+                            userSelect: "none",
+                          }}
+                        >
+                          <input
+                            type="radio"
+                            name="kuku-relay-sync-mode"
+                            checked={relaySyncIncludeKeys}
+                            onChange={() => {
+                              void onUpdateRelaySyncSettings?.({ includeKeys: true });
+                            }}
+                            style={{ marginTop: 3 }}
+                          />
+                          <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                              {t("relaySync.modeE2eeTitle")}
+                            </span>
+                            <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                              {t("relaySync.modeE2eeDesc")}
+                            </span>
+                          </span>
+                        </label>
+
+                        {relaySyncIncludeKeys && (
+                          <div
+                            style={{
+                              marginLeft: 20,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ fontSize: 11, color: hasRelaySyncPassphrase ? "var(--online-text)" : "var(--text-secondary)" }}>
+                              {hasRelaySyncPassphrase
+                                ? t("relaySync.passphraseReadyHint")
+                                : t("relaySync.passphraseMissingHint")}
+                            </div>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              <input
+                                className="kr-input"
+                                type="password"
+                                style={{ flex: 1, minWidth: 160, height: 30, minHeight: 30, fontSize: 12 }}
+                                value={syncPassphraseDraft}
+                                onChange={(e) => setSyncPassphraseDraft(e.target.value)}
+                                placeholder={t("relaySync.passphrasePlaceholder")}
+                              />
+                              <button
+                                type="button"
+                                className="kr-btn primary"
+                                style={{ height: 30, minHeight: 30, fontSize: 11.5 }}
+                                disabled={!syncPassphraseDraft.trim()}
+                                onClick={() => {
+                                  const clean = syncPassphraseDraft.trim();
+                                  if (!clean) return;
+                                  void Promise.resolve(
+                                    onUpdateRelaySyncSettings?.({
+                                      enabled: true,
+                                      includeKeys: true,
+                                      passphrase: clean,
+                                    })
+                                  ).then(() => {
+                                    setSyncPassphraseDraft("");
+                                  });
+                                }}
+                              >
+                                {t("relaySync.savePassphraseBtn")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: 8,
+                            cursor: "pointer",
+                            userSelect: "none",
+                          }}
+                        >
+                          <input
+                            type="radio"
+                            name="kuku-relay-sync-mode"
+                            checked={!relaySyncIncludeKeys}
+                            onChange={() => {
+                              void onUpdateRelaySyncSettings?.({ includeKeys: false });
+                            }}
+                            style={{ marginTop: 3 }}
+                          />
+                          <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                              {t("relaySync.modeMetadataOnlyTitle")}
+                            </span>
+                            <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                              {t("relaySync.modeMetadataOnlyDesc")}
+                            </span>
+                          </span>
+                        </label>
+
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="kr-btn danger"
+                            style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11 }}
+                            onClick={() => {
+                              void onUpdateRelaySyncSettings?.({
+                                enabled: false,
+                                wipeCloudCopy: true,
+                              });
+                            }}
+                          >
+                            {t("relaySync.disableAndWipeCloudBtn")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!relaySyncEnabled && hasCloudRelaySyncEnvelope && (
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="kr-btn danger"
+                          style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11 }}
+                          onClick={() => {
+                            void onUpdateRelaySyncSettings?.({
+                              enabled: false,
+                              wipeCloudCopy: true,
+                            });
+                          }}
+                        >
+                          {t("relaySync.wipeCloudOnlyBtn")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Per-Device Self-Hosted Relay Priority Selector & Saved Node Cards */}
+                {(() => {
+                  const effectiveSelfHostedSelectVal =
+                    selfHostedNodes.length === 0
+                      ? ""
+                      : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
+                        ? OFFICIAL_RELAY_OVERRIDE_ID
+                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
+                          ? selectedSelfHostedId
+                          : (selfHostedNodes.find((s) =>
+                              Boolean(s.access_token && s.access_token.trim())
+                            )?.id ??
+                            selfHostedNodes[0]?.id ??
+                            "");
+
+                  const handleUpdateNodeField = (patch: {
+                    id: string;
+                    accessToken?: string | null;
+                    clearAccessToken?: boolean;
+                    connectionMode?: RelayConnectionMode;
+                    linkMode?: RelayLinkMode;
+                  }) => {
+                    if (onUpdateSelfHostedRelay) {
+                      void onUpdateSelfHostedRelay(patch);
+                      return;
+                    }
+                    if (patch.linkMode && onUpdateSelfHostedRelayLinkMode) {
+                      onUpdateSelfHostedRelayLinkMode(patch.id, patch.linkMode);
+                    }
+                  };
+
+                  return (
+                    <>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                          {t("hosts.selfHostedSelectLabel")}
+                        </span>
+                        <select
+                          className="kr-input"
+                          value={effectiveSelfHostedSelectVal}
+                          onChange={(e) => setSelectedSelfHostedId(e.target.value)}
+                        >
+                          {selfHostedNodes.length === 0 ? (
+                            <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
+                          ) : (
+                            <>
+                              {selfHostedNodes.map((sh) => (
+                                <option key={sh.id} value={sh.id}>
+                                  {sh.name}
+                                </option>
+                              ))}
+                              <option value={OFFICIAL_RELAY_OVERRIDE_ID}>
+                                {t("hosts.selfHostedOfficialOverrideOpt")}
+                              </option>
+                            </>
+                          )}
+                        </select>
+                      </div>
+
+                      {selfHostedNodes.map((sh) => {
+                        const httpsAddr =
+                          sh.https_url ??
+                          sh.ws_url
+                            .replace(/^wss:\/\//i, "https://")
+                            .replace(/^ws:\/\//i, "http://");
+                        const modeVal: RelayLinkMode = sh.link_mode ?? "auto";
+                        const connModeVal: RelayConnectionMode =
+                          sh.connection_mode === "relay_only" ? "relay_only" : "auto";
+                        const hasKey = Boolean(sh.access_token && sh.access_token.trim());
+                        const isDeviceDefault = sh.id === effectiveSelfHostedSelectVal;
+                        const isEditingKey = editingKeyNodeId === sh.id;
+
+                        return (
+                          <div
+                            key={sh.id}
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                              padding: "9px 11px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: isDeviceDefault
+                                ? "1px solid var(--accent-border)"
+                                : "1px solid var(--border-subtle)",
+                              fontSize: 12,
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                  minWidth: 0,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontWeight: 700,
+                                    color: "var(--text-strong)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                  }}
+                                >
+                                  {sh.name}
+                                </span>
+                                {isDeviceDefault && (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 700,
+                                      padding: "1px 7px",
+                                      borderRadius: 999,
+                                      background: "rgba(16, 185, 129, 0.14)",
+                                      color: "var(--online-text)",
+                                    }}
+                                  >
+                                    {t("relaySync.activeOnDeviceBadge")}
+                                  </span>
+                                )}
+                                <span
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 600,
+                                    padding: "1px 7px",
+                                    borderRadius: 999,
+                                    background: hasKey
+                                      ? "var(--accent-soft)"
+                                      : "rgba(245, 158, 11, 0.16)",
+                                    color: hasKey ? "var(--accent-text)" : "#d97706",
+                                  }}
+                                >
+                                  {hasKey
+                                    ? t("relaySync.keyConfiguredBadge")
+                                    : t("relaySync.keyMissingBadge")}
+                                </span>
+                              </div>
+
+                              <button
+                                type="button"
+                                className="kr-btn danger"
+                                style={{ height: 24, minHeight: 24, padding: "0 8px", flexShrink: 0 }}
+                                onClick={() => onRemoveSelfHostedRelay(sh.id)}
+                              >
+                                ×
+                              </button>
+                            </div>
+
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--text-muted)",
+                                wordBreak: "break-all",
+                                fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                              }}
+                            >
+                              {modeVal === "auto" ? sh.ws_url : `${httpsAddr} (${sh.ws_url})`}
+                            </div>
+
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <select
+                                  className="kr-input"
+                                  style={{
+                                    height: 26,
+                                    minHeight: 26,
+                                    fontSize: 11,
+                                    padding: "0 6px",
+                                    width: "auto",
+                                  }}
+                                  value={connModeVal}
+                                  onChange={(e) =>
+                                    handleUpdateNodeField({
+                                      id: sh.id,
+                                      connectionMode: e.target.value as RelayConnectionMode,
+                                    })
+                                  }
+                                >
+                                  <option value="auto">{t("hosts.relayConnModeAutoShort")}</option>
+                                  <option value="relay_only">
+                                    {t("hosts.relayConnModeRelayOnlyShort")}
+                                  </option>
+                                </select>
+
+                                {isWebControllerRuntime() && (
+                                  <select
+                                    className="kr-input"
+                                    style={{
+                                      height: 26,
+                                      minHeight: 26,
+                                      fontSize: 11,
+                                      padding: "0 6px",
+                                      width: "auto",
+                                    }}
+                                    value={modeVal}
+                                    onChange={(e) =>
+                                      handleUpdateNodeField({
+                                        id: sh.id,
+                                        linkMode: e.target.value as RelayLinkMode,
+                                      })
+                                    }
+                                  >
+                                    <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
+                                    <option value="https_stream">
+                                      {t("hosts.relayLinkModeHttpsStream")}
+                                    </option>
+                                    <option value="https_poll">
+                                      {t("hosts.relayLinkModeHttpsPoll")}
+                                    </option>
+                                  </select>
+                                )}
+                              </div>
+
+                              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                {!isDeviceDefault && (
+                                  <button
+                                    type="button"
+                                    className="kr-btn"
+                                    style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                    onClick={() => setSelectedSelfHostedId(sh.id)}
+                                  >
+                                    {t("relaySync.setAsDeviceDefaultBtn")}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                  onClick={() => {
+                                    if (isEditingKey) {
+                                      setEditingKeyNodeId(null);
+                                      setEditingKeyDraft("");
+                                    } else {
+                                      setEditingKeyNodeId(sh.id);
+                                      setEditingKeyDraft(sh.access_token ?? "");
+                                    }
+                                  }}
+                                >
+                                  {hasKey
+                                    ? t("relaySync.editKeyBtn")
+                                    : t("relaySync.fillLocalKeyBtn")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                  onClick={() => {
+                                    try {
+                                      const quick = encodeRelayQuickCode([sh]);
+                                      void copyTextSafe(quick).then((ok) => {
+                                        if (ok) {
+                                          onShowToast?.(t("relayDeploy.quickCodeCopiedToast"));
+                                        }
+                                      });
+                                    } catch (err) {
+                                      onShowToast?.(String(err));
+                                    }
+                                  }}
+                                >
+                                  {t("relaySync.copyNodeCodeBtn")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                  onClick={() => {
+                                    setExportSelectedNodeIds([sh.id]);
+                                    setExportRelayModalOpen(true);
+                                  }}
+                                >
+                                  {t("relaySync.exportCodeBtn")}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditingKey && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  gap: 6,
+                                  paddingTop: 4,
+                                  borderTop: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <input
+                                  className="kr-input"
+                                  type="password"
+                                  style={{ flex: 1, height: 28, minHeight: 28, fontSize: 11.5 }}
+                                  value={editingKeyDraft}
+                                  onChange={(e) => setEditingKeyDraft(e.target.value)}
+                                  placeholder={t("relayDeploy.accessKeyPlaceholder")}
+                                />
+                                <button
+                                  type="button"
+                                  className="kr-btn primary"
+                                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                  onClick={() => {
+                                    const clean = editingKeyDraft.trim();
+                                    handleUpdateNodeField({
+                                      id: sh.id,
+                                      accessToken: clean || null,
+                                      clearAccessToken: !clean,
+                                    });
+                                    setEditingKeyNodeId(null);
+                                    setEditingKeyDraft("");
+                                  }}
+                                >
+                                  {t("relaySync.saveLocalKeyBtn")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                                  onClick={() => {
+                                    setEditingKeyNodeId(null);
+                                    setEditingKeyDraft("");
+                                  }}
+                                >
+                                  {t("app.cancel")}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    paddingTop: 6,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
                   <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
                     {t("hosts.officialNodeSelectLabel")}
                   </span>
@@ -1762,101 +2494,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     })()}
                 </div>
 
-                <select
-                  className="kr-input"
-                  value={selectedSelfHostedId}
-                  onChange={(e) => setSelectedSelfHostedId(e.target.value)}
-                >
-                  <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-                  {selfHostedNodes.map((sh) => (
-                    <option key={sh.id} value={sh.id}>
-                      {sh.name}
-                    </option>
-                  ))}
-                </select>
-                {selfHostedNodes.map((sh) => {
-                  const httpsAddr =
-                    sh.https_url ??
-                    sh.ws_url.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
-                  const modeVal: RelayLinkMode = sh.link_mode ?? "auto";
-                  return (
-                    <div
-                      key={sh.id}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 5,
-                        padding: "7px 9px",
-                        borderRadius: 8,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
-                        fontSize: 12,
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontWeight: 600,
-                            color: "var(--text-strong)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {sh.name}
-                        </span>
-                        <button
-                          className="kr-btn danger"
-                          style={{ height: 24, padding: "0 8px", flexShrink: 0 }}
-                          onClick={() => onRemoveSelfHostedRelay(sh.id)}
-                        >
-                          ×
-                        </button>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                          wordBreak: "break-all",
-                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                        }}
-                      >
-                        {modeVal === "auto" ? `${sh.ws_url} · ${httpsAddr}` : httpsAddr}
-                      </div>
-                      {isWebControllerRuntime() && onUpdateSelfHostedRelayLinkMode && (
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ fontSize: 11.5, flexShrink: 0 }}>
-                            {t("hosts.relayLinkModeLabel")}:
-                          </span>
-                          <select
-                            className="kr-input"
-                            style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 6px" }}
-                            value={modeVal}
-                            onChange={(e) =>
-                              onUpdateSelfHostedRelayLinkMode(
-                                sh.id,
-                                e.target.value as RelayLinkMode
-                              )
-                            }
-                          >
-                            <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
-                            <option value="https_stream">
-                              {t("hosts.relayLinkModeHttpsStream")}
-                            </option>
-                            <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
-                          </select>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
                 <label
                   style={{
                     display: "flex",
@@ -2019,15 +2656,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                       {(() => {
                         const lanPort = agentHostStatus.krp_port || 17582;
-                        const lanIps = (agentHostStatus.local_lan_ips ?? []).filter((ip) =>
-                          Boolean(ip && ip.trim())
-                        );
-                        const primaryLanAddr = lanIps.length > 0 ? `${lanIps[0]}:${lanPort}` : "";
+                        const fmtLanHostPort = (ip: string, port: number) =>
+                          ip.includes(":") && !ip.startsWith("[")
+                            ? `[${ip}]:${port}`
+                            : `${ip}:${port}`;
+                        const lanIps = (agentHostStatus.local_lan_ips ?? [])
+                          .map((ip) => (ip ?? "").trim())
+                          .filter(Boolean);
+                        const primaryLanAddr =
+                          lanIps.length > 0 ? fmtLanHostPort(lanIps[0], lanPort) : "";
                         const extraLanAddrs =
                           lanIps.length > 1
                             ? lanIps
                                 .slice(1)
-                                .map((ip) => `${ip}:${lanPort}`)
+                                .map((ip) => fmtLanHostPort(ip, lanPort))
                                 .join(" / ")
                             : "";
                         const hostNameStr = agentHostStatus.host_name?.trim() || "";
@@ -4534,23 +5176,57 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         t={t}
         language={language}
         onShowToast={onShowToast}
+        onImportCode={
+          onImportRelayBundleCode ??
+          (async (code, passphrase) => remoteApi.importSelfHostedRelayCode(code, passphrase))
+        }
         onSubmit={async (params) => {
           if (onAddSelfHostedRelay) {
-            await onAddSelfHostedRelay(params);
-            return;
+            return onAddSelfHostedRelay(params);
           }
           const next = await remoteApi.addSelfHostedRelay(
             params.name,
             params.wsUrl,
             params.accessToken,
             params.serverPubkeyHex,
-            params.linkMode
+            params.linkMode,
+            params.connectionMode
           );
-          if (next.length > 0) {
-            setSelectedSelfHostedId(next[next.length - 1].id);
+          const created = next.length > 0 ? next[next.length - 1] : undefined;
+          if (created) {
+            setSelectedSelfHostedId(created.id);
           }
           onRefreshAgentStatus();
           onShowToast?.(t("relayDeploy.addedNodeToast"));
+          return created;
+        }}
+      />
+
+      <RelayBundleImportModal
+        open={importRelayModalOpen}
+        onClose={() => setImportRelayModalOpen(false)}
+        t={t}
+        onShowToast={onShowToast}
+        onImport={async (code, passphrase) => {
+          if (onImportRelayBundleCode) {
+            return onImportRelayBundleCode(code, passphrase);
+          }
+          return remoteApi.importSelfHostedRelayCode(code, passphrase);
+        }}
+      />
+
+      <RelayBundleExportModal
+        open={exportRelayModalOpen}
+        onClose={() => setExportRelayModalOpen(false)}
+        t={t}
+        nodes={selfHostedNodes}
+        initialSelectedIds={exportSelectedNodeIds}
+        onShowToast={onShowToast}
+        onExportCode={async (ids, passphrase) => {
+          if (onExportRelayBundleCode) {
+            return onExportRelayBundleCode(ids, passphrase);
+          }
+          return remoteApi.exportSelfHostedRelayCode(ids, passphrase);
         }}
       />
     </div>

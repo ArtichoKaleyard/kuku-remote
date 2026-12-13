@@ -685,6 +685,78 @@ pub fn spawn_lan_discovery_responder(
     });
 }
 
+/// Collects directed subnet broadcast IPv4 addresses `(ip | !mask)` for active non-proxy virtual
+/// LAN / SD-WAN interfaces (e.g. EasyTier, ZeroTier, WireGuard, Radmin) configured with an RFC1918
+/// private prefix in `/16..=/30` so UDP `17588` LAN discovery reaches virtual-LAN subnets.
+pub fn collect_virtual_lan_broadcast_targets_v4() -> Vec<std::net::Ipv4Addr> {
+    #[cfg(unix)]
+    {
+        let mut out = Vec::new();
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        for e in entries {
+            let lower_name = e.name.to_ascii_lowercase();
+            let is_sdwan_overlay = is_sdwan_overlay_unix_iface_name(&lower_name);
+            let is_excluded_container = [
+                "docker", "podman", "veth", "cni", "flannel", "cali", "cilium", "awdl", "llw",
+                "anpi",
+            ]
+            .iter()
+            .any(|pfx| lower_name.starts_with(pfx));
+            if (e.is_p2p || is_virtual_unix_iface_name(&e.name) || is_sdwan_overlay)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && !is_excluded_container
+                && (!is_tun_proxy_unix_iface_name(&e.name) || is_sdwan_overlay)
+                && !(tun_detected && is_clash_or_singbox_tun_ipv4(e.ip))
+                && is_usable_lan_ipv4(e.ip)
+                && e.ip.is_private()
+            {
+                let ip_u32 = u32::from_be_bytes(e.ip.octets());
+                let mask_u32 = u32::from_be_bytes(e.mask.octets());
+                let prefix_len = mask_u32.leading_ones();
+                if mask_u32 != 0 && mask_u32 != 0xFFFF_FFFF && (16..=30).contains(&prefix_len) {
+                    let bcast = std::net::Ipv4Addr::from(ip_u32 | !mask_u32);
+                    if !bcast.is_unspecified() && bcast != e.ip && !out.contains(&bcast) {
+                        out.push(bcast);
+                        if out.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut out = Vec::new();
+        for ad in collect_windows_ipv4_adapters() {
+            if ad.is_virtual
+                && !ad.is_tun_proxy
+                && is_usable_lan_ipv4(ad.ip)
+                && ad.ip.is_private()
+            {
+                let ip_u32 = u32::from_be_bytes(ad.ip.octets());
+                let mask_u32 = u32::from_be_bytes(ad.mask.octets());
+                let prefix_len = mask_u32.leading_ones();
+                if mask_u32 != 0 && mask_u32 != 0xFFFF_FFFF && (16..=30).contains(&prefix_len) {
+                    let bcast = std::net::Ipv4Addr::from(ip_u32 | !mask_u32);
+                    if !bcast.is_unspecified() && bcast != ad.ip && !out.contains(&bcast) {
+                        out.push(bcast);
+                        if out.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
 async fn emit_lan_discovery_probe_wave(
     wildcard: &UdpSocket,
     phys_socks: &[(PhysicalLanIfaceV4, UdpSocket)],
@@ -692,6 +764,7 @@ async fn emit_lan_discovery_probe_wave(
     unicast_hints: &[std::net::Ipv4Addr],
     arp_neighbors: &[std::net::Ipv4Addr],
 ) {
+    let virtual_bcasts = collect_virtual_lan_broadcast_targets_v4();
     for target_port in ports {
         let _ = wildcard
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
@@ -750,6 +823,11 @@ async fn emit_lan_discovery_probe_wave(
             }
             let _ = ps
                 .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", target_port))
+                .await;
+        }
+        for &virt_bcast in &virtual_bcasts {
+            let _ = wildcard
+                .send_to(DISCOVERY_PROBE_MAGIC, (virt_bcast, target_port))
                 .await;
         }
         let _ = wildcard
@@ -869,13 +947,16 @@ pub async fn probe_lan_peer_instant(
         let stripped = hint.trim().strip_prefix("udp://").unwrap_or(hint.trim());
         if let Ok(sa) = stripped.parse::<SocketAddr>()
             && let std::net::IpAddr::V4(v4) = sa.ip()
-            && (v4.is_private() || v4.is_loopback())
+            && (v4.is_private() || v4.is_loopback() || is_cgnat_or_sdwan_ipv4(v4))
             && !hint_v4s.contains(&v4)
         {
             hint_v4s.push(v4);
         }
     }
-    let first_hint_v4 = hint_v4s.iter().copied().find(|v4| v4.is_private());
+    let first_hint_v4 = hint_v4s
+        .iter()
+        .copied()
+        .find(|v4| v4.is_private() || is_cgnat_or_sdwan_ipv4(*v4));
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
@@ -940,9 +1021,52 @@ fn is_virtual_unix_iface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
         "utun", "tun", "tap", "ppp", "ipsec", "cscotun", "gpd", "svpn", "gif", "stf", "wg",
-        "tailscale", "zt", "mihomo", "clash", "meta", "sing", "nekobox", "docker", "podman",
-        "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr", "cni", "flannel", "cali", "cilium",
-        "vmnet", "vmenet", "vboxnet", "bridge", "awdl", "llw", "anpi",
+        "tailscale", "zt", "easytier", "et_", "et-", "radmin", "mihomo", "clash", "meta", "sing",
+        "nekobox", "docker", "podman", "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr", "cni",
+        "flannel", "cali", "cilium", "vmnet", "vmenet", "vboxnet", "bridge", "awdl", "llw",
+        "anpi",
+    ]
+    .iter()
+    .any(|pfx| lower.starts_with(pfx))
+}
+
+#[cfg(any(unix, test))]
+fn is_sdwan_overlay_unix_iface_name(lower_name: &str) -> bool {
+    let lower = lower_name.trim().to_ascii_lowercase();
+    if [
+        "clash",
+        "mihomo",
+        "sing",
+        "nekobox",
+        "meta",
+        "ipsec",
+        "cscotun",
+        "gpd",
+        "svpn",
+        "ppp",
+        "v2ray",
+        "xray",
+        "hysteria",
+        "shadowsocks",
+        "outline",
+        "surge",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    [
+        "easytier",
+        "et_",
+        "et-",
+        "tailscale",
+        "wg",
+        "zt",
+        "radmin",
+        "utun",
+        "tun",
+        "tap",
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
@@ -1188,10 +1312,26 @@ fn prefix_len_to_ipv4_mask(prefix_len: u8) -> std::net::Ipv4Addr {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_explicit_sdwan_adapter_name(desc_lower: &str, friendly_lower: &str) -> bool {
+    let combined_has = |pat: &str| desc_lower.contains(pat) || friendly_lower.contains(pat);
+    [
+        "easytier",
+        "et_",
+        "et-",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "radmin",
+        "hamachi",
+    ]
+    .iter()
+    .any(|k| combined_has(k))
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_lower: &str) -> (bool, bool) {
     let combined_has = |pat: &str| desc_lower.contains(pat) || friendly_lower.contains(pat);
     let is_tun_proxy = [
-        "wintun",
         "clash",
         "mihomo",
         "sing-tun",
@@ -1219,6 +1359,10 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
     let is_virtual = !is_hw_type
         || is_tun_proxy
         || [
+            "wintun",
+            "easytier",
+            "et_",
+            "et-",
             "tap-",
             "wireguard",
             "tailscale",
@@ -1368,8 +1512,9 @@ fn collect_windows_adapters() -> (Vec<WinIpv4AdapterEntry>, Vec<WinIpv6AdapterEn
                             if !ip.is_unspecified() && !ip.is_loopback() {
                                 let o = ip.octets();
                                 let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-                                let clash_sing_tun =
-                                    !is_hw_type && is_clash_or_singbox_tun_ipv4(ip);
+                                let clash_sing_tun = !is_hw_type
+                                    && !is_explicit_sdwan_adapter_name(&desc, &friendly)
+                                    && is_clash_or_singbox_tun_ipv4(ip);
                                 if fake_tun || clash_sing_tun {
                                     any_tun_proxy = true;
                                 }
@@ -2052,7 +2197,7 @@ pub fn find_local_physical_lan_bind_v4(
 pub fn find_local_virtual_nic_bind_v4(
     peer_v4: std::net::Ipv4Addr,
 ) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
-    if peer_v4.is_loopback() || (!peer_v4.is_private() && !is_cgnat_or_sdwan_ipv4(peer_v4)) {
+    if peer_v4.is_loopback() || peer_v4.is_broadcast() || !is_usable_lan_ipv4(peer_v4) {
         return None;
     }
     #[cfg(unix)]
@@ -2060,16 +2205,20 @@ pub fn find_local_virtual_nic_bind_v4(
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
         let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
         for e in entries {
-            let is_tailscale_utun = e.name.starts_with("utun") && is_cgnat_or_sdwan_ipv4(e.ip);
-            if (e.is_p2p || is_virtual_unix_iface_name(&e.name))
+            let lower_name = e.name.to_ascii_lowercase();
+            let is_sdwan_overlay = is_sdwan_overlay_unix_iface_name(&lower_name);
+            if (e.is_p2p || is_virtual_unix_iface_name(&e.name) || is_sdwan_overlay)
                 && !is_mobile_cellular_unix_iface_name(&e.name)
-                && (!is_tun_proxy_unix_iface_name(&e.name) || is_tailscale_utun)
+                && (!is_tun_proxy_unix_iface_name(&e.name) || is_sdwan_overlay)
                 && !(tun_detected && is_clash_or_singbox_tun_ipv4(e.ip))
                 && is_usable_lan_ipv4(e.ip)
             {
                 let local_u32 = u32::from_be_bytes(e.ip.octets());
                 let raw_m = u32::from_be_bytes(e.mask.octets());
-                let mask_u32 = if raw_m == 0 || (raw_m == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(e.ip)) {
+                let mask_u32 = if raw_m == 0
+                    || (raw_m == 0xFFFF_FFFF
+                        && (is_cgnat_or_sdwan_ipv4(e.ip) || (e.is_p2p && e.ip.is_private())))
+                {
                     if is_cgnat_or_sdwan_ipv4(e.ip) {
                         0xFFC0_0000 // RFC 6598 100.64.0.0/10 overlay point-to-point
                     } else {
@@ -2078,7 +2227,8 @@ pub fn find_local_virtual_nic_bind_v4(
                 } else {
                     raw_m
                 };
-                if mask_u32 != 0 && (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
+                if mask_u32.leading_ones() >= 8 && (local_u32 & mask_u32) == (peer_u32 & mask_u32)
+                {
                     return Some((e.ip, e.if_idx));
                 }
             }
@@ -2097,7 +2247,8 @@ pub fn find_local_virtual_nic_bind_v4(
                 } else {
                     raw_mask
                 };
-                if mask_u32 != 0 && (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
+                if mask_u32.leading_ones() >= 8 && (local_u32 & mask_u32) == (peer_u32 & mask_u32)
+                {
                     return Some((ad.ip, (ad.if_index > 0).then_some(ad.if_index)));
                 }
             }
@@ -2334,26 +2485,24 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
             || lower_name.starts_with("wlan")
             || lower_name.starts_with("wl");
         let is_cellular_iface = is_mobile_cellular_unix_iface_name(&e.name);
-        let is_sdwan_iface = lower_name.starts_with("tailscale")
-            || lower_name.starts_with("wg")
-            || lower_name.starts_with("zt")
-            || lower_name.starts_with("utun");
-        let is_sdwan_cgnat = is_sdwan_iface && is_cgnat_or_sdwan_ipv4(e.ip);
-        let is_excluded_virtual = (is_tun_proxy_unix_iface_name(&e.name) && !is_sdwan_cgnat)
+        let is_leaked_clash_tun = (tun_detected || is_virtual_unix_iface_name(&e.name) || e.is_p2p)
+            && !has_hw_172_19
+            && is_clash_or_singbox_tun_ipv4(e.ip);
+        let is_sdwan_overlay = is_sdwan_overlay_unix_iface_name(&lower_name)
+            && (e.ip.is_private() || is_cgnat_or_sdwan_ipv4(e.ip))
+            && !is_leaked_clash_tun;
+        let is_excluded_virtual = (is_tun_proxy_unix_iface_name(&e.name) && !is_sdwan_overlay)
             || [
                 "docker", "podman", "veth", "cni", "flannel", "cali", "cilium", "awdl", "llw",
                 "anpi",
             ]
             .iter()
             .any(|pfx| lower_name.starts_with(pfx));
-        let is_leaked_clash_tun = (tun_detected || is_virtual_unix_iface_name(&e.name) || e.is_p2p)
-            && !has_hw_172_19
-            && is_clash_or_singbox_tun_ipv4(e.ip);
 
         if is_cellular_iface
             || is_excluded_virtual
             || is_leaked_clash_tun
-            || (e.is_p2p && !is_sdwan_cgnat)
+            || (e.is_p2p && !is_sdwan_overlay)
         {
             if !excluded_v4s.contains(&e.ip) {
                 excluded_v4s.push(e.ip);
@@ -2362,7 +2511,7 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
         }
 
         if is_usable_lan_ipv4(e.ip) {
-            let prio = if e.is_p2p {
+            let prio = if e.is_p2p || is_sdwan_overlay {
                 2
             } else {
                 match (
@@ -2991,6 +3140,93 @@ mod tests {
             classify_windows_adapter_names(true, "hyper-v virtual ethernet adapter", "vethernet (wsl)"),
             (true, false)
         );
+    }
+
+    #[test]
+    fn windows_wintun_and_unix_sdwan_virtual_lan_adapters_are_not_misclassified_as_proxy_tuns() {
+        // EasyTier, Tailscale, WireGuard, ZeroTier, Radmin on Windows (Wintun / virtual NIC)
+        // must classify as (is_virtual = true, is_tun_proxy = false).
+        for (is_hw, desc, friendly) in [
+            (false, "wintun userspace tunnel", "et_office"),
+            (false, "wintun userspace tunnel", "easytier"),
+            (true, "wintun userspace tunnel", "et-gaming"),
+            (false, "wintun userspace tunnel", "tailscale"),
+            (false, "wireguard tunnel", "wg0"),
+            (true, "zerotier one virtual port", "zerotier one [abcdef0123456789]"),
+            (true, "famatech radmin vpn ethernet adapter", "radmin vpn"),
+        ] {
+            assert_eq!(
+                classify_windows_adapter_names(is_hw, desc, friendly),
+                (true, false),
+                "SD-WAN adapter ({desc}, {friendly}) must be virtual and NOT tun_proxy"
+            );
+            assert!(
+                is_explicit_sdwan_adapter_name(desc, friendly),
+                "({desc}, {friendly}) must match explicit SD-WAN adapter helper"
+            );
+        }
+
+        // Forward proxy TUNs using Wintun (Clash / Mihomo / Sing-box / Nekobox / FlClash / Verge)
+        // must still classify as (is_virtual = true, is_tun_proxy = true).
+        for (desc, friendly) in [
+            ("wintun userspace tunnel", "clash"),
+            ("wintun userspace tunnel", "mihomo"),
+            ("sing-tun tunnel adapter", "sing-box"),
+            ("wintun userspace tunnel", "nekobox-tun"),
+            ("wintun userspace tunnel", "flclash"),
+            ("meta tunnel", "clash verge"),
+        ] {
+            assert_eq!(
+                classify_windows_adapter_names(false, desc, friendly),
+                (true, true),
+                "Proxy TUN ({desc}, {friendly}) must be marked is_tun_proxy = true"
+            );
+            assert!(!is_explicit_sdwan_adapter_name(desc, friendly));
+        }
+
+        // Unix SD-WAN overlay interface recognition vs proxy/corporate-VPN exclusion
+        for sdwan_iface in [
+            "easytier0",
+            "et_work",
+            "et-home",
+            "tailscale0",
+            "wg0",
+            "zt2lru3",
+            "radmin0",
+            "utun4",
+            "tun0",
+            "tap0",
+        ] {
+            assert!(
+                is_sdwan_overlay_unix_iface_name(sdwan_iface),
+                "{sdwan_iface} must be recognized as Unix SD-WAN/virtual LAN overlay"
+            );
+        }
+        for excluded_iface in [
+            "clash0",
+            "tun-clash",
+            "mihomo",
+            "utun-mihomo",
+            "singtun0",
+            "nekobox0",
+            "meta0",
+            "ipsec0",
+            "cscotun0",
+            "gpd0",
+            "svpn0",
+            "ppp0",
+            "en0",
+            "eth0",
+            "wlan0",
+            "docker0",
+            "gif0",
+            "stf0",
+        ] {
+            assert!(
+                !is_sdwan_overlay_unix_iface_name(excluded_iface),
+                "{excluded_iface} must NOT be classified as Unix SD-WAN overlay"
+            );
+        }
     }
 
     #[test]

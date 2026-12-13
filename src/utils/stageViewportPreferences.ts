@@ -3,10 +3,15 @@
  * KuKu Remote windows (`main`, `?view=vm`, `?view=settings`) via `localStorage`.
  */
 
+import type { StreamQualityPreset } from "../types/remote.ts";
 import {
   normalizeSmartClipboardWindowMinutes,
   type SmartClipboardWindowMinutes,
 } from "./smartClipboard.ts";
+import {
+  clampPhysicalScale,
+  type StageScaleMode,
+} from "./stageViewportEngine.ts";
 
 export type { SmartClipboardWindowMinutes };
 export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
@@ -539,4 +544,242 @@ export function saveStageShortcutPreferences(
 
 export function resolveEffectiveEscDoubleTapMs(prefs: StageShortcutPreferences): number {
   return prefs.customIntervalAdjusted ? prefs.doubleTapIntervalMs : 250;
+}
+
+// ---- Persisted Stage Scale Mode & Stream Quality Preferences (`globalDefault` + `byHost` LRU) ----
+
+export interface StageDisplayPreferences {
+  scaleMode: StageScaleMode;
+  customPhysicalScale: number;
+  qualityPreset: StreamQualityPreset;
+  userStreamFps: number | null;
+  customBitrateMbps: number | null;
+}
+
+export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
+  updatedAtMs: number;
+}
+
+export interface StageDisplayPreferencesStore {
+  globalDefault: StageDisplayPreferences;
+  byHost: Record<string, StageHostDisplayPreferencesEntry>;
+}
+
+export const STAGE_DISPLAY_PREFS_STORAGE_KEY = "kuku.remote.stageDisplayPrefs.v1";
+export const STAGE_DISPLAY_PREFS_SYNC_EVENT = "kuku-stage-display-prefs-changed";
+export const MAX_STAGE_DISPLAY_HOST_ENTRIES = 128;
+
+export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
+  scaleMode: "adaptive",
+  customPhysicalScale: 1.0,
+  qualityPreset: "auto",
+  userStreamFps: null,
+  customBitrateMbps: null,
+};
+
+const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
+  "auto",
+  "p720",
+  "p1080",
+  "p2k",
+  "p4k",
+  "original",
+  "ultra",
+  "balanced",
+  "smooth",
+  "low",
+  "ultra_low",
+]);
+
+export function normalizeStageScaleMode(
+  val: unknown,
+  fallback: StageScaleMode = DEFAULT_STAGE_DISPLAY_PREFS.scaleMode
+): StageScaleMode {
+  if (val === "adaptive" || val === "actual_1_1" || val === "stretch" || val === "custom") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeStreamQualityPreset(
+  val: unknown,
+  fallback: StreamQualityPreset = DEFAULT_STAGE_DISPLAY_PREFS.qualityPreset
+): StreamQualityPreset {
+  if (typeof val === "string" && VALID_STREAM_QUALITY_PRESETS.has(val as StreamQualityPreset)) {
+    return val as StreamQualityPreset;
+  }
+  return fallback;
+}
+
+function normalizeUserStreamFps(val: unknown, fallback: number | null = null): number | null {
+  if (val === undefined) return fallback;
+  if (val === null) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.min(240, Math.max(5, Math.round(num)));
+}
+
+function normalizeCustomBitrateMbps(val: unknown, fallback: number | null = null): number | null {
+  if (val === undefined) return fallback;
+  if (val === null) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.min(200, Math.max(0.2, Math.round(num * 100) / 100));
+}
+
+function normalizeStageDisplayPrefsRecord(
+  raw: Partial<StageDisplayPreferences> | null | undefined,
+  fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
+): StageDisplayPreferences {
+  if (!raw || typeof raw !== "object") {
+    return { ...fallback };
+  }
+  return {
+    scaleMode: normalizeStageScaleMode(raw.scaleMode, fallback.scaleMode),
+    customPhysicalScale:
+      raw.customPhysicalScale !== undefined
+        ? clampPhysicalScale(Number(raw.customPhysicalScale))
+        : fallback.customPhysicalScale,
+    qualityPreset: normalizeStreamQualityPreset(raw.qualityPreset, fallback.qualityPreset),
+    userStreamFps:
+      "userStreamFps" in raw
+        ? normalizeUserStreamFps(raw.userStreamFps, fallback.userStreamFps)
+        : fallback.userStreamFps,
+    customBitrateMbps:
+      "customBitrateMbps" in raw
+        ? normalizeCustomBitrateMbps(raw.customBitrateMbps, fallback.customBitrateMbps)
+        : fallback.customBitrateMbps,
+  };
+}
+
+export function loadStageDisplayPreferencesStore(): StageDisplayPreferencesStore {
+  const storage = getStorageSafe();
+  if (!storage) {
+    return {
+      globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+      byHost: {},
+    };
+  }
+  try {
+    const raw = storage.getItem(STAGE_DISPLAY_PREFS_STORAGE_KEY);
+    if (!raw) {
+      return {
+        globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+        byHost: {},
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<StageDisplayPreferencesStore> | null;
+    if (!parsed || typeof parsed !== "object") {
+      return {
+        globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+        byHost: {},
+      };
+    }
+    const globalDefault = normalizeStageDisplayPrefsRecord(
+      parsed.globalDefault,
+      DEFAULT_STAGE_DISPLAY_PREFS
+    );
+    const byHost: Record<string, StageHostDisplayPreferencesEntry> = {};
+    if (parsed.byHost && typeof parsed.byHost === "object") {
+      for (const [rawHostId, rawEntry] of Object.entries(parsed.byHost)) {
+        const hid = rawHostId.trim();
+        if (!hid || !rawEntry || typeof rawEntry !== "object") continue;
+        const normEntry = normalizeStageDisplayPrefsRecord(rawEntry, globalDefault);
+        const ts = Number((rawEntry as { updatedAtMs?: unknown }).updatedAtMs);
+        byHost[hid] = {
+          ...normEntry,
+          updatedAtMs: Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0,
+        };
+      }
+    }
+    return { globalDefault, byHost };
+  } catch {
+    return {
+      globalDefault: { ...DEFAULT_STAGE_DISPLAY_PREFS },
+      byHost: {},
+    };
+  }
+}
+
+export function resolveInitialStageDisplayPrefs(
+  hostId?: string | null
+): StageDisplayPreferences {
+  const store = loadStageDisplayPreferencesStore();
+  const hid = hostId?.trim() || "";
+  if (hid && store.byHost[hid]) {
+    const entry = store.byHost[hid];
+    return {
+      scaleMode: entry.scaleMode,
+      customPhysicalScale: entry.customPhysicalScale,
+      qualityPreset: entry.qualityPreset,
+      userStreamFps: entry.userStreamFps,
+      customBitrateMbps: entry.customBitrateMbps,
+    };
+  }
+  return { ...store.globalDefault };
+}
+
+export function loadStageDisplayPreferences(
+  hostId?: string | null
+): StageDisplayPreferences {
+  return resolveInitialStageDisplayPrefs(hostId);
+}
+
+export function saveStageDisplayPreferences(
+  hostId: string | null | undefined,
+  patch: Partial<StageDisplayPreferences>,
+  nowMs: number = Date.now()
+): StageDisplayPreferences {
+  const store = loadStageDisplayPreferencesStore();
+  const nextGlobal = normalizeStageDisplayPrefsRecord(patch, store.globalDefault);
+  const hid = hostId?.trim() || "";
+  const safeNow = Number.isFinite(nowMs) ? Math.round(nowMs) : Date.now();
+  const nextByHost: Record<string, StageHostDisplayPreferencesEntry> = { ...store.byHost };
+
+  let resolved: StageDisplayPreferences = nextGlobal;
+  if (hid) {
+    const hostBase = store.byHost[hid] ?? store.globalDefault;
+    const nextHostPrefs = normalizeStageDisplayPrefsRecord(patch, hostBase);
+    nextByHost[hid] = {
+      ...nextHostPrefs,
+      updatedAtMs: safeNow,
+    };
+    resolved = nextHostPrefs;
+  }
+
+  const hostEntries = Object.entries(nextByHost);
+  let prunedByHost = nextByHost;
+  if (hostEntries.length > MAX_STAGE_DISPLAY_HOST_ENTRIES) {
+    hostEntries.sort((a, b) => {
+      if (a[0] === hid) return -1;
+      if (b[0] === hid) return 1;
+      return b[1].updatedAtMs - a[1].updatedAtMs;
+    });
+    prunedByHost = {};
+    for (const [k, v] of hostEntries.slice(0, MAX_STAGE_DISPLAY_HOST_ENTRIES)) {
+      prunedByHost[k] = v;
+    }
+  }
+
+  const nextStore: StageDisplayPreferencesStore = {
+    globalDefault: nextGlobal,
+    byHost: prunedByHost,
+  };
+
+  const storage = getStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(STAGE_DISPLAY_PREFS_STORAGE_KEY, JSON.stringify(nextStore));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(
+      new CustomEvent(STAGE_DISPLAY_PREFS_SYNC_EVENT, {
+        detail: { hostId: hid || null, prefs: resolved },
+      })
+    );
+  }
+  return resolved;
 }

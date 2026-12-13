@@ -3552,7 +3552,7 @@ pub fn current_cursor_shape() -> CursorShapeSync {
         if super::is_cursor_capture_enabled() {
             return CursorShapeSync {
                 shape: CursorShapeKind::EmbeddedInVideo,
-                visible: false,
+                visible: true,
                 hot_x: 0,
                 hot_y: 0,
             };

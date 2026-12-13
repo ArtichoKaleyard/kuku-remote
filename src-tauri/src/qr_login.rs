@@ -94,37 +94,58 @@ fn parse_query_map(query: &str) -> HashMap<String, String> {
     map
 }
 
+fn is_official_default_cloud_origin(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(DEFAULT_OFFICIAL_CLOUD_URL.trim_end_matches('/'))
+        || trimmed.eq_ignore_ascii_case("https://api.kukuvm.com")
+        || trimmed.eq_ignore_ascii_case("https://cloud.kukuvm.com")
+        || trimmed.eq_ignore_ascii_case("https://control-remote.kukuvm.com")
+}
+
 pub fn parse_qr_login_uri(raw: &str) -> Result<(ScannedQrLoginInfo, String, String), String> {
     let trimmed = raw.trim();
     let query = if let Some((_, q)) = trimmed.split_once("qrlogin?") {
         q
-    } else if trimmed.contains("id=") && trimmed.contains("dev=") {
+    } else if trimmed.contains("cid=") || (trimmed.contains("id=") && trimmed.contains("dev=")) {
         trimmed.trim_start_matches('?')
     } else {
         return Err("无效的 KuKu 远程登录二维码".into());
     };
     let map = parse_query_map(query);
+    let cloud_qr_id = map
+        .get("cid")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| map.get("id").filter(|s| s.starts_with("qr_")).cloned());
     let qr_id = map
         .get("id")
         .cloned()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s != "1")
+        .or_else(|| cloud_qr_id.clone())
         .ok_or_else(|| "二维码缺少会话标识".to_owned())?;
     let nonce = map.get("n").cloned().unwrap_or_default();
     let desktop_device_id = map
         .get("dev")
         .cloned()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s != "w")
+        .or_else(|| cloud_qr_id.as_ref().map(|_| "cloud".to_owned()))
         .ok_or_else(|| "二维码缺少目标设备标识".to_owned())?;
-    let desktop_name = map
-        .get("name")
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "KuKu Desktop".into());
     let os_platform = map
         .get("os")
         .cloned()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "macos".into());
+    let default_name = if os_platform.eq_ignore_ascii_case("linux_server") {
+        "KuKu Linux Server"
+    } else {
+        "KuKu Desktop"
+    };
+    let desktop_name = map
+        .get("name")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_name.into());
     let pubkey_hex = map.get("pk").cloned().unwrap_or_default();
     let lan_addrs: Vec<String> = map
         .get("lan")
@@ -136,7 +157,6 @@ pub fn parse_qr_login_uri(raw: &str) -> Result<(ScannedQrLoginInfo, String, Stri
                 .collect()
         })
         .unwrap_or_default();
-    let cloud_qr_id = map.get("cid").cloned().filter(|s| !s.is_empty());
     let cloud_url = map
         .get("cloud")
         .cloned()
@@ -242,18 +262,41 @@ pub async fn start_desktop_qr_challenge(
         None => (None, None),
     };
 
-    let qr_uri = format!(
-        "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os={}&pk={}&lan={}&cid={}&cloud={}",
-        percent_encode(&qr_id),
-        percent_encode(&nonce),
-        percent_encode(&state.device_id),
-        percent_encode(&device_name),
-        percent_encode(&os_label),
-        percent_encode(&state.device_pubkey_hex),
-        percent_encode(&lan_addrs.join(",")),
-        percent_encode(cloud_qr_id.as_deref().unwrap_or("")),
-        percent_encode(&resolved_cloud),
-    );
+    let cloud_tail = if is_official_default_cloud_origin(&resolved_cloud) {
+        String::new()
+    } else {
+        format!("&cloud={}", percent_encode(&resolved_cloud))
+    };
+    let qr_uri = if let Some(ref cid) = cloud_qr_id
+        && !cid.is_empty()
+    {
+        format!(
+            "kukuremote://qrlogin?id=1&dev=w&os={}&cid={}{cloud_tail}",
+            percent_encode(&os_label),
+            percent_encode(cid),
+        )
+    } else {
+        let ipv4_lan: Vec<&str> = lan_addrs
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('['))
+            .collect();
+        let lan_csv = if ipv4_lan.is_empty() {
+            lan_addrs.join(",")
+        } else {
+            ipv4_lan.join(",")
+        };
+        format!(
+            "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os={}&pk={}&lan={}{cloud_tail}",
+            percent_encode(&qr_id),
+            percent_encode(&nonce),
+            percent_encode(&state.device_id),
+            percent_encode(&device_name),
+            percent_encode(&os_label),
+            percent_encode(&state.device_pubkey_hex),
+            percent_encode(&lan_csv),
+        )
+    };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shared_slot = Arc::clone(&state.qr_challenge);
@@ -588,23 +631,62 @@ pub async fn scan_qr_login_from_mobile(
     qr_uri: &str,
     state: &RemoteAppState,
 ) -> Result<ScannedQrLoginInfo, String> {
-    let (info, nonce, _) = parse_qr_login_uri(qr_uri)?;
+    let (mut info, nonce, _) = parse_qr_login_uri(qr_uri)?;
     let acc = state
         .account
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
     if !acc.signed_in {
-        return Err("请先在手机端登录 KuKu 账号后再扫码授权电脑登录".into());
+        return Err("请先在已登录账号的设备上扫码授权".into());
     }
 
-    if let (Some(cid), Some(tok)) = (info.cloud_qr_id.as_deref(), acc.access_token.as_deref()) {
-        let c_url = acc.cloud_url.as_deref().unwrap_or(&info.cloud_url);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(1500),
-            CloudClient::new(c_url).qr_scan(tok, cid),
+    if let (Some(cid), Some(tok)) = (info.cloud_qr_id.clone(), acc.access_token.as_deref()) {
+        let c_url = acc
+            .cloud_url
+            .as_deref()
+            .unwrap_or(&info.cloud_url)
+            .to_owned();
+        match tokio::time::timeout(
+            Duration::from_millis(2500),
+            CloudClient::new(&c_url).qr_scan(tok, &cid),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(val)) => {
+                if let Some(nm) = val
+                    .get("device_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    info.desktop_name = nm.to_owned();
+                }
+                if let Some(os) = val
+                    .get("os_platform")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    info.os_platform = os.to_owned();
+                }
+                if let Some(did) = val
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    info.desktop_device_id = did.to_owned();
+                }
+            }
+            Ok(Err(err))
+                if info.lan_addrs.is_empty()
+                    && (err.contains("qr_scan_404") || err.contains("qr_scan_410")) =>
+            {
+                return Err("二维码已过期或无效，请刷新后重新扫码".into());
+            }
+            _ => {}
+        }
     }
 
     if !info.lan_addrs.is_empty() && !nonce.is_empty() {
@@ -630,18 +712,34 @@ pub async fn confirm_qr_login_from_mobile(
     idle_timeout_mins: u32,
     state: &RemoteAppState,
 ) -> Result<(), String> {
-    let caller_os = current_os_label();
-    if !matches!(caller_os, "android" | "ios") {
-        return Err("仅允许使用手机端扫码授权电脑登录".into());
-    }
     let (info, nonce, desktop_pk) = parse_qr_login_uri(qr_uri)?;
+    let caller_os = current_os_label();
+    if !matches!(
+        caller_os,
+        "android" | "ios" | "macos" | "windows" | "linux"
+    ) {
+        return Err("当前客户端不支持扫码授权登录".into());
+    }
+    if info.desktop_device_id != "cloud"
+        && info.desktop_device_id != "w"
+        && info.desktop_device_id == state.device_id
+    {
+        return Err("不能使用当前设备为自身扫码登录".into());
+    }
+    if let Ok(g) = state.qr_challenge.lock()
+        && let Some(ref active) = *g
+        && (active.qr_id == info.qr_id
+            || (active.cloud_qr_id.is_some() && active.cloud_qr_id == info.cloud_qr_id))
+    {
+        return Err("不能使用当前设备为自身扫码登录".into());
+    }
     let acc = state
         .account
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
     if !acc.signed_in {
-        return Err("请先在手机端登录账号".into());
+        return Err("请先登录账号后再扫码授权".into());
     }
 
     let mode_enum = if trust_mode.trim().eq_ignore_ascii_case("temporary") {
@@ -673,7 +771,7 @@ pub async fn confirm_qr_login_from_mobile(
     // Also deliver over LAN when reachable (enables 0ms LAN confirmation and works even before
     // `/v1/auth/qr/*` is deployed to a remote cloud server).
     let mut lan_confirmed = false;
-    if !info.lan_addrs.is_empty() && !nonce.is_empty() {
+    if !info.lan_addrs.is_empty() && !nonce.is_empty() && !desktop_pk.is_empty() {
         let login_payload_opt: Option<(CloudLoginResponse, Option<String>)> =
             if let (Some(c_url), Some(tok), Some(phone_lease)) = (
                 acc.cloud_url.clone(),

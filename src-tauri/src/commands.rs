@@ -13,13 +13,17 @@ use kuku_proto::{
 #[cfg(feature = "role-agent")]
 use kuku_remote::RemoteHostBackend;
 use kuku_remote::{
-    CloudClient, CreatedShortcutArtifact, KrpRemoteClient, PersistedCloudSession,
-    RemoteShortcutRequest, StandbySelfHostedConfig, base64_encode, build_ios_webclip_html,
-    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
-    create_native_remote_shortcut, list_private_node_peers, load_self_hosted_relays,
-    load_standby_self_hosted, probe_direct_p2p_only_with_self_hosted,
-    probe_private_node_connection, save_cloud_session, save_self_hosted_relays,
-    save_standby_self_hosted, scan_lan_peers, smart_connect_mesh_node as core_smart_connect,
+    CloudClient, CreatedShortcutArtifact, KrpRemoteClient, OFFICIAL_RELAY_OVERRIDE_ID,
+    PersistedCloudSession, RemoteShortcutRequest, SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
+    StandbySelfHostedConfig, base64_encode, build_ios_webclip_html, clear_cloud_session,
+    clear_standby_self_hosted, connect_self_hosted_room_relay_only, create_native_remote_shortcut,
+    decode_relay_bundle_code, encode_relay_bundle_code, list_private_node_peers,
+    load_relay_sync_passphrase, load_self_hosted_relays, load_standby_self_hosted,
+    normalize_relay_connection_mode, normalize_relay_link_mode, normalize_self_hosted_relay_node,
+    probe_direct_p2p_only_with_self_hosted, probe_private_node_connection, save_cloud_session,
+    save_relay_sync_passphrase, save_self_hosted_relays, save_standby_self_hosted, scan_lan_peers,
+    smart_connect_mesh_node as core_smart_connect,
+    smart_connect_mesh_node_with_fallback_consent as core_smart_connect_with_consent,
     smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
 };
 use tauri::{AppHandle, Emitter, State};
@@ -1545,14 +1549,30 @@ pub async fn connect_cloud_relay_node(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_cloud_relay_node_inner(
+    let diag_target = target_device_id.trim().to_owned();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!(
+            "connect_cloud_relay_node start target={diag_target} pref_node={preferred_official_node_id:?}"
+        ),
+    );
+    let res = Box::pin(connect_cloud_relay_node_inner(
         target_device_id,
         security_pin,
         preferred_official_node_id,
         state,
         app,
     ))
-    .await
+    .await;
+    if let Err(ref err) = res {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.connect",
+            &format!("connect_cloud_relay_node failed target={diag_target}: {err}"),
+        );
+    }
+    res
 }
 
 async fn connect_cloud_relay_node_inner(
@@ -1653,56 +1673,7 @@ pub async fn list_official_relay_nodes(
     Ok(verified)
 }
 
-#[tauri::command]
-pub fn list_self_hosted_relays(state: State<'_, RemoteAppState>) -> Vec<SelfHostedRelayNode> {
-    load_self_hosted_relays(&state.data_dir)
-}
-
-#[tauri::command]
-pub fn add_self_hosted_relay(
-    name: String,
-    ws_url: String,
-    access_token: Option<String>,
-    server_pubkey_hex: Option<String>,
-    state: State<'_, RemoteAppState>,
-) -> Result<Vec<SelfHostedRelayNode>, String> {
-    let clean_ws = kuku_proto::normalize_private_node_ws_url(&ws_url)?;
-    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token.as_deref())?;
-    let clean_pk = server_pubkey_hex
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    if let Some(ref pk) = clean_pk
-        && (pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit())) {
-            return Err("server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into());
-        }
-    let label = if name.trim().is_empty() {
-        clean_ws.clone()
-    } else {
-        name.trim().to_owned()
-    };
-    let mut list = load_self_hosted_relays(&state.data_dir);
-    let node = SelfHostedRelayNode {
-        id: format!("sh-{}", uuid::Uuid::new_v4().simple()),
-        name: label,
-        ws_url: clean_ws,
-        access_token: Some(clean_key),
-        server_pubkey_hex: clean_pk,
-    };
-    list.push(node);
-    save_self_hosted_relays(&state.data_dir, &list)?;
-    #[cfg(feature = "role-agent")]
-    state.agent_backend.set_self_hosted_enforced(true);
-    Ok(list)
-}
-
-#[tauri::command]
-pub fn remove_self_hosted_relay(
-    id: String,
-    state: State<'_, RemoteAppState>,
-) -> Result<Vec<SelfHostedRelayNode>, String> {
-    let mut list = load_self_hosted_relays(&state.data_dir);
-    list.retain(|n| n.id != id);
-    save_self_hosted_relays(&state.data_dir, &list)?;
+fn refresh_agent_self_hosted_enforced(state: &RemoteAppState, list: &[SelfHostedRelayNode]) {
     #[cfg(feature = "role-agent")]
     {
         let has_standby = state
@@ -1716,6 +1687,399 @@ pub fn remove_self_hosted_relay(
             .agent_backend
             .set_self_hosted_enforced(has_standby || !list.is_empty());
     }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (state, list);
+    }
+}
+
+fn standby_cfg_to_relay_node(cfg: StandbySelfHostedConfig) -> SelfHostedRelayNode {
+    SelfHostedRelayNode {
+        id: "private-cloud".to_owned(),
+        name: "Private Cloud".to_owned(),
+        ws_url: cfg.ws_url,
+        access_token: cfg.access_token,
+        server_pubkey_hex: None,
+        connection_mode: None,
+        link_mode: None,
+        updated_at_ms: 0,
+    }
+}
+
+/// Resolves the active Self-Hosted Relay node according to strict user priority:
+/// - Explicit `Some("__official__")` -> `None` (user explicitly chose Official Relay on this device).
+/// - Else:
+///   1) matching `explicit_relay_id` in `sh_list` (or `"private-cloud"` -> `standby_sh`), OR
+///   2) saved `ui_preferences.preferred_self_hosted_relay_id` (`"__official__"` -> `None`; else matching `id`), OR
+///   3) first node in `sh_list` with a non-empty `access_token` (or `sh_list.first().cloned()`), OR
+///   4) `standby_sh`.
+pub(crate) fn resolve_preferred_self_hosted_relay_from_parts(
+    sh_list: &[SelfHostedRelayNode],
+    standby_sh: Option<SelfHostedRelayNode>,
+    pref_relay_id: Option<&str>,
+    explicit_relay_id: Option<&str>,
+) -> Option<SelfHostedRelayNode> {
+    let explicit_clean = explicit_relay_id.map(str::trim).filter(|s| !s.is_empty());
+    if explicit_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
+        return None;
+    }
+    if let Some(req_id) = explicit_clean {
+        if req_id == "private-cloud" && standby_sh.is_some() {
+            return standby_sh;
+        }
+        if let Some(found) = sh_list.iter().find(|n| n.id == req_id).cloned() {
+            return Some(found);
+        }
+    }
+    let pref_clean = pref_relay_id.map(str::trim).filter(|s| !s.is_empty());
+    if pref_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
+        return None;
+    }
+    if let Some(pid) = pref_clean {
+        if pid == "private-cloud" && standby_sh.is_some() {
+            return standby_sh;
+        }
+        if let Some(found) = sh_list.iter().find(|n| n.id == pid).cloned() {
+            return Some(found);
+        }
+    }
+    sh_list
+        .iter()
+        .find(|n| {
+            n.access_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+        })
+        .cloned()
+        .or_else(|| sh_list.first().cloned())
+        .or(standby_sh)
+}
+
+pub(crate) fn resolve_preferred_self_hosted_relay(
+    state: &RemoteAppState,
+    explicit_relay_id: Option<&str>,
+) -> Option<SelfHostedRelayNode> {
+    let sh_list = load_self_hosted_relays(&state.data_dir);
+    let standby_sh = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| load_standby_self_hosted(&state.data_dir))
+        .map(standby_cfg_to_relay_node);
+    let prefs = crate::load_ui_preferences(&state.data_dir);
+    resolve_preferred_self_hosted_relay_from_parts(
+        &sh_list,
+        standby_sh,
+        prefs.preferred_self_hosted_relay_id.as_deref(),
+        explicit_relay_id,
+    )
+}
+
+fn upsert_self_hosted_relay_nodes_into(
+    list: &mut Vec<SelfHostedRelayNode>,
+    incoming: Vec<SelfHostedRelayNode>,
+    now_ms: u64,
+) {
+    for mut item in incoming {
+        if item.updated_at_ms == 0 {
+            item.updated_at_ms = now_ms;
+        }
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|e| e.id == item.id || e.ws_url == item.ws_url)
+        {
+            if !item.name.trim().is_empty() && item.name != item.ws_url {
+                existing.name = item.name;
+            } else if existing.name.trim().is_empty() {
+                existing.name = item.ws_url.clone();
+            }
+            existing.ws_url = item.ws_url;
+            if item.access_token.is_some() {
+                existing.access_token = item.access_token;
+            }
+            if item.server_pubkey_hex.is_some() {
+                existing.server_pubkey_hex = item.server_pubkey_hex;
+            }
+            if item.connection_mode.is_some() {
+                existing.connection_mode = item.connection_mode;
+            }
+            if item.link_mode.is_some() {
+                existing.link_mode = item.link_mode;
+            }
+            existing.updated_at_ms = now_ms.max(item.updated_at_ms);
+        } else {
+            list.push(item);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn list_self_hosted_relays(state: State<'_, RemoteAppState>) -> Vec<SelfHostedRelayNode> {
+    load_self_hosted_relays(&state.data_dir)
+}
+
+#[tauri::command]
+pub fn add_self_hosted_relay(
+    name: String,
+    ws_url: String,
+    access_token: Option<String>,
+    server_pubkey_hex: Option<String>,
+    connection_mode: Option<String>,
+    link_mode: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    let now_ms = kuku_remote::now_epoch_ms();
+    let trimmed_ws = ws_url.trim();
+    if trimmed_ws
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("kuku-relay://"))
+    {
+        let mut decoded = decode_relay_bundle_code(trimmed_ws, access_token.as_deref())?;
+        if decoded.len() == 1
+            && let Some(first) = decoded.first_mut()
+        {
+            if !name.trim().is_empty() {
+                first.name = name.trim().to_owned();
+            }
+            if let Some(pk_raw) = server_pubkey_hex
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                if pk_raw.len() != 64 || !pk_raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(
+                        "server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into(),
+                    );
+                }
+                first.server_pubkey_hex = Some(pk_raw);
+            }
+            if let Some(cm) = normalize_relay_connection_mode(connection_mode.as_deref()) {
+                first.connection_mode = Some(cm);
+            }
+            if let Some(lm) = normalize_relay_link_mode(link_mode.as_deref()) {
+                first.link_mode = Some(lm);
+            }
+            first.updated_at_ms = now_ms;
+        }
+        let mut list = load_self_hosted_relays(&state.data_dir);
+        upsert_self_hosted_relay_nodes_into(&mut list, decoded, now_ms);
+        save_self_hosted_relays(&state.data_dir, &list)?;
+        refresh_agent_self_hosted_enforced(&state, &list);
+        return Ok(list);
+    }
+
+    let clean_ws = kuku_proto::normalize_private_node_ws_url(&ws_url)?;
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token.as_deref())?;
+    let clean_pk = server_pubkey_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref pk) = clean_pk
+        && (pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into());
+    }
+    let label = if name.trim().is_empty() {
+        clean_ws.clone()
+    } else {
+        name.trim().to_owned()
+    };
+    let mut list = load_self_hosted_relays(&state.data_dir);
+    let node = SelfHostedRelayNode {
+        id: format!("sh-{}", uuid::Uuid::new_v4().simple()),
+        name: label,
+        ws_url: clean_ws,
+        access_token: Some(clean_key),
+        server_pubkey_hex: clean_pk,
+        connection_mode: normalize_relay_connection_mode(connection_mode.as_deref()),
+        link_mode: normalize_relay_link_mode(link_mode.as_deref()),
+        updated_at_ms: now_ms,
+    };
+    list.push(node);
+    save_self_hosted_relays(&state.data_dir, &list)?;
+    refresh_agent_self_hosted_enforced(&state, &list);
+    Ok(list)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_self_hosted_relay(
+    id: String,
+    name: Option<String>,
+    ws_url: Option<String>,
+    access_token: Option<String>,
+    clear_access_token: Option<bool>,
+    server_pubkey_hex: Option<String>,
+    connection_mode: Option<String>,
+    link_mode: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
+        return Err("自建节点 ID 不能为空".into());
+    }
+    let mut list = load_self_hosted_relays(&state.data_dir);
+    let Some(target) = list.iter_mut().find(|n| n.id == clean_id) else {
+        return Err(format!("未找到指定的自建节点 ({clean_id})"));
+    };
+    if let Some(raw_ws) = ws_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.ws_url = kuku_proto::normalize_private_node_ws_url(raw_ws)?;
+    }
+    if let Some(raw_name) = name.as_deref() {
+        let trimmed = raw_name.trim();
+        target.name = if trimmed.is_empty() {
+            target.ws_url.clone()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    if clear_access_token == Some(true) {
+        target.access_token = None;
+    } else if let Some(raw_tok) = access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean_key = kuku_proto::validate_self_hosted_access_key(Some(raw_tok))?;
+        target.access_token = Some(clean_key);
+    }
+    if let Some(raw_pk) = server_pubkey_hex.as_deref() {
+        let trimmed = raw_pk.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            target.server_pubkey_hex = None;
+        } else if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into());
+        } else {
+            target.server_pubkey_hex = Some(trimmed);
+        }
+    }
+    if let Some(raw_cm) = connection_mode.as_deref() {
+        target.connection_mode = normalize_relay_connection_mode(Some(raw_cm));
+    }
+    if let Some(raw_lm) = link_mode.as_deref() {
+        target.link_mode = normalize_relay_link_mode(Some(raw_lm));
+    }
+    target.updated_at_ms = kuku_remote::now_epoch_ms();
+    save_self_hosted_relays(&state.data_dir, &list)?;
+    refresh_agent_self_hosted_enforced(&state, &list);
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn update_self_hosted_relay_link_mode(
+    id: String,
+    link_mode: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    update_self_hosted_relay(
+        id,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(link_mode),
+        state,
+    )
+}
+
+#[tauri::command]
+pub fn replace_self_hosted_relays(
+    nodes: Vec<SelfHostedRelayNode>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    let existing_list = load_self_hosted_relays(&state.data_dir);
+    let mut next_list: Vec<SelfHostedRelayNode> = Vec::with_capacity(nodes.len());
+    for raw_node in nodes {
+        let mut norm = normalize_self_hosted_relay_node(raw_node)?;
+        if norm.access_token.is_none()
+            && let Some(local_tok) = existing_list
+                .iter()
+                .find(|e| e.id == norm.id || e.ws_url == norm.ws_url)
+                .and_then(|e| e.access_token.clone())
+                .filter(|t| !t.trim().is_empty())
+        {
+            norm.access_token = Some(local_tok);
+        }
+        if let Some(dup) = next_list
+            .iter_mut()
+            .find(|e| e.id == norm.id || e.ws_url == norm.ws_url)
+        {
+            if norm.updated_at_ms >= dup.updated_at_ms {
+                let fallback_tok = dup.access_token.take();
+                *dup = norm;
+                if dup.access_token.is_none() {
+                    dup.access_token = fallback_tok;
+                }
+            } else if dup.access_token.is_none() && norm.access_token.is_some() {
+                dup.access_token = norm.access_token;
+            }
+        } else {
+            next_list.push(norm);
+        }
+    }
+    save_self_hosted_relays(&state.data_dir, &next_list)?;
+    refresh_agent_self_hosted_enforced(&state, &next_list);
+    Ok(next_list)
+}
+
+#[tauri::command]
+pub fn export_self_hosted_relay_code(
+    ids: Option<Vec<String>>,
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let list = load_self_hosted_relays(&state.data_dir);
+    let selected: Vec<SelfHostedRelayNode> = match ids.filter(|v| !v.is_empty()) {
+        Some(filter_ids) => list
+            .into_iter()
+            .filter(|n| filter_ids.iter().any(|fid| fid.trim() == n.id))
+            .collect(),
+        None => list,
+    };
+    if selected.is_empty() {
+        return Err("未找到可导出的自建节点".into());
+    }
+    encode_relay_bundle_code(&selected, passphrase.as_deref())
+}
+
+#[tauri::command]
+pub fn import_self_hosted_relay_code(
+    code: String,
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    let decoded = decode_relay_bundle_code(&code, passphrase.as_deref())?;
+    let mut list = load_self_hosted_relays(&state.data_dir);
+    upsert_self_hosted_relay_nodes_into(&mut list, decoded, kuku_remote::now_epoch_ms());
+    save_self_hosted_relays(&state.data_dir, &list)?;
+    refresh_agent_self_hosted_enforced(&state, &list);
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn get_relay_sync_passphrase(state: State<'_, RemoteAppState>) -> Option<String> {
+    load_relay_sync_passphrase(&state.data_dir)
+}
+
+#[tauri::command]
+pub fn set_relay_sync_passphrase(
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    save_relay_sync_passphrase(&state.data_dir, passphrase.as_deref())
+}
+
+#[tauri::command]
+pub fn remove_self_hosted_relay(
+    id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<SelfHostedRelayNode>, String> {
+    let mut list = load_self_hosted_relays(&state.data_dir);
+    list.retain(|n| n.id != id);
+    save_self_hosted_relays(&state.data_dir, &list)?;
+    refresh_agent_self_hosted_enforced(&state, &list);
     Ok(list)
 }
 
@@ -1728,7 +2092,14 @@ pub async fn connect_self_hosted_room_node(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_self_hosted_room_node_inner(
+    let diag_ws = ws_url.trim().split('?').next().unwrap_or("").to_owned();
+    let diag_room = room_id.trim().to_owned();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!("connect_self_hosted_room_node start relay={diag_ws} room={diag_room}"),
+    );
+    let res = Box::pin(connect_self_hosted_room_node_inner(
         ws_url,
         room_id,
         access_token,
@@ -1736,7 +2107,17 @@ pub async fn connect_self_hosted_room_node(
         state,
         app,
     ))
-    .await
+    .await;
+    if let Err(ref err) = res {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.connect",
+            &format!(
+                "connect_self_hosted_room_node failed relay={diag_ws} room={diag_room}: {err}"
+            ),
+        );
+    }
+    res
 }
 
 async fn connect_self_hosted_room_node_inner(
@@ -1930,8 +2311,26 @@ async fn set_private_cloud_config_inner(
     access_key: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<PrivateCloudStatusView, String> {
-    let clean_ws = kuku_proto::normalize_private_node_ws_url(&node_addr)?;
-    let clean_key = kuku_proto::validate_self_hosted_access_key(access_key.as_deref())?;
+    let (effective_addr, effective_key_opt) = if node_addr
+        .trim()
+        .get(..16)
+        .is_some_and(|p| p.eq_ignore_ascii_case("kuku-relay://v1/"))
+    {
+        let decoded = decode_relay_bundle_code(&node_addr, None)?;
+        let first = decoded
+            .into_iter()
+            .next()
+            .ok_or_else(|| "导入编码中未包含自建节点".to_owned())?;
+        let merged_key = access_key
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or(first.access_token);
+        (first.ws_url, merged_key)
+    } else {
+        (node_addr, access_key)
+    };
+    let clean_ws = kuku_proto::normalize_private_node_ws_url(&effective_addr)?;
+    let clean_key = kuku_proto::validate_self_hosted_access_key(effective_key_opt.as_deref())?;
     probe_private_node_connection(&clean_ws, Some(&clean_key)).await?;
 
     let cfg = StandbySelfHostedConfig {
@@ -1980,13 +2379,27 @@ pub async fn connect_private_cloud_peer_id(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_private_cloud_peer_id_inner(
+    let diag_peer = peer_id.trim().to_owned();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!("connect_private_cloud_peer_id start peer={diag_peer}"),
+    );
+    let res = Box::pin(connect_private_cloud_peer_id_inner(
         peer_id,
         security_pin,
         state,
         app,
     ))
-    .await
+    .await;
+    if let Err(ref err) = res {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.connect",
+            &format!("connect_private_cloud_peer_id failed peer={diag_peer}: {err}"),
+        );
+    }
+    res
 }
 
 async fn connect_private_cloud_peer_id_inner(
@@ -2079,6 +2492,7 @@ async fn connect_private_cloud_peer_id_inner(
                     }
                 }
             }
+            let chosen_sh = resolve_preferred_self_hosted_relay(&state, None);
             let (client, transport_kind) = core_smart_connect(
                 Some(&cloud_client),
                 Some(&c_tok),
@@ -2088,7 +2502,7 @@ async fn connect_private_cloud_peer_id_inner(
                 current_os_label(),
                 &matched,
                 pin_opt.clone(),
-                None,
+                chosen_sh.as_ref(),
                 None,
             )
             .await?;
@@ -2278,6 +2692,7 @@ pub async fn smart_connect_mesh_node(
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
     auto_reconnect: Option<bool>,
+    allow_official_relay_fallback: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -2290,6 +2705,7 @@ pub async fn smart_connect_mesh_node(
         preferred_official_node_id,
         force_reconnect,
         auto_reconnect,
+        allow_official_relay_fallback,
         state,
         app,
     ))
@@ -2304,6 +2720,7 @@ async fn smart_connect_mesh_node_inner(
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
     auto_reconnect: Option<bool>,
+    allow_official_relay_fallback: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -2364,24 +2781,7 @@ async fn smart_connect_mesh_node_inner(
         })
         .unwrap_or((None, None, None));
     let cloud_client = url_opt.as_deref().map(CloudClient::new);
-    let sh_list = load_self_hosted_relays(&state.data_dir);
-    let standby_sh = state
-        .standby_sh_config
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .or_else(|| load_standby_self_hosted(&state.data_dir))
-        .map(|cfg| SelfHostedRelayNode {
-            id: "private-cloud".to_owned(),
-            name: "Private Cloud".to_owned(),
-            ws_url: cfg.ws_url,
-            access_token: cfg.access_token,
-            server_pubkey_hex: None,
-        });
-    let chosen_sh = self_hosted_relay_id
-        .as_deref()
-        .and_then(|id| sh_list.iter().find(|n| n.id == id).cloned())
-        .or(standby_sh);
+    let chosen_sh = resolve_preferred_self_hosted_relay(&state, self_hosted_relay_id.as_deref());
     let effective_uid = self_uid_opt.or_else(|| {
         chosen_sh
             .as_ref()
@@ -2395,7 +2795,7 @@ async fn smart_connect_mesh_node_inner(
         .filter(|s| !s.is_empty());
     let connect_res = kuku_remote::with_auto_reconnect_connect(
         is_auto,
-        core_smart_connect(
+        core_smart_connect_with_consent(
             cloud_client.as_ref(),
             token_opt.as_deref(),
             effective_uid.as_deref(),
@@ -2406,6 +2806,7 @@ async fn smart_connect_mesh_node_inner(
             clean_pin.clone(),
             chosen_sh.as_ref(),
             preferred_official_node_id.as_deref(),
+            allow_official_relay_fallback.unwrap_or(false),
         ),
     )
     .await;
@@ -2639,7 +3040,15 @@ pub async fn connect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_remote_host_inner(
+    let diag_addr = addr.trim().to_owned();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!(
+            "connect_remote_host start addr={diag_addr} remember={remember} auto={auto_reconnect:?}"
+        ),
+    );
+    let res = Box::pin(connect_remote_host_inner(
         addr,
         security_pin,
         remember,
@@ -2647,7 +3056,15 @@ pub async fn connect_remote_host(
         state,
         app,
     ))
-    .await
+    .await;
+    if let Err(ref err) = res {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.connect",
+            &format!("connect_remote_host failed addr={diag_addr}: {err}"),
+        );
+    }
+    res
 }
 
 async fn connect_remote_host_inner(
@@ -3236,10 +3653,34 @@ pub async fn unsubscribe_remote_stream(
 pub async fn reconnect_host_via_relay(
     host_id: String,
     security_pin: Option<String>,
+    allow_official_relay_fallback: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(reconnect_host_via_relay_inner(host_id, security_pin, state, app)).await
+    let diag_hid = host_id.trim().to_owned();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!(
+            "reconnect_host_via_relay start host_id={diag_hid} allow_official_fallback={allow_official_relay_fallback:?}"
+        ),
+    );
+    let res = Box::pin(reconnect_host_via_relay_inner(
+        host_id,
+        security_pin,
+        allow_official_relay_fallback,
+        state,
+        app,
+    ))
+    .await;
+    if let Err(ref err) = res {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "net.connect",
+            &format!("reconnect_host_via_relay failed host_id={diag_hid}: {err}"),
+        );
+    }
+    res
 }
 
 const DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
@@ -3280,6 +3721,7 @@ fn is_direct_p2p_media_blackholed(host_id: &str) -> bool {
 async fn reconnect_host_via_relay_inner(
     host_id: String,
     security_pin: Option<String>,
+    allow_official_relay_fallback: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -3348,19 +3790,41 @@ async fn reconnect_host_via_relay_inner(
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let peer_code = kuku_proto::derive_peer_code(&clean_hid);
+    let mut last_sh_name: Option<String> = None;
     let mut last_sh_err: Option<String> = None;
 
-    // 1. Try Private Self-Hosted Relay first (standby config or saved self-hosted relay nodes).
-    let mut sh_candidates: Vec<(String, Option<String>)> = Vec::new();
-    if let Some(cfg) = cfg_opt {
-        sh_candidates.push((cfg.ws_url, cfg.access_token));
+    // 1. Try Private Self-Hosted Relay first (preferred self-hosted relay -> saved nodes -> standby config).
+    let prefs = crate::load_ui_preferences(&state.data_dir);
+    let mut sh_candidates: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(pref_id) = prefs
+        .preferred_self_hosted_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != OFFICIAL_RELAY_OVERRIDE_ID)
+        && let Some(pref_node) = saved_sh_nodes.iter().find(|n| n.id == pref_id)
+    {
+        sh_candidates.push((
+            pref_node.name.clone(),
+            pref_node.ws_url.clone(),
+            pref_node.access_token.clone(),
+        ));
     }
-    for node in saved_sh_nodes {
-        if !sh_candidates.iter().any(|(u, _)| u == &node.ws_url) {
-            sh_candidates.push((node.ws_url, node.access_token));
+    for node in &saved_sh_nodes {
+        if !sh_candidates.iter().any(|(_, u, _)| u == &node.ws_url) {
+            sh_candidates.push((
+                node.name.clone(),
+                node.ws_url.clone(),
+                node.access_token.clone(),
+            ));
         }
     }
-    for (ws_url, access_tok) in sh_candidates {
+    if let Some(cfg) = cfg_opt
+        && !sh_candidates.iter().any(|(_, u, _)| u == &cfg.ws_url)
+    {
+        sh_candidates.push(("Private Cloud".to_owned(), cfg.ws_url, cfg.access_token));
+    }
+
+    for (sh_name, ws_url, access_tok) in sh_candidates {
         match connect_self_hosted_room_relay_only(
             &ws_url,
             &peer_code,
@@ -3374,6 +3838,7 @@ async fn reconnect_host_via_relay_inner(
             Ok(client) => {
                 if client.host_id != clean_hid {
                     client.disconnect();
+                    last_sh_name = Some(sh_name);
                     last_sh_err = Some(format!(
                         "self-hosted relay host mismatch: expected '{clean_hid}', got '{}'",
                         client.host_id
@@ -3412,6 +3877,11 @@ async fn reconnect_host_via_relay_inner(
                 return Ok(view);
             }
             Err(err) => {
+                last_sh_name = Some(if sh_name.trim().is_empty() {
+                    ws_url
+                } else {
+                    sh_name
+                });
                 last_sh_err = Some(err);
             }
         }
@@ -3443,6 +3913,18 @@ async fn reconnect_host_via_relay_inner(
         url_opt.filter(|s| !s.trim().is_empty()),
         token_opt.filter(|s| !s.trim().is_empty()),
     ) {
+        if has_private_sh && !allow_official_relay_fallback.unwrap_or(false) {
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            let sh_label = last_sh_name
+                .unwrap_or_else(|| "Self-Hosted Relay".to_owned())
+                .replace('|', "/");
+            let sh_detail = last_sh_err.unwrap_or_else(|| "自建中继节点不可达".to_owned());
+            return Err(format!(
+                "{SELF_HOSTED_FALLBACK_CONSENT_PREFIX}|{sh_label}|{sh_detail}"
+            ));
+        }
         let cloud = CloudClient::new(&url);
         let mut rtts = kuku_remote::cloud::peek_or_warm_official_relay_rtts(&cloud, &tok);
         if rtts.is_empty() {
@@ -4021,16 +4503,9 @@ async fn try_silent_upgrade_connection_inner(
         ext: kuku_proto::KrpExtBag::new(),
     });
 
-    let sh_for_punch = standby_sh
-        .as_ref()
-        .map(|sh| SelfHostedRelayNode {
-            id: "private-cloud".to_owned(),
-            name: "Private Cloud".to_owned(),
-            ws_url: sh.ws_url.clone(),
-            access_token: sh.access_token.clone(),
-            server_pubkey_hex: None,
-        })
-        .or_else(|| load_self_hosted_relays(&state.data_dir).into_iter().next());
+    let sh_for_punch = resolve_preferred_self_hosted_relay(&state, None).or_else(|| {
+        standby_sh.as_ref().cloned().map(standby_cfg_to_relay_node)
+    });
 
     let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
         cloud_client.as_ref(),
@@ -4325,21 +4800,7 @@ async fn handoff_reconnect_host_inner(
         })
         .unwrap_or((None, None, None, None));
 
-    let sh_list = load_self_hosted_relays(&state.data_dir);
-    let standby_sh = state
-        .standby_sh_config
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .or_else(|| load_standby_self_hosted(&state.data_dir))
-        .map(|cfg| SelfHostedRelayNode {
-            id: "private-cloud".to_owned(),
-            name: "Private Cloud".to_owned(),
-            ws_url: cfg.ws_url,
-            access_token: cfg.access_token,
-            server_pubkey_hex: None,
-        });
-    let chosen_sh = standby_sh.or_else(|| sh_list.into_iter().next());
+    let chosen_sh = resolve_preferred_self_hosted_relay(&state, None);
     let effective_uid = acc_uid_opt.or_else(|| {
         chosen_sh
             .as_ref()
@@ -4527,6 +4988,9 @@ async fn handoff_reconnect_host_inner(
                 Err(mesh_err) => {
                     if let Some(ref mut p) = pin_opt {
                         kuku_remote::zeroize_string(p);
+                    }
+                    if mesh_err.starts_with(SELF_HOSTED_FALLBACK_CONSENT_PREFIX) {
+                        return Err(mesh_err);
                     }
                     return Err(last_direct_err
                         .map(|d| format!("{d}; mesh fallback: {mesh_err}"))
@@ -6523,7 +6987,7 @@ async fn ensure_remote_app_ready_inner(
                             launch.host
                         )
                     })?;
-                let first_sh = load_self_hosted_relays(&state.data_dir).into_iter().next();
+                let first_sh = resolve_preferred_self_hosted_relay(&state, None);
                 let (c, _) = core_smart_connect(
                     Some(&cloud),
                     Some(&tok),
@@ -7334,6 +7798,17 @@ pub async fn resolve_incoming_control_approval(
     }
     #[cfg(feature = "role-agent")]
     {
+        #[cfg(target_os = "windows")]
+        if approved {
+            let now_ms = kuku_remote::now_epoch_ms();
+            if now_ms.saturating_sub(crate::desktop_host::platform::last_remote_pointer_inject_ms())
+                < 140
+            {
+                return Err(
+                    "已拦截远端模拟鼠标点击授权，请使用被控端本地物理鼠标点击同意".into(),
+                );
+            }
+        }
         let _ = state
             .agent_backend
             .resolve_manual_approval(&request_id, approved);
@@ -7444,7 +7919,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
             target_os = "linux"
         )
     ))]
-    let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
+    let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = if !state.agent_backend.is_shield_paused() {
         (
             state.agent_backend.krp_port(),
             state.agent_backend.lan_addrs_if_listening(),
@@ -7481,7 +7956,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     if let Ok(ch) = state.cloud_handle.lock()
         && let Some(ref existing_handle) = *ch
         && existing_handle.matches_session(&url, &tok)
-        && existing_handle.matches_registration_endpoint(krp_port)
+        && existing_handle.matches_registration_endpoint(krp_port, host_backend.is_some())
     {
         let _ = existing_handle.push_live_registration(
             &resolved_name,
@@ -7907,6 +8382,15 @@ pub async fn set_host_guard_collapsed(collapsed: bool, app: AppHandle) -> Result
 
 #[tauri::command]
 pub fn move_host_guard_window(dx: f64, dy: f64, app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let now_ms = kuku_remote::now_epoch_ms();
+        if now_ms.saturating_sub(crate::desktop_host::platform::last_remote_pointer_inject_ms())
+            < 140
+        {
+            return Ok(());
+        }
+    }
     crate::desktop_tray::move_guard_window_by_delta(&app, dx, dy)
 }
 
@@ -10374,12 +10858,16 @@ pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferen
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn sync_ui_preferences(
     language: Option<String>,
     theme: Option<String>,
     prefer_official_relay_only: Option<bool>,
     keep_connection_on_stage_exit: Option<bool>,
     mobile_auto_pip_on_background: Option<bool>,
+    preferred_self_hosted_relay_id: Option<String>,
+    relay_sync_enabled: Option<bool>,
+    relay_sync_include_keys: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -10390,6 +10878,9 @@ pub fn sync_ui_preferences(
         prefer_official_relay_only,
         keep_connection_on_stage_exit,
         mobile_auto_pip_on_background,
+        preferred_self_hosted_relay_id.as_deref(),
+        relay_sync_enabled,
+        relay_sync_include_keys,
     );
     let _ = tauri::Emitter::emit(&app, "kuku-ui-preferences-updated", &saved);
     saved
@@ -10454,7 +10945,7 @@ mod ipc_stack_budget_tests {
         let checks: &[(&str, usize)] = &[
             (
                 "smart_connect_mesh_node",
-                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
+                ret_sz_9::<_, _, _, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
             ),
             (
                 "connect_remote_host",
@@ -10474,7 +10965,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "reconnect_host_via_relay",
-                ret_sz_4::<_, _, St, AppHandle, _>(reconnect_host_via_relay),
+                ret_sz_5::<_, _, _, St, AppHandle, _>(reconnect_host_via_relay),
             ),
             (
                 "handoff_reconnect_host",
@@ -11104,5 +11595,83 @@ mod tests {
         assert!(lan_peer_matches_hostname(&peer, "Office-Mac.local"));
         assert!(lan_peer_matches_hostname(&peer, "kcremote-aabbccddeeff"));
         assert!(!lan_peer_matches_hostname(&peer, "Other-PC"));
+    }
+
+    #[test]
+    fn preferred_self_hosted_relay_auto_selects_configured_node_and_respects_official_override() {
+        let meta_only = SelfHostedRelayNode {
+            id: "sh-meta".into(),
+            name: "Synced Metadata Only".into(),
+            ws_url: "wss://meta.example.com:17690".into(),
+            access_token: None,
+            server_pubkey_hex: None,
+            connection_mode: Some("auto".into()),
+            link_mode: None,
+            updated_at_ms: 100,
+        };
+        let active_keyed = SelfHostedRelayNode {
+            id: "sh-keyed".into(),
+            name: "Keyed Edge".into(),
+            ws_url: "wss://edge.example.com:17690".into(),
+            access_token: Some("edge_secret_2026".into()),
+            server_pubkey_hex: None,
+            connection_mode: Some("relay_only".into()),
+            link_mode: None,
+            updated_at_ms: 200,
+        };
+        let standby = SelfHostedRelayNode {
+            id: "private-cloud".into(),
+            name: "Private Cloud".into(),
+            ws_url: "ws://10.0.0.2:17690".into(),
+            access_token: Some("standby_secret_99".into()),
+            server_pubkey_hex: None,
+            connection_mode: None,
+            link_mode: None,
+            updated_at_ms: 0,
+        };
+        let list = vec![meta_only.clone(), active_keyed.clone()];
+
+        // 1. Default auto-pick prefers the first saved node with a non-empty access_token.
+        let picked =
+            resolve_preferred_self_hosted_relay_from_parts(&list, Some(standby.clone()), None, None);
+        assert_eq!(picked.as_ref().map(|n| n.id.as_str()), Some("sh-keyed"));
+
+        // 2. Saved UI preference `__official__` disables auto-pick so user stays on Official Relay.
+        let pref_official = resolve_preferred_self_hosted_relay_from_parts(
+            &list,
+            Some(standby.clone()),
+            Some(OFFICIAL_RELAY_OVERRIDE_ID),
+            None,
+        );
+        assert!(pref_official.is_none());
+
+        // 3. Explicit per-connect `self_hosted_relay_id` overrides saved `__official__` preference.
+        let explicit_override = resolve_preferred_self_hosted_relay_from_parts(
+            &list,
+            Some(standby.clone()),
+            Some(OFFICIAL_RELAY_OVERRIDE_ID),
+            Some("sh-keyed"),
+        );
+        assert_eq!(
+            explicit_override.as_ref().map(|n| n.id.as_str()),
+            Some("sh-keyed")
+        );
+
+        // 4. Explicit `__official__` overrides a saved self-hosted preference.
+        let explicit_official = resolve_preferred_self_hosted_relay_from_parts(
+            &list,
+            Some(standby.clone()),
+            Some("sh-keyed"),
+            Some(OFFICIAL_RELAY_OVERRIDE_ID),
+        );
+        assert!(explicit_official.is_none());
+
+        // 5. Empty saved list falls back to Private Cloud standby config.
+        let fallback_standby =
+            resolve_preferred_self_hosted_relay_from_parts(&[], Some(standby), None, None);
+        assert_eq!(
+            fallback_standby.as_ref().map(|n| n.id.as_str()),
+            Some("private-cloud")
+        );
     }
 }

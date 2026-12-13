@@ -2242,16 +2242,21 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                     public_key_hex: host_key.pubkey_hex(),
                 };
                 let created = cli.qr_create(&create_req).await?;
-                let nonce = uuid::Uuid::new_v4().simple().to_string();
+                let cloud_trimmed = cloud_url.trim().trim_end_matches('/');
+                let is_default_cloud = cloud_trimmed.is_empty()
+                    || cloud_trimmed
+                        .eq_ignore_ascii_case(DEFAULT_OFFICIAL_CLOUD_URL.trim_end_matches('/'))
+                    || cloud_trimmed.eq_ignore_ascii_case("https://api.kukuvm.com")
+                    || cloud_trimmed.eq_ignore_ascii_case("https://cloud.kukuvm.com")
+                    || cloud_trimmed.eq_ignore_ascii_case("https://control-remote.kukuvm.com");
+                let cloud_tail = if is_default_cloud {
+                    String::new()
+                } else {
+                    format!("&cloud={}", percent_encode(cloud_trimmed))
+                };
                 let qr_uri = format!(
-                    "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os=linux_server&pk={}&lan=&cid={}&cloud={}",
+                    "kukuremote://qrlogin?id=1&dev=w&os=linux_server&cid={}{cloud_tail}",
                     percent_encode(&created.qr_id),
-                    percent_encode(&nonce),
-                    percent_encode(&cfg.device_id),
-                    percent_encode(&cfg.host_name),
-                    percent_encode(&host_key.pubkey_hex()),
-                    percent_encode(&created.qr_id),
-                    percent_encode(&cloud_url),
                 );
                 let sas = compute_sas_code_6(&host_key.pubkey_hex(), &created.qr_id);
                 println!("╭────────────────────────────────────────────────────────────────────╮");

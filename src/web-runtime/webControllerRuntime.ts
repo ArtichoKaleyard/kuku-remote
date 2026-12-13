@@ -34,6 +34,7 @@ import type {
   PrivateCloudStatusView,
   PublicChangelogEntry,
   PublicOAuthProviderBrief,
+  RelayConnectionMode,
   RelayLinkMode,
   RemoteAppEntry,
   RemoteDisplayModesView,
@@ -53,8 +54,18 @@ import type {
   TransportPathKind,
   WindowsPreloginStatus,
 } from "../types/remote";
-import { resolveStreamQualityWire } from "../types/remote";
+import {
+  OFFICIAL_RELAY_OVERRIDE_ID,
+  resolveStreamQualityWire,
+  SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
+} from "../types/remote";
 import { logDiag } from "../utils/diagLogger";
+import {
+  decodeRelayBundleCode,
+  encodeRelayBundleCode,
+  sanitizeRelayNodeForBundle,
+  upsertImportedRelayNodes,
+} from "../utils/relayNodeCode";
 import { loadKukuWebWasm } from "./wasmCryptoBridge";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
@@ -65,6 +76,7 @@ import {
   loadSelfHostedRelays,
   loadWebAuthSession,
   loadWebBookmarks,
+  loadWebRelaySyncPassphrase,
   loadWebUiPreferences,
   type PersistedWebAuthSession,
   PIONEER_FREE_POLICY,
@@ -74,6 +86,7 @@ import {
   savePrivateCloudConfig,
   saveSelfHostedRelays,
   saveWebAuthSession,
+  saveWebRelaySyncPassphrase,
   saveWebUiPreferences,
   updateWebDeviceName,
   upsertWebBookmark,
@@ -395,6 +408,16 @@ let signalReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let signalAuthenticatedToken = "";
 let cachedMeshNodes: MeshNodeSummary[] = [];
 
+const OFFICIAL_DEFAULT_CLOUD_ORIGINS = new Set([
+  "https://api.kukuvm.com",
+  "https://cloud.kukuvm.com",
+  "https://control-remote.kukuvm.com",
+]);
+
+function isOfficialDefaultCloudOrigin(origin: string): boolean {
+  return OFFICIAL_DEFAULT_CLOUD_ORIGINS.has(origin.trim().replace(/\/+$/, "").toLowerCase());
+}
+
 function normalizeCloudOrigin(cloudUrl?: string | null): string {
   const clean = (cloudUrl ?? "").trim().replace(/\/+$/, "");
   if (clean && /^https?:\/\//i.test(clean)) {
@@ -594,6 +617,9 @@ function ensureSignalSocketConnected(): void {
           if (typeof p.avatar === "string") {
             cur.avatar = p.avatar;
           }
+          if (typeof p.client_prefs_json === "string") {
+            cur.client_prefs_json = p.client_prefs_json;
+          }
           saveWebAuthSession(cur);
           emitWebHostEvent("account-profile-updated", buildAccountSessionView(cur));
         }
@@ -651,6 +677,7 @@ interface CloudLoginApiResponse {
   email: string;
   display_name: string;
   avatar?: string;
+  client_prefs_json?: string;
   access_token: string;
   refresh_token?: string;
   policy: EntitlementPolicy;
@@ -663,6 +690,7 @@ function persistCloudLogin(
   trustMode = "trusted",
   idleTimeoutMins = 30
 ): AccountSessionView {
+  const prev = loadWebAuthSession();
   const persisted: PersistedWebAuthSession = {
     cloud_base_url: cloudBaseUrl,
     access_token: login.access_token,
@@ -671,6 +699,12 @@ function persistCloudLogin(
     email: login.email,
     display_name: login.display_name,
     avatar: login.avatar ?? null,
+    client_prefs_json:
+      typeof login.client_prefs_json === "string"
+        ? login.client_prefs_json
+        : prev?.user_id === login.user_id
+          ? prev.client_prefs_json ?? null
+          : null,
     trust_mode: trustMode,
     temp_idle_timeout_mins: idleTimeoutMins,
     policy: login.policy ?? PIONEER_FREE_POLICY,
@@ -925,11 +959,41 @@ async function notifySelfHostedRelayBridge(
   }
 }
 
+function resolveActiveWebSelfHostedRelay(
+  explicitSelfHostedRelayId: string | null,
+  uiPrefs = loadWebUiPreferences()
+): SelfHostedRelayNode | null {
+  const saved = loadSelfHostedRelays();
+  if (saved.length === 0) return null;
+
+  const explicit = (explicitSelfHostedRelayId ?? "").trim();
+  if (explicit === OFFICIAL_RELAY_OVERRIDE_ID) {
+    return null;
+  }
+  if (explicit) {
+    const matched = saved.find((n) => n.id === explicit);
+    if (matched) return matched;
+  }
+
+  const prefId = (uiPrefs.preferred_self_hosted_relay_id ?? "").trim();
+  if (prefId === OFFICIAL_RELAY_OVERRIDE_ID) {
+    return null;
+  }
+  if (prefId) {
+    const matchedPref = saved.find((n) => n.id === prefId);
+    if (matchedPref) return matchedPref;
+  }
+
+  return saved.find((n) => Boolean(n.access_token && n.access_token.trim())) ?? null;
+}
+
 async function openRelayConnectedSession(
   targetDeviceId: string,
   securityPin: string | null,
   preferredOfficialNodeId: string | null,
-  selfHostedRelayId: string | null
+  selfHostedRelayId: string | null,
+  allowOfficialRelayFallback = false,
+  skipSelfHosted = false
 ): Promise<ConnectedHostView> {
   const sess = loadWebAuthSession();
   if (!sess || !sess.access_token) {
@@ -941,9 +1005,11 @@ async function openRelayConnectedSession(
   const userTransportMode = getWebTransportMode();
 
   // Optional Tier-1 Self-Hosted Relay (`WSS` or `HTTPS` `KRP-HTTP v1` link mode)
-  if (selfHostedRelayId) {
-    const shNode = loadSelfHostedRelays().find((n) => n.id === selfHostedRelayId);
-    if (shNode) {
+  const shNode = skipSelfHosted
+    ? null
+    : resolveActiveWebSelfHostedRelay(selfHostedRelayId, uiPrefs);
+  if (shNode) {
+    try {
       const endpoints = normalizeBrowserRelayEndpoints(shNode.https_url || shNode.ws_url);
       const shEffectiveMode: RelayLinkMode =
         shNode.link_mode && shNode.link_mode !== "auto"
@@ -967,53 +1033,69 @@ async function openRelayConnectedSession(
           host_token: sharedKey,
         }
       );
-
-      if (bridged) {
-        try {
-          const shRes = await callWorker<{
-            view: ConnectedHostView;
-            hostIdentityPubkeyHex: string | null;
-            reconnectTicket: string | null;
-            activeTransportLabel?: string;
-          }>("connect", {
-            attemptId: crypto.randomUUID(),
-            wsUrl: ctrlUrl,
-            viaRelay: true,
-            transportKind: "self_hosted_relay" satisfies TransportPathKind,
-            expectedHostId: targetDeviceId,
-            pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
-            clientName: dev.device_name,
-            clientPlatform: "web",
-            securityPin,
-            accountToken: null,
-            accountUserId: sess.user_id,
-            accountLease: sess.lease,
-            controllerSeed32: dev.controller_seed_32,
-            reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
-            mediaLaneCount: shEffectiveMode === "auto" ? 4 : 1,
-            wireMode: shEffectiveMode,
-          });
-          if (shRes.activeTransportLabel) {
-            pushWebDiag(
-              "INFO",
-              `Connected to ${shRes.view.host_name} via self-hosted relay (${shRes.activeTransportLabel})`
-            );
-          }
-          if (shRes.hostIdentityPubkeyHex) {
-            savePinnedHostPubkey(shRes.view.host_id, shRes.hostIdentityPubkeyHex);
-          }
-          if (shRes.reconnectTicket) {
-            reconnectTicketsByHost.set(shRes.view.host_id, shRes.reconnectTicket);
-          }
-          hostTargetDeviceMap.set(shRes.view.host_id, targetDeviceId);
-          return shRes.view;
-        } catch (shErr) {
-          pushWebDiag(
-            "WARN",
-            `Self-hosted relay (${shEffectiveMode}) attempt failed, falling back to cloud/official relay: ${String(shErr)}`
-          );
-        }
+      if (!bridged) {
+        throw new Error("Failed to notify host of self-hosted relay session");
       }
+
+      const shRes = await callWorker<{
+        view: ConnectedHostView;
+        hostIdentityPubkeyHex: string | null;
+        reconnectTicket: string | null;
+        activeTransportLabel?: string;
+      }>("connect", {
+        attemptId: crypto.randomUUID(),
+        wsUrl: ctrlUrl,
+        viaRelay: true,
+        transportKind: "self_hosted_relay" satisfies TransportPathKind,
+        expectedHostId: targetDeviceId,
+        pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
+        clientName: dev.device_name,
+        clientPlatform: "web",
+        securityPin,
+        accountToken: null,
+        accountUserId: sess.user_id,
+        accountLease: sess.lease,
+        controllerSeed32: dev.controller_seed_32,
+        reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
+        mediaLaneCount: shEffectiveMode === "auto" ? 4 : 1,
+        wireMode: shEffectiveMode,
+      });
+      if (shRes.activeTransportLabel) {
+        pushWebDiag(
+          "INFO",
+          `Connected to ${shRes.view.host_name} via self-hosted relay (${shRes.activeTransportLabel})`
+        );
+      }
+      if (shRes.hostIdentityPubkeyHex) {
+        savePinnedHostPubkey(shRes.view.host_id, shRes.hostIdentityPubkeyHex);
+      }
+      if (shRes.reconnectTicket) {
+        reconnectTicketsByHost.set(shRes.view.host_id, shRes.reconnectTicket);
+      }
+      hostTargetDeviceMap.set(shRes.view.host_id, targetDeviceId);
+      return shRes.view;
+    } catch (shErr) {
+      const errMsg = shErr instanceof Error ? shErr.message : String(shErr);
+      const isHostAuthPrompt =
+        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|target_hosting_disabled/i.test(
+          errMsg
+        );
+      if (isHostAuthPrompt) {
+        throw shErr;
+      }
+      if (!allowOfficialRelayFallback) {
+        pushWebDiag(
+          "WARN",
+          `Self-hosted relay '${shNode.name}' failed (${errMsg}); requesting explicit user consent before official relay fallback`
+        );
+        throw new Error(
+          `${SELF_HOSTED_FALLBACK_CONSENT_PREFIX}|${shNode.name}|${errMsg}`
+        );
+      }
+      pushWebDiag(
+        "WARN",
+        `Self-hosted relay '${shNode.name}' failed (${errMsg}); user consented to official relay fallback`
+      );
     }
   }
 
@@ -1821,15 +1903,10 @@ export async function webInvoke<T>(
           public_key_hex: pubkeyHex,
         }),
       });
-      const nonce = randomHex(16);
+      const isOfficialCloud = isOfficialDefaultCloudOrigin(base);
       const qrUri =
-        `kukuremote://qrlogin?v=1&id=${encodeURIComponent(created.qr_id)}` +
-        `&n=${encodeURIComponent(nonce)}` +
-        `&dev=${encodeURIComponent(dev.device_id)}` +
-        `&name=${encodeURIComponent(dev.device_name)}` +
-        `&os=web&pk=${encodeURIComponent(pubkeyHex)}` +
-        `&lan=&cid=${encodeURIComponent(created.qr_id)}` +
-        `&cloud=${encodeURIComponent(base)}`;
+        `kukuremote://qrlogin?id=1&dev=w&os=web&cid=${encodeURIComponent(created.qr_id)}` +
+        (isOfficialCloud ? "" : `&cloud=${encodeURIComponent(base)}`);
 
       activeQrChallenge = {
         qr_id: created.qr_id,
@@ -1909,7 +1986,7 @@ export async function webInvoke<T>(
     case "sync_ui_preferences": {
       const updated = saveWebUiPreferences({
         language:
-          args.language !== undefined ? (args.language as string | null) : undefined,
+          typeof args.language === "string" ? args.language : undefined,
         theme:
           args.theme === "dark" || args.theme === "light" ? args.theme : undefined,
         prefer_official_relay_only:
@@ -1923,6 +2000,18 @@ export async function webInvoke<T>(
         mobile_auto_pip_on_background:
           typeof args.mobileAutoPipOnBackground === "boolean"
             ? args.mobileAutoPipOnBackground
+            : undefined,
+        preferred_self_hosted_relay_id:
+          typeof args.preferredSelfHostedRelayId === "string"
+            ? args.preferredSelfHostedRelayId.trim() || null
+            : undefined,
+        relay_sync_enabled:
+          typeof args.relaySyncEnabled === "boolean"
+            ? args.relaySyncEnabled
+            : undefined,
+        relay_sync_include_keys:
+          typeof args.relaySyncIncludeKeys === "boolean"
+            ? args.relaySyncIncludeKeys
             : undefined,
       });
       emitWebHostEvent("kuku-ui-preferences-updated", updated);
@@ -2014,6 +2103,8 @@ export async function webInvoke<T>(
           : undefined;
       const linkMode: RelayLinkMode =
         explicitMode ?? (endpoints.enteredAsHttps ? "https_stream" : "auto");
+      const connectionMode: RelayConnectionMode =
+        args.connectionMode === "relay_only" ? "relay_only" : "auto";
       const name =
         String(args.name ?? "").trim() ||
         (linkMode === "auto" ? endpoints.wsUrl : endpoints.httpsUrl);
@@ -2023,6 +2114,7 @@ export async function webInvoke<T>(
         name,
         ws_url: endpoints.wsUrl,
         https_url: endpoints.httpsUrl,
+        connection_mode: connectionMode,
         link_mode: linkMode,
         access_token:
           typeof args.accessToken === "string" && args.accessToken.trim()
@@ -2032,8 +2124,58 @@ export async function webInvoke<T>(
           typeof args.serverPubkeyHex === "string" && args.serverPubkeyHex.trim()
             ? args.serverPubkeyHex.trim()
             : null,
+        updated_at_ms: Date.now(),
       };
       return saveSelfHostedRelays([...list, next]) as unknown as T;
+    }
+
+    case "update_self_hosted_relay": {
+      const id = String(args.id ?? "");
+      const now = Date.now();
+      const updated = loadSelfHostedRelays().map((item) => {
+        if (item.id !== id) return item;
+        const nextEndpoints =
+          typeof args.wsUrl === "string" && args.wsUrl.trim()
+            ? normalizeBrowserRelayEndpoints(args.wsUrl)
+            : null;
+        const nextName =
+          typeof args.name === "string" && args.name.trim()
+            ? args.name.trim()
+            : item.name;
+        const nextConnectionMode: RelayConnectionMode =
+          args.connectionMode === "relay_only" || args.connectionMode === "auto"
+            ? args.connectionMode
+            : item.connection_mode ?? "auto";
+        const nextLinkMode: RelayLinkMode =
+          args.linkMode === "https_stream" ||
+          args.linkMode === "https_poll" ||
+          args.linkMode === "auto"
+            ? args.linkMode
+            : item.link_mode ?? "auto";
+        const nextToken = args.clearAccessToken
+          ? null
+          : typeof args.accessToken === "string" && args.accessToken.trim()
+            ? args.accessToken.trim()
+            : item.access_token ?? null;
+        const nextPubkey =
+          typeof args.serverPubkeyHex === "string"
+            ? args.serverPubkeyHex.trim() || null
+            : item.server_pubkey_hex ?? null;
+        return {
+          ...item,
+          name: nextName,
+          ws_url: nextEndpoints ? nextEndpoints.wsUrl : item.ws_url,
+          https_url: nextEndpoints
+            ? nextEndpoints.httpsUrl
+            : item.https_url ?? normalizeBrowserRelayEndpoints(item.ws_url).httpsUrl,
+          connection_mode: nextConnectionMode,
+          link_mode: nextLinkMode,
+          access_token: nextToken,
+          server_pubkey_hex: nextPubkey,
+          updated_at_ms: now,
+        };
+      });
+      return saveSelfHostedRelays(updated) as unknown as T;
     }
 
     case "update_self_hosted_relay_link_mode": {
@@ -2049,10 +2191,60 @@ export async function webInvoke<T>(
               https_url:
                 item.https_url ?? normalizeBrowserRelayEndpoints(item.ws_url).httpsUrl,
               link_mode: linkMode,
+              updated_at_ms: Date.now(),
             }
           : item
       );
       return saveSelfHostedRelays(updated) as unknown as T;
+    }
+
+    case "replace_self_hosted_relays": {
+      const rawNodes = Array.isArray(args.nodes) ? args.nodes : [];
+      const cleaned: SelfHostedRelayNode[] = [];
+      for (let i = 0; i < rawNodes.length; i += 1) {
+        const item = rawNodes[i];
+        if (!item || typeof item !== "object") continue;
+        const norm = sanitizeRelayNodeForBundle(item as Record<string, unknown>, i);
+        if (norm) cleaned.push(norm);
+      }
+      return saveSelfHostedRelays(cleaned) as unknown as T;
+    }
+
+    case "export_self_hosted_relay_code": {
+      const all = loadSelfHostedRelays();
+      const ids = Array.isArray(args.ids)
+        ? (args.ids as unknown[]).map((x) => String(x)).filter(Boolean)
+        : [];
+      const subset = ids.length > 0 ? all.filter((n) => ids.includes(n.id)) : all;
+      const passphrase =
+        typeof args.passphrase === "string" && args.passphrase.trim()
+          ? args.passphrase.trim()
+          : undefined;
+      return (await encodeRelayBundleCode(subset, passphrase)) as unknown as T;
+    }
+
+    case "import_self_hosted_relay_code": {
+      const code = String(args.code ?? "");
+      const passphrase =
+        typeof args.passphrase === "string" && args.passphrase.trim()
+          ? args.passphrase.trim()
+          : undefined;
+      const decoded = await decodeRelayBundleCode(code, passphrase);
+      const merged = upsertImportedRelayNodes(loadSelfHostedRelays(), decoded);
+      return saveSelfHostedRelays(merged) as unknown as T;
+    }
+
+    case "get_relay_sync_passphrase": {
+      return loadWebRelaySyncPassphrase() as unknown as T;
+    }
+
+    case "set_relay_sync_passphrase": {
+      const passphrase =
+        typeof args.passphrase === "string" && args.passphrase.trim()
+          ? args.passphrase.trim()
+          : null;
+      saveWebRelaySyncPassphrase(passphrase);
+      return undefined as unknown as T;
     }
 
     case "remove_self_hosted_relay": {
@@ -2183,11 +2375,14 @@ export async function webInvoke<T>(
         typeof args.selfHostedRelayId === "string" ? args.selfHostedRelayId : null;
       const preferredOfficialNodeId =
         typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
+      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
       const view = await openRelayConnectedSession(
         node.device_id,
         securityPin,
         preferredOfficialNodeId,
-        selfHostedRelayId
+        selfHostedRelayId,
+        allowOfficialRelayFallback,
+        false
       );
       return view as unknown as T;
     }
@@ -2204,7 +2399,9 @@ export async function webInvoke<T>(
         targetDeviceId,
         securityPin,
         preferredOfficialNodeId,
-        null
+        null,
+        true,
+        true
       );
       return view as unknown as T;
     }
@@ -2275,7 +2472,15 @@ export async function webInvoke<T>(
         typeof args.securityPin === "string" && args.securityPin.trim()
           ? args.securityPin.trim()
           : null;
-      const view = await openRelayConnectedSession(targetDeviceId, securityPin, null, null);
+      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
+      const view = await openRelayConnectedSession(
+        targetDeviceId,
+        securityPin,
+        null,
+        null,
+        allowOfficialRelayFallback,
+        false
+      );
       return view as unknown as T;
     }
 

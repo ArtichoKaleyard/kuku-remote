@@ -62,3 +62,51 @@ describe("errorLocalizer HiDPI & display topology codes", () => {
     );
   });
 });
+
+describe("errorLocalizer E2EE & relay/KRP handshake timeouts", () => {
+  it("maps relay host join & handshake timeouts to errors.rpcTimedOut", () => {
+    assert.equal(
+      localizeRemoteError(
+        "REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out",
+        mockT
+      ),
+      "errors.rpcTimedOut"
+    );
+    assert.equal(
+      localizeRemoteError("remote host did not respond to E2EE handshake", mockT),
+      "errors.rpcTimedOut"
+    );
+    assert.equal(
+      localizeRemoteError("relay_host_join_timeout", mockT),
+      "errors.rpcTimedOut"
+    );
+    assert.equal(
+      localizeRemoteError("KRP handshake timed out", mockT),
+      "errors.rpcTimedOut"
+    );
+  });
+
+  it("maps legacy E2EE handshake timed out (without E2EE_REQUIRED prefix) to errors.rpcTimedOut", () => {
+    assert.equal(
+      localizeRemoteError(
+        "E2EE handshake timed out (plaintext KRP fallback is strictly forbidden)",
+        mockT
+      ),
+      "errors.rpcTimedOut"
+    );
+  });
+
+  it("keeps E2EE_REQUIRED and unencrypted plaintext frame rejections mapped to errors.e2eeOrIdentityMismatch", () => {
+    assert.equal(
+      localizeRemoteError(
+        "E2EE_REQUIRED: rejected unencrypted plaintext frame during E2EE handshake",
+        mockT
+      ),
+      "errors.e2eeOrIdentityMismatch"
+    );
+    assert.equal(
+      localizeRemoteError("rejected unencrypted plaintext frame", mockT),
+      "errors.e2eeOrIdentityMismatch"
+    );
+  });
+});

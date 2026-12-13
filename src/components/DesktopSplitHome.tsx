@@ -1662,15 +1662,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                 {(() => {
                   const lanPort = agentHostStatus?.krp_port || 17582;
-                  const lanIps = (agentHostStatus?.local_lan_ips ?? []).filter((ip) =>
-                    Boolean(ip && ip.trim())
-                  );
-                  const primaryLanAddr = lanIps.length > 0 ? `${lanIps[0]}:${lanPort}` : "";
+                  const fmtLanHostPort = (ip: string, port: number) =>
+                    ip.includes(":") && !ip.startsWith("[") ? `[${ip}]:${port}` : `${ip}:${port}`;
+                  const lanIps = (agentHostStatus?.local_lan_ips ?? [])
+                    .map((ip) => (ip ?? "").trim())
+                    .filter(Boolean);
+                  const primaryLanAddr =
+                    lanIps.length > 0 ? fmtLanHostPort(lanIps[0], lanPort) : "";
                   const extraLanAddrs =
                     lanIps.length > 1
                       ? lanIps
                           .slice(1)
-                          .map((ip) => `${ip}:${lanPort}`)
+                          .map((ip) => fmtLanHostPort(ip, lanPort))
                           .join(" / ")
                       : "";
                   const hostNameStr = agentHostStatus?.host_name?.trim() || "";

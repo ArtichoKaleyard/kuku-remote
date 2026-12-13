@@ -145,6 +145,20 @@ def patch_app_gradle(flavor: str):
             1,
         )
 
+    if "useLegacyPackaging" not in text:
+        if "    buildFeatures {" in text:
+            text = text.replace(
+                "    buildFeatures {",
+                "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    buildFeatures {",
+                1,
+            )
+        else:
+            text = text.replace(
+                "android {",
+                "android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }",
+                1,
+            )
+
     if ":tauri-plugin-kuku-android" not in text:
         text = text.replace(
             "dependencies {",

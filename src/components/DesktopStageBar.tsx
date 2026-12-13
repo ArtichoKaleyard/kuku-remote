@@ -102,7 +102,7 @@ export interface DesktopStageBarProps {
   customPhysicalScale?: number;
   effectivePhysicalScale?: number;
   isStageOverflowing?: boolean;
-  onChangeStageScaleMode?: (mode: StageScaleMode) => void;
+  onChangeStageScaleMode?: (mode: StageScaleMode, options?: { transient?: boolean }) => void;
   onChangeCustomPhysicalScale?: (scale: number) => void;
   handToolActive?: boolean;
   spacePanHeld?: boolean;
@@ -672,7 +672,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       }
       onResetViewport?.();
       if (stageScaleMode !== "adaptive") {
-        onChangeStageScaleMode?.("adaptive");
+        onChangeStageScaleMode?.("adaptive", { transient: true });
       }
       onChangeFitWindowResolution?.(true, false);
       const cur = matchedModes?.current ?? activeTarget.resolution;
@@ -715,7 +715,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       }
       onResetViewport?.();
       if (stageScaleMode !== "adaptive") {
-        onChangeStageScaleMode?.("adaptive");
+        onChangeStageScaleMode?.("adaptive", { transient: true });
       }
       onChangeFitWindowResolution?.(true, false);
       const cur = matchedModes?.current ?? activeTarget.resolution;
@@ -2065,6 +2065,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         ? t("stage.oneToOneFullscreenBtn")
                         : stageScaleMode === "actual_1_1"
                         ? "1:1"
+                        : stageScaleMode === "stretch"
+                        ? t("stage.scaleStretchBadge")
                         : stageScaleMode === "custom"
                         ? `${Math.round(customPhysicalScale * 100)}%`
                         : t("stage.scaleAdaptiveBadge")}
@@ -2091,7 +2093,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </span>
                       </div>
 
-                      <div className="kr-pro-seg-row">
+                      <div
+                        className="kr-pro-seg-row"
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        }}
+                      >
                         <button
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
@@ -2105,6 +2113,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           onClick={() => onChangeStageScaleMode("actual_1_1")}
                         >
                           {t("stage.scaleActual1To1Btn")}
+                        </button>
+                        <button
+                          type="button"
+                          className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
+                          onClick={() => onChangeStageScaleMode("stretch")}
+                        >
+                          {t("stage.scaleStretchBtn")}
                         </button>
                         <button
                           type="button"
@@ -2259,6 +2274,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </button>
                         </div>
                       )}
+
+                      <div
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--accent-text)",
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {t("stage.scalePersistedHint")}
+                      </div>
 
                       <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
                         {t("stage.scaleShortcutHints")}
@@ -2876,7 +2901,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
                     {isDesktopTarget && onChangeStageScaleMode && (
-                      <div className="kr-pro-seg-row">
+                      <div
+                        className="kr-pro-seg-row"
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        }}
+                      >
                         <button
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
@@ -2890,6 +2921,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           onClick={() => onChangeStageScaleMode("actual_1_1")}
                         >
                           {t("stage.scaleActual1To1Btn")}
+                        </button>
+                        <button
+                          type="button"
+                          className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
+                          onClick={() => onChangeStageScaleMode("stretch")}
+                        >
+                          {t("stage.scaleStretchBtn")}
                         </button>
                         <button
                           type="button"

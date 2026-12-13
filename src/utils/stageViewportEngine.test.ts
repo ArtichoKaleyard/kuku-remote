@@ -1,0 +1,205 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  computeStageViewportMetrics,
+  projectClientToStageNorm,
+  zoomStageAtAnchor,
+} from "./stageViewportEngine.ts";
+
+function isNearInteger(val: number, eps = 1e-6): boolean {
+  return Math.abs(val - Math.round(val)) <= eps;
+}
+
+void describe("stageViewportEngine physical device pixel snapping & stretch mode", () => {
+  void it("snaps rendered dimensions and offsets to exact integer physical pixels at dpr=1.25 and dpr=1.5 across all modes", () => {
+    for (const dpr of [1.25, 1.5]) {
+      const adaptive = computeStageViewportMetrics({
+        displayWidth: 1365,
+        displayHeight: 811,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        dpr,
+        state: {
+          scaleMode: "adaptive",
+          customPhysicalScale: 1.0,
+          panOffset: { x: 0, y: 0 },
+        },
+      });
+      assert.ok(
+        isNearInteger(adaptive.renderedCssWidth * dpr),
+        `adaptive renderedCssWidth * ${dpr} must be integer physical px, got ${adaptive.renderedCssWidth * dpr}`
+      );
+      assert.ok(
+        isNearInteger(adaptive.renderedCssHeight * dpr),
+        `adaptive renderedCssHeight * ${dpr} must be integer physical px, got ${adaptive.renderedCssHeight * dpr}`
+      );
+      assert.ok(
+        isNearInteger(adaptive.renderedLeft * dpr),
+        `adaptive renderedLeft * ${dpr} must be integer physical px, got ${adaptive.renderedLeft * dpr}`
+      );
+      assert.ok(
+        isNearInteger(adaptive.renderedTop * dpr),
+        `adaptive renderedTop * ${dpr} must be integer physical px, got ${adaptive.renderedTop * dpr}`
+      );
+
+      const custom = computeStageViewportMetrics({
+        displayWidth: 1365,
+        displayHeight: 811,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        dpr,
+        state: {
+          scaleMode: "custom",
+          customPhysicalScale: 0.83,
+          panOffset: { x: 17.3, y: -11.7 },
+        },
+      });
+      assert.ok(isNearInteger(custom.renderedCssWidth * dpr));
+      assert.ok(isNearInteger(custom.renderedCssHeight * dpr));
+      assert.ok(isNearInteger(custom.renderedLeft * dpr));
+      assert.ok(isNearInteger(custom.renderedTop * dpr));
+
+      const actual1To1 = computeStageViewportMetrics({
+        displayWidth: 1365,
+        displayHeight: 811,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        dpr,
+        state: {
+          scaleMode: "actual_1_1",
+          customPhysicalScale: 1.0,
+          panOffset: { x: 3.33, y: -5.19 },
+        },
+      });
+      assert.equal(Math.round(actual1To1.renderedCssWidth * dpr), 1920);
+      assert.equal(Math.round(actual1To1.renderedCssHeight * dpr), 1080);
+      assert.equal(actual1To1.isPixelated, true);
+      assert.ok(isNearInteger(actual1To1.renderedLeft * dpr));
+      assert.ok(isNearInteger(actual1To1.renderedTop * dpr));
+    }
+  });
+
+  void it("supports non-uniform stretch mode filling the full display container with independent X/Y pointer mapping", () => {
+    // 16:9 remote desktop (1920x1080) stretched into a 16:10 window (1440x900) at dpr=1.25
+    const stretch = computeStageViewportMetrics({
+      displayWidth: 1440,
+      displayHeight: 900,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1.25,
+      state: {
+        scaleMode: "stretch",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 120, y: -80 },
+      },
+    });
+    assert.equal(stretch.renderedCssWidth, 1440);
+    assert.equal(stretch.renderedCssHeight, 900);
+    assert.equal(stretch.renderedLeft, 0);
+    assert.equal(stretch.renderedTop, 0);
+    assert.deepEqual(stretch.panOffset, { x: 0, y: 0 });
+    assert.equal(stretch.maxPanX, 0);
+    assert.equal(stretch.maxPanY, 0);
+    assert.equal(stretch.isOverflowing, false);
+    assert.equal(stretch.isPixelated, false);
+
+    // Top-left, center, and bottom-right map independently across non-uniform X/Y axes
+    const topLeft = projectClientToStageNorm({
+      clientX: 100,
+      clientY: 50,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1440,
+      viewportClientHeight: 900,
+      metrics: stretch,
+    });
+    assert.equal(topLeft.nx, 0);
+    assert.equal(topLeft.ny, 0);
+
+    const quarterXThreeQuarterY = projectClientToStageNorm({
+      clientX: 100 + 360,
+      clientY: 50 + 675,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1440,
+      viewportClientHeight: 900,
+      metrics: stretch,
+    });
+    assert.ok(Math.abs(quarterXThreeQuarterY.nx - 0.25) < 1e-9);
+    assert.ok(Math.abs(quarterXThreeQuarterY.ny - 0.75) < 1e-9);
+
+    // Integer physical stretch on both axes (e.g. 1920x1080 stretched to 3840x1080 at dpr=1 -> 2x X, 1x Y) enables pixelated
+    const intStretch = computeStageViewportMetrics({
+      displayWidth: 3840,
+      displayHeight: 1080,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1,
+      state: {
+        scaleMode: "stretch",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(intStretch.isPixelated, true);
+  });
+
+  void it("preserves focal point when zooming from stretch or adaptive into custom mode", () => {
+    const stretch = computeStageViewportMetrics({
+      displayWidth: 1200,
+      displayHeight: 900,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1.5,
+      state: {
+        scaleMode: "stretch",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    const nextState = zoomStageAtAnchor({
+      prevMetrics: stretch,
+      nextPhysicalScale: 2.0,
+      anchorViewX: 300,
+      anchorViewY: 450,
+    });
+    assert.equal(nextState.scaleMode, "custom");
+    assert.equal(nextState.customPhysicalScale, 2.0);
+    const zoomedMetrics = computeStageViewportMetrics({
+      displayWidth: 1200,
+      displayHeight: 900,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1.5,
+      state: nextState,
+    });
+    const projected = projectClientToStageNorm({
+      clientX: 300,
+      clientY: 450,
+      viewportClientLeft: 0,
+      viewportClientTop: 0,
+      viewportClientWidth: 1200,
+      viewportClientHeight: 900,
+      metrics: zoomedMetrics,
+    });
+    assert.ok(Math.abs(projected.nx - 0.25) < 0.002);
+    assert.ok(Math.abs(projected.ny - 0.5) < 0.002);
+  });
+});

@@ -459,7 +459,7 @@ fn collect_clean_local_lan_ips() -> Vec<String> {
         if let Some(ip) = ip_opt
             && !ip.is_loopback()
             && !ip.is_unspecified()
-            && kuku_remote::is_lan_or_private_ip(ip)
+            && kuku_remote::is_lan_only_allowed_ip(ip)
         {
             let s = ip.to_string();
             if !out.contains(&s) {
@@ -1581,7 +1581,9 @@ impl RemoteHostBackend for OhosAgentHostBackend {
         is_relay: bool,
     ) {
         let now = now_epoch_ms();
-        let is_lan = kuku_remote::is_endpoint_on_local_lan(peer_desc, is_relay);
+        let is_lan = !is_relay
+            && (kuku_remote::is_endpoint_on_local_lan(peer_desc, false)
+                || kuku_remote::is_lan_only_allowed_peer_desc(peer_desc));
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|c| c.session_id != session_id);
             list.push(ActiveControllerSessionView {

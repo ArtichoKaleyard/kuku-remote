@@ -3,6 +3,19 @@ import {
   sanitizeThemePreferences,
   type ThemePreferencesV2,
 } from "../theme/themeEngine";
+import type {
+  RelayConnectionMode,
+  RelayLinkMode,
+  SelfHostedRelayNode,
+} from "../types/remote";
+import {
+  encodeRelayBundleCode,
+  isEncryptedRelayBundleCode,
+  mergeSelfHostedRelayLists,
+  normalizeRelayWsEndpoint,
+} from "./relayNodeCode";
+
+export { mergeSelfHostedRelayLists };
 
 /**
  * Per-device user metadata (`remark` alias, `favorite` pin, `lastConnectedAtMs`) stored locally
@@ -19,14 +32,35 @@ export interface DeviceUserMetadata {
 
 export type DeviceUserMetaMap = Record<string, DeviceUserMetadata>;
 
+export interface SyncedSelfHostedRelayMetaItem {
+  id: string;
+  name: string;
+  ws_url: string;
+  server_pubkey_hex?: string | null;
+  connection_mode?: RelayConnectionMode | null;
+  link_mode?: RelayLinkMode | null;
+  updated_at_ms: number;
+}
+
+export interface SyncedSelfHostedRelaysEnvelope {
+  enabled: boolean;
+  mode: "e2ee" | "metadata_only";
+  updatedAtMs: number;
+  encryptedBundle?: string;
+  nodes?: SyncedSelfHostedRelayMetaItem[];
+  deletedIds?: Record<string, number>;
+}
+
 export interface CloudClientPreferencesPayload {
   version: 1;
   updatedAtMs: number;
   theme?: ThemePreferencesV2;
   devices?: DeviceUserMetaMap;
+  selfHostedRelays?: SyncedSelfHostedRelaysEnvelope;
 }
 
 export const DEVICE_META_STORAGE_KEY = "kuku-remote-device-meta-v1";
+export const RELAY_TOMBSTONES_STORAGE_KEY = "kuku-remote-relay-tombstones-v1";
 export const LEGACY_DEVICE_ALIASES_KEY = "kuku.remote.deviceAliases.v1";
 export const DEVICE_META_SYNC_EVENT = "kuku:device-meta-sync";
 
@@ -145,9 +179,124 @@ export function mergeDeviceUserMetaMaps(
   return { merged, changedLocal };
 }
 
+export function loadRelayTombstones(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(RELAY_TOMBSTONES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number> = {};
+    for (const [id, ts] of Object.entries(parsed as Record<string, unknown>)) {
+      if (id && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        out[id] = Math.trunc(ts);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveRelayTombstones(map: Record<string, number>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const entries = Object.entries(map)
+      .filter(([id, ts]) => Boolean(id) && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 128);
+    const compact: Record<string, number> = {};
+    for (const [id, ts] of entries) {
+      compact[id] = Math.trunc(ts);
+    }
+    window.localStorage.setItem(RELAY_TOMBSTONES_STORAGE_KEY, JSON.stringify(compact));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function recordRelayTombstone(id: string, tsMs = Date.now()): Record<string, number> {
+  const cur = loadRelayTombstones();
+  if (id) {
+    cur[id] = Math.max(Math.trunc(tsMs), cur[id] ?? 0);
+    saveRelayTombstones(cur);
+  }
+  return cur;
+}
+
+export async function buildSyncedSelfHostedRelaysEnvelope(opts: {
+  enabled: boolean;
+  includeKeys: boolean;
+  nodes: SelfHostedRelayNode[];
+  syncPassphrase?: string | null;
+  deletedIds?: Record<string, number>;
+}): Promise<SyncedSelfHostedRelaysEnvelope | undefined> {
+  if (!opts.enabled) {
+    return undefined;
+  }
+  const compactDeleted: Record<string, number> = {};
+  if (opts.deletedIds) {
+    const entries = Object.entries(opts.deletedIds)
+      .filter(([id, ts]) => Boolean(id) && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 64);
+    for (const [id, ts] of entries) {
+      compactDeleted[id] = Math.trunc(ts);
+    }
+  }
+  const hasDeleted = Object.keys(compactDeleted).length > 0;
+  const now = Date.now();
+
+  if (opts.includeKeys) {
+    const cleanPass = (opts.syncPassphrase ?? "").trim();
+    if (!cleanPass) {
+      return undefined;
+    }
+    const encryptedBundle =
+      opts.nodes.length > 0
+        ? await encodeRelayBundleCode(opts.nodes, cleanPass)
+        : undefined;
+    return {
+      enabled: true,
+      mode: "e2ee",
+      updatedAtMs: now,
+      encryptedBundle,
+      deletedIds: hasDeleted ? compactDeleted : undefined,
+    };
+  }
+
+  const strippedNodes: SyncedSelfHostedRelayMetaItem[] = opts.nodes.map((n) => ({
+    id: n.id,
+    name: n.name,
+    ws_url: normalizeRelayWsEndpoint(n.ws_url),
+    server_pubkey_hex:
+      typeof n.server_pubkey_hex === "string" && n.server_pubkey_hex.trim()
+        ? n.server_pubkey_hex.trim()
+        : null,
+    connection_mode: n.connection_mode === "relay_only" ? "relay_only" : "auto",
+    link_mode:
+      n.link_mode === "https_stream" || n.link_mode === "https_poll"
+        ? n.link_mode
+        : "auto",
+    updated_at_ms:
+      typeof n.updated_at_ms === "number" && Number.isFinite(n.updated_at_ms) && n.updated_at_ms > 0
+        ? Math.trunc(n.updated_at_ms)
+        : now,
+  }));
+
+  return {
+    enabled: true,
+    mode: "metadata_only",
+    updatedAtMs: now,
+    nodes: strippedNodes,
+    deletedIds: hasDeleted ? compactDeleted : undefined,
+  };
+}
+
 export function serializeCloudClientPreferences(
   theme: ThemePreferencesV2,
-  devices: DeviceUserMetaMap
+  devices: DeviceUserMetaMap,
+  selfHostedRelays?: SyncedSelfHostedRelaysEnvelope
 ): string {
   // Prune empty tombstones older than active entries to keep payload compact (< 16 KiB)
   const compactDevices: DeviceUserMetaMap = {};
@@ -164,7 +313,78 @@ export function serializeCloudClientPreferences(
     theme,
     devices: compactDevices,
   };
+  // Privacy invariant: NEVER attach `selfHostedRelays` unless opt-in sync is explicitly enabled.
+  if (selfHostedRelays && selfHostedRelays.enabled) {
+    payload.selfHostedRelays = selfHostedRelays;
+  }
   return JSON.stringify(payload);
+}
+
+function sanitizeSyncedRelaysEnvelope(
+  raw: unknown
+): SyncedSelfHostedRelaysEnvelope | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Partial<SyncedSelfHostedRelaysEnvelope>;
+  if (typeof rec.enabled !== "boolean") return undefined;
+  const mode = rec.mode === "e2ee" ? "e2ee" : "metadata_only";
+  const updatedAtMs =
+    typeof rec.updatedAtMs === "number" && Number.isFinite(rec.updatedAtMs)
+      ? Math.trunc(rec.updatedAtMs)
+      : 0;
+  const encryptedBundle =
+    typeof rec.encryptedBundle === "string" && isEncryptedRelayBundleCode(rec.encryptedBundle)
+      ? rec.encryptedBundle.trim()
+      : undefined;
+  const nodes: SyncedSelfHostedRelayMetaItem[] | undefined = Array.isArray(rec.nodes)
+    ? rec.nodes
+        .filter((item): item is SyncedSelfHostedRelayMetaItem => {
+          return Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof item.id === "string" &&
+              typeof item.ws_url === "string" &&
+              item.ws_url.trim()
+          );
+        })
+        .map((item) => ({
+          id: item.id.trim(),
+          name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : item.ws_url.trim(),
+          ws_url: normalizeRelayWsEndpoint(item.ws_url),
+          server_pubkey_hex:
+            typeof item.server_pubkey_hex === "string" && item.server_pubkey_hex.trim()
+              ? item.server_pubkey_hex.trim()
+              : null,
+          connection_mode: item.connection_mode === "relay_only" ? "relay_only" : "auto",
+          link_mode:
+            item.link_mode === "https_stream" || item.link_mode === "https_poll"
+              ? item.link_mode
+              : "auto",
+          updated_at_ms:
+            typeof item.updated_at_ms === "number" && Number.isFinite(item.updated_at_ms)
+              ? Math.trunc(item.updated_at_ms)
+              : 0,
+        }))
+    : undefined;
+  let deletedIds: Record<string, number> | undefined;
+  if (rec.deletedIds && typeof rec.deletedIds === "object") {
+    const cleanDel: Record<string, number> = {};
+    for (const [id, ts] of Object.entries(rec.deletedIds)) {
+      if (id && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        cleanDel[id] = Math.trunc(ts);
+      }
+    }
+    if (Object.keys(cleanDel).length > 0) {
+      deletedIds = cleanDel;
+    }
+  }
+  return {
+    enabled: rec.enabled,
+    mode,
+    updatedAtMs,
+    encryptedBundle,
+    nodes,
+    deletedIds,
+  };
 }
 
 export function parseCloudClientPreferences(
@@ -180,6 +400,7 @@ export function parseCloudClientPreferences(
       theme: parsed.theme ? sanitizeThemePreferences(parsed.theme) : undefined,
       devices:
         parsed.devices && typeof parsed.devices === "object" ? parsed.devices : undefined,
+      selfHostedRelays: sanitizeSyncedRelaysEnvelope(parsed.selfHostedRelays),
     };
   } catch {
     return null;

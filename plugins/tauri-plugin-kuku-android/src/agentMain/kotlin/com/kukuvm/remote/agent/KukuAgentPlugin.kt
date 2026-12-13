@@ -836,13 +836,11 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun ensureCameraPermission(invoke: Invoke) {
+        // Check current grant status without firing a competing fire-and-forget
+        // `ActivityCompat.requestPermissions(..., 1909)` dialog that races 1ms later against
+        // WebView `getUserMedia()` -> `RustWebChromeClient.onPermissionRequest` -> `WryActivity.requestPermissions`.
         val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            runCatching {
-                ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), 1909)
-            }
-        }
         val ret = JSObject()
         ret.put("granted", granted)
         invoke.resolve(ret)

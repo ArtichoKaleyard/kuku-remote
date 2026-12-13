@@ -21,7 +21,7 @@ use kuku_remote::{
     CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
     MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, McpAdapterEngine,
     McpBackendHost, McpSessionTriad, McpStructuredError, build_mcp_tool_definitions,
-    check_json_depth, connect_self_hosted_room, list_private_node_peers, load_self_hosted_relays,
+    check_json_depth, connect_self_hosted_room, list_private_node_peers,
     load_standby_self_hosted, smart_connect_mesh_node, with_connect_attempt_id, zeroize_string,
 };
 use serde::Serialize;
@@ -488,21 +488,13 @@ impl McpBackendHost for TauriMcpBackendHost {
                 })
                 .unwrap_or((None, None, None));
 
-            let sh_list = load_self_hosted_relays(&st.data_dir);
             let standby_cfg = st
                 .standby_sh_config
                 .read()
                 .ok()
                 .and_then(|g| g.clone())
                 .or_else(|| load_standby_self_hosted(&st.data_dir));
-            let standby_sh = standby_cfg.as_ref().map(|cfg| kuku_proto::SelfHostedRelayNode {
-                id: "private-cloud".to_owned(),
-                name: "Private Cloud".to_owned(),
-                ws_url: cfg.ws_url.clone(),
-                access_token: cfg.access_token.clone(),
-                server_pubkey_hex: None,
-            });
-            let chosen_sh = sh_list.first().cloned().or(standby_sh);
+            let chosen_sh = crate::commands::resolve_preferred_self_hosted_relay(st, None);
 
             let client_name = format!(
                 "{} (MCP)",

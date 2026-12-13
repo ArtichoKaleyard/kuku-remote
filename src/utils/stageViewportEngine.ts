@@ -4,15 +4,16 @@
  * Separates:
  * 1. `displayFrameSize` (available CSS viewport container in pixels)
  * 2. `contentSize` (remote stream resolution `frameW x frameH` in pixels)
- * 3. `scaleMode` (`adaptive` | `actual_1_1` | `custom`) + `customPhysicalScale` + pixel `panOffset`
+ * 3. `scaleMode` (`adaptive` | `actual_1_1` | `stretch` | `custom`) + `customPhysicalScale` + pixel `panOffset`
  *
  * Guarantees exact `1:1` physical Retina/HiDPI pixel mapping (`renderedCssWidth = frameW / dpr`),
+ * integer physical device pixel grid snapping across all fractional Windows/Linux DPIs (`125%`/`150%`/`175%`),
  * automatic point (`pixelated` / `gl.NEAREST`) vs linear (`gl.LINEAR`) sampling detection,
  * focal-point zoom anchoring, minimap viewport geometry, and locked-mouse 8% edge auto-push pan
  * with reverse displacement compensation.
  */
 
-export type StageScaleMode = "adaptive" | "actual_1_1" | "custom";
+export type StageScaleMode = "adaptive" | "actual_1_1" | "stretch" | "custom";
 
 export interface StagePanOffset {
   x: number;
@@ -116,35 +117,68 @@ export function computeStageViewportMetrics(params: {
   let renderedCssWidth: number;
   let renderedCssHeight: number;
   let logicalScale: number;
+  let effectivePhysicalScale: number;
+  let isPixelated: boolean;
 
-  if (state.scaleMode === "actual_1_1") {
-    logicalScale = 1 / dpr;
-    renderedCssWidth = frameWidth / dpr;
-    renderedCssHeight = frameHeight / dpr;
-  } else if (state.scaleMode === "custom") {
-    const phys = clampPhysicalScale(state.customPhysicalScale);
-    logicalScale = phys / dpr;
-    renderedCssWidth = (frameWidth * phys) / dpr;
-    renderedCssHeight = (frameHeight * phys) / dpr;
-  } else {
+  if (state.scaleMode === "stretch") {
+    renderedCssWidth = displayWidth;
+    renderedCssHeight = displayHeight;
     logicalScale = Math.min(displayWidth / frameWidth, displayHeight / frameHeight);
-    renderedCssWidth = frameWidth * logicalScale;
-    renderedCssHeight = frameHeight * logicalScale;
+    const physScaleX = (displayWidth * dpr) / frameWidth;
+    const physScaleY = (displayHeight * dpr) / frameHeight;
+    effectivePhysicalScale = Math.min(physScaleX, physScaleY);
+    isPixelated = isIntegerPhysicalScale(physScaleX) && isIntegerPhysicalScale(physScaleY);
+  } else {
+    let rawCssWidth: number;
+    let rawCssHeight: number;
+    if (state.scaleMode === "actual_1_1") {
+      logicalScale = 1 / dpr;
+      rawCssWidth = frameWidth / dpr;
+      rawCssHeight = frameHeight / dpr;
+    } else if (state.scaleMode === "custom") {
+      const phys = clampPhysicalScale(state.customPhysicalScale);
+      logicalScale = phys / dpr;
+      rawCssWidth = (frameWidth * phys) / dpr;
+      rawCssHeight = (frameHeight * phys) / dpr;
+    } else {
+      logicalScale = Math.min(displayWidth / frameWidth, displayHeight / frameHeight);
+      rawCssWidth = frameWidth * logicalScale;
+      rawCssHeight = frameHeight * logicalScale;
+    }
+    const physW = Math.max(1, Math.round(rawCssWidth * dpr));
+    const physH = Math.max(1, Math.round(rawCssHeight * dpr));
+    renderedCssWidth = physW / dpr;
+    renderedCssHeight = physH / dpr;
+    effectivePhysicalScale = physW / frameWidth;
+    isPixelated = isIntegerPhysicalScale(effectivePhysicalScale);
   }
 
-  const effectivePhysicalScale = (renderedCssWidth * dpr) / frameWidth;
-  const isPixelated = isIntegerPhysicalScale(effectivePhysicalScale);
+  const clamped =
+    state.scaleMode === "stretch"
+      ? {
+          panOffset: { x: 0, y: 0 },
+          maxPanX: 0,
+          maxPanY: 0,
+          isOverflowing: false,
+        }
+      : clampStagePanOffset(
+          state.scaleMode === "adaptive" ? { x: 0, y: 0 } : state.panOffset,
+          renderedCssWidth,
+          renderedCssHeight,
+          displayWidth,
+          displayHeight
+        );
 
-  const clamped = clampStagePanOffset(
-    state.scaleMode === "adaptive" ? { x: 0, y: 0 } : state.panOffset,
-    renderedCssWidth,
-    renderedCssHeight,
-    displayWidth,
-    displayHeight
-  );
-
-  const renderedLeft = (displayWidth - renderedCssWidth) / 2 + clamped.panOffset.x;
-  const renderedTop = (displayHeight - renderedCssHeight) / 2 + clamped.panOffset.y;
+  const rawLeft =
+    state.scaleMode === "stretch"
+      ? 0
+      : (displayWidth - renderedCssWidth) / 2 + clamped.panOffset.x;
+  const rawTop =
+    state.scaleMode === "stretch"
+      ? 0
+      : (displayHeight - renderedCssHeight) / 2 + clamped.panOffset.y;
+  const renderedLeft = Math.round(rawLeft * dpr) / dpr || 0;
+  const renderedTop = Math.round(rawTop * dpr) / dpr || 0;
 
   return {
     displayWidth,
@@ -179,8 +213,8 @@ export function zoomStageAtAnchor(params: {
 }): StageViewportState {
   const { prevMetrics, anchorViewX, anchorViewY } = params;
   const nextScale = clampPhysicalScale(params.nextPhysicalScale);
-  const nextW = (prevMetrics.frameWidth * nextScale) / prevMetrics.dpr;
-  const nextH = (prevMetrics.frameHeight * nextScale) / prevMetrics.dpr;
+  const nextW = Math.max(1, Math.round(prevMetrics.frameWidth * nextScale)) / prevMetrics.dpr;
+  const nextH = Math.max(1, Math.round(prevMetrics.frameHeight * nextScale)) / prevMetrics.dpr;
 
   const anchorNx = Math.min(
     1,

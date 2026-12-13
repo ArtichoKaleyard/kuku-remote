@@ -277,7 +277,7 @@ export function encodeQrMatrix(text: string): boolean[][] {
 
 export function buildQrSvgPath(matrix: boolean[][]): { viewBoxSize: number; pathData: string } {
   const n = matrix.length;
-  const quiet = 3;
+  const quiet = 4;
   const parts: string[] = [];
   for (let y = 0; y < n; y++) {
     for (let x = 0; x < n; x++) {
