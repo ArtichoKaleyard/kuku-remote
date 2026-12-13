@@ -913,8 +913,10 @@ fn read_windows_registry_proxy() -> Option<OsHttpProxyConfig> {
         }
         let valid_len = (byte_len as usize).min(buf.len());
         let mut wide: Vec<u16> = buf[..valid_len]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         while wide.last() == Some(&0) {
             wide.pop();
