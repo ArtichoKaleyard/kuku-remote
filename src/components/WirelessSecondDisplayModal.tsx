@@ -180,11 +180,26 @@ interface WirelessSecondDisplayModalProps {
   initialHostId?: string | null;
   isMobile: boolean;
   busy: boolean;
+  error?: string | null;
+  onDismissError?: () => void;
+  onOpenRemoteDesktop?: (option: WirelessDesktopHostOption) => Promise<void> | void;
   onEnableAndConnect: (params: WirelessSecondDisplayLaunchParams) => Promise<void> | void;
 }
 
 export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProps) {
-  const { open, onClose, t, options, initialHostId, isMobile, busy, onEnableAndConnect } = props;
+  const {
+    open,
+    onClose,
+    t,
+    options,
+    initialHostId,
+    isMobile,
+    busy,
+    error,
+    onDismissError,
+    onOpenRemoteDesktop,
+    onEnableAndConnect,
+  } = props;
 
   const matched = useMemo(() => computeMatchedSecondDisplayResolution(), []);
   const [selectedHostId, setSelectedHostId] = useState<string>("");
@@ -194,6 +209,11 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
   const [hiDpiTouched, setHiDpiTouched] = useState<boolean>(false);
   const [touchMode, setTouchMode] = useState<DesktopTouchMode>(isMobile ? "touch" : "trackpad");
   const [hidePhysicalCursor, setHidePhysicalCursor] = useState<boolean>(false);
+  const [copiedError, setCopiedError] = useState<boolean>(false);
+
+  useEffect(() => {
+    setCopiedError(false);
+  }, [error, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -310,7 +330,10 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
                 aria-label={t("secondDisplay.hostLabel")}
                 value={selectedOption?.id ?? ""}
                 disabled={busy}
-                onChange={(e) => setSelectedHostId(e.target.value)}
+                onChange={(e) => {
+                  setSelectedHostId(e.target.value);
+                  onDismissError?.();
+                }}
               >
                 {options.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -497,6 +520,125 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
               )}
             </div>
           </>
+        )}
+
+        {error && error.trim() && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              padding: "10px 12px",
+              borderRadius: 11,
+              border: "1px solid var(--danger-border, rgba(239, 68, 68, 0.45))",
+              background: "var(--danger-soft, rgba(239, 68, 68, 0.12))",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: "var(--danger-text, #ef4444)",
+                }}
+              >
+                <span aria-hidden="true">⚠</span>
+                <span>{t("secondDisplay.errorTitle")}</span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{
+                    height: 24,
+                    padding: "0 8px",
+                    fontSize: 11,
+                    borderColor: "rgba(239, 68, 68, 0.35)",
+                  }}
+                  onClick={() => {
+                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                      void navigator.clipboard
+                        .writeText(error)
+                        .then(() => setCopiedError(true))
+                        .catch(() => {});
+                    }
+                  }}
+                >
+                  {copiedError ? t("secondDisplay.copiedErrorBtn") : t("secondDisplay.copyErrorBtn")}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  onClick={() => onDismissError?.()}
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 6,
+                    border: "1px solid rgba(239, 68, 68, 0.35)",
+                    background: "transparent",
+                    color: "var(--danger-text, #ef4444)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 12,
+                    lineHeight: 1,
+                    cursor: "pointer",
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div
+              style={{
+                fontSize: 12,
+                lineHeight: 1.5,
+                color: "var(--text-primary)",
+                userSelect: "text",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+                maxHeight: 160,
+                overflowY: "auto",
+              }}
+            >
+              {error}
+            </div>
+            {selectedOption && onOpenRemoteDesktop && (
+              <div style={{ display: "flex", justifyContent: "flex-start", paddingTop: 2 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    void onOpenRemoteDesktop(selectedOption);
+                  }}
+                  style={{
+                    height: 28,
+                    padding: "0 10px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    borderColor: "var(--accent-border)",
+                    background: "var(--accent-soft)",
+                    color: "var(--accent-text)",
+                  }}
+                >
+                  {t("secondDisplay.openRemoteToAuthBtn")}
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>

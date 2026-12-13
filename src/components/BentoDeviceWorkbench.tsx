@@ -542,6 +542,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
       : isMeshNodeSecondDisplayEligible(selectedItem.node));
 
+  const isDeviceConnected =
+    selectedItem.kind === "connected" && Boolean(selectedItem.host.connected);
+
   const supportsPowerControl =
     selectedItem.kind === "connected"
       ? Boolean(selectedItem.target.capabilities.desktop?.supports_power_control)
@@ -945,6 +948,23 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             </span>
           </button>
 
+          <button
+            type="button"
+            className={`kr-bento-action-pill${isDeviceConnected ? " danger" : ""}`}
+            disabled={!isDeviceConnected}
+            onClick={() => {
+              if (selectedItem.kind === "connected") {
+                onDisconnectHost(selectedItem.host.host_id);
+              }
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              <line x1="12" y1="2" x2="12" y2="12" />
+            </svg>
+            <span>{t("kuku.disconnectNow")}</span>
+          </button>
+
           {!isHeadless && (
             <button
               type="button"
@@ -963,18 +983,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <span>{t("bento.remoteControlBtn")}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            className="kr-bento-action-pill"
-            disabled={!selectedItem.online || connecting}
-            onClick={() => onOpenTransfer(selectedItem)}
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-            </svg>
-            <span>{t("proHome.toolFileTransfer")}</span>
-          </button>
 
           {!isHeadless && (
             <button
@@ -1010,25 +1018,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <span>
                 {onWall ? t("proHome.toolOnScreenWall") : t("proHome.toolMultiScreen")}
               </span>
-            </button>
-          )}
-
-          {supportsTerminal && (
-            <button
-              type="button"
-              className="kr-bento-action-pill"
-              disabled={
-                !selectedItem.online ||
-                (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-                connecting
-              }
-              onClick={() => onOpenTerminal(selectedItem)}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="4 17 10 11 4 5" />
-                <line x1="12" y1="19" x2="20" y2="19" />
-              </svg>
-              <span>{t("terminal.toolRemoteTerminal")}</span>
             </button>
           )}
 

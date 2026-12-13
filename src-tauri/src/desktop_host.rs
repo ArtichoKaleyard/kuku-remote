@@ -1706,6 +1706,13 @@ pub fn is_managed_virtual_monitor(monitor: &DesktopMonitorInfo) -> bool {
     }
 }
 
+/// Cleans up any orphaned KuKu-managed virtual display left over from a prior ungraceful exit on
+/// Windows hosts that have at least one real physical display attached.
+pub fn cleanup_orphaned_kuku_virtual_displays_on_startup() {
+    #[cfg(all(target_os = "windows", not(test)))]
+    platform::cleanup_orphaned_kuku_virtual_displays_on_startup();
+}
+
 /// Enables cross-integrity (`Medium-IL explorer.exe` -> `High-IL requireAdministrator`) native file
 /// drag-and-drop on a Win32 `HWND` via `ChangeWindowMessageFilterEx` + `DragAcceptFiles` +
 /// `WM_DROPFILES` interception (`Issue #2`). Clean no-op on non-Windows targets.

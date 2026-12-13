@@ -1062,6 +1062,10 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn remove_virtual_display(&self, _target_id: &str) -> Result<(), String> {
         Err("VIRTUAL_DISPLAY_NOT_FOUND: no virtual extended display to remove".into())
     }
+    /// Notifies the host backend that `session_id` created a session-scoped virtual display `target_id`.
+    fn on_session_virtual_display_created(&self, _session_id: &str, _target_id: &str) {}
+    /// Notifies the host backend that virtual display `target_id` (or `"all"`) was explicitly removed.
+    fn on_session_virtual_display_removed(&self, _session_id: &str, _target_id: &str) {}
     /// Lifecycle hook fired as soon as a remote controller authenticates via `Hello`.
     fn on_controller_connected(
         &self,
@@ -4208,6 +4212,93 @@ enum EncodeJobResult {
     },
 }
 
+enum AsyncDisplayPostAction {
+    VirtualDisplayCreated {
+        hi_dpi: bool,
+        eff_short: u32,
+    },
+    DisplayResolutionApplied {
+        target_id: String,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        applied: kuku_proto::AppliedDisplayResolution,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_and_send_async_display_result(
+    req_id: Option<u64>,
+    replies: Vec<KrpRpcMessage>,
+    post_action: Option<AsyncDisplayPostAction>,
+    session_id: &str,
+    backend: &Arc<dyn RemoteHostBackend>,
+    stream_hub: &Arc<SharedStreamHub>,
+    qos: &mut VideoQosController,
+    policy_override: Option<&EntitlementPolicy>,
+    is_lan: bool,
+    is_relay: bool,
+    client_accepts_h264: bool,
+    client_accepts_hevc: bool,
+    target_stream_fps: u32,
+    frame_interval: &mut Duration,
+    next_frame_at: &mut tokio::time::Instant,
+    extra_stream_slots: &mut HashMap<u16, ExtraStreamSlot>,
+    ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
+) -> bool {
+    if let Some(action) = post_action {
+        match action {
+            AsyncDisplayPostAction::VirtualDisplayCreated { hi_dpi, eff_short } => {
+                if hi_dpi || eff_short > 1080 {
+                    qos.apply_quality_preset(
+                        kuku_proto::StreamQualityPreset::Ultra,
+                        Some(eff_short),
+                        None,
+                    );
+                }
+            }
+            AsyncDisplayPostAction::DisplayResolutionApplied {
+                target_id,
+                width,
+                height,
+                hi_dpi,
+                applied,
+            } => {
+                qos.apply_display_resolution_qos(width, height, hi_dpi, &applied);
+                let effective_policy = policy_override
+                    .cloned()
+                    .unwrap_or_else(|| backend.entitlement_policy());
+                sync_qos_to_stream_hub_and_backend(
+                    session_id,
+                    &target_id,
+                    backend,
+                    stream_hub,
+                    qos,
+                    &effective_policy,
+                    policy_override,
+                    is_lan,
+                    is_relay,
+                    client_accepts_h264,
+                    client_accepts_hevc,
+                    target_stream_fps,
+                    frame_interval,
+                    next_frame_at,
+                    extra_stream_slots,
+                    true,
+                );
+            }
+        }
+    }
+    for msg in replies {
+        if let Ok(json) = serialize_rpc_reply(&msg, req_id)
+            && ctrl_tx.send(ServerCtrlOutbound::Text(json)).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_krp_ws_stream(
     raw_stream: WsStream,
@@ -4313,6 +4404,8 @@ async fn serve_krp_ws_stream(
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
     let mut downloads: HashMap<String, InFlightDownload> = HashMap::new();
     let (async_rpc_tx, mut async_rpc_rx) = mpsc::unbounded_channel::<(Option<u64>, Vec<KrpRpcMessage>)>();
+    let (async_display_tx, mut async_display_rx) =
+        mpsc::unbounded_channel::<(Option<u64>, Vec<KrpRpcMessage>, Option<AsyncDisplayPostAction>)>();
     // Official Managed Relay (`KuKu Cloud/relay`) enforces per-node / per-session rate overrides
     // (`0 = Unlimited` or ticket kbps) directly AFTER micro-batch flush, avoiding double token-bucket stalls!
     let relay_limiter: Option<crate::cloud::RelayRateLimiter> = None;
@@ -5062,6 +5155,34 @@ async fn serve_krp_ws_stream(
                     }
             }
         }
+        let mut async_display_ctrl_closed = false;
+        while let Ok((req_id, replies, post_action)) = async_display_rx.try_recv() {
+            if !apply_and_send_async_display_result(
+                req_id,
+                replies,
+                post_action,
+                &session_id,
+                &backend,
+                &stream_hub,
+                &mut qos,
+                policy_override.as_ref(),
+                is_lan,
+                mask_outbound,
+                client_accepts_h264,
+                client_accepts_hevc,
+                target_stream_fps,
+                &mut frame_interval,
+                &mut next_frame_at,
+                &mut extra_stream_slots,
+                &ctrl_tx,
+            ) {
+                async_display_ctrl_closed = true;
+                break;
+            }
+        }
+        if async_display_ctrl_closed {
+            break;
+        }
         let mut should_close = false;
         while let Some(raw_frame) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag)? {
             let frame = match raw_frame {
@@ -5443,6 +5564,7 @@ async fn serve_krp_ws_stream(
                         &mut uploads,
                         &mut downloads,
                         &async_rpc_tx,
+                        &async_display_tx,
                         &mut next_term_num,
                         &pty_ev_tx,
                         &loopback_tunnels,
@@ -6572,6 +6694,31 @@ async fn serve_krp_ws_stream(
                     }
                 }
             }
+            async_disp = async_display_rx.recv() => {
+                if let Some((req_id, replies, post_action)) = async_disp
+                    && !apply_and_send_async_display_result(
+                        req_id,
+                        replies,
+                        post_action,
+                        &session_id,
+                        &backend,
+                        &stream_hub,
+                        &mut qos,
+                        policy_override.as_ref(),
+                        is_lan,
+                        mask_outbound,
+                        client_accepts_h264,
+                        client_accepts_hevc,
+                        target_stream_fps,
+                        &mut frame_interval,
+                        &mut next_frame_at,
+                        &mut extra_stream_slots,
+                        &ctrl_tx,
+                    )
+                {
+                    break;
+                }
+            }
             pty_ev = pty_ev_rx.recv() => {
                 if let Some(ev) = pty_ev {
                     match ev {
@@ -7518,6 +7665,7 @@ async fn handle_rpc_text(
     uploads: &mut HashMap<String, InFlightUpload>,
     downloads: &mut HashMap<String, InFlightDownload>,
     async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
+    async_display_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>, Option<AsyncDisplayPostAction>)>,
     next_term_num: &mut u16,
     pty_ev_tx: &mpsc::UnboundedSender<crate::pty::PtyOutboundEvent>,
     loopback_tunnels: &Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>>,
@@ -9633,60 +9781,58 @@ async fn handle_rpc_text(
             };
             backend.on_controller_activity(session_id, "display_resolution", Some(&act_detail));
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || {
-                b.set_display_resolution_with_scope(&tid, width, height, hi_dpi, permanent)
-            })
-            .await
-            {
-                Ok(Ok(applied)) => {
-                    // Align stream height ceiling to the newly applied PHYSICAL backing pixel
-                    // resolution (including 16:10 4K+ `3840x2400` and 5K `5120x2880` 2x Retina)
-                    // while preserving `Original`, custom `manual_bitrate_bps`, and restoring
-                    // `Auto` when `hi_dpi: Some(false)` is explicitly toggled off.
-                    qos.apply_display_resolution_qos(width, height, hi_dpi, &applied);
-                    sync_qos_to_stream_hub_and_backend(
-                        session_id,
-                        &target_id,
-                        backend,
-                        stream_hub,
-                        qos,
-                        &effective_policy,
-                        policy_override,
-                        is_lan,
-                        is_relay,
-                        *client_accepts_h264,
-                        *client_accepts_hevc,
-                        *target_stream_fps,
-                        frame_interval,
-                        next_frame_at,
-                        extra_stream_slots,
-                        true,
-                    );
-                    let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
-                    let perm_suffix = if permanent { " [permanent]" } else { "" };
-                    vec![
-                        KrpRpcMessage::ActionOk {
-                            action: "set_display_resolution".into(),
-                            detail: format!(
-                                "{}x{}{suffix}{perm_suffix}",
-                                applied.logical.0, applied.logical.1
-                            ),
-                        },
-                        KrpRpcMessage::TargetsSnapshot {
-                            targets: backend.list_targets(),
-                        },
-                    ]
-                }
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "set_display_resolution_failed".into(),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+            let tx = async_display_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let applied = b.set_display_resolution_with_scope(
+                        &tid, width, height, hi_dpi, permanent,
+                    )?;
+                    let targets = b.list_targets();
+                    Ok::<_, String>((applied, targets))
+                })
+                .await;
+                let (replies, post_action) = match res {
+                    Ok(Ok((applied, targets))) => {
+                        let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
+                        let perm_suffix = if permanent { " [permanent]" } else { "" };
+                        let replies = vec![
+                            KrpRpcMessage::ActionOk {
+                                action: "set_display_resolution".into(),
+                                detail: format!(
+                                    "{}x{}{suffix}{perm_suffix}",
+                                    applied.logical.0, applied.logical.1
+                                ),
+                            },
+                            KrpRpcMessage::TargetsSnapshot { targets },
+                        ];
+                        let post_action = Some(AsyncDisplayPostAction::DisplayResolutionApplied {
+                            target_id,
+                            width,
+                            height,
+                            hi_dpi,
+                            applied,
+                        });
+                        (replies, post_action)
+                    }
+                    Ok(Err(message)) => (
+                        vec![KrpRpcMessage::Error {
+                            code: "set_display_resolution_failed".into(),
+                            message,
+                        }],
+                        None,
+                    ),
+                    Err(e) => (
+                        vec![KrpRpcMessage::Error {
+                            code: "internal".into(),
+                            message: e.to_string(),
+                        }],
+                        None,
+                    ),
+                };
+                let _ = tx.send((req_id, replies, post_action));
+            });
+            Vec::new()
         }
         KrpRpcRequest::CreateVirtualDisplay {
             width,
@@ -9701,55 +9847,83 @@ async fn handle_rpc_text(
                 Some(&format!("create_virtual_{width}x{height}")),
             );
             let b = Arc::clone(backend);
-            match tokio::task::spawn_blocking(move || {
-                b.create_virtual_display(width, height, refresh_rate, hi_dpi, name.as_deref())
-            })
-            .await
-            {
-                Ok(Ok(_created_id)) => {
-                    let eff_short = if hi_dpi {
-                        width.min(height).saturating_mul(2).clamp(1080, 2160)
-                    } else {
-                        width.min(height).clamp(720, 2160)
-                    };
-                    if hi_dpi || eff_short > 1080 {
-                        qos.apply_quality_preset(
-                            kuku_proto::StreamQualityPreset::Ultra,
-                            Some(eff_short),
-                            None,
-                        );
+            let sid = session_id.to_owned();
+            let tx = async_display_tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let created_id = b.create_virtual_display(
+                        width,
+                        height,
+                        refresh_rate,
+                        hi_dpi,
+                        name.as_deref(),
+                    )?;
+                    b.on_session_virtual_display_created(&sid, &created_id);
+                    let targets = b.list_targets();
+                    Ok::<_, String>(targets)
+                })
+                .await;
+                let (replies, post_action) = match res {
+                    Ok(Ok(targets)) => {
+                        let eff_short = if hi_dpi {
+                            width.min(height).saturating_mul(2).clamp(1080, 2160)
+                        } else {
+                            width.min(height).clamp(720, 2160)
+                        };
+                        (
+                            vec![KrpRpcMessage::TargetsSnapshot { targets }],
+                            Some(AsyncDisplayPostAction::VirtualDisplayCreated {
+                                hi_dpi,
+                                eff_short,
+                            }),
+                        )
                     }
-                    vec![KrpRpcMessage::TargetsSnapshot {
-                        targets: backend.list_targets(),
-                    }]
-                }
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "create_virtual_display_failed".into(),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+                    Ok(Err(message)) => (
+                        vec![KrpRpcMessage::Error {
+                            code: "create_virtual_display_failed".into(),
+                            message,
+                        }],
+                        None,
+                    ),
+                    Err(e) => (
+                        vec![KrpRpcMessage::Error {
+                            code: "internal".into(),
+                            message: e.to_string(),
+                        }],
+                        None,
+                    ),
+                };
+                let _ = tx.send((req_id, replies, post_action));
+            });
+            Vec::new()
         }
         KrpRpcRequest::RemoveVirtualDisplay { target_id } => {
             backend.on_controller_activity(session_id, "display_resolution", Some("remove_virtual"));
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.remove_virtual_display(&tid)).await {
-                Ok(Ok(())) => vec![KrpRpcMessage::TargetsSnapshot {
-                    targets: backend.list_targets(),
-                }],
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "remove_virtual_display_failed".into(),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+            let sid = session_id.to_owned();
+            let tx = async_display_tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    b.remove_virtual_display(&target_id)?;
+                    b.on_session_virtual_display_removed(&sid, &target_id);
+                    let targets = b.list_targets();
+                    Ok::<_, String>(targets)
+                })
+                .await;
+                let replies = match res {
+                    Ok(Ok(targets)) => vec![KrpRpcMessage::TargetsSnapshot { targets }],
+                    Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                        code: "remove_virtual_display_failed".into(),
+                        message,
+                    }],
+                    Err(e) => vec![KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    }],
+                };
+                let _ = tx.send((req_id, replies, None));
+            });
+            Vec::new()
         }
         KrpRpcRequest::CheckTerminalEnvironment { target_id } => {
             let (_, _, os_platform) = backend.host_identity();
@@ -18035,5 +18209,123 @@ mod tests {
         assert_eq!(sub.target_bps, 12_000_000);
         assert_eq!(sub.dynamic_fps, Some(false));
         assert!(st.force_keyframe);
+    }
+
+    #[tokio::test]
+    async fn slow_create_virtual_display_does_not_starve_ws_heartbeat() {
+        struct SlowVirtualDisplayHost {
+            targets: Mutex<Vec<RemoteTargetSummary>>,
+        }
+        impl RemoteHostBackend for SlowVirtualDisplayHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("slow-vdd-host".into(), "SlowVddHost".into(), "windows".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                self.targets.lock().unwrap().clone()
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+            fn create_virtual_display(
+                &self,
+                width: u32,
+                height: u32,
+                refresh_rate: u32,
+                _hi_dpi: bool,
+                name: Option<&str>,
+            ) -> Result<String, String> {
+                std::thread::sleep(Duration::from_millis(6_200));
+                let id = "vdd-display-1".to_owned();
+                let mut g = self.targets.lock().unwrap();
+                g.push(RemoteTargetSummary {
+                    id: id.clone(),
+                    name: name.unwrap_or("Virtual Display").to_owned(),
+                    status: "online".into(),
+                    resolution: (width, height),
+                    refresh_rate,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        refresh_rate,
+                    ),
+                    battery_percent: None,
+                });
+                Ok(id)
+            }
+        }
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let backend = Arc::new(SlowVirtualDisplayHost {
+            targets: Mutex::new(vec![]),
+        });
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, stop_rx)
+            .expect("spawn_krp_host_server");
+
+        let client = crate::client::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "VddProbe",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect to SlowVirtualDisplayHost");
+
+        let targets = client
+            .create_virtual_display(1920, 1080, 60, false, Some("Test Virtual".into()))
+            .await
+            .expect("create_virtual_display should survive 6.2s via WS heartbeats");
+        assert!(
+            targets.iter().any(|t| t.id == "vdd-display-1" && t.name == "Test Virtual"),
+            "expected vdd-display-1 in targets, got {targets:?}"
+        );
+        assert!(client.is_connected());
+
+        client.disconnect();
+        let _ = stop_tx.send(true);
     }
 }

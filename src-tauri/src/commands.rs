@@ -3177,16 +3177,34 @@ async fn connect_remote_host_inner(
     } else if let Some(ref hid) = known_hid_for_addr {
         state.clear_recently_kicked_host(hid);
     }
+    let lock_key = known_hid_for_addr
+        .as_deref()
+        .unwrap_or(clean_addr.as_str())
+        .to_owned();
+    let connect_lock = state.connect_lock_for(&lock_key);
+    let _connect_guard = connect_lock.lock().await;
+    if is_auto
+        && let Some(ref hid) = known_hid_for_addr
+        && let Some(reason) = state.active_kicked_host_reason(hid)
+    {
+        return Err(format!("kicked_by_host_user: {reason}"));
+    }
     if let Ok(map) = state.clients.lock()
-        && let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
-            return Ok(build_connected_host_view(
-                existing,
-                clean_addr,
-                true,
-                existing.transport_kind,
-                existing.cached_policy(),
-            ));
-        }
+        && let Some(existing) = map.values().find(|c| {
+            c.is_connected()
+                && (c.addr == clean_addr
+                    || c.addr == format!("udp://{clean_addr}")
+                    || (is_auto && known_hid_for_addr.as_deref() == Some(c.host_id.as_str())))
+        })
+    {
+        return Ok(build_connected_host_view(
+            existing,
+            existing.addr.clone(),
+            true,
+            existing.transport_kind,
+            existing.cached_policy(),
+        ));
+    }
     ensure_active_cloud_lease_synced(&state);
     let (token_opt, acc_uid_opt) = state
         .account
@@ -3398,11 +3416,11 @@ async fn connect_remote_host_inner(
 }
 
 #[tauri::command]
-pub fn disconnect_remote_host(
+pub async fn disconnect_remote_host(
     host_id: String,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
-) {
+) -> Result<(), String> {
     state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
@@ -3413,10 +3431,12 @@ pub fn disconnect_remote_host(
     {
         eng.unmark_host_bound(&host_id);
     }
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(c) = map.remove(&host_id) {
-            c.disconnect();
-        }
+    let vids = state.take_created_virtual_displays_for_host(&host_id);
+    let removed_client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&host_id));
     if crate::pointer_lock::is_pointer_locked() {
         crate::pointer_lock::restore_pointer_lock_unconditional();
     }
@@ -3425,6 +3445,11 @@ pub fn disconnect_remote_host(
         "remote-host-manually-disconnected",
         serde_json::json!({ "host_id": host_id }),
     );
+    if let Some(c) = removed_client {
+        crate::teardown_remote_virtual_displays(&c, vids).await;
+        c.disconnect();
+    }
+    Ok(())
 }
 
 /// Explicit user-confirmed TOFU reset for a single host after a `HOST_KEY_CHANGED` mismatch:
@@ -3639,6 +3664,7 @@ pub async fn subscribe_remote_stream(
         let app = tauri::Manager::app_handle(&window).clone();
         let client = get_client(&state, &host_id)?;
         state.record_window_stream(window.label(), &host_id);
+        state.update_standalone_window_target(window.label(), &target_id);
         let binding = state.resolve_or_assign_window_display_slot(
             &app,
             window.label(),
@@ -5492,7 +5518,16 @@ pub async fn create_remote_virtual_display(
         let created_target_id = refreshed
             .iter()
             .find(|t| !before_ids.contains(&t.id))
+            .or_else(|| {
+                refreshed
+                    .iter()
+                    .rev()
+                    .find(|t| t.capabilities.desktop.as_ref().is_some_and(|d| d.is_virtual))
+            })
             .map(|t| t.id.clone());
+        if let Some(ref vid) = created_target_id {
+            state.record_created_virtual_display(&host_id, vid);
+        }
         let _ = app.emit(
             "connected-hosts-updated",
             serde_json::json!({
@@ -5511,9 +5546,19 @@ pub async fn remove_remote_virtual_display(
     host_id: String,
     target_id: String,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<Vec<RemoteTargetSummary>, String> {
     let client = get_client(&state, &host_id)?;
-    client.remove_virtual_display(&target_id).await
+    let refreshed = client.remove_virtual_display(&target_id).await?;
+    state.untrack_created_virtual_display(&host_id, &target_id);
+    let _ = app.emit(
+        "connected-hosts-updated",
+        serde_json::json!({
+            "host_id": host_id,
+            "targets": refreshed,
+        }),
+    );
+    Ok(refreshed)
 }
 
 #[tauri::command]
@@ -7637,46 +7682,77 @@ pub async fn close_current_remote_window(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    #[cfg(not(mobile))]
+    if window.label() != "main" && window.label() != crate::desktop_tray::HOST_GUARD_WINDOW_LABEL {
+        let _ = window.hide();
+    }
     let tracked = untrack_remote_vm_window(&app, window.label());
-    if disconnect_host.unwrap_or(true) {
-        let other_viewing = tracked.as_ref().is_some_and(|(_, _, other)| *other);
-        let resolved_host = host_id
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| tracked.as_ref().map(|(h, _, _)| h.clone()));
-        if let Some(hid) = resolved_host
-            && !other_viewing
+    let no_standalone_left = state
+        .standalone_windows
+        .lock()
+        .ok()
+        .is_some_and(|m| m.is_empty());
+    let other_viewing = tracked.as_ref().is_some_and(|(_, _, other)| *other);
+    let tracked_target = tracked
+        .as_ref()
+        .map(|(_, t, _)| t.clone())
+        .unwrap_or_default();
+    let resolved_host = host_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| tracked.as_ref().map(|(h, _, _)| h.clone()));
+
+    if other_viewing {
+        if let Some(ref hid) = resolved_host
+            && !tracked_target.is_empty()
+            && state.take_created_virtual_display(hid, &tracked_target)
+            && let Ok(cli) = get_client(&state, hid)
         {
-            state.clear_all_streams_for_host(&hid);
-            let existing_cli = state
+            crate::teardown_remote_virtual_displays(&cli, vec![tracked_target]).await;
+        }
+    } else if disconnect_host.unwrap_or(true)
+        && let Some(hid) = resolved_host
+    {
+        state.clear_all_streams_for_host(&hid);
+        let vids = state.take_created_virtual_displays_for_host(&hid);
+        let existing_cli = state
+            .clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&hid).cloned());
+        if let Some(cli) = existing_cli
+            && state.should_preserve_client_for_background_services(&hid, &cli)
+        {
+            crate::teardown_remote_virtual_displays(&cli, vids).await;
+            let _ = cli.unsubscribe_stream().await;
+        } else {
+            state.clear_silent_upgrade_backoff(&hid);
+            let removed_client = state
                 .clients
                 .lock()
                 .ok()
-                .and_then(|map| map.get(&hid).cloned());
-            if let Some(cli) = existing_cli
-                && state.should_preserve_client_for_background_services(&hid, &cli)
-            {
-                let _ = cli.unsubscribe_stream().await;
-            } else {
-                state.clear_silent_upgrade_backoff(&hid);
-                if let Ok(mut map) = state.clients.lock()
-                    && let Some(c) = map.remove(&hid)
-                {
-                    c.disconnect();
-                }
-                close_remote_windows_for_host(&app, &hid);
-                let _ = app.emit(
-                    "remote-host-manually-disconnected",
-                    serde_json::json!({ "host_id": hid }),
-                );
+                .and_then(|mut map| map.remove(&hid));
+            close_remote_windows_for_host(&app, &hid);
+            let _ = app.emit(
+                "remote-host-manually-disconnected",
+                serde_json::json!({ "host_id": hid }),
+            );
+            if let Some(c) = removed_client {
+                crate::teardown_remote_virtual_displays(&c, vids).await;
+                c.disconnect();
             }
         }
     }
     #[cfg(not(mobile))]
     if window.label() != "main" && window.label() != crate::desktop_tray::HOST_GUARD_WINDOW_LABEL {
         crate::safely_close_webview_window(window);
+        if no_standalone_left && !crate::desktop_tray::is_quitting() {
+            crate::desktop_tray::show_main_window(&app, None);
+        }
     }
     #[cfg(mobile)]
-    let _ = window;
+    {
+        let _ = (window, no_standalone_left);
+    }
     Ok(())
 }
 
@@ -11914,6 +11990,7 @@ mod tests {
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
+            created_virtual_displays: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: crate::frame_ws::FrameWsTicketStore::new(),

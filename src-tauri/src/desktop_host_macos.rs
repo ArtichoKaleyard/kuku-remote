@@ -1306,6 +1306,7 @@ pub fn restore_all_display_resolutions() {
     let _ = set_host_cursor_hidden("all", false);
     let removed_vd = unsafe { kuku_macos_remove_virtual_display(0) == 0 };
     if removed_vd {
+        MAC_AUTO_HEADLESS_DISPLAY_ID.store(0, std::sync::atomic::Ordering::Release);
         invalidate_monitor_topology_cache();
     }
     let Some(lock) = MAC_SAVED_MODES.get() else {

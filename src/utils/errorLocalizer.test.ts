@@ -110,3 +110,41 @@ describe("errorLocalizer E2EE & relay/KRP handshake timeouts", () => {
     );
   });
 });
+
+describe("errorLocalizer RPC connection closed & virtual display failure details", () => {
+  it("maps 'remote connection closed while awaiting RPC' to errors.rpcConnectionClosed ahead of peerDisconnected", () => {
+    assert.equal(
+      localizeRemoteError("remote connection closed while awaiting RPC", mockT),
+      "errors.rpcConnectionClosed"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "create_virtual_display_failed: remote connection closed while awaiting RPC",
+        mockT
+      ),
+      "errors.rpcConnectionClosed"
+    );
+    assert.equal(
+      localizeRemoteError("remote connection closed", mockT),
+      "errors.peerDisconnected"
+    );
+  });
+
+  it("preserves non-empty descriptive detail on create_virtual_display_failed while hiding bare codes", () => {
+    assert.equal(
+      localizeRemoteError(
+        "create_virtual_display_failed: Windows IDD driver install exited with code 1603",
+        mockT
+      ),
+      "Windows IDD driver install exited with code 1603"
+    );
+    assert.equal(
+      localizeRemoteError("create_virtual_display_failed", mockT),
+      "stage.errVirtualDisplayFailed"
+    );
+    assert.equal(
+      localizeRemoteError("create_virtual_display_failed:   ", mockT),
+      "stage.errVirtualDisplayFailed"
+    );
+  });
+});

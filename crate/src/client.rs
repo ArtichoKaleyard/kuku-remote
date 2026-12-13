@@ -6669,7 +6669,7 @@ impl KrpRemoteClient {
                     hi_dpi,
                     name,
                 },
-                45,
+                120,
             )
             .await?;
         match resp {

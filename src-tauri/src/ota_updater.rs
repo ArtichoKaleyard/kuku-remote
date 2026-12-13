@@ -2101,6 +2101,15 @@ pub(crate) fn run_elevated_windows_helper_and_wait(
     exe_path: &Path,
     params: &str,
 ) -> Result<(), String> {
+    run_elevated_windows_helper_and_wait_with_timeout(exe_path, params, 25_000)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn run_elevated_windows_helper_and_wait_with_timeout(
+    exe_path: &Path,
+    params: &str,
+    timeout_ms: u32,
+) -> Result<(), String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
@@ -2163,7 +2172,7 @@ pub(crate) fn run_elevated_windows_helper_and_wait(
         return Err("需要管理员权限以完成程序替换（UAC 授权被取消或失败）".into());
     }
     let proc_handle = HANDLE(sei.hProcess);
-    let wait_rc = unsafe { WaitForSingleObject(proc_handle, 25_000) };
+    let wait_rc = unsafe { WaitForSingleObject(proc_handle, timeout_ms) };
     let mut exit_code: u32 = 1;
     unsafe {
         if wait_rc == WAIT_OBJECT_0 {

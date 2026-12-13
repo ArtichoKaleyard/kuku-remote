@@ -1,5 +1,5 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { listen as tauriListen } from "@tauri-apps/api/event";
+import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AccountSessionView,
@@ -257,6 +257,19 @@ export async function listenHostEvent<T = unknown>(
     return rt.listenWebHostEvent<T>(eventName, handler);
   }
   return tauriListen<T>(eventName, handler);
+}
+
+/**
+ * Emits a cross-window host event on native Tauri runtimes (no-op in single-tab Web/OHOS).
+ */
+export async function emitHostEvent<T = unknown>(
+  eventName: string,
+  payload: T
+): Promise<void> {
+  if (!hasNativeRuntime() || (typeof window !== "undefined" && window.__KUKU_OHOS__)) {
+    return;
+  }
+  await tauriEmit(eventName, payload);
 }
 
 /**

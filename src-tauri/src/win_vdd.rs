@@ -206,6 +206,21 @@ pub fn select_preferred_gpu_friendly_name_from_candidates(
         .unwrap_or_else(|| "default".to_owned())
 }
 
+/// Returns `true` when requesting `desired_count == 0` on a KuKu-managed `MttVDD` installation,
+/// which must disable the `Root\MttVDD` PnP device node (`DICS_DISABLE`) rather than sending
+/// `SETDISPLAYCOUNT 0` (since `MttVDD.dll` treats `count=0` as invalid and coerces `0 -> 1`).
+#[cfg(any(target_os = "windows", test))]
+pub fn should_disable_mtt_vdd_for_count(desired_count: u32, kuku_managed: bool) -> bool {
+    desired_count == 0 && kuku_managed
+}
+
+/// Clamps `vdd_settings.xml` `<count>` to `1..=4` so `MttVDD.dll` never logs
+/// `"Loading singular monitor (Monitor Count is not valid)"` when re-enabled.
+#[cfg(any(target_os = "windows", test))]
+pub fn effective_vdd_xml_monitor_count(desired_count: u32) -> u32 {
+    desired_count.clamp(1, 4)
+}
+
 /// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
 /// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D11-compatible SwapChain
 /// (`<D3D12SwapChain>false</D3D12SwapChain>`), explicit hardware GPU binding, and any extra custom
@@ -216,7 +231,7 @@ pub fn render_vdd_settings_xml(
     custom_modes: &[(u32, u32, u32)],
     gpu_friendly_name: Option<&str>,
 ) -> String {
-    let clamped_count = count.min(4);
+    let clamped_count = effective_vdd_xml_monitor_count(count);
     let gpu_name = gpu_friendly_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -638,6 +653,30 @@ mod imp {
     const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
     const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
     const OPEN_EXISTING_DISP: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    struct WinHandle(*mut c_void);
+
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && (self.0 as isize) != INVALID_HANDLE_ISIZE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     const HKEY_LOCAL_MACHINE_RAW: *mut c_void = 0x8000_0002usize as *mut c_void;
     const KEY_QUERY_VALUE_RIGHT: u32 = 0x0001;
@@ -651,6 +690,7 @@ mod imp {
     const DIF_PROPERTYCHANGE: u32 = 0x0000_0012;
     const DIF_REGISTERDEVICE: u32 = 0x0000_0019;
     const DICS_ENABLE: u32 = 0x0000_0001;
+    const DICS_DISABLE: u32 = 0x0000_0002;
     const DICS_FLAG_GLOBAL: u32 = 0x0000_0001;
 
     const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
@@ -700,6 +740,20 @@ mod imp {
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetOverlappedResult(
+            h_file: *mut c_void,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -951,44 +1005,108 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(55));
             }
             unsafe {
-                let h = CreateFileW(
+                let h_raw = CreateFileW(
                     pipe_w.as_ptr(),
                     GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS,
                     0,
                     ptr::null_mut(),
                     OPEN_EXISTING_DISP,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     ptr::null_mut(),
                 );
-                if h.is_null() || (h as isize) == INVALID_HANDLE_ISIZE {
+                if h_raw.is_null() || (h_raw as isize) == INVALID_HANDLE_ISIZE {
                     continue;
                 }
+                let h = WinHandle(h_raw);
+
+                let write_ev_raw = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+                if write_ev_raw.is_null() {
+                    continue;
+                }
+                let write_ev = WinHandle(write_ev_raw);
+
+                let mut ov_write: Overlapped = zeroed();
+                ov_write.h_event = write_ev.0;
                 let mut written: u32 = 0;
-                let ok = WriteFile(
-                    h,
+                let write_ok = if WriteFile(
+                    h.0,
                     payload.as_ptr().cast(),
                     payload.len() as u32,
                     &mut written,
-                    ptr::null_mut(),
+                    (&raw mut ov_write).cast(),
                 ) != 0
-                    && written as usize == payload.len();
-                if ok {
-                    // `MttVDD.dll` executes the command synchronously before calling
-                    // `DisconnectNamedPipe(hPipe)`. Draining `ReadFile` acts as a clean
-                    // completion barrier before we close our handle or send a follow-up command.
-                    let mut drain = [0u8; 256];
-                    let mut n_read: u32 = 0;
-                    let _ = ReadFile(
-                        h,
-                        drain.as_mut_ptr().cast(),
-                        drain.len() as u32,
-                        &mut n_read,
-                        ptr::null_mut(),
-                    );
-                    let _ = CloseHandle(h);
+                {
+                    written as usize == payload.len()
+                } else if GetLastError() == ERROR_IO_PENDING {
+                    if WaitForSingleObject(write_ev.0, 3_000) == WAIT_OBJECT_0 {
+                        let mut xfer: u32 = 0;
+                        GetOverlappedResult(h.0, &raw mut ov_write, &mut xfer, 0) != 0
+                            && xfer as usize == payload.len()
+                    } else {
+                        let _ = CancelIoEx(h.0, ptr::null_mut());
+                        let mut xfer: u32 = 0;
+                        let _ = GetOverlappedResult(h.0, &raw mut ov_write, &mut xfer, 1);
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "win.vdd",
+                            &format!(
+                                "MttVDD pipe write timed out after 3000ms for cmd={cmd}"
+                            ),
+                        );
+                        return false;
+                    }
+                } else {
+                    false
+                };
+
+                if !write_ok {
+                    continue;
+                }
+
+                // `MttVDD.dll` executes the command synchronously before calling
+                // `DisconnectNamedPipe(hPipe)`. Bounded overlapped `ReadFile` acts as a clean
+                // completion barrier while guaranteeing a stalled `WUDFHost.exe` pipe never
+                // hangs `VDD_PROVISION_LOCK` indefinitely.
+                let read_ev_raw = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+                if read_ev_raw.is_null() {
+                    return false;
+                }
+                let read_ev = WinHandle(read_ev_raw);
+
+                let mut ov_read: Overlapped = zeroed();
+                ov_read.h_event = read_ev.0;
+                let mut drain = [0u8; 256];
+                let mut n_read: u32 = 0;
+                if ReadFile(
+                    h.0,
+                    drain.as_mut_ptr().cast(),
+                    drain.len() as u32,
+                    &mut n_read,
+                    (&raw mut ov_read).cast(),
+                ) != 0
+                {
                     return true;
                 }
-                let _ = CloseHandle(h);
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    // `DisconnectNamedPipe` completes `ReadFile` with `ERROR_BROKEN_PIPE` /
+                    // `ERROR_PIPE_NOT_CONNECTED` or 0 bytes.
+                    return true;
+                }
+                if WaitForSingleObject(read_ev.0, 8_000) == WAIT_OBJECT_0 {
+                    let mut xfer: u32 = 0;
+                    let _ = GetOverlappedResult(h.0, &raw mut ov_read, &mut xfer, 0);
+                    return true;
+                }
+                let _ = CancelIoEx(h.0, ptr::null_mut());
+                let mut xfer: u32 = 0;
+                let _ = GetOverlappedResult(h.0, &raw mut ov_read, &mut xfer, 1);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!("MttVDD pipe drain timed out after 8000ms for cmd={cmd}"),
+                );
+                return false;
             }
         }
         false
@@ -1272,7 +1390,11 @@ mod imp {
 
         let xml_path = kuku_root.join("vdd_settings.xml");
         let gpu_name = detect_preferred_windows_gpu_friendly_name();
-        let new_xml = render_vdd_settings_xml(count, &st.custom_modes, Some(&gpu_name));
+        let new_xml = render_vdd_settings_xml(
+            effective_vdd_xml_monitor_count(count),
+            &st.custom_modes,
+            Some(&gpu_name),
+        );
         let unchanged = std::fs::read_to_string(&xml_path)
             .ok()
             .is_some_and(|old| old == new_xml);
@@ -1328,6 +1450,15 @@ mod imp {
                 ptr::null_mut(),
             );
             if ok == 0 || h_cat_store.is_null() {
+                let err = GetLastError();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!(
+                        "trust_catalog CryptQueryObject failed path={} err={err:#010x}",
+                        cat_path.display()
+                    ),
+                );
                 if !h_msg.is_null() {
                     let _ = CryptMsgClose(h_msg);
                 }
@@ -1343,6 +1474,7 @@ mod imp {
                 CERT_SYSTEM_STORE_LOCAL_MACHINE,
                 pub_name.as_ptr().cast(),
             );
+            let pub_store_err = if h_pub_store.is_null() { GetLastError() } else { 0 };
             let h_ca_store = CertOpenStore(
                 CERT_STORE_PROV_SYSTEM_W,
                 0,
@@ -1350,7 +1482,11 @@ mod imp {
                 CERT_SYSTEM_STORE_LOCAL_MACHINE,
                 ca_name.as_ptr().cast(),
             );
+            let ca_store_err = if h_ca_store.is_null() { GetLastError() } else { 0 };
 
+            let mut pub_added: u32 = 0;
+            let mut ca_added: u32 = 0;
+            let mut add_err: u32 = 0;
             let mut cur: *const CertContextRaw = ptr::null();
             loop {
                 cur = CertEnumCertificatesInStore(h_cat_store, cur);
@@ -1366,20 +1502,30 @@ mod imp {
                 let sub_low = subject.to_ascii_lowercase();
                 if sub_low.contains("codesigning ca") || sub_low.contains("code signing ca") {
                     if !h_ca_store.is_null() {
-                        let _ = CertAddCertificateContextToStore(
+                        if CertAddCertificateContextToStore(
                             h_ca_store,
                             cur,
                             CERT_STORE_ADD_REPLACE_EXISTING,
                             ptr::null_mut(),
-                        );
+                        ) != 0
+                        {
+                            ca_added += 1;
+                        } else if add_err == 0 {
+                            add_err = GetLastError();
+                        }
                     }
                 } else if !h_pub_store.is_null() {
-                    let _ = CertAddCertificateContextToStore(
+                    if CertAddCertificateContextToStore(
                         h_pub_store,
                         cur,
                         CERT_STORE_ADD_REPLACE_EXISTING,
                         ptr::null_mut(),
-                    );
+                    ) != 0
+                    {
+                        pub_added += 1;
+                    } else if add_err == 0 {
+                        add_err = GetLastError();
+                    }
                 }
             }
             let _ = CertFreeCertificateContext(cur);
@@ -1393,6 +1539,17 @@ mod imp {
             if !h_msg.is_null() {
                 let _ = CryptMsgClose(h_msg);
             }
+            kuku_proto::record_diag(
+                if pub_added > 0 && add_err == 0 && pub_store_err == 0 {
+                    kuku_proto::DiagLevel::Info
+                } else {
+                    kuku_proto::DiagLevel::Warn
+                },
+                "win.vdd",
+                &format!(
+                    "trust_catalog pub_added={pub_added} ca_added={ca_added} pub_store_err={pub_store_err:#010x} ca_store_err={ca_store_err:#010x} add_err={add_err:#010x}"
+                ),
+            );
         }
     }
 
@@ -1431,10 +1588,10 @@ mod imp {
         false
     }
 
-    /// Enables any existing `Root\MttVDD` PnP device node (preventing duplicate root-enumerated
-    /// phantom adapters); returns `Ok(true)` if an existing node was found and enabled, `Ok(false)`
-    /// if no `Root\MttVDD` node exists yet.
-    fn enable_existing_mttvdd_device_node() -> Result<bool, String> {
+    /// Applies `DIF_PROPERTYCHANGE` (`DICS_ENABLE` or `DICS_DISABLE`) to every existing
+    /// `Root\MttVDD` PnP device node; returns `Ok(true)` if at least one node existed and succeeded,
+    /// `Ok(false)` if no `Root\MttVDD` node exists, or `Err` if existing nodes failed to transition.
+    fn set_existing_mttvdd_device_state(state_change: u32) -> Result<bool, String> {
         unsafe {
             let dev_set =
                 SetupDiGetClassDevsW(ptr::null(), ptr::null(), ptr::null_mut(), DIGCF_ALLCLASSES);
@@ -1445,6 +1602,8 @@ mod imp {
                 ));
             }
             let mut found = false;
+            let mut ok_count: u32 = 0;
+            let mut last_err: u32 = 0;
             let mut idx: u32 = 0;
             loop {
                 let mut dev_data = SpDevInfoData {
@@ -1466,7 +1625,7 @@ mod imp {
                         cb_size: size_of::<SpClassInstallHeader>() as u32,
                         install_function: DIF_PROPERTYCHANGE,
                     },
-                    state_change: DICS_ENABLE,
+                    state_change,
                     scope: DICS_FLAG_GLOBAL,
                     hw_profile: 0,
                 };
@@ -1475,13 +1634,64 @@ mod imp {
                     &mut dev_data,
                     &prop.class_install_header,
                     size_of::<SpPropChangeParams>() as u32,
-                ) != 0
+                ) == 0
                 {
-                    let _ = SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_set, &mut dev_data);
+                    last_err = GetLastError();
+                    continue;
+                }
+                if SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_set, &mut dev_data) != 0 {
+                    ok_count += 1;
+                } else {
+                    last_err = GetLastError();
                 }
             }
             let _ = SetupDiDestroyDeviceInfoList(dev_set);
+            if found {
+                kuku_proto::record_diag(
+                    if ok_count > 0 {
+                        kuku_proto::DiagLevel::Info
+                    } else {
+                        kuku_proto::DiagLevel::Warn
+                    },
+                    "win.vdd",
+                    &format!(
+                        "set_mttvdd_state state_change={state_change} found={found} ok_count={ok_count} last_err={last_err:#010x}"
+                    ),
+                );
+            }
+            if found && ok_count == 0 {
+                return Err(format!(
+                    "SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, state={state_change}) failed (err={last_err:#010x})"
+                ));
+            }
             Ok(found)
+        }
+    }
+
+    /// Enables any existing `Root\MttVDD` PnP device node (preventing duplicate root-enumerated
+    /// phantom adapters); returns `Ok(true)` if an existing node was found and enabled, `Ok(false)`
+    /// if no `Root\MttVDD` node exists yet.
+    fn enable_existing_mttvdd_device_node() -> Result<bool, String> {
+        set_existing_mttvdd_device_state(DICS_ENABLE)
+    }
+
+    /// Disables every existing `Root\MttVDD` PnP device node (`DICS_DISABLE`), cleanly unplugging
+    /// all `MttVDD` virtual monitors without uninstalling the driver or needing `SETDISPLAYCOUNT 0`.
+    fn disable_existing_mttvdd_device_node() -> Result<bool, String> {
+        set_existing_mttvdd_device_state(DICS_DISABLE)
+    }
+
+    fn wait_for_mtt_vdd_pipe_stopped(max_wait_ms: u64) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+        loop {
+            if !is_mtt_vdd_pipe_reachable() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
 
@@ -1631,17 +1841,26 @@ mod imp {
         let inf_path = perm_dir.join("MttVDD.inf");
         let cat_path = perm_dir.join("MttVDD.cat");
 
+        let xml_count = effective_vdd_xml_monitor_count(initial_count);
         let _ = sync_mtt_vdd_settings_on_disk(
-            initial_count,
+            xml_count,
             Some((width, height, refresh_rate)),
             true,
         );
         trust_catalog_authenticode_publisher(&cat_path);
 
+        if initial_count == 0
+            && is_mtt_vdd_wudf_registered()
+            && disable_existing_mttvdd_device_node().is_ok_and(|had| had)
+        {
+            let _ = wait_for_mtt_vdd_pipe_stopped(2_500);
+            return Ok(());
+        }
+
         let had_node = enable_existing_mttvdd_device_node()?;
         if !had_node {
             create_root_mttvdd_device_node(&inf_path)?;
-        } else if is_mtt_vdd_pipe_reachable() {
+        } else if initial_count > 0 && is_mtt_vdd_pipe_reachable() {
             let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
             let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
             return Ok(());
@@ -1670,8 +1889,20 @@ mod imp {
             ));
         }
 
-        // Wait up to ~3.2s for `WUDFHost.exe` to start `MttVDD.dll` and publish `MTTVirtualDisplayPipe`.
-        for _ in 0..20u8 {
+        if initial_count == 0 {
+            for _ in 0..10u8 {
+                if is_mtt_vdd_pipe_reachable() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let _ = disable_existing_mttvdd_device_node()?;
+            let _ = wait_for_mtt_vdd_pipe_stopped(2_500);
+            return Ok(());
+        }
+
+        // Wait up to ~5.6s for `WUDFHost.exe` to start `MttVDD.dll` and publish `MTTVirtualDisplayPipe`.
+        for _ in 0..35u8 {
             if is_mtt_vdd_pipe_reachable() {
                 let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
                 let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
@@ -1777,63 +2008,116 @@ mod imp {
         refresh_rate: u32,
         desired_count: u32,
     ) -> Result<(), String> {
+        let started_at = std::time::Instant::now();
         let _guard = VDD_PROVISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let elevated = crate::desktop_host::is_process_elevated();
 
-        // Fast path: `MttVDD` named pipe is already live!
-        if is_mtt_vdd_pipe_reachable() {
-            let xml_changed = if elevated {
-                sync_mtt_vdd_settings_on_disk(
-                    desired_count,
-                    Some((width, height, refresh_rate)),
-                    false,
-                )
-            } else {
-                crate::win_service::uac_bridge_provision_vdd(
+        if desired_count == 0 {
+            if is_mtt_vdd_wudf_registered() {
+                if is_mtt_vdd_pipe_reachable() && is_kuku_managed_mtt_vdd() {
+                    let _ = disable_mtt_vdd_driver();
+                }
+                return Ok(());
+            }
+        } else {
+            // Fast path: `MttVDD` named pipe is already live!
+            if is_mtt_vdd_pipe_reachable() {
+                let xml_changed = if elevated {
+                    sync_mtt_vdd_settings_on_disk(
+                        desired_count,
+                        Some((width, height, refresh_rate)),
+                        false,
+                    )
+                } else {
+                    crate::win_service::uac_bridge_provision_vdd(
+                        "",
+                        width,
+                        height,
+                        refresh_rate,
+                        desired_count,
+                    )
+                    .is_some_and(|r| r.is_ok())
+                };
+                let reload_ok = if xml_changed {
+                    send_mtt_vdd_pipe_command("RELOAD_DRIVER")
+                } else {
+                    true
+                };
+                let count_ok =
+                    send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+                kuku_proto::record_diag(
+                    if reload_ok && count_ok {
+                        kuku_proto::DiagLevel::Info
+                    } else {
+                        kuku_proto::DiagLevel::Warn
+                    },
+                    "win.vdd",
+                    &format!(
+                        "ensure_vdd fast_path_pipe elapsed_ms={} desired_count={} xml_changed={} reload_ok={} count_ok={}",
+                        started_at.elapsed().as_millis(),
+                        desired_count,
+                        xml_changed,
+                        reload_ok,
+                        count_ok
+                    ),
+                );
+                return Ok(());
+            }
+
+            // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
+            if is_mtt_vdd_wudf_registered() {
+                if elevated {
+                    let _ = sync_mtt_vdd_settings_on_disk(
+                        desired_count,
+                        Some((width, height, refresh_rate)),
+                        false,
+                    );
+                    if let Ok(true) = enable_existing_mttvdd_device_node() {
+                        for _ in 0..15u8 {
+                            if is_mtt_vdd_pipe_reachable() {
+                                let reload_ok = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                                let count_ok = send_mtt_vdd_pipe_command(&format!(
+                                    "SETDISPLAYCOUNT {desired_count}"
+                                ));
+                                kuku_proto::record_diag(
+                                    if reload_ok && count_ok {
+                                        kuku_proto::DiagLevel::Info
+                                    } else {
+                                        kuku_proto::DiagLevel::Warn
+                                    },
+                                    "win.vdd",
+                                    &format!(
+                                        "ensure_vdd fast_path_wudf_enabled elapsed_ms={} desired_count={} reload_ok={} count_ok={}",
+                                        started_at.elapsed().as_millis(),
+                                        desired_count,
+                                        reload_ok,
+                                        count_ok
+                                    ),
+                                );
+                                return Ok(());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(140));
+                        }
+                    }
+                } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
                     "",
                     width,
                     height,
                     refresh_rate,
                     desired_count,
-                )
-                .is_some_and(|r| r.is_ok())
-            };
-            if xml_changed {
-                let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-            }
-            let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
-            return Ok(());
-        }
-
-        // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
-        if is_mtt_vdd_wudf_registered() {
-            if elevated {
-                let _ = sync_mtt_vdd_settings_on_disk(
-                    desired_count,
-                    Some((width, height, refresh_rate)),
-                    false,
-                );
-                if let Ok(true) = enable_existing_mttvdd_device_node() {
-                    for _ in 0..15u8 {
-                        if is_mtt_vdd_pipe_reachable() {
-                            let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-                            let _ = send_mtt_vdd_pipe_command(&format!(
-                                "SETDISPLAYCOUNT {desired_count}"
-                            ));
-                            return Ok(());
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(140));
-                    }
+                ) && is_mtt_vdd_pipe_reachable()
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd fast_path_wudf_uac_bridge elapsed_ms={} desired_count={}",
+                            started_at.elapsed().as_millis(),
+                            desired_count
+                        ),
+                    );
+                    return Ok(());
                 }
-            } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
-                "",
-                width,
-                height,
-                refresh_rate,
-                desired_count,
-            ) && is_mtt_vdd_pipe_reachable()
-            {
-                return Ok(());
             }
         }
 
@@ -1890,10 +2174,29 @@ mod imp {
                             VDD_RELEASE_VERSION, spec.arch_slug
                         ),
                     );
-                    let zip_bytes = download_verified_vdd_archive(&spec)
-                        .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
+                    let zip_bytes = download_verified_vdd_archive(&spec).map_err(|e| {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Error,
+                            "win.vdd",
+                            &format!(
+                                "ensure_vdd full_install_fetch_failed elapsed_ms={}: {e}",
+                                started_at.elapsed().as_millis()
+                            ),
+                        );
+                        format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}")
+                    })?;
                     extract_vdd_driver_zip_verified(&zip_bytes, Some(spec.sha256_hex), &stage_dir)
-                        .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+                        .map_err(|e| {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Error,
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd full_install_extract_failed elapsed_ms={}: {e}",
+                                    started_at.elapsed().as_millis()
+                                ),
+                            );
+                            format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}")
+                        })?;
                     stage_dir
                 }
             } else {
@@ -1905,24 +2208,65 @@ mod imp {
                         VDD_RELEASE_VERSION, spec.arch_slug
                     ),
                 );
-                let zip_bytes = download_verified_vdd_archive(&spec)
-                    .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
-                extract_vdd_driver_zip_verified(&zip_bytes, None, &stage_dir)
-                    .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+                let zip_bytes = download_verified_vdd_archive(&spec).map_err(|e| {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd custom_fetch_failed elapsed_ms={}: {e}",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}")
+                })?;
+                extract_vdd_driver_zip_verified(&zip_bytes, None, &stage_dir).map_err(|e| {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd custom_extract_failed elapsed_ms={}: {e}",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}")
+                })?;
                 stage_dir
             }
         };
 
         if elevated {
-            apply_extracted_vdd_install_elevated(
+            let res = apply_extracted_vdd_install_elevated(
                 &extracted_dir,
                 width,
                 height,
                 refresh_rate,
                 desired_count,
-            )
-            .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
-            return Ok(());
+            );
+            match res {
+                Ok(()) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd full_install_elevated_ok elapsed_ms={} desired_count={}",
+                            started_at.elapsed().as_millis(),
+                            desired_count
+                        ),
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd full_install_elevated_failed elapsed_ms={}: {e}",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    return Err(format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"));
+                }
+            }
         }
 
         // Non-elevated host fallback #1: delegate silently to `KuKuRemoteService` SYSTEM worker (0 UAC prompt).
@@ -1934,7 +2278,31 @@ mod imp {
             refresh_rate,
             desired_count,
         ) {
-            return res.map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"));
+            return match res {
+                Ok(()) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd full_install_uac_bridge_ok elapsed_ms={} desired_count={}",
+                            started_at.elapsed().as_millis(),
+                            desired_count
+                        ),
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd full_install_uac_bridge_failed elapsed_ms={}: {e}",
+                            started_at.elapsed().as_millis()
+                        ),
+                    );
+                    Err(format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))
+                }
+            };
         }
 
         // Non-elevated host fallback #2: single elevated helper invocation (`--provision-windows-vdd`).
@@ -1946,19 +2314,35 @@ mod imp {
             "--provision-windows-vdd \"{}\" {width} {height} {refresh_rate} {desired_count}",
             dir_str.trim_end_matches('\\')
         );
-        if crate::ota_updater::run_elevated_windows_helper_and_wait(Path::new(&exe), &args)
-            .is_err()
-        {
-            return Err(
-                "VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: administrator elevation was declined or timed out"
-                    .to_owned(),
+        if let Err(err) = crate::ota_updater::run_elevated_windows_helper_and_wait_with_timeout(
+            Path::new(&exe),
+            &args,
+            95_000,
+        ) {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Error,
+                "win.vdd",
+                &format!(
+                    "ensure_vdd full_install_uac_helper_failed elapsed_ms={}: {err}",
+                    started_at.elapsed().as_millis()
+                ),
             );
+            return Err(format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {err}"));
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "win.vdd",
+            &format!(
+                "ensure_vdd full_install_uac_helper_ok elapsed_ms={} desired_count={}",
+                started_at.elapsed().as_millis(),
+                desired_count
+            ),
+        );
         Ok(())
     }
 
     /// CLI entry point for `--provision-windows-vdd <dir> <w> <h> <hz> <count>` (or empty `<dir>`
-    /// when syncing settings/re-enabling an already-installed `Root\MttVDD` device node).
+    /// when syncing settings/re-enabling or disabling an already-installed `Root\MttVDD` node).
     pub fn handle_elevated_vdd_cli_provision(
         extracted_dir_raw: &str,
         width: u32,
@@ -1968,6 +2352,27 @@ mod imp {
     ) -> Result<(), String> {
         let trimmed = extracted_dir_raw.trim();
         if trimmed.is_empty() {
+            if desired_count == 0 {
+                let _ = sync_mtt_vdd_settings_on_disk(
+                    1,
+                    Some((width, height, refresh_rate)),
+                    false,
+                );
+                let found = disable_existing_mttvdd_device_node()?;
+                let stopped = wait_for_mtt_vdd_pipe_stopped(2_500);
+                kuku_proto::record_diag(
+                    if stopped {
+                        kuku_proto::DiagLevel::Info
+                    } else {
+                        kuku_proto::DiagLevel::Warn
+                    },
+                    "win.vdd",
+                    &format!(
+                        "elevated_vdd_cli disable_node found={found} pipe_stopped={stopped}"
+                    ),
+                );
+                return Ok(());
+            }
             let xml_changed = sync_mtt_vdd_settings_on_disk(
                 desired_count,
                 Some((width, height, refresh_rate)),
@@ -1996,7 +2401,64 @@ mod imp {
         )
     }
 
+    /// Disables KuKu-managed `Root\MttVDD` (`DICS_DISABLE`) so `MttVDD.dll` unloads with 0 ghost
+    /// monitors without triggering a UAC prompt during unattended disconnect.
+    pub fn disable_mtt_vdd_driver() -> bool {
+        if !is_kuku_managed_mtt_vdd() {
+            return false;
+        }
+        if !is_mtt_vdd_pipe_reachable() && !is_mtt_vdd_wudf_registered() {
+            return true;
+        }
+        if crate::desktop_host::is_process_elevated() {
+            let _ = sync_mtt_vdd_settings_on_disk(1, None, false);
+            match disable_existing_mttvdd_device_node() {
+                Ok(true) => {
+                    let stopped = wait_for_mtt_vdd_pipe_stopped(2_500);
+                    return stopped || !is_mtt_vdd_pipe_reachable();
+                }
+                Ok(false) => return !is_mtt_vdd_pipe_reachable(),
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "win.vdd",
+                        &format!("disable_mtt_vdd_driver elevated disable failed: {e}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        if let Some(res) = crate::win_service::uac_bridge_provision_vdd("", 1920, 1080, 60, 0) {
+            match res {
+                Ok(()) => {
+                    let stopped = wait_for_mtt_vdd_pipe_stopped(2_500);
+                    return stopped || !is_mtt_vdd_pipe_reachable();
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "win.vdd",
+                        &format!("disable_mtt_vdd_driver uac_bridge failed: {e}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "win.vdd",
+            "disable_mtt_vdd_driver skipped PnP DICS_DISABLE (host non-elevated and UAC bridge unavailable); falling back to ChangeDisplaySettingsExW",
+        );
+        false
+    }
+
     pub fn set_mtt_vdd_display_count(desired_count: u32) -> bool {
+        if should_disable_mtt_vdd_for_count(desired_count, is_kuku_managed_mtt_vdd()) {
+            return disable_mtt_vdd_driver();
+        }
+        if desired_count == 0 {
+            return false;
+        }
         if is_kuku_managed_mtt_vdd() {
             if crate::desktop_host::is_process_elevated() {
                 let _ = sync_mtt_vdd_settings_on_disk(desired_count, None, false);
@@ -2015,7 +2477,7 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    WindowsVddEnvProbe, detect_preferred_windows_gpu_friendly_name,
+    WindowsVddEnvProbe, detect_preferred_windows_gpu_friendly_name, disable_mtt_vdd_driver,
     ensure_windows_vdd_provisioned_and_active, handle_elevated_vdd_cli_provision,
     is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
     probe_windows_vdd_environment, read_headless_vdd_flag, set_mtt_vdd_display_count,
@@ -2214,5 +2676,21 @@ mod tests {
         let arm64 = vdd_archive_spec(WindowsDriverArch::Arm64);
         assert_eq!(arm64.sha256_hex.len(), 64);
         assert_ne!(x64.sha256_hex, arm64.sha256_hex);
+    }
+
+    #[test]
+    fn zero_display_teardown_requires_pnp_disable_and_xml_clamps_to_at_least_one() {
+        assert!(should_disable_mtt_vdd_for_count(0, true));
+        assert!(!should_disable_mtt_vdd_for_count(0, false));
+        assert!(!should_disable_mtt_vdd_for_count(1, true));
+
+        assert_eq!(effective_vdd_xml_monitor_count(0), 1);
+        assert_eq!(effective_vdd_xml_monitor_count(1), 1);
+        assert_eq!(effective_vdd_xml_monitor_count(2), 2);
+        assert_eq!(effective_vdd_xml_monitor_count(9), 4);
+
+        let xml = render_vdd_settings_xml(0, &[], None);
+        assert!(xml.contains("<count>1</count>"));
+        assert!(!xml.contains("<count>0</count>"));
     }
 }

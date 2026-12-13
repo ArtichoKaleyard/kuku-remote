@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   capturePointerSafe,
   copyTextSafe,
+  emitHostEvent,
   getCurrentWindowLabel,
   isIosClient,
   isWebControllerRuntime,
@@ -74,6 +75,7 @@ import {
 import {
   buildEligibleSecondDisplayHosts,
   WirelessSecondDisplayModal,
+  type WirelessDesktopHostOption,
   type WirelessSecondDisplayLaunchParams,
 } from "./components/WirelessSecondDisplayModal";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
@@ -372,13 +374,38 @@ function saveHideHostCursorPreference(hostId: string, hidden: boolean): void {
   }
 }
 
-function isMobileClient(): boolean {
+const SECOND_DISPLAY_PROVISIONING_STORAGE_KEY = "kuku-remote-second-display-provisioning";
+const SECOND_DISPLAY_PENDING_SWITCH_STORAGE_KEY = "kuku-remote-second-display-pending-switch";
+
+type SecondDisplayProvisioningState = {
+  hostId: string;
+  hostName: string;
+  params: WirelessSecondDisplayLaunchParams;
+  status: "installing" | "error";
+  error?: string;
+};
+
+type SecondDisplaySwitchPayload = {
+  hostId: string;
+  targetId: string;
+  targets: RemoteTargetSummary[];
+  touchMode: DesktopTouchMode;
+  hidePhysicalCursor: boolean;
+  supportsHideHostCursor: boolean;
+  updatedAt?: number;
+};
+
+function isNativeMobilePlatform(): boolean {
   if (typeof window === "undefined") return false;
   return (
     isIosClient() ||
-    window.matchMedia("(max-width: 900px)").matches ||
     /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
   );
+}
+
+function isMobileClient(): boolean {
+  if (typeof window === "undefined") return false;
+  return isNativeMobilePlatform() || window.matchMedia("(max-width: 900px)").matches;
 }
 
 function parseQueryLaunchUri(): RemoteAppLaunchUri | null {
@@ -1200,7 +1227,31 @@ export default function App() {
   const activeVirtualDisplayTargetsRef = useRef<Map<string, Set<string>>>(new Map());
   const [wirelessSecondDisplayOpen, setWirelessSecondDisplayOpen] = useState(false);
   const [wirelessSecondDisplayBusy, setWirelessSecondDisplayBusy] = useState(false);
+  const [wirelessSecondDisplayError, setWirelessSecondDisplayError] = useState<string | null>(null);
   const [wirelessSecondDisplayHostId, setWirelessSecondDisplayHostId] = useState<string | null>(null);
+  const [secondDisplayStageProvisioning, setSecondDisplayStageProvisioning] =
+    useState<SecondDisplayProvisioningState | null>(null);
+  const broadcastSecondDisplayProvisioning = useCallback(
+    (next: SecondDisplayProvisioningState | null) => {
+      setSecondDisplayStageProvisioning(next);
+      try {
+        if (next) {
+          window.localStorage.setItem(
+            SECOND_DISPLAY_PROVISIONING_STORAGE_KEY,
+            JSON.stringify({ ...next, updatedAt: Date.now() })
+          );
+        } else {
+          window.localStorage.removeItem(SECOND_DISPLAY_PROVISIONING_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage access errors
+      }
+      void emitHostEvent("second-display-provisioning-state", next).catch(() => {});
+    },
+    []
+  );
+  const [secondDisplayStageErrorCopied, setSecondDisplayStageErrorCopied] = useState(false);
+  const secondDisplayProvisionSeqRef = useRef(0);
   const [stageDragOver, setStageDragOver] = useState(false);
   const [stageTransferProgress, setStageTransferProgress] = useState<{
     active: boolean;
@@ -2553,6 +2604,104 @@ export default function App() {
   }, [applyHostTargetsUpdate]);
 
   useEffect(() => {
+    if (windowView.kind !== "vm") return;
+    const vmHostId = windowView.hostId;
+    const applySwitchPayload = (payload: SecondDisplaySwitchPayload | null | undefined) => {
+      if (!payload || payload.hostId !== vmHostId || !payload.targetId) return;
+      if (Array.isArray(payload.targets) && payload.targets.length > 0) {
+        applyHostTargetsUpdate(payload.hostId, payload.targets);
+      }
+      setSelectedHostId(payload.hostId);
+      setSelectedTargetId(payload.targetId);
+      setDesktopTouchMode(payload.touchMode);
+      saveDesktopTouchMode(payload.touchMode);
+      virtualCursorRef.current = {
+        ...virtualCursorRef.current,
+        visible: payload.touchMode === "trackpad",
+        dragging: false,
+      };
+      setVirtualCursor(virtualCursorRef.current);
+      const shouldHide = Boolean(payload.hidePhysicalCursor && payload.supportsHideHostCursor);
+      setHostCursorHidden(shouldHide);
+      hostCursorHiddenRef.current = shouldHide;
+      saveHideHostCursorPreference(payload.hostId, shouldHide);
+      void remoteApi
+        .setRemoteHostCursorHidden(payload.targetId, shouldHide, payload.hostId)
+        .catch(() => {});
+      setSecondDisplayStageProvisioning(null);
+      showToast(t("secondDisplay.connectedToast", { name: payload.hostId }));
+    };
+
+    try {
+      const rawProv = window.localStorage.getItem(SECOND_DISPLAY_PROVISIONING_STORAGE_KEY);
+      if (rawProv) {
+        const parsed = JSON.parse(rawProv) as SecondDisplayProvisioningState & {
+          updatedAt?: number;
+        };
+        if (
+          parsed?.hostId === vmHostId &&
+          (!parsed.updatedAt || Date.now() - parsed.updatedAt < 180_000)
+        ) {
+          setSecondDisplayStageProvisioning({
+            hostId: parsed.hostId,
+            hostName: parsed.hostName,
+            params: parsed.params,
+            status: parsed.status,
+            error: parsed.error,
+          });
+        }
+      }
+      const rawSwitch = window.localStorage.getItem(SECOND_DISPLAY_PENDING_SWITCH_STORAGE_KEY);
+      if (rawSwitch) {
+        const parsed = JSON.parse(rawSwitch) as SecondDisplaySwitchPayload;
+        if (
+          parsed?.hostId === vmHostId &&
+          (!parsed.updatedAt || Date.now() - parsed.updatedAt < 30_000)
+        ) {
+          window.localStorage.removeItem(SECOND_DISPLAY_PENDING_SWITCH_STORAGE_KEY);
+          applySwitchPayload(parsed);
+        }
+      }
+    } catch {
+      // ignore storage access errors
+    }
+
+    let cancelled = false;
+    let unlistenProv: (() => void) | undefined;
+    let unlistenSwitch: (() => void) | undefined;
+    void listen<SecondDisplayProvisioningState | null>(
+      "second-display-provisioning-state",
+      (ev) => {
+        if (cancelled) return;
+        const next = ev.payload;
+        if (next === null || next.hostId === vmHostId) {
+          setSecondDisplayStageProvisioning(next);
+        }
+      }
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlistenProv = fn;
+    });
+    void listen<SecondDisplaySwitchPayload>("second-display-switch-target", (ev) => {
+      if (cancelled) return;
+      try {
+        window.localStorage.removeItem(SECOND_DISPLAY_PENDING_SWITCH_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      applySwitchPayload(ev.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenSwitch = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlistenProv?.();
+      unlistenSwitch?.();
+    };
+  }, [applyHostTargetsUpdate, showToast, t, windowView]);
+
+  useEffect(() => {
     if (typeof window === "undefined") return;
     if (isStandaloneSession) {
       if (!selectedHostId) return;
@@ -2757,7 +2906,7 @@ export default function App() {
         if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
           setActiveSection("terminal");
         } else if (dest === "window") {
-          if (isMobileClient()) {
+          if (isNativeMobilePlatform()) {
             setActiveSection("stage");
           } else {
             await remoteApi
@@ -2811,7 +2960,7 @@ export default function App() {
         label: labelOverride?.trim() || cleanAddr,
         dest: "window",
       });
-      if (isMobileClient()) {
+      if (isNativeMobilePlatform()) {
         selectedHostIdRef.current = null;
         setSelectedHostId(null);
         setSelectedTargetId(null);
@@ -2833,7 +2982,7 @@ export default function App() {
       } catch (err) {
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
-        if (isMobileClient()) {
+        if (isNativeMobilePlatform()) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
         if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
@@ -11535,7 +11684,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    if (isMobileClient()) {
+    if (isNativeMobilePlatform()) {
       setActiveSection("stage");
       return;
     }
@@ -11553,7 +11702,7 @@ export default function App() {
   };
 
   const disconnectHostCleanly = useCallback(
-    (hostId: string) => {
+    async (hostId: string): Promise<void> => {
       const hostObj = hosts.find((h) => h.host_id === hostId);
       const tid = hostObj?.targets[0]?.id ?? "display-0";
       if (lockHostOnExit) {
@@ -11583,20 +11732,17 @@ export default function App() {
       setHostCursorHidden(false);
       const createdVirtualIds = Array.from(activeVirtualDisplayTargetsRef.current.get(hostId) ?? []);
       activeVirtualDisplayTargetsRef.current.delete(hostId);
-      if (createdVirtualIds.length === 0) {
-        void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
-      } else {
-        void (async () => {
-          for (const vid of createdVirtualIds) {
-            try {
-              await remoteApi.removeRemoteVirtualDisplay(hostId, vid);
-            } catch {
-              // best-effort teardown before socket drop
-            }
-          }
-        })().finally(() => {
-          void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
-        });
+      for (const vid of createdVirtualIds) {
+        try {
+          await remoteApi.removeRemoteVirtualDisplay(hostId, vid);
+        } catch {
+          // best-effort teardown before socket drop
+        }
+      }
+      try {
+        await remoteApi.disconnectRemoteHost(hostId);
+      } finally {
+        await refreshHosts();
       }
     },
     [hosts, lockHostOnExit, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
@@ -11613,6 +11759,10 @@ export default function App() {
     if (dest === "stage") {
       if (target.capabilities.node_kind === "linux_server" || target.resolution[0] === 0) {
         setActiveSection("terminal");
+        return;
+      }
+      if (windowView.kind === "main" && !isNativeMobilePlatform()) {
+        handleEnterVmControl(host.host_id, target, viewOnly);
         return;
       }
       setViewOnlyMode(viewOnly);
@@ -11649,7 +11799,7 @@ export default function App() {
       dest,
     });
     const immediateToStage =
-      dest === "window" && isMobileClient() && node.os_platform.toLowerCase() !== "linux";
+      dest === "window" && isNativeMobilePlatform() && node.os_platform.toLowerCase() !== "linux";
     if (dest === "terminal") {
       if (selectedHostId && selectedHostId !== node.device_id) {
         selectedHostIdRef.current = null;
@@ -11742,32 +11892,167 @@ export default function App() {
 
   const handleOpenWirelessSecondDisplay = useCallback(
     (preferredHostId?: string) => {
+      setWirelessSecondDisplayError(null);
       setWirelessSecondDisplayHostId(preferredHostId ?? activeHostIdRef.current ?? null);
       setWirelessSecondDisplayOpen(true);
     },
     []
   );
 
-  const handleEnableAndConnectSecondDisplay = useCallback(
-    async (params: WirelessSecondDisplayLaunchParams, allowOfficialFallback = false) => {
+  const resolveSecondDisplayOptionHostView = useCallback(
+    async (
+      option: WirelessDesktopHostOption,
+      allowOfficialFallback = false
+    ): Promise<ConnectedHostView> => {
+      if (option.connectedHost?.connected) {
+        return option.connectedHost;
+      }
+      if (!option.cloudNode) {
+        throw new Error("Host is not connected");
+      }
+      const node = option.cloudNode;
+      const matchedBookmark = bookmarks.find(
+        (b) => b.host_id === node.device_id || b.host_id === option.id
+      );
+      const savedPin =
+        savedAddrPinsRef.current.get(node.device_id) ??
+        savedAddrPinsRef.current.get(option.id) ??
+        (matchedBookmark?.addr
+          ? savedAddrPinsRef.current.get(matchedBookmark.addr)
+          : undefined) ??
+        matchedBookmark?.security_pin ??
+        "";
+      return remoteApi.smartConnectMeshNode(
+        node,
+        savedPin,
+        effectiveSelfHostedRelayId,
+        selectedOfficialNodeId || null,
+        false,
+        false,
+        allowOfficialFallback
+      );
+    },
+    [bookmarks, effectiveSelfHostedRelayId, selectedOfficialNodeId]
+  );
+
+  const handleOpenRemoteDesktopFromSecondDisplay = useCallback(
+    async (option: WirelessDesktopHostOption, allowOfficialFallback = false) => {
+      setWirelessSecondDisplayError(null);
       setWirelessSecondDisplayBusy(true);
       try {
-        let hostView: ConnectedHostView;
-        if (params.option.connectedHost?.connected) {
-          hostView = params.option.connectedHost;
-        } else if (params.option.cloudNode) {
-          hostView = await remoteApi.smartConnectMeshNode(
-            params.option.cloudNode,
-            "",
-            effectiveSelfHostedRelayId,
-            selectedOfficialNodeId || null,
-            false,
-            false,
-            allowOfficialFallback
-          );
-        } else {
-          throw new Error("Host is not connected");
+        const hostView = await resolveSecondDisplayOptionHostView(option, allowOfficialFallback);
+        const primaryTarget =
+          hostView.targets.find((tg) => !tg.capabilities.desktop?.is_virtual) ?? hostView.targets[0];
+        if (!primaryTarget) {
+          throw new Error("Host has no desktop target");
         }
+        await refreshHosts();
+        setWirelessSecondDisplayOpen(false);
+        if (windowView.kind === "main" && !isNativeMobilePlatform()) {
+          await remoteApi
+            .openVmRemoteWindow(
+              hostView.host_id,
+              primaryTarget.id,
+              `${hostView.host_name} · ${primaryTarget.name}`,
+              primaryTarget.resolution[0],
+              primaryTarget.resolution[1]
+            )
+            .catch(() => {
+              handleSelectStageTarget(hostView, primaryTarget);
+              setActiveSection("stage");
+            });
+        } else {
+          handleSelectStageTarget(hostView, primaryTarget);
+          setActiveSection("stage");
+        }
+      } catch (err) {
+        const fb = parseFallbackConsentError(err);
+        if (fb && !allowOfficialFallback) {
+          setFallbackConsentPrompt({
+            relayName: fb.relayName,
+            detail: fb.detail,
+            targetLabel: option.cloudNode?.display_name,
+            onApproveOnce: () => {
+              void handleOpenRemoteDesktopFromSecondDisplay(option, true);
+            },
+          });
+          return;
+        }
+        setWirelessSecondDisplayError(localizeRemoteError(err, t));
+      } finally {
+        setWirelessSecondDisplayBusy(false);
+      }
+    },
+    [
+      handleSelectStageTarget,
+      refreshHosts,
+      resolveSecondDisplayOptionHostView,
+      t,
+      windowView.kind,
+    ]
+  );
+
+  const handleEnableAndConnectSecondDisplay = useCallback(
+    async (params: WirelessSecondDisplayLaunchParams, allowOfficialFallback = false) => {
+      const reqSeq = ++secondDisplayProvisionSeqRef.current;
+      setWirelessSecondDisplayError(null);
+      setWirelessSecondDisplayBusy(true);
+      let openedRemoteForAuth = false;
+      let openedAuthStandaloneWindow = false;
+      const shouldOpenStandaloneWindow =
+        windowView.kind === "main" && !isNativeMobilePlatform();
+      try {
+        const hostView = await resolveSecondDisplayOptionHostView(
+          params.option,
+          allowOfficialFallback
+        );
+        if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
+
+        const isWindowsHost = /win/i.test(hostView.host_platform || params.option.osPlatform || "");
+        const driverReadyNow =
+          params.option.virtualDisplayReady === true ||
+          hostView.targets.some((tg) => tg.capabilities.desktop?.virtual_display_ready === true) ||
+          hostView.targets.some((tg) => tg.capabilities.desktop?.is_virtual);
+        const autoOpenRemoteForAuth = isWindowsHost && !driverReadyNow;
+
+        if (autoOpenRemoteForAuth) {
+          const primaryTarget =
+            hostView.targets.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+            hostView.targets[0];
+          await refreshHosts();
+          if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
+          setWirelessSecondDisplayOpen(false);
+          setSecondDisplayStageErrorCopied(false);
+          const nextProvisioning: SecondDisplayProvisioningState = {
+            hostId: hostView.host_id,
+            hostName: hostView.host_name,
+            params,
+            status: "installing",
+          };
+          broadcastSecondDisplayProvisioning(nextProvisioning);
+          if (shouldOpenStandaloneWindow && primaryTarget) {
+            try {
+              await remoteApi.openVmRemoteWindow(
+                hostView.host_id,
+                primaryTarget.id,
+                `${hostView.host_name} · ${primaryTarget.name}`,
+                primaryTarget.resolution[0],
+                primaryTarget.resolution[1]
+              );
+              openedAuthStandaloneWindow = true;
+            } catch {
+              handleSelectStageTarget(hostView, primaryTarget);
+              setActiveSection("stage");
+            }
+          } else {
+            if (primaryTarget) {
+              handleSelectStageTarget(hostView, primaryTarget);
+            }
+            setActiveSection("stage");
+          }
+          openedRemoteForAuth = true;
+        }
+
         const beforeIds = new Set(hostView.targets.map((tg) => tg.id));
         let updatedTargets = await remoteApi.createRemoteVirtualDisplay(
           hostView.host_id,
@@ -11777,6 +12062,7 @@ export default function App() {
           params.hiDpi,
           t("secondDisplay.defaultDisplayName")
         );
+        if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
         const pickVirtualTarget = (list: RemoteTargetSummary[]) =>
           list.find((tg) => tg.capabilities.desktop?.is_virtual && !beforeIds.has(tg.id)) ??
           list.find((tg) => tg.capabilities.desktop?.is_virtual) ??
@@ -11786,6 +12072,7 @@ export default function App() {
           for (let attempt = 0; attempt < 3; attempt += 1) {
             await new Promise((r) => window.setTimeout(r, 280));
             const refreshedTargets = await remoteApi.refreshHostTargets(hostView.host_id);
+            if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
             if (refreshedTargets.length > 0) {
               updatedTargets = refreshedTargets;
               virt = pickVirtualTarget(refreshedTargets);
@@ -11794,10 +12081,70 @@ export default function App() {
           }
         }
         await refreshHosts();
+        if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
+        broadcastSecondDisplayProvisioning(null);
+        const effectiveTargets = updatedTargets.length > 0 ? updatedTargets : hostView.targets;
+        const targetToOpen = virt ?? effectiveTargets[0];
         if (virt) {
           trackCreatedVirtualDisplay(hostView.host_id, virt.id);
+        }
+        saveDesktopTouchMode(params.touchMode);
+        const shouldHideCursor = Boolean(
+          params.hidePhysicalCursor && params.option.supportsHideHostCursor
+        );
+        saveHideHostCursorPreference(hostView.host_id, shouldHideCursor);
+        setWirelessSecondDisplayOpen(false);
+
+        if (shouldOpenStandaloneWindow && targetToOpen) {
+          if (openedAuthStandaloneWindow) {
+            const switchPayload: SecondDisplaySwitchPayload = {
+              hostId: hostView.host_id,
+              targetId: targetToOpen.id,
+              targets: effectiveTargets,
+              touchMode: params.touchMode,
+              hidePhysicalCursor: params.hidePhysicalCursor,
+              supportsHideHostCursor: params.option.supportsHideHostCursor,
+              updatedAt: Date.now(),
+            };
+            try {
+              window.localStorage.setItem(
+                SECOND_DISPLAY_PENDING_SWITCH_STORAGE_KEY,
+                JSON.stringify(switchPayload)
+              );
+            } catch {
+              // ignore
+            }
+            void emitHostEvent("second-display-switch-target", switchPayload).catch(() => {});
+          } else {
+            await remoteApi
+              .openVmRemoteWindow(
+                hostView.host_id,
+                targetToOpen.id,
+                `${hostView.host_name} · ${targetToOpen.name}`,
+                targetToOpen.resolution[0],
+                targetToOpen.resolution[1]
+              )
+              .catch(() => {
+                handleSelectStageTarget({ ...hostView, targets: effectiveTargets }, targetToOpen);
+                setDesktopTouchMode(params.touchMode);
+                virtualCursorRef.current = {
+                  ...virtualCursorRef.current,
+                  visible: params.touchMode === "trackpad",
+                  dragging: false,
+                };
+                setVirtualCursor(virtualCursorRef.current);
+                setHostCursorHidden(shouldHideCursor);
+                hostCursorHiddenRef.current = shouldHideCursor;
+                setActiveSection("stage");
+              });
+          }
+          showToast(t("secondDisplay.connectedToast", { name: hostView.host_name }));
+          return;
+        }
+
+        if (virt) {
           handleSelectStageTarget(
-            { ...hostView, targets: updatedTargets.length > 0 ? updatedTargets : hostView.targets },
+            { ...hostView, targets: effectiveTargets },
             virt
           );
         } else {
@@ -11807,17 +12154,15 @@ export default function App() {
           }
         }
         setDesktopTouchMode(params.touchMode);
-        saveDesktopTouchMode(params.touchMode);
         virtualCursorRef.current = {
           ...virtualCursorRef.current,
           visible: params.touchMode === "trackpad",
           dragging: false,
         };
         setVirtualCursor(virtualCursorRef.current);
-        if (params.hidePhysicalCursor && params.option.supportsHideHostCursor) {
+        if (shouldHideCursor) {
           setHostCursorHidden(true);
           hostCursorHiddenRef.current = true;
-          saveHideHostCursorPreference(hostView.host_id, true);
           void remoteApi
             .setRemoteHostCursorHidden(
               virt?.id ?? hostView.targets[0]?.id,
@@ -11829,10 +12174,10 @@ export default function App() {
           setHostCursorHidden(false);
           hostCursorHiddenRef.current = false;
         }
-        setWirelessSecondDisplayOpen(false);
         setActiveSection("stage");
         showToast(t("secondDisplay.connectedToast", { name: hostView.host_name }));
       } catch (err) {
+        if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
         const fb = parseFallbackConsentError(err);
         if (fb && !allowOfficialFallback) {
           setFallbackConsentPrompt({
@@ -11845,19 +12190,34 @@ export default function App() {
           });
           return;
         }
-        showToast(localizeRemoteError(err, t));
+        const friendlyErr = localizeRemoteError(err, t);
+        if (openedRemoteForAuth) {
+          setSecondDisplayStageErrorCopied(false);
+          broadcastSecondDisplayProvisioning({
+            hostId: params.option.connectedHost?.host_id ?? params.option.id,
+            hostName: params.option.name,
+            params,
+            status: "error",
+            error: friendlyErr,
+          });
+        } else {
+          setWirelessSecondDisplayError(friendlyErr);
+        }
       } finally {
-        setWirelessSecondDisplayBusy(false);
+        if (reqSeq === secondDisplayProvisionSeqRef.current) {
+          setWirelessSecondDisplayBusy(false);
+        }
       }
     },
     [
-      effectiveSelfHostedRelayId,
+      broadcastSecondDisplayProvisioning,
       handleSelectStageTarget,
       refreshHosts,
-      selectedOfficialNodeId,
+      resolveSecondDisplayOptionHostView,
       showToast,
       t,
       trackCreatedVirtualDisplay,
+      windowView.kind,
     ]
   );
 
@@ -12535,14 +12895,22 @@ export default function App() {
           });
           return;
         }
-        if (targetHid) {
-          disconnectHostCleanly(targetHid);
-        }
         if (singleWindow) {
-          void remoteApi.closeCurrentRemoteWindow(targetHid, true).catch(() => {
-            void remoteApi.closeCurrentWindowFallback().catch(() => {});
-          });
+          if (targetHid) {
+            void disconnectHostCleanly(targetHid).finally(() => {
+              void remoteApi.closeCurrentRemoteWindow(targetHid, false).catch(() => {
+                void remoteApi.closeCurrentWindowFallback().catch(() => {});
+              });
+            });
+          } else {
+            void remoteApi.closeCurrentRemoteWindow(null, false).catch(() => {
+              void remoteApi.closeCurrentWindowFallback().catch(() => {});
+            });
+          }
           return;
+        }
+        if (targetHid) {
+          void disconnectHostCleanly(targetHid);
         }
         setActiveSection("devices");
       }}
@@ -14188,7 +14556,7 @@ export default function App() {
                 dest,
               });
               const immediateToStage =
-                dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux";
+                dest === "window" && isNativeMobilePlatform() && n.os_platform.toLowerCase() !== "linux";
               if (immediateToStage) {
                 selectedHostIdRef.current = null;
                 setSelectedHostId(null);
@@ -14392,14 +14760,153 @@ export default function App() {
 
       <WirelessSecondDisplayModal
         open={wirelessSecondDisplayOpen}
-        onClose={() => setWirelessSecondDisplayOpen(false)}
+        onClose={() => {
+          setWirelessSecondDisplayOpen(false);
+          setWirelessSecondDisplayError(null);
+        }}
         t={t}
         options={eligibleSecondDisplayHosts}
         initialHostId={wirelessSecondDisplayHostId}
         isMobile={isMobileUi}
         busy={wirelessSecondDisplayBusy}
+        error={wirelessSecondDisplayError}
+        onDismissError={() => setWirelessSecondDisplayError(null)}
+        onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
         onEnableAndConnect={handleEnableAndConnectSecondDisplay}
       />
+
+      {secondDisplayStageProvisioning &&
+        (activeSection === "stage" || windowView.kind === "vm") && (
+        <div
+          role={secondDisplayStageProvisioning.status === "error" ? "alert" : "status"}
+          style={{
+            position: "fixed",
+            top: "calc(56px + env(safe-area-inset-top, 0px))",
+            left: "50%",
+            transform: "translateX(-50%)",
+            width: "min(620px, calc(100vw - 24px))",
+            padding: "10px 14px",
+            borderRadius: 12,
+            border:
+              secondDisplayStageProvisioning.status === "error"
+                ? "1px solid var(--danger-border, rgba(239, 68, 68, 0.55))"
+                : "1px solid var(--accent-border)",
+            background:
+              secondDisplayStageProvisioning.status === "error"
+                ? "rgba(28, 12, 16, 0.94)"
+                : "rgba(15, 23, 42, 0.88)",
+            backdropFilter: "blur(10px)",
+            color: "#f8fafc",
+            boxShadow: "var(--shadow-lg)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            zIndex: 75,
+            pointerEvents: "auto",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+            <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color:
+                    secondDisplayStageProvisioning.status === "error"
+                      ? "#fca5a5"
+                      : "var(--accent-text, #60a5fa)",
+                }}
+              >
+                {secondDisplayStageProvisioning.status === "error"
+                  ? t("secondDisplay.errorTitle")
+                  : t("secondDisplay.stageInstallingTitle")}
+              </div>
+              {secondDisplayStageProvisioning.status === "installing" ? (
+                <div style={{ fontSize: 12, lineHeight: 1.45, color: "#cbd5e1" }}>
+                  {t("secondDisplay.stageInstallingHint")}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                    color: "#f1f5f9",
+                    userSelect: "text",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    maxHeight: 160,
+                    overflowY: "auto",
+                  }}
+                >
+                  {secondDisplayStageProvisioning.error}
+                </div>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {secondDisplayStageProvisioning.status === "error" && (
+                <>
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    disabled={wirelessSecondDisplayBusy}
+                    style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
+                    onClick={() => {
+                      void handleEnableAndConnectSecondDisplay(secondDisplayStageProvisioning.params);
+                    }}
+                  >
+                    {t("secondDisplay.retryBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{
+                      height: 26,
+                      padding: "0 8px",
+                      fontSize: 11.5,
+                      borderColor: "rgba(255, 255, 255, 0.25)",
+                      color: "#f8fafc",
+                    }}
+                    onClick={() => {
+                      const errText = secondDisplayStageProvisioning.error ?? "";
+                      if (errText && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                        void navigator.clipboard
+                          .writeText(errText)
+                          .then(() => setSecondDisplayStageErrorCopied(true))
+                          .catch(() => {});
+                      }
+                    }}
+                  >
+                    {secondDisplayStageErrorCopied
+                      ? t("secondDisplay.copiedErrorBtn")
+                      : t("secondDisplay.copyErrorBtn")}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={() => broadcastSecondDisplayProvisioning(null)}
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: 6,
+                  border: "1px solid rgba(255, 255, 255, 0.22)",
+                  background: "transparent",
+                  color: "#f8fafc",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 12,
+                  lineHeight: 1,
+                  cursor: "pointer",
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <HostAntiFraudConfirmModal
         open={pendingEnableHostAction !== null}
@@ -14773,7 +15280,7 @@ export default function App() {
         label: `ID ${digitsOnly}`,
         dest: "window",
       });
-      if (isMobileClient()) {
+      if (isNativeMobilePlatform()) {
         setSelectedHostId(null);
         setSelectedTargetId(null);
         setActiveSection("stage");
@@ -14788,7 +15295,7 @@ export default function App() {
         .catch((e) => {
           if (mySeq !== connectSeqRef.current) return;
           setPendingStageConnect(null);
-          if (isMobileClient()) {
+          if (isNativeMobilePlatform()) {
             setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
           }
           if (isPinAuthError(e)) {

@@ -1652,6 +1652,7 @@
     "privilegedPortBlocked": "安全策略已拦截小于 1024 的系统特权端口转发请求",
     "relayQuotaExceeded": "当前中继节点流量或带宽配额已用尽，建议优先使用局域网或 P2P 直连",
     "peerDisconnected": "与远端设备的连接已断开，请重试连接",
+    "rpcConnectionClosed": "等待被控端响应时连接已断开，请重试；若正在安装或初始化虚拟副屏驱动，请确认被控端已更新至最新版本并保持在线",
     "rpcTimedOut": "远端设备响应超时，请检查网络连接后重试",
     "permissionDenied": "目录或文件访问权限不足，无法执行该操作",
     "pathTraversalForbidden": "非法路径请求（禁止跨目录越权访问）",
@@ -1805,7 +1806,14 @@
     "oneTapEnableBtn": "一键扩展无线副屏",
     "oneTapDisableBtn": "关闭无线扩展副屏",
     "defaultDisplayName": "KuKu 无线副屏",
-    "connectedToast": "已开启并连接 {name} 的无线副屏"
+    "connectedToast": "已开启并连接 {name} 的无线副屏",
+    "errorTitle": "开启无线副屏失败",
+    "copyErrorBtn": "复制错误",
+    "copiedErrorBtn": "已复制",
+    "stageInstallingTitle": "正在安装并初始化 Windows 无线副屏驱动…",
+    "stageInstallingHint": "已为您打开远控桌面。如 Windows 弹出「安全中心 / 安装设备软件」或管理员授权窗口，请直接点击「安装 / 允许」，完成后将自动切换至无线副屏。",
+    "openRemoteToAuthBtn": "打开远控授权",
+    "retryBtn": "重试开启副屏"
   },
   "theme": {
     "popoverTitle": "主题与自定义配色",

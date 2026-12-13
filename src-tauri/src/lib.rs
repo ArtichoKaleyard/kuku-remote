@@ -434,6 +434,7 @@ pub struct RemoteAppState {
     pub standalone_windows: Mutex<HashMap<String, StandaloneWindowBinding>>,
     pub active_window_streams: Mutex<HashMap<String, String>>,
     pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
+    pub created_virtual_displays: Mutex<HashMap<String, Vec<String>>>,
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
@@ -516,6 +517,84 @@ impl RemoteAppState {
         }
         if let Ok(mut slots) = self.window_display_slots.lock() {
             slots.retain(|(_, h), _| h != host_id);
+        }
+    }
+
+    pub fn record_created_virtual_display(&self, host_id: &str, target_id: &str) {
+        let hid = host_id.trim();
+        let tid = target_id.trim();
+        if hid.is_empty() || tid.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.created_virtual_displays.lock() {
+            let list = map.entry(hid.to_owned()).or_default();
+            if !list.iter().any(|existing| existing == tid) {
+                list.push(tid.to_owned());
+            }
+        }
+    }
+
+    pub fn untrack_created_virtual_display(&self, host_id: &str, target_id: &str) {
+        let hid = host_id.trim();
+        let tid = target_id.trim();
+        if hid.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.created_virtual_displays.lock() {
+            if tid.is_empty() || tid.eq_ignore_ascii_case("all") {
+                map.remove(hid);
+            } else if let Some(list) = map.get_mut(hid) {
+                list.retain(|existing| existing != tid);
+                if list.is_empty() {
+                    map.remove(hid);
+                }
+            }
+        }
+    }
+
+    pub fn take_created_virtual_displays_for_host(&self, host_id: &str) -> Vec<String> {
+        let hid = host_id.trim();
+        if hid.is_empty() {
+            return Vec::new();
+        }
+        self.created_virtual_displays
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(hid))
+            .unwrap_or_default()
+    }
+
+    pub fn take_created_virtual_display(&self, host_id: &str, target_id: &str) -> bool {
+        let hid = host_id.trim();
+        let tid = target_id.trim();
+        if hid.is_empty() || tid.is_empty() {
+            return false;
+        }
+        if let Ok(mut map) = self.created_virtual_displays.lock()
+            && let Some(list) = map.get_mut(hid)
+            && let Some(pos) = list.iter().position(|existing| existing == tid)
+        {
+            list.remove(pos);
+            if list.is_empty() {
+                map.remove(hid);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn update_standalone_window_target(&self, window_label: &str, target_id: &str) {
+        let tid = target_id.trim();
+        if tid.is_empty() || !is_standalone_remote_window_label(window_label) {
+            return;
+        }
+        if let Ok(mut wins) = self.standalone_windows.lock()
+            && let Some(entry) = wins.get_mut(window_label)
+        {
+            entry.target_id = tid.to_owned();
+            if !entry.host_id.is_empty() && entry.slot_key.starts_with("vm::") {
+                entry.slot_key = format!("vm::{}::{}", entry.host_id, tid);
+            }
         }
     }
 
@@ -1227,6 +1306,7 @@ impl RemoteAppState {
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
+            created_virtual_displays: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
                 commands::compute_local_nic_hash_uncached(),
             ),
@@ -1756,16 +1836,50 @@ pub(crate) fn untrack_remote_vm_window(
     }
 }
 
+pub(crate) async fn teardown_remote_virtual_displays(
+    client: &KrpRemoteClient,
+    vids: Vec<String>,
+) {
+    if vids.is_empty() || !client.is_connected() {
+        return;
+    }
+    for vid in vids {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.remove_virtual_display(&vid),
+        )
+        .await;
+    }
+}
+
 #[cfg(not(mobile))]
 fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
-    let Some((host_id, _target_id, other_viewing)) = untrack_remote_vm_window(app, label) else {
+    let Some((host_id, target_id, other_viewing)) = untrack_remote_vm_window(app, label) else {
         return;
     };
+    let no_standalone_left = app
+        .try_state::<RemoteAppState>()
+        .and_then(|st| st.standalone_windows.lock().ok().map(|m| m.is_empty()))
+        .unwrap_or(false);
     if other_viewing {
+        if !target_id.is_empty()
+            && let Some(st) = app.try_state::<RemoteAppState>()
+            && st.take_created_virtual_display(&host_id, &target_id)
+            && let Some(cli) = st
+                .clients
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&host_id).cloned())
+        {
+            tauri::async_runtime::spawn(async move {
+                teardown_remote_virtual_displays(&cli, vec![target_id]).await;
+            });
+        }
         return;
     }
     if let Some(st) = app.try_state::<RemoteAppState>() {
         st.clear_all_streams_for_host(&host_id);
+        let vids = st.take_created_virtual_displays_for_host(&host_id);
         let existing_cli = st
             .clients
             .lock()
@@ -1775,24 +1889,31 @@ fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
             && st.should_preserve_client_on_window_close(&host_id, &cli)
         {
             // Keep E2EE KRP session alive for active MCP session / local TCP port tunnels while
-            // dropping remote GPU screen capture to 0%!
+            // tearing down created virtual displays and dropping remote GPU screen capture to 0%!
             tauri::async_runtime::spawn(async move {
+                teardown_remote_virtual_displays(&cli, vids).await;
                 let _ = cli.unsubscribe_stream().await;
             });
-            return;
+        } else {
+            let removed_client = st
+                .clients
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&host_id));
+            if let Some(c) = removed_client {
+                let _ = app.emit(
+                    "remote-host-manually-disconnected",
+                    serde_json::json!({ "host_id": host_id }),
+                );
+                tauri::async_runtime::spawn(async move {
+                    teardown_remote_virtual_displays(&c, vids).await;
+                    c.disconnect();
+                });
+            }
         }
-        let removed_client = st
-            .clients
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&host_id));
-        if let Some(c) = removed_client {
-            c.disconnect();
-            let _ = app.emit(
-                "remote-host-manually-disconnected",
-                serde_json::json!({ "host_id": host_id }),
-            );
-        }
+    }
+    if no_standalone_left && !desktop_tray::is_quitting() {
+        desktop_tray::show_main_window(app, None);
     }
 }
 
@@ -2739,7 +2860,11 @@ pub fn run() {
                                 if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                                 {
                                     st.detach_window_display_slots_async(window.app_handle(), "main");
-                                    st.clear_window_stream("main", None);
+                                    if st.clear_window_stream("main", None).is_some() {
+                                        let _ = window
+                                            .app_handle()
+                                            .emit("navigate-main-section", "devices");
+                                    }
                                 }
                                 let _ = window.hide();
                             } else {
@@ -3739,5 +3864,33 @@ mod tests {
             .as_str()
             .expect("app.windows[0].additionalBrowserArgs string");
         assert_eq!(actual, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
+    }
+
+    #[test]
+    fn created_virtual_displays_tracking_supports_per_target_and_host_teardown() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-vdd-track-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let st = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        st.record_created_virtual_display("host-a", "display-1");
+        st.record_created_virtual_display("host-a", "display-1");
+        st.record_created_virtual_display("host-a", "display-2");
+        st.record_created_virtual_display("host-b", "display-3");
+
+        assert!(st.take_created_virtual_display("host-a", "display-1"));
+        assert!(!st.take_created_virtual_display("host-a", "display-1"));
+        assert_eq!(
+            st.take_created_virtual_displays_for_host("host-a"),
+            vec!["display-2".to_owned()]
+        );
+        assert!(st.take_created_virtual_displays_for_host("host-a").is_empty());
+
+        st.untrack_created_virtual_display("host-b", "all");
+        assert!(st.take_created_virtual_displays_for_host("host-b").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

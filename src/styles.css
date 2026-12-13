@@ -6477,6 +6477,17 @@ canvas[data-crisp-webkit="1"] {
   color: var(--accent-text);
 }
 
+.kr-bento-action-pill.danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.kr-bento-action-pill.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: var(--danger);
+}
+
 .kr-bento-action-pill:disabled {
   opacity: 0.44;
   cursor: not-allowed;

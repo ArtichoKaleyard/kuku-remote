@@ -2343,7 +2343,7 @@ pub fn uac_bridge_provision_vdd(
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).ok()?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(25)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(95)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
 
     let mut req_hdr = [0u8; 5];

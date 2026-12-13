@@ -399,6 +399,8 @@ pub struct LocalAgentHostBackend {
     kick_notify: Arc<tokio::sync::Notify>,
     kicked_client_cooldowns: Mutex<HashMap<String, u64>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
+    session_virtual_displays: RwLock<HashMap<String, Vec<String>>>,
+    controller_connect_gen: AtomicU64,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
@@ -586,11 +588,15 @@ impl LocalAgentHostBackend {
             saved_sec.headless_virtual_display,
         );
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if !cfg!(test) && saved_sec.headless_virtual_display {
+        if !cfg!(test) {
+            let boot_headless = saved_sec.headless_virtual_display;
             std::thread::Builder::new()
                 .name("kuku-headless-vdd-boot".into())
-                .spawn(|| {
-                    let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
+                .spawn(move || {
+                    if boot_headless {
+                        let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
+                    }
+                    crate::desktop_host::cleanup_orphaned_kuku_virtual_displays_on_startup();
                 })
                 .ok();
         }
@@ -636,6 +642,8 @@ impl LocalAgentHostBackend {
             kick_notify: Arc::new(tokio::sync::Notify::new()),
             kicked_client_cooldowns: Mutex::new(HashMap::new()),
             active_controllers: RwLock::new(Vec::new()),
+            session_virtual_displays: RwLock::new(HashMap::new()),
+            controller_connect_gen: AtomicU64::new(0),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
@@ -3399,6 +3407,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if !self.is_desktop_host() {
             return Err("VIRTUAL_DISPLAY_NOT_FOUND: mobile host has no virtual display".into());
         }
+        #[cfg(target_os = "windows")]
+        {
+            // Release DXGI/WGC duplication handles before disabling `Root\MttVDD` or detaching
+            // GDI outputs so PnP teardown never stalls on an open swapchain handle.
+            desktop_host::stop_capture();
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let active_matches = self
@@ -3420,6 +3434,33 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Ok(())
     }
 
+    fn on_session_virtual_display_created(&self, session_id: &str, target_id: &str) {
+        let tid = target_id.trim();
+        if session_id.trim().is_empty() || tid.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.session_virtual_displays.write() {
+            let entry = map.entry(session_id.to_owned()).or_default();
+            if !entry.iter().any(|existing| existing == tid) {
+                entry.push(tid.to_owned());
+            }
+        }
+    }
+
+    fn on_session_virtual_display_removed(&self, _session_id: &str, target_id: &str) {
+        let tid = target_id.trim();
+        if let Ok(mut map) = self.session_virtual_displays.write() {
+            if tid.is_empty() || tid.eq_ignore_ascii_case("all") {
+                map.clear();
+            } else {
+                for list in map.values_mut() {
+                    list.retain(|existing| existing != tid);
+                }
+                map.retain(|_, list| !list.is_empty());
+            }
+        }
+    }
+
     fn on_controller_connected(
         &self,
         session_id: &str,
@@ -3428,6 +3469,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         peer_desc: &str,
         is_relay: bool,
     ) {
+        self.controller_connect_gen.fetch_add(1, Ordering::AcqRel);
         let now = now_epoch_ms();
         let is_lan = !is_relay
             && (kuku_remote::is_endpoint_on_local_lan(peer_desc, false)
@@ -3500,6 +3542,21 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             list.retain(|s| s.session_id != session_id);
             became_empty = list.is_empty();
         }
+        let owned_vds: Vec<String> = if let Ok(mut vd_map) = self.session_virtual_displays.write() {
+            let removed = vd_map.remove(session_id).unwrap_or_default();
+            if became_empty {
+                vd_map.clear();
+                removed
+            } else {
+                removed
+                    .into_iter()
+                    .filter(|vid| !vd_map.values().any(|others| others.iter().any(|o| o == vid)))
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        let gen_snapshot = self.controller_connect_gen.load(Ordering::Acquire);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.remove(session_id);
         }
@@ -3519,14 +3576,53 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 let _ = desktop_host::set_host_cursor_hidden("all", false);
                 desktop_host::set_cursor_capture_enabled(false);
                 desktop_host::set_privacy_blackout(false);
-                #[cfg(target_os = "windows")]
-                desktop_host::restore_auto_virtual_display_if_active();
-                desktop_host::restore_all_display_resolutions();
                 desktop_host::stop_capture();
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = None;
                 }
+            }
+        }
+        if self.is_desktop_host() && (became_empty || !owned_vds.is_empty()) {
+            let self_arc = self
+                .self_weak
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade));
+            let run_cleanup = move || {
+                desktop_host::stop_capture();
+                if became_empty {
+                    let still_empty = self_arc
+                        .as_ref()
+                        .map(|b| {
+                            b.controller_connect_gen.load(Ordering::Acquire) == gen_snapshot
+                                && b.active_controllers
+                                    .read()
+                                    .ok()
+                                    .is_none_or(|l| l.is_empty())
+                        })
+                        .unwrap_or(true);
+                    if still_empty {
+                        #[cfg(target_os = "windows")]
+                        desktop_host::restore_auto_virtual_display_if_active();
+                        desktop_host::restore_all_display_resolutions();
+                    }
+                } else {
+                    for vid in owned_vds {
+                        let _ = desktop_host::remove_virtual_display(&vid);
+                    }
+                }
+                if let Some(b) = self_arc {
+                    b.invalidate_desktop_caps_cache();
+                    b.notify_guard_ui_changed();
+                }
+            };
+            if cfg!(test) {
+                run_cleanup();
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("kuku-host-disconnect-cleanup".into())
+                    .spawn(run_cleanup);
             }
         }
         self.notify_guard_ui_changed();
@@ -9587,6 +9683,50 @@ mod tests {
         assert!(!reloaded.is_lan_only_mode());
         assert_eq!(reloaded.current_guard_banner_mode(), "always_silent");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_virtual_display_ownership_tracks_create_remove_and_disconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-agent-vd-owner-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let backend = LocalAgentHostBackend::new(
+            "host-vd-owner".into(),
+            "VD Owner Host".into(),
+            "macos".into(),
+            staging,
+            None,
+        );
+        backend.on_controller_connected("sess-1", "Controller A", "macos", "192.168.1.10:5000", false);
+        backend.on_controller_connected("sess-2", "Controller B", "windows", "192.168.1.11:5001", false);
+
+        backend.on_session_virtual_display_created("sess-1", "display-1");
+        backend.on_session_virtual_display_created("sess-1", "display-1");
+        backend.on_session_virtual_display_created("sess-2", "display-2");
+        {
+            let map = backend.session_virtual_displays.read().unwrap();
+            assert_eq!(map.get("sess-1").unwrap(), &vec!["display-1".to_owned()]);
+            assert_eq!(map.get("sess-2").unwrap(), &vec!["display-2".to_owned()]);
+        }
+
+        // Disconnecting sess-1 removes sess-1 ownership while preserving sess-2
+        backend.on_controller_disconnected("sess-1");
+        {
+            let map = backend.session_virtual_displays.read().unwrap();
+            assert!(!map.contains_key("sess-1"));
+            assert_eq!(map.get("sess-2").unwrap(), &vec!["display-2".to_owned()]);
+        }
+
+        // Explicit removal clears remaining ownership
+        backend.on_session_virtual_display_removed("sess-2", "display-2");
+        assert!(backend.session_virtual_displays.read().unwrap().is_empty());
+
+        backend.on_controller_disconnected("sess-2");
         let _ = fs::remove_dir_all(&dir);
     }
 }

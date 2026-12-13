@@ -175,7 +175,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     raw.includes("VIRTUAL_DISPLAY_CREATE_FAILED") ||
     raw.includes("VIRTUAL_DISPLAY_REMOVE_FAILED") ||
     raw.includes("VIRTUAL_DISPLAY_ENABLE_FAILED") ||
-    /create_virtual_display_failed|remove_virtual_display_failed/i.test(raw)
+    /^(?:create_virtual_display_failed|remove_virtual_display_failed)(?::\s*(?:[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+)?)?$/i.test(
+      raw
+    )
   ) {
     return t("stage.errVirtualDisplayFailed");
   }
@@ -221,6 +223,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     )
   ) {
     return t("errors.rpcTimedOut");
+  }
+  if (/remote connection closed while awaiting RPC/i.test(raw)) {
+    return t("errors.rpcConnectionClosed");
   }
   if (
     /^(?:disconnected|remote peer disconnected|remote connection closed|relay_session_expired)$/i.test(

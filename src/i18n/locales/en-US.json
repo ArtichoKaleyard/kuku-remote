@@ -1652,6 +1652,7 @@
     "privilegedPortBlocked": "Forwarding privileged ports (< 1024) is blocked by security policy",
     "relayQuotaExceeded": "Relay traffic quota reached; switch to LAN or Direct P2P or another node",
     "peerDisconnected": "Disconnected from remote host; please reconnect",
+    "rpcConnectionClosed": "Connection closed while waiting for the host to finish the operation. Please retry; if initializing a virtual display, make sure the host is updated to the latest version and online.",
     "rpcTimedOut": "Remote host timed out; please check your network and retry",
     "permissionDenied": "Permission denied while accessing the target file or folder",
     "pathTraversalForbidden": "Invalid path (parent directory traversal is not allowed)",
@@ -1805,7 +1806,14 @@
     "oneTapEnableBtn": "1-Tap Extended Screen",
     "oneTapDisableBtn": "Close Extended Screen",
     "defaultDisplayName": "KuKu Wireless Display",
-    "connectedToast": "Wireless extended display active on {name}"
+    "connectedToast": "Wireless extended display active on {name}",
+    "errorTitle": "Failed to Enable Wireless Secondary Display",
+    "copyErrorBtn": "Copy Error",
+    "copiedErrorBtn": "Copied",
+    "stageInstallingTitle": "Installing Windows Virtual Display Driver…",
+    "stageInstallingHint": "Remote desktop opened for authorization. If Windows shows a Security / Driver Installation or administrator prompt, click Install / Allow — KuKu will switch to the wireless secondary display automatically once ready.",
+    "openRemoteToAuthBtn": "Open Remote Desktop to Authorize",
+    "retryBtn": "Retry Secondary Display"
   },
   "theme": {
     "popoverTitle": "Theme & Custom Palette",

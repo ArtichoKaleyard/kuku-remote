@@ -1289,6 +1289,19 @@ unsafe fn read_d3d11_mapped_to_rgba(
     Some((dst_w, dst_h, rgba))
 }
 
+fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
+    let low = ad_name.to_ascii_lowercase();
+    if low.contains("parsec")
+        || low.contains("sudovda")
+        || low.contains("usb mobile")
+        || low.contains("usb display")
+        || low.contains("iddsampledriver")
+    {
+        return false;
+    }
+    low.contains("mttvdd") || low.contains("virtual display driver")
+}
+
 fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
     const SUBSTRINGS: &[&str] = &[
         "virtual",
@@ -3642,8 +3655,9 @@ fn apply_mode_to_windows_display_device(
     false
 }
 
-/// Enumerates `(device_name, is_attached_to_desktop, looks_virtual)` across active GDI display slots.
-fn enumerate_win_display_adapters_state() -> Vec<(String, bool, bool)> {
+/// Enumerates `(device_name, device_string_lower, is_attached_to_desktop, looks_virtual)` across
+/// active GDI display slots.
+fn enumerate_win_display_adapter_details() -> Vec<(String, String, bool, bool)> {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
     const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
@@ -3680,10 +3694,18 @@ fn enumerate_win_display_adapters_state() -> Vec<(String, bool, bool)> {
                 && !dev_str.contains("basic render")
                 && is_indirect_or_virtual_adapter_name(&dev_str);
             let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            out.push((dev_name, attached, looks_virtual));
+            out.push((dev_name, dev_str, attached, looks_virtual));
         }
     }
     out
+}
+
+/// Enumerates `(device_name, is_attached_to_desktop, looks_virtual)` across active GDI display slots.
+fn enumerate_win_display_adapters_state() -> Vec<(String, bool, bool)> {
+    enumerate_win_display_adapter_details()
+        .into_iter()
+        .map(|(name, _, attached, looks_virtual)| (name, attached, looks_virtual))
+        .collect()
 }
 
 fn try_attach_idle_windows_output(
@@ -4299,7 +4321,7 @@ fn is_win_device_kuku_managed_virtual(dev_key: &str) -> bool {
     if in_manual {
         return true;
     }
-    WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
         && WIN_AUTO_VIRTUAL_DISPLAY_STATE
             .get()
             .and_then(|lk| lk.lock().ok())
@@ -4307,11 +4329,23 @@ fn is_win_device_kuku_managed_virtual(dev_key: &str) -> bool {
                 g.0.as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case(dev_key))
             })
+    {
+        return true;
+    }
+    // Across process restarts or prelogin service handoffs, treat any live MttVDD output as managed
+    // when KuKu Remote provisioned and owns the `MttVDD` installation (`kuku_managed_vdd.json`).
+    crate::win_vdd::is_kuku_managed_mtt_vdd()
+        && enumerate_win_display_adapter_details().iter().any(|(name, desc, attached, virt)| {
+            *attached
+                && *virt
+                && name.eq_ignore_ascii_case(dev_key)
+                && is_mtt_vdd_adapter_string(desc)
+        })
 }
 
 /// Returns `true` ONLY when `monitor` is a virtual display that KuKu Remote itself created or
-/// adopted in the active session (`WIN_ATTACHED_VIRTUAL_OUTPUTS` / `WIN_AUTO_VIRTUAL_DISPLAY_STATE`),
-/// excluding pre-existing permanent third-party virtual displays (`IddSampleDriver` / `usbmmidd` / `ParsecVDA`).
+/// adopted in the active session (`WIN_ATTACHED_VIRTUAL_OUTPUTS` / `WIN_AUTO_VIRTUAL_DISPLAY_STATE` /
+/// KuKu-managed `MttVDD`), excluding pre-existing permanent third-party virtual displays.
 pub fn is_managed_virtual_monitor(monitor: &DesktopMonitorInfo) -> bool {
     if !monitor.is_virtual || monitor.id == super::ALL_MONITORS_TARGET_ID {
         return false;
@@ -4327,20 +4361,32 @@ fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
     const DM_PELSWIDTH: u32 = 0x0008_0000;
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
 
-    let remaining = if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
-        && let Ok(mut g) = lk.lock()
-    {
-        g.retain(|d| !d.eq_ignore_ascii_case(dev_name));
-        g.len() as u32
+    let remaining = WIN_ATTACHED_VIRTUAL_OUTPUTS
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .map(|g| {
+            g.iter()
+                .filter(|d| !d.eq_ignore_ascii_case(dev_name))
+                .count() as u32
+        })
+        .unwrap_or(0);
+
+    let mtt_torn_down = if remaining == 0 && crate::win_vdd::is_kuku_managed_mtt_vdd() {
+        crate::win_vdd::disable_mtt_vdd_driver()
+    } else if remaining > 0 && crate::win_vdd::is_mtt_vdd_pipe_reachable() {
+        crate::win_vdd::set_mtt_vdd_display_count(remaining)
     } else {
-        0
+        false
     };
 
-    if crate::win_vdd::is_mtt_vdd_pipe_reachable()
-        && (crate::win_vdd::is_kuku_managed_mtt_vdd() || remaining > 0)
-        && crate::win_vdd::set_mtt_vdd_display_count(remaining)
-    {
+    if mtt_torn_down {
+        if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
+            && let Ok(mut g) = lk.lock()
+        {
+            g.retain(|d| !d.eq_ignore_ascii_case(dev_name));
+        }
         std::thread::sleep(std::time::Duration::from_millis(120));
+        invalidate_windows_vdd_cache();
         reset_win_capture_caches();
         return Ok(());
     }
@@ -4365,12 +4411,23 @@ fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
         );
         let _ = ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
     }
+    if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        let still_attached = enumerate_win_display_adapters_state()
+            .into_iter()
+            .any(|(n, att, _)| att && n.eq_ignore_ascii_case(dev_name));
+        if !still_attached {
+            g.retain(|d| !d.eq_ignore_ascii_case(dev_name));
+        }
+    }
     let has_unmanaged_virtual = enumerate_sorted_monitors_win32()
         .iter()
         .any(|m| m.is_virtual && !is_managed_virtual_monitor(m));
     if remaining == 0 && !has_unmanaged_virtual {
         let _ = run_windows_idd_toggle(false);
     }
+    invalidate_windows_vdd_cache();
     reset_win_capture_caches();
     Ok(())
 }
@@ -4537,12 +4594,38 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         );
     }
     let remove_all = trimmed.eq_ignore_ascii_case("all") || trimmed.is_empty();
+    let kuku_managed_mtt = crate::win_vdd::is_kuku_managed_mtt_vdd();
+    let protected_headless_auto_dev: Option<String> =
+        if remove_all && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+            WIN_AUTO_VIRTUAL_DISPLAY_STATE
+                .get()
+                .and_then(|lk| lk.lock().ok())
+                .and_then(|g| g.0.clone())
+        } else {
+            None
+        };
+
     let to_detach: Vec<String> = if remove_all {
-        WIN_ATTACHED_VIRTUAL_OUTPUTS
+        let mut items: Vec<String> = WIN_ATTACHED_VIRTUAL_OUTPUTS
             .get()
             .and_then(|lk| lk.lock().ok())
-            .map(|mut g| g.drain().collect())
-            .unwrap_or_default()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        if kuku_managed_mtt && protected_headless_auto_dev.is_none() {
+            for (name, desc, attached, virt) in enumerate_win_display_adapter_details() {
+                if attached
+                    && virt
+                    && is_mtt_vdd_adapter_string(&desc)
+                    && !items.iter().any(|d| d.eq_ignore_ascii_case(&name))
+                {
+                    items.push(name);
+                }
+            }
+        }
+        if let Some(ref keep_dev) = protected_headless_auto_dev {
+            items.retain(|d| !d.eq_ignore_ascii_case(keep_dev));
+        }
+        items
     } else {
         let mons = enumerate_sorted_monitors_win32();
         let mon = mons
@@ -4559,16 +4642,57 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         let (_, dev_key) = resolve_win_monitor_device(mon).ok_or_else(|| {
             "VIRTUAL_DISPLAY_REMOVE_FAILED: unable to resolve virtual display device".to_owned()
         })?;
+        vec![dev_key]
+    };
+
+    if to_detach.is_empty() {
+        // Even if GDI outputs already vanished (or after restart), ensure a KuKu-managed
+        // MttVDD pipe isn't lingering idle when no headless auto-display is active.
+        if remove_all
+            && kuku_managed_mtt
+            && protected_headless_auto_dev.is_none()
+            && crate::win_vdd::is_mtt_vdd_pipe_reachable()
+            && crate::win_vdd::disable_mtt_vdd_driver()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            invalidate_windows_vdd_cache();
+            reset_win_capture_caches();
+        }
+        return Ok(());
+    }
+
+    let remaining_tracked = WIN_ATTACHED_VIRTUAL_OUTPUTS
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .map(|g| {
+            g.iter()
+                .filter(|d| !to_detach.iter().any(|td| td.eq_ignore_ascii_case(d)))
+                .count() as u32
+        })
+        .unwrap_or(0);
+
+    let live_virt_count = enumerate_win_display_adapters_state()
+        .iter()
+        .filter(|(_, att, virt)| *att && *virt)
+        .count() as u32;
+    let desired_remaining = if remove_all && kuku_managed_mtt && protected_headless_auto_dev.is_none()
+    {
+        0
+    } else {
+        remaining_tracked.max(live_virt_count.saturating_sub(to_detach.len() as u32))
+    };
+
+    let prune_detached_state = |detached_list: &[String]| {
         if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
             && let Ok(mut g) = lk.lock()
         {
-            g.retain(|d| !d.eq_ignore_ascii_case(&dev_key));
+            g.retain(|d| !detached_list.iter().any(|td| td.eq_ignore_ascii_case(d)));
         }
         if let Some(st_lock) = WIN_AUTO_VIRTUAL_DISPLAY_STATE.get()
             && let Ok(mut g) = st_lock.lock()
             && g.0
                 .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(&dev_key))
+                .is_some_and(|d| detached_list.iter().any(|td| td.eq_ignore_ascii_case(d)))
         {
             g.0 = None;
             g.1 = None;
@@ -4577,34 +4701,25 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
                 let _ = std::fs::remove_file(dir.join(AUTO_VIRTUAL_DISPLAY_MARKER));
             }
         }
-        vec![dev_key]
     };
 
-    if to_detach.is_empty() {
-        return Ok(());
-    }
-
-    let remaining_tracked = WIN_ATTACHED_VIRTUAL_OUTPUTS
-        .get()
-        .and_then(|lk| lk.lock().ok())
-        .map(|g| g.len() as u32)
-        .unwrap_or(0);
-
-    if crate::win_vdd::is_mtt_vdd_pipe_reachable() {
-        let live_virt_count = enumerate_win_display_adapters_state()
-            .iter()
-            .filter(|(_, att, virt)| *att && *virt)
-            .count() as u32;
-        let desired_remaining = if remove_all && crate::win_vdd::is_kuku_managed_mtt_vdd() {
-            0
-        } else {
-            remaining_tracked.max(live_virt_count.saturating_sub(to_detach.len() as u32))
-        };
-        if crate::win_vdd::set_mtt_vdd_display_count(desired_remaining) {
+    if desired_remaining == 0 && kuku_managed_mtt {
+        if crate::win_vdd::disable_mtt_vdd_driver() {
+            prune_detached_state(&to_detach);
             std::thread::sleep(std::time::Duration::from_millis(120));
+            invalidate_windows_vdd_cache();
             reset_win_capture_caches();
             return Ok(());
         }
+    } else if desired_remaining > 0
+        && crate::win_vdd::is_mtt_vdd_pipe_reachable()
+        && crate::win_vdd::set_mtt_vdd_display_count(desired_remaining)
+    {
+        prune_detached_state(&to_detach);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        invalidate_windows_vdd_cache();
+        reset_win_capture_caches();
+        return Ok(());
     }
 
     unsafe {
@@ -4630,14 +4745,48 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         let _ =
             ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
     }
+    let live_after = enumerate_win_display_adapters_state();
+    let actually_detached: Vec<String> = to_detach
+        .iter()
+        .filter(|dev| {
+            !live_after
+                .iter()
+                .any(|(n, att, _)| *att && n.eq_ignore_ascii_case(dev))
+        })
+        .cloned()
+        .collect();
+    prune_detached_state(&actually_detached);
     let has_unmanaged_virtual = enumerate_sorted_monitors_win32()
         .iter()
         .any(|m| m.is_virtual && !is_managed_virtual_monitor(m));
     if remaining_tracked == 0 && !has_unmanaged_virtual {
         let _ = run_windows_idd_toggle(false);
     }
+    invalidate_windows_vdd_cache();
     reset_win_capture_caches();
     Ok(())
+}
+
+#[cfg(not(test))]
+pub fn cleanup_orphaned_kuku_virtual_displays_on_startup() {
+    if !crate::win_vdd::is_kuku_managed_mtt_vdd()
+        || !crate::win_vdd::is_mtt_vdd_pipe_reachable()
+        || WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mons = enumerate_sorted_monitors_win32();
+    let (real_phys_cnt, virt_cnt, _) = count_windows_display_kinds(&mons);
+    if real_phys_cnt > 0 && virt_cnt > 0 {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.virtual_display",
+            &format!(
+                "cleaning up {virt_cnt} orphaned KuKu-managed virtual display(s) on startup (real_phys={real_phys_cnt})"
+            ),
+        );
+        let _ = remove_virtual_display("all");
+    }
 }
 
 pub fn query_session_lock_state() -> (bool, bool) {
