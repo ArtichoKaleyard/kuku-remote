@@ -707,6 +707,25 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
             "disabled"
         }
     }
+    /// Whether multiplexed TCP port mapping (`OpenTcpTunnel` / `ProbeTcpTunnel` / `0x30..=0x32`)
+    /// is enabled on this host. Defaults to `allows_remote_terminal()` for backward compatibility.
+    fn allows_port_mapping(&self) -> bool {
+        self.allows_remote_terminal()
+    }
+    /// Host TCP port-mapping policy scope: `"routable"` | `"loopback_only"` | `"disabled"`.
+    fn port_mapping_scope(&self) -> &'static str {
+        if self.allows_port_mapping() {
+            self.tcp_tunnel_scope()
+        } else {
+            "disabled"
+        }
+    }
+    /// Local loopback ports on the host blocked from self-recursion port mapping.
+    fn port_mapping_blocked_local_ports(&self) -> Vec<u16> {
+        vec![17580, 17581]
+    }
+    /// Notification hook fired whenever active port-mapping stream count changes on this session.
+    fn on_port_mapping_streams_changed(&self, _active_streams: u32) {}
     fn stage_remote_file_for_download(
         &self,
         _target_id: &str,
@@ -1507,7 +1526,7 @@ fn extract_error_code_or_default(message: &str, fallback_code: &str) -> String {
     fallback_code.to_owned()
 }
 
-const MAX_CONCURRENT_TCP_TUNNELS: usize = 64;
+const MAX_CONCURRENT_TCP_TUNNELS: usize = 128;
 const TUNNEL_FRAME_FLOOR_BYTES: usize = 256;
 const MAX_TUNNEL_CREDIT_CAP_BYTES: usize = (4 * kuku_proto::DEFAULT_TUNNEL_WINDOW_BYTES) as usize;
 const MAX_TUNNEL_INFLIGHT_RX_BYTES: usize = (4 * kuku_proto::DEFAULT_TUNNEL_WINDOW_BYTES) as usize;
@@ -1549,6 +1568,30 @@ struct HostTunnelStreamHandle {
     in_tx: mpsc::UnboundedSender<HostTunnelInbound>,
     credit: Arc<HostTunnelCredit>,
     abort_handle: tokio::task::AbortHandle,
+    peer_is_loopback: bool,
+}
+
+fn reset_tunnel_handles(
+    handles: impl IntoIterator<Item = (u32, HostTunnelStreamHandle)>,
+    ctrl_tx: Option<&mpsc::UnboundedSender<ServerCtrlOutbound>>,
+) {
+    for (sid, entry) in handles {
+        entry
+            .credit
+            .peer_reset
+            .store(true, std::sync::atomic::Ordering::Release);
+        entry
+            .credit
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        entry.credit.notify.notify_waiters();
+        let _ = entry.in_tx.send(HostTunnelInbound::Reset);
+        entry.abort_handle.abort();
+        if let Some(tx) = ctrl_tx {
+            let rst = TunnelClosePacket::reset(sid).encode().to_vec();
+            let _ = tx.send(ServerCtrlOutbound::Binary(rst));
+        }
+    }
 }
 
 struct HostSessionTcpTunnels {
@@ -1557,6 +1600,7 @@ struct HostSessionTcpTunnels {
     next_dial_id: std::sync::atomic::AtomicU64,
     pending_dials: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     streams: Mutex<HashMap<u32, HostTunnelStreamHandle>>,
+    backend: Option<Arc<dyn RemoteHostBackend>>,
 }
 
 struct HostDialSlotReservation {
@@ -1582,6 +1626,7 @@ impl Drop for HostDialSlotReservation {
 }
 
 impl HostSessionTcpTunnels {
+    #[cfg(test)]
     fn new() -> Arc<Self> {
         Arc::new(Self {
             session_closed: std::sync::atomic::AtomicBool::new(false),
@@ -1589,7 +1634,25 @@ impl HostSessionTcpTunnels {
             next_dial_id: std::sync::atomic::AtomicU64::new(1),
             pending_dials: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            backend: None,
         })
+    }
+
+    fn with_backend(backend: Arc<dyn RemoteHostBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            session_closed: std::sync::atomic::AtomicBool::new(false),
+            inflight_dials: std::sync::atomic::AtomicUsize::new(0),
+            next_dial_id: std::sync::atomic::AtomicU64::new(1),
+            pending_dials: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            backend: Some(backend),
+        })
+    }
+
+    fn notify_streams_changed(&self, active_streams: u32) {
+        if let Some(backend) = &self.backend {
+            backend.on_port_mapping_streams_changed(active_streams);
+        }
     }
 
     fn try_reserve_dial(
@@ -1638,6 +1701,7 @@ impl HostSessionTcpTunnels {
             return;
         }
         let mut overflow_abort = None;
+        let mut active_after = None;
         if let Ok(mut map) = self.streams.lock()
             && let Some(entry) = map.get(&stream_id)
         {
@@ -1648,6 +1712,7 @@ impl HostSessionTcpTunnels {
                 .fetch_add(accounted, std::sync::atomic::Ordering::AcqRel);
             if prev.saturating_add(accounted) > MAX_TUNNEL_INFLIGHT_RX_BYTES {
                 overflow_abort = map.remove(&stream_id);
+                active_after = Some(map.len() as u32);
             } else {
                 let _ = entry.in_tx.send(HostTunnelInbound::Data(raw.to_vec()));
             }
@@ -1662,6 +1727,9 @@ impl HostSessionTcpTunnels {
             doomed.abort_handle.abort();
             let rst = TunnelClosePacket::reset(stream_id).encode().to_vec();
             let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(rst));
+            if let Some(cnt) = active_after {
+                self.notify_streams_changed(cnt);
+            }
         }
     }
 
@@ -1685,12 +1753,11 @@ impl HostSessionTcpTunnels {
 
     fn handle_inbound_close(&self, pkt: TunnelClosePacket) {
         if pkt.is_reset() {
-            let removed = self
-                .streams
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&pkt.stream_id));
-            if let Some(entry) = removed {
+            let removed = self.streams.lock().ok().and_then(|mut map| {
+                map.remove(&pkt.stream_id)
+                    .map(|entry| (entry, map.len() as u32))
+            });
+            if let Some((entry, active_after)) = removed {
                 entry
                     .credit
                     .peer_reset
@@ -1702,12 +1769,65 @@ impl HostSessionTcpTunnels {
                 entry.credit.notify.notify_waiters();
                 let _ = entry.in_tx.send(HostTunnelInbound::Reset);
                 entry.abort_handle.abort();
+                self.notify_streams_changed(active_after);
             }
         } else if pkt.is_eof()
             && let Ok(map) = self.streams.lock()
             && let Some(entry) = map.get(&pkt.stream_id)
         {
             let _ = entry.in_tx.send(HostTunnelInbound::Eof);
+        }
+    }
+
+    fn enforce_live_policy(
+        &self,
+        allow_port_mapping: bool,
+        scope: &str,
+        ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
+    ) {
+        let clean_scope = scope.trim();
+        if !allow_port_mapping || clean_scope == "disabled" {
+            let drained_dials: Vec<tokio::task::AbortHandle> = self
+                .pending_dials
+                .lock()
+                .map(|mut map| map.drain().map(|(_, h)| h).collect())
+                .unwrap_or_default();
+            for h in drained_dials {
+                h.abort();
+            }
+            let drained: Vec<(u32, HostTunnelStreamHandle)> = self
+                .streams
+                .lock()
+                .map(|mut map| map.drain().collect())
+                .unwrap_or_default();
+            reset_tunnel_handles(drained, Some(ctrl_tx));
+            // Do NOT set `session_closed`: KRP control/media/terminal session remains alive.
+            self.notify_streams_changed(0);
+        } else if clean_scope == "loopback_only" {
+            let mut removed: Vec<(u32, HostTunnelStreamHandle)> = Vec::new();
+            let remaining = self
+                .streams
+                .lock()
+                .ok()
+                .map(|mut map| {
+                    let drop_ids: Vec<u32> = map
+                        .iter()
+                        .filter(|(_, entry)| !entry.peer_is_loopback)
+                        .map(|(&sid, _)| sid)
+                        .collect();
+                    for sid in drop_ids {
+                        if let Some(entry) = map.remove(&sid) {
+                            removed.push((sid, entry));
+                        }
+                    }
+                    map.len() as u32
+                });
+            if !removed.is_empty() {
+                reset_tunnel_handles(removed, Some(ctrl_tx));
+                if let Some(cnt) = remaining {
+                    self.notify_streams_changed(cnt);
+                }
+            }
         }
     }
 
@@ -1722,23 +1842,15 @@ impl HostSessionTcpTunnels {
         for h in drained_dials {
             h.abort();
         }
-        let drained: Vec<HostTunnelStreamHandle> = self
+        let drained: Vec<(u32, HostTunnelStreamHandle)> = self
             .streams
             .lock()
-            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .map(|mut map| map.drain().collect())
             .unwrap_or_default();
-        for entry in drained {
-            entry
-                .credit
-                .peer_reset
-                .store(true, std::sync::atomic::Ordering::Release);
-            entry
-                .credit
-                .closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            entry.credit.notify.notify_waiters();
-            let _ = entry.in_tx.send(HostTunnelInbound::Reset);
-            entry.abort_handle.abort();
+        let had_streams = !drained.is_empty();
+        reset_tunnel_handles(drained, None);
+        if had_streams {
+            self.notify_streams_changed(0);
         }
     }
 }
@@ -1861,6 +1973,210 @@ pub(crate) fn validate_tcp_tunnel_target_ip(ip: IpAddr, scope: &str) -> Result<(
             }
             Ok(())
         }
+    }
+}
+
+pub(crate) fn is_cross_account_guest(
+    authenticated_account_user_id: Option<&str>,
+    host_bound_user_id: Option<String>,
+) -> bool {
+    let Some(h_uid) = host_bound_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    if h_uid.starts_with("private:") {
+        return false;
+    }
+    authenticated_account_user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        != Some(h_uid.as_str())
+}
+
+pub(crate) fn apply_session_port_mapping_policy_to_targets(
+    targets: &mut [RemoteTargetSummary],
+    is_guest: bool,
+) {
+    if !is_guest {
+        return;
+    }
+    for target in targets {
+        target.capabilities.port_mapping = Some(kuku_proto::PortMappingTargetCapabilities {
+            supported: false,
+            scope: "disabled".into(),
+            supports_probe: false,
+            supports_socks5_via_tcp: false,
+            max_concurrent_streams: 0,
+            guest_blocked: true,
+        });
+        if let Some(ref mut term) = target.capabilities.terminal {
+            term.supports_tcp_tunnel = false;
+            term.tcp_tunnel_scope = "disabled".into();
+        }
+    }
+}
+
+fn is_loopback_or_mapped(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn check_port_mapping_controller_scope(
+    backend: &Arc<dyn RemoteHostBackend>,
+    controller_pubkey_hex: Option<&str>,
+) -> Result<(), String> {
+    backend
+        .check_controller_scope(controller_pubkey_hex, "port_mapping")
+        .or_else(|_| backend.check_controller_scope(controller_pubkey_hex, "desktop_control"))
+        .or_else(|_| backend.check_controller_scope(controller_pubkey_hex, "terminal_exec"))
+}
+
+async fn resolve_and_validate_tcp_tunnel_targets(
+    backend: &Arc<dyn RemoteHostBackend>,
+    session_id: &str,
+    raw_host_display: &str,
+    clean_host: &str,
+    remote_port: u16,
+    scope: &str,
+    dns_timeout: Duration,
+) -> Result<Vec<std::net::SocketAddr>, (&'static str, String)> {
+    let resolved_addrs: Vec<std::net::SocketAddr> =
+        if let Ok(ip_lit) = clean_host.parse::<IpAddr>() {
+            vec![std::net::SocketAddr::new(ip_lit, remote_port)]
+        } else {
+            match tokio::time::timeout(
+                dns_timeout,
+                tokio::net::lookup_host((clean_host, remote_port)),
+            )
+            .await
+            {
+                Ok(Ok(iter)) => iter.collect(),
+                Ok(Err(e)) => {
+                    return Err((
+                        "TUNNEL_RESOLVE_FAILED",
+                        format!(
+                            "TUNNEL_RESOLVE_FAILED: DNS lookup failed for {raw_host_display}:{remote_port}: {e}"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        "TUNNEL_RESOLVE_FAILED",
+                        format!(
+                            "TUNNEL_RESOLVE_FAILED: DNS lookup timed out for {raw_host_display}:{remote_port}"
+                        ),
+                    ));
+                }
+            }
+        };
+
+    if resolved_addrs.is_empty() {
+        return Err((
+            "TUNNEL_RESOLVE_FAILED",
+            format!(
+                "TUNNEL_RESOLVE_FAILED: no addresses resolved for {raw_host_display}:{remote_port}"
+            ),
+        ));
+    }
+
+    let blocked_ports = backend.port_mapping_blocked_local_ports();
+    for cand in &resolved_addrs {
+        if let Err(reason) = validate_tcp_tunnel_target_ip(cand.ip(), scope) {
+            backend.on_security_event(
+                "tcp_tunnel_ssrf_blocked",
+                session_id,
+                Some(&format!(
+                    "target={raw_host_display}:{remote_port} ip={} reason={reason}",
+                    cand.ip()
+                )),
+            );
+            return Err((
+                "PERM_TUNNEL_TARGET_BLOCKED",
+                format!("PERM_TUNNEL_TARGET_BLOCKED: {reason}"),
+            ));
+        }
+        if is_loopback_or_mapped(cand.ip()) && blocked_ports.contains(&remote_port) {
+            let reason = format!(
+                "local host control/MCP port {remote_port} is blocked from self-recursion port mapping"
+            );
+            backend.on_security_event(
+                "tcp_tunnel_self_port_blocked",
+                session_id,
+                Some(&format!(
+                    "target={raw_host_display}:{remote_port} ip={}",
+                    cand.ip()
+                )),
+            );
+            return Err((
+                "PERM_TUNNEL_TARGET_BLOCKED",
+                format!("PERM_TUNNEL_TARGET_BLOCKED: {reason}"),
+            ));
+        }
+    }
+
+    Ok(resolved_addrs)
+}
+
+async fn connect_tcp_tunnel_candidates(
+    resolved_addrs: &[std::net::SocketAddr],
+    raw_host_display: &str,
+    remote_port: u16,
+    total_timeout: Duration,
+    per_cand_timeout: Duration,
+) -> Result<(TcpStream, std::net::SocketAddr), (&'static str, String)> {
+    let connect_res = tokio::time::timeout(total_timeout, async {
+        let mut last_err = None;
+        for cand in resolved_addrs {
+            match tokio::time::timeout(per_cand_timeout, TcpStream::connect(*cand)).await {
+                Ok(Ok(sock)) => return Ok((sock, *cand)),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {
+                    last_err = Some(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("connect to {cand} timed out"),
+                    ));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no reachable socket address",
+            )
+        }))
+    })
+    .await;
+
+    match connect_res {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(e)) => {
+            let code = if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                "TARGET_CONNECT_REFUSED"
+            } else if e.kind() == std::io::ErrorKind::TimedOut {
+                "TUNNEL_CONNECT_TIMEOUT"
+            } else {
+                "TUNNEL_CONNECT_FAILED"
+            };
+            Err((
+                code,
+                format!("{code}: unable to connect to {raw_host_display}:{remote_port}: {e}"),
+            ))
+        }
+        Err(_) => Err((
+            "TUNNEL_CONNECT_TIMEOUT",
+            format!(
+                "TUNNEL_CONNECT_TIMEOUT: connection to {raw_host_display}:{remote_port} timed out after {}s",
+                total_timeout.as_secs()
+            ),
+        )),
     }
 }
 
@@ -2077,8 +2393,17 @@ fn register_and_bridge_host_tcp_tunnel<S>(
         };
 
         tokio::join!(reader_fut, writer_fut);
-        if let Ok(mut map) = table_sup.streams.lock() {
-            map.remove(&stream_id);
+        let active_after = if let Ok(mut map) = table_sup.streams.lock() {
+            if map.remove(&stream_id).is_some() {
+                Some(map.len() as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cnt) = active_after {
+            table_sup.notify_streams_changed(cnt);
         }
     });
 
@@ -2106,22 +2431,27 @@ fn register_and_bridge_host_tcp_tunnel<S>(
                     in_tx,
                     credit,
                     abort_handle: abort_handle.clone(),
+                    peer_is_loopback: is_loopback_or_mapped(resolved_peer.ip()),
                 },
             );
-            Ok(())
+            Ok(guard.len() as u32)
         }
     };
-    if inserted.is_err() {
-        abort_handle.abort();
-        let err_msg = KrpRpcMessage::Error {
-            code: "SESSION_LIMIT".into(),
-            message: "SESSION_LIMIT: concurrent TCP tunnel stream limit exceeded".into(),
-        };
-        if let Ok(json) = serialize_rpc_reply(&err_msg, req_id) {
-            let _ = ctrl_tx.send(ServerCtrlOutbound::Text(json));
+    let active_after_insert = match inserted {
+        Ok(cnt) => cnt,
+        Err(()) => {
+            abort_handle.abort();
+            let err_msg = KrpRpcMessage::Error {
+                code: "SESSION_LIMIT".into(),
+                message: "SESSION_LIMIT: concurrent TCP tunnel stream limit exceeded".into(),
+            };
+            if let Ok(json) = serialize_rpc_reply(&err_msg, req_id) {
+                let _ = ctrl_tx.send(ServerCtrlOutbound::Text(json));
+            }
+            return;
         }
-        return;
-    }
+    };
+    table.notify_streams_changed(active_after_insert);
 
     let opened_msg = KrpRpcMessage::TcpTunnelOpened {
         stream_id,
@@ -4371,7 +4701,7 @@ async fn serve_krp_ws_stream(
         Arc::new(Mutex::new(HashMap::new()));
     let _loopback_tunnels_guard =
         HostSessionLoopbackTunnelsGuard(Arc::clone(&loopback_tunnels));
-    let tcp_tunnels = HostSessionTcpTunnels::new();
+    let tcp_tunnels = HostSessionTcpTunnels::with_backend(Arc::clone(&backend));
     let _tcp_tunnels_guard = HostSessionTcpTunnelsGuard(Arc::clone(&tcp_tunnels));
     let mut client_accepts_h264 = false;
     let mut client_accepts_hevc = false;
@@ -5411,14 +5741,17 @@ async fn serve_krp_ws_stream(
                             Some(OP_TUNNEL_DATA | OP_TUNNEL_ACK | OP_TUNNEL_CLOSE)
                         ) {
                             if rx_cipher.is_some()
-                                && backend.allows_remote_terminal()
-                                && backend.tcp_tunnel_scope() != "disabled"
-                                && backend
-                                    .check_controller_scope(
-                                        authenticated_ctrl_pubkey.as_deref(),
-                                        "terminal_exec",
-                                    )
-                                    .is_ok()
+                                && backend.allows_port_mapping()
+                                && backend.port_mapping_scope() != "disabled"
+                                && !is_cross_account_guest(
+                                    authenticated_account_user_id.as_deref(),
+                                    backend.bound_account_user_id(),
+                                )
+                                && check_port_mapping_controller_scope(
+                                    &backend,
+                                    authenticated_ctrl_pubkey.as_deref(),
+                                )
+                                .is_ok()
                             {
                                 match bin.first().copied().unwrap_or(0) {
                                     OP_TUNNEL_DATA => {
@@ -5690,7 +6023,17 @@ async fn serve_krp_ws_stream(
             let cur_topo_epoch = backend.targets_topology_epoch();
             if cur_topo_epoch != last_topology_epoch {
                 last_topology_epoch = cur_topo_epoch;
-                let fresh_targets = backend.list_targets();
+                let is_guest = is_cross_account_guest(
+                    authenticated_account_user_id.as_deref(),
+                    backend.bound_account_user_id(),
+                );
+                tcp_tunnels.enforce_live_policy(
+                    backend.allows_port_mapping() && !is_guest,
+                    backend.port_mapping_scope(),
+                    &ctrl_tx,
+                );
+                let mut fresh_targets = backend.list_targets();
+                apply_session_port_mapping_policy_to_targets(&mut fresh_targets, is_guest);
                 if let Some(ref cur_tid) = subscribed_target
                     && !fresh_targets.iter().any(|t| &t.id == cur_tid)
                 {
@@ -7115,13 +7458,18 @@ fn build_welcome_message(
         .unwrap_or_else(|| fallback_host_identity_keypair());
     let host_identity_pubkey_hex = Some(id_kp.pubkey_hex());
     let host_transcript_sig_hex = Some(id_kp.sign_transcript(tid));
+    let mut targets = backend.list_targets();
+    apply_session_port_mapping_policy_to_targets(
+        &mut targets,
+        is_cross_account_guest(account_user_id, backend.bound_account_user_id()),
+    );
     KrpRpcMessage::Welcome {
         host_id,
         host_name,
         host_platform,
         protocol_version: KRP_PROTOCOL_VERSION,
         policy: effective_policy,
-        targets: backend.list_targets(),
+        targets,
         udp_port: None,
         udp_key_hex: None,
         reconnect_ticket,
@@ -7551,8 +7899,10 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::ExecCommand { .. }
         | KrpRpcRequest::OpenLoopbackTunnel { .. }
         | KrpRpcRequest::LoopbackTunnelWrite { .. }
-        | KrpRpcRequest::CloseLoopbackTunnel { .. }
-        | KrpRpcRequest::OpenTcpTunnel { .. } => Some("terminal_exec"),
+        | KrpRpcRequest::CloseLoopbackTunnel { .. } => Some("terminal_exec"),
+        KrpRpcRequest::OpenTcpTunnel { .. } | KrpRpcRequest::ProbeTcpTunnel { .. } => {
+            Some("port_mapping")
+        }
     }
 }
 
@@ -8302,6 +8652,8 @@ async fn handle_rpc_text(
                         "terminal_exec",
                     )
                 })
+        } else if req_scope == "port_mapping" {
+            check_port_mapping_controller_scope(backend, authenticated_ctrl_pubkey.as_deref())
         } else {
             backend.check_controller_scope(authenticated_ctrl_pubkey.as_deref(), req_scope)
         };
@@ -8354,15 +8706,29 @@ async fn handle_rpc_text(
                 detail: capture_cursor.to_string(),
             }]
         }
-        KrpRpcRequest::ListTargets => vec![KrpRpcMessage::TargetsSnapshot {
-            targets: backend.list_targets(),
-        }],
+        KrpRpcRequest::ListTargets => {
+            let mut targets = backend.list_targets();
+            apply_session_port_mapping_policy_to_targets(
+                &mut targets,
+                is_cross_account_guest(
+                    authenticated_account_user_id.as_deref(),
+                    backend.bound_account_user_id(),
+                ),
+            );
+            vec![KrpRpcMessage::TargetsSnapshot { targets }]
+        }
         KrpRpcRequest::StartTarget { target_id } => {
             let b = Arc::clone(backend);
+            let is_guest = is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            );
             match tokio::task::spawn_blocking(move || b.start_target(&target_id)).await {
-                Ok(Ok(())) => vec![KrpRpcMessage::TargetsSnapshot {
-                    targets: backend.list_targets(),
-                }],
+                Ok(Ok(())) => {
+                    let mut targets = backend.list_targets();
+                    apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    vec![KrpRpcMessage::TargetsSnapshot { targets }]
+                }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "start_failed".into(),
                     message: e,
@@ -8375,10 +8741,16 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::StopTarget { target_id } => {
             let b = Arc::clone(backend);
+            let is_guest = is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            );
             match tokio::task::spawn_blocking(move || b.stop_target(&target_id)).await {
-                Ok(Ok(())) => vec![KrpRpcMessage::TargetsSnapshot {
-                    targets: backend.list_targets(),
-                }],
+                Ok(Ok(())) => {
+                    let mut targets = backend.list_targets();
+                    apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    vec![KrpRpcMessage::TargetsSnapshot { targets }]
+                }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "stop_failed".into(),
                     message: e,
@@ -8394,10 +8766,16 @@ async fn handle_rpc_text(
             new_name,
         } => {
             let b = Arc::clone(backend);
+            let is_guest = is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            );
             match tokio::task::spawn_blocking(move || b.clone_target(&target_id, new_name.as_deref())).await {
-                Ok(Ok(_new_id)) => vec![KrpRpcMessage::TargetsSnapshot {
-                    targets: backend.list_targets(),
-                }],
+                Ok(Ok(_new_id)) => {
+                    let mut targets = backend.list_targets();
+                    apply_session_port_mapping_policy_to_targets(&mut targets, is_guest);
+                    vec![KrpRpcMessage::TargetsSnapshot { targets }]
+                }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "clone_failed".into(),
                     message: e,
@@ -9781,6 +10159,7 @@ async fn handle_rpc_text(
             };
             backend.on_controller_activity(session_id, "display_resolution", Some(&act_detail));
             let b = Arc::clone(backend);
+            let auth_uid = authenticated_account_user_id.clone();
             let tx = async_display_tx.clone();
             tokio::spawn(async move {
                 let tid = target_id.clone();
@@ -9788,7 +10167,11 @@ async fn handle_rpc_text(
                     let applied = b.set_display_resolution_with_scope(
                         &tid, width, height, hi_dpi, permanent,
                     )?;
-                    let targets = b.list_targets();
+                    let mut targets = b.list_targets();
+                    apply_session_port_mapping_policy_to_targets(
+                        &mut targets,
+                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                    );
                     Ok::<_, String>((applied, targets))
                 })
                 .await;
@@ -9848,6 +10231,7 @@ async fn handle_rpc_text(
             );
             let b = Arc::clone(backend);
             let sid = session_id.to_owned();
+            let auth_uid = authenticated_account_user_id.clone();
             let tx = async_display_tx.clone();
             tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
@@ -9859,7 +10243,11 @@ async fn handle_rpc_text(
                         name.as_deref(),
                     )?;
                     b.on_session_virtual_display_created(&sid, &created_id);
-                    let targets = b.list_targets();
+                    let mut targets = b.list_targets();
+                    apply_session_port_mapping_policy_to_targets(
+                        &mut targets,
+                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                    );
                     Ok::<_, String>(targets)
                 })
                 .await;
@@ -9901,12 +10289,17 @@ async fn handle_rpc_text(
             backend.on_controller_activity(session_id, "display_resolution", Some("remove_virtual"));
             let b = Arc::clone(backend);
             let sid = session_id.to_owned();
+            let auth_uid = authenticated_account_user_id.clone();
             let tx = async_display_tx.clone();
             tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
                     b.remove_virtual_display(&target_id)?;
                     b.on_session_virtual_display_removed(&sid, &target_id);
-                    let targets = b.list_targets();
+                    let mut targets = b.list_targets();
+                    apply_session_port_mapping_policy_to_targets(
+                        &mut targets,
+                        is_cross_account_guest(auth_uid.as_deref(), b.bound_account_user_id()),
+                    );
                     Ok::<_, String>(targets)
                 })
                 .await;
@@ -10637,7 +11030,7 @@ async fn handle_rpc_text(
             mcp_origin,
         } => {
             let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
-            let tunnel_scope = backend.tcp_tunnel_scope();
+            let tunnel_scope = backend.port_mapping_scope();
             let clean_host = remote_host
                 .trim()
                 .trim_start_matches('[')
@@ -10648,20 +11041,28 @@ async fn handle_rpc_text(
                     code: "E2EE_REQUIRED".into(),
                     message: "OpenTcpTunnel requires an established E2EE session".into(),
                 }]
+            } else if is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            ) {
+                backend.on_security_event(
+                    "port_mapping_guest_blocked",
+                    session_id,
+                    Some(&clean_host),
+                );
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_GUEST_BLOCKED".into(),
+                    message: "HOST_GUEST_BLOCKED: cross-account sessions cannot use port mapping".into(),
+                }]
             } else if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
                 vec![KrpRpcMessage::Error {
                     code: extract_error_code_or_default(&err, "PERM_MCP_DISABLED"),
                     message: err,
                 }]
-            } else if !backend.allows_remote_terminal() {
+            } else if !backend.allows_port_mapping() || tunnel_scope == "disabled" {
                 vec![KrpRpcMessage::Error {
-                    code: "PERM_TERMINAL_DISABLED".into(),
-                    message: "PERM_TERMINAL_DISABLED: remote terminal and TCP port forwarding are disabled on host".into(),
-                }]
-            } else if tunnel_scope == "disabled" {
-                vec![KrpRpcMessage::Error {
-                    code: "PERM_TUNNEL_TARGET_BLOCKED".into(),
-                    message: "PERM_TUNNEL_TARGET_BLOCKED: TCP port forwarding is disabled on this host".into(),
+                    code: "HOST_POLICY_DISABLED".into(),
+                    message: "HOST_POLICY_DISABLED: TCP port mapping is disabled on this host".into(),
                 }]
             } else if !user_logged_in || (screen_locked && !*terminal_access_verified) {
                 vec![KrpRpcMessage::Error {
@@ -10708,120 +11109,68 @@ async fn handle_rpc_text(
                                 table: table_for_guard,
                                 dial_id,
                             };
-                            let resolved_addrs: Vec<std::net::SocketAddr> =
-                                if let Ok(ip_lit) = clean_host.parse::<IpAddr>() {
-                                    vec![std::net::SocketAddr::new(ip_lit, remote_port)]
-                                } else {
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(5),
-                                        tokio::net::lookup_host((clean_host.as_str(), remote_port)),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(iter)) => iter.collect(),
-                                        Ok(Err(e)) => {
-                                            let _ = rpc_tx_err.send((
-                                                req_id,
-                                                vec![KrpRpcMessage::Error {
-                                                    code: "TUNNEL_RESOLVE_FAILED".into(),
-                                                    message: format!(
-                                                        "DNS lookup failed for {raw_host_display}:{remote_port}: {e}"
-                                                    ),
-                                                }],
-                                            ));
-                                            return;
-                                        }
-                                        Err(_) => {
-                                            let _ = rpc_tx_err.send((
-                                                req_id,
-                                                vec![KrpRpcMessage::Error {
-                                                    code: "TUNNEL_RESOLVE_FAILED".into(),
-                                                    message: format!(
-                                                        "DNS lookup timed out for {raw_host_display}:{remote_port}"
-                                                    ),
-                                                }],
-                                            ));
-                                            return;
-                                        }
-                                    }
-                                };
-
-                            if resolved_addrs.is_empty() {
-                                let _ = rpc_tx_err.send((
-                                    req_id,
-                                    vec![KrpRpcMessage::Error {
-                                        code: "TUNNEL_RESOLVE_FAILED".into(),
-                                        message: format!(
-                                            "no addresses resolved for {raw_host_display}:{remote_port}"
-                                        ),
-                                    }],
-                                ));
-                                return;
-                            }
-
-                            // Defeat DNS rebinding: validate EVERY resolved candidate SocketAddr
-                            // before connecting to any of them!
-                            for cand in &resolved_addrs {
-                                if let Err(reason) =
-                                    validate_tcp_tunnel_target_ip(cand.ip(), &scope_owned)
-                                {
-                                    backend_clone.on_security_event(
-                                        "tcp_tunnel_ssrf_blocked",
-                                        &sid_owned,
-                                        Some(&format!(
-                                            "target={raw_host_display}:{remote_port} ip={} reason={reason}",
-                                            cand.ip()
-                                        )),
-                                    );
+                            let resolved_addrs = match resolve_and_validate_tcp_tunnel_targets(
+                                &backend_clone,
+                                &sid_owned,
+                                &raw_host_display,
+                                &clean_host,
+                                remote_port,
+                                &scope_owned,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            {
+                                Ok(addrs) => addrs,
+                                Err((code, message)) => {
                                     let _ = rpc_tx_err.send((
                                         req_id,
                                         vec![KrpRpcMessage::Error {
-                                            code: "PERM_TUNNEL_TARGET_BLOCKED".into(),
-                                            message: format!(
-                                                "PERM_TUNNEL_TARGET_BLOCKED: {reason}"
-                                            ),
+                                            code: code.into(),
+                                            message,
                                         }],
                                     ));
                                     return;
                                 }
-                            }
+                            };
 
-                            let connect_res = tokio::time::timeout(Duration::from_secs(6), async {
-                                let mut last_err = None;
-                                for cand in &resolved_addrs {
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        TcpStream::connect(*cand),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(sock)) => return Ok((sock, *cand)),
-                                        Ok(Err(e)) => last_err = Some(e),
-                                        Err(_) => {
-                                            last_err = Some(std::io::Error::new(
-                                                std::io::ErrorKind::TimedOut,
-                                                format!("connect to {cand} timed out after 2s"),
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(last_err.unwrap_or_else(|| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::AddrNotAvailable,
-                                        "no reachable socket address",
-                                    )
-                                }))
-                            })
-                            .await;
-
-                            match connect_res {
-                                Ok(Ok((tcp, connected_peer))) => {
+                            match connect_tcp_tunnel_candidates(
+                                &resolved_addrs,
+                                &raw_host_display,
+                                remote_port,
+                                Duration::from_secs(6),
+                                Duration::from_secs(2),
+                            )
+                            .await
+                            {
+                                Ok((tcp, connected_peer)) => {
                                     let _ = tcp.set_nodelay(true);
                                     let actual_peer = tcp.peer_addr().unwrap_or(connected_peer);
+                                    let live_scope = backend_clone.port_mapping_scope();
+                                    if !backend_clone.allows_port_mapping()
+                                        || live_scope == "disabled"
+                                        || (live_scope == "loopback_only"
+                                            && !is_loopback_or_mapped(actual_peer.ip()))
+                                    {
+                                        let _ = rpc_tx_err.send((
+                                            req_id,
+                                            vec![KrpRpcMessage::Error {
+                                                code: "HOST_POLICY_DISABLED".into(),
+                                                message: "HOST_POLICY_DISABLED: port mapping policy changed during dial".into(),
+                                            }],
+                                        ));
+                                        return;
+                                    }
                                     backend_clone.on_controller_activity(
                                         &sid_owned,
                                         "tcp_tunnel_open",
                                         Some(&format!("{raw_host_display}:{remote_port}")),
+                                    );
+                                    backend_clone.on_security_event(
+                                        "tcp_tunnel_open",
+                                        &sid_owned,
+                                        Some(&format!(
+                                            "{raw_host_display}:{remote_port} -> {actual_peer}"
+                                        )),
                                     );
                                     register_and_bridge_host_tcp_tunnel(
                                         &table_clone,
@@ -10833,25 +11182,12 @@ async fn handle_rpc_text(
                                         ctrl_tx_dial,
                                     );
                                 }
-                                Ok(Err(e)) => {
+                                Err((code, message)) => {
                                     let _ = rpc_tx_err.send((
                                         req_id,
                                         vec![KrpRpcMessage::Error {
-                                            code: "TUNNEL_CONNECT_FAILED".into(),
-                                            message: format!(
-                                                "unable to connect to {raw_host_display}:{remote_port}: {e}"
-                                            ),
-                                        }],
-                                    ));
-                                }
-                                Err(_) => {
-                                    let _ = rpc_tx_err.send((
-                                        req_id,
-                                        vec![KrpRpcMessage::Error {
-                                            code: "TUNNEL_CONNECT_TIMEOUT".into(),
-                                            message: format!(
-                                                "connection to {raw_host_display}:{remote_port} timed out after 6s"
-                                            ),
+                                            code: code.into(),
+                                            message,
                                         }],
                                     ));
                                 }
@@ -10888,6 +11224,137 @@ async fn handle_rpc_text(
                         Vec::new()
                     }
                 }
+            }
+        }
+        KrpRpcRequest::ProbeTcpTunnel {
+            target_id,
+            remote_host,
+            remote_port,
+        } => {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
+            let tunnel_scope = backend.port_mapping_scope();
+            let raw_host_display = remote_host.trim().to_owned();
+            let clean_host = raw_host_display
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            if e2ee_transcript_id.is_none() {
+                vec![KrpRpcMessage::Error {
+                    code: "E2EE_REQUIRED".into(),
+                    message: "ProbeTcpTunnel requires an established E2EE session".into(),
+                }]
+            } else if !user_logged_in || (screen_locked && !*terminal_access_verified) {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
+                }]
+            } else if is_cross_account_guest(
+                authenticated_account_user_id.as_deref(),
+                backend.bound_account_user_id(),
+            ) {
+                backend.on_security_event(
+                    "port_mapping_guest_blocked",
+                    session_id,
+                    Some(&clean_host),
+                );
+                vec![KrpRpcMessage::TcpTunnelProbeResult {
+                    reachable: false,
+                    resolved_addr: None,
+                    latency_ms: 0,
+                    error_code: Some("HOST_GUEST_BLOCKED".into()),
+                    error_message: Some(
+                        "HOST_GUEST_BLOCKED: cross-account sessions cannot use port mapping".into(),
+                    ),
+                }]
+            } else if !backend.allows_port_mapping() || tunnel_scope == "disabled" {
+                vec![KrpRpcMessage::TcpTunnelProbeResult {
+                    reachable: false,
+                    resolved_addr: None,
+                    latency_ms: 0,
+                    error_code: Some("HOST_POLICY_DISABLED".into()),
+                    error_message: Some(
+                        "HOST_POLICY_DISABLED: TCP port mapping is disabled on this host".into(),
+                    ),
+                }]
+            } else if remote_port == 0 || clean_host.is_empty() {
+                vec![KrpRpcMessage::TcpTunnelProbeResult {
+                    reachable: false,
+                    resolved_addr: None,
+                    latency_ms: 0,
+                    error_code: Some("INVALID_ARGUMENT".into()),
+                    error_message: Some(
+                        "INVALID_ARGUMENT: remote_host and remote_port (1..=65535) must be valid".into(),
+                    ),
+                }]
+            } else {
+                let backend_clone = Arc::clone(backend);
+                let sid_owned = session_id.to_owned();
+                let scope_owned = tunnel_scope.to_owned();
+                let rpc_tx_probe = async_rpc_tx.clone();
+                tokio::spawn(async move {
+                    let resolved_addrs = match resolve_and_validate_tcp_tunnel_targets(
+                        &backend_clone,
+                        &sid_owned,
+                        &raw_host_display,
+                        &clean_host,
+                        remote_port,
+                        &scope_owned,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    {
+                        Ok(addrs) => addrs,
+                        Err((code, message)) => {
+                            let _ = rpc_tx_probe.send((
+                                req_id,
+                                vec![KrpRpcMessage::TcpTunnelProbeResult {
+                                    reachable: false,
+                                    resolved_addr: None,
+                                    latency_ms: 0,
+                                    error_code: Some(code.into()),
+                                    error_message: Some(message),
+                                }],
+                            ));
+                            return;
+                        }
+                    };
+
+                    let t0 = Instant::now();
+                    let reply = match connect_tcp_tunnel_candidates(
+                        &resolved_addrs,
+                        &raw_host_display,
+                        remote_port,
+                        Duration::from_secs(3),
+                        Duration::from_millis(1500),
+                    )
+                    .await
+                    {
+                        Ok((tcp, connected_peer)) => {
+                            let actual_peer = tcp.peer_addr().unwrap_or(connected_peer);
+                            let latency_ms = t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                            drop(tcp);
+                            KrpRpcMessage::TcpTunnelProbeResult {
+                                reachable: true,
+                                resolved_addr: Some(actual_peer.to_string()),
+                                latency_ms,
+                                error_code: None,
+                                error_message: None,
+                            }
+                        }
+                        Err((code, message)) => {
+                            let latency_ms = t0.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                            KrpRpcMessage::TcpTunnelProbeResult {
+                                reachable: false,
+                                resolved_addr: None,
+                                latency_ms,
+                                error_code: Some(code.into()),
+                                error_message: Some(message),
+                            }
+                        }
+                    };
+                    let _ = rpc_tx_probe.send((req_id, vec![reply]));
+                });
+                Vec::new()
             }
         }
         KrpRpcRequest::CheckRemoteSelfUpdate => {
@@ -15593,14 +16060,14 @@ mod tests {
     async fn host_tcp_tunnel_sliding_window_half_close_and_64_stream_cap_over_duplex() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // 1. Verify strict 64-stream `SESSION_LIMIT` reservation cap + RAII slot release
+        // 1. Verify strict 128-stream `SESSION_LIMIT` reservation cap + RAII slot release
         let table = HostSessionTcpTunnels::new();
         let mut guards = Vec::with_capacity(MAX_CONCURRENT_TCP_TUNNELS);
         for sid in 1..=(MAX_CONCURRENT_TCP_TUNNELS as u32) {
             guards.push(
                 table
                     .try_reserve_dial(sid)
-                    .expect("slot <= 64 must succeed"),
+                    .expect("slot <= MAX_CONCURRENT_TCP_TUNNELS must succeed"),
             );
         }
         match table.try_reserve_dial(999) {
@@ -15608,7 +16075,7 @@ mod tests {
                 assert_eq!(code, "SESSION_LIMIT");
                 assert!(msg.starts_with("SESSION_LIMIT:"));
             }
-            Ok(_) => panic!("65th concurrent TCP tunnel stream must fail with SESSION_LIMIT"),
+            Ok(_) => panic!("(MAX_CONCURRENT_TCP_TUNNELS + 1)th stream must fail with SESSION_LIMIT"),
         }
         drop(guards);
 
@@ -16005,6 +16472,963 @@ mod tests {
         client.disconnect();
         let _ = echo_stop_tx.send(true);
         let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn cross_account_guest_helper_handles_offline_private_and_cloud_bound_hosts() {
+        assert!(!is_cross_account_guest(None, None));
+        assert!(!is_cross_account_guest(Some("guest-1"), None));
+        assert!(!is_cross_account_guest(None, Some("   ".into())));
+        assert!(!is_cross_account_guest(
+            Some("guest-1"),
+            Some("private:self-hosted-room".into())
+        ));
+        assert!(!is_cross_account_guest(
+            Some("owner-42"),
+            Some("owner-42".into())
+        ));
+        assert!(is_cross_account_guest(None, Some("owner-42".into())));
+        assert!(is_cross_account_guest(
+            Some("guest-99"),
+            Some("owner-42".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn port_mapping_decoupled_socks5_probe_self_port_guest_block_and_error_surface_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct PortMapTestHost {
+            host_id: String,
+            staging: PathBuf,
+            allow_terminal: bool,
+            allow_port_map: bool,
+            scope: &'static str,
+            bound_uid: Option<String>,
+            events: std::sync::Mutex<Vec<String>>,
+            stream_counts: std::sync::Mutex<Vec<u32>>,
+        }
+
+        impl RemoteHostBackend for PortMapTestHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "PortMapHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                self.bound_uid.clone()
+            }
+            fn allows_remote_terminal(&self) -> bool {
+                self.allow_terminal
+            }
+            fn allows_port_mapping(&self) -> bool {
+                self.allow_port_map
+            }
+            fn port_mapping_scope(&self) -> &'static str {
+                if self.allow_port_map {
+                    self.scope
+                } else {
+                    "disabled"
+                }
+            }
+            fn on_port_mapping_streams_changed(&self, active_streams: u32) {
+                if let Ok(mut g) = self.stream_counts.lock() {
+                    g.push(active_streams);
+                }
+            }
+            fn on_security_event(&self, event: &str, _session_id: &str, _detail: Option<&str>) {
+                if let Ok(mut g) = self.events.lock() {
+                    g.push(event.to_owned());
+                }
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // Spawn local TCP echo server on 127.0.0.1:0 + find a guaranteed-closed port for ConnectionRefused tests
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let (echo_stop_tx, mut echo_stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = echo_stop_rx.changed() => break,
+                    r = echo_listener.accept() => match r {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(accepted);
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) => {
+                                let _ = w.write_all(b"-PM-OK").await;
+                                let _ = w.shutdown().await;
+                                break;
+                            }
+                            Ok(n) => {
+                                if w.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_pm_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&stage_dir);
+
+        // Part A: Terminal disabled, Port mapping enabled (`routable`), offline host (`bound_uid: None`)
+        let host_a = Arc::new(PortMapTestHost {
+            host_id: format!("host-pm-a-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            allow_terminal: false,
+            allow_port_map: true,
+            scope: "routable",
+            bound_uid: None,
+            events: std::sync::Mutex::new(Vec::new()),
+            stream_counts: std::sync::Mutex::new(Vec::new()),
+        });
+        let (shut_a_tx, shut_a_rx) = watch::channel(false);
+        let port_a = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host_a) as Arc<dyn RemoteHostBackend>,
+            shut_a_rx,
+        )
+        .unwrap();
+        let client_a = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port_a}"),
+            "PmCtrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect to port-mapping host");
+
+        // 1. ProbeTcpTunnel: reachable, refused, SSRF, self-port 17581
+        let probe_ok = client_a
+            .probe_tcp_tunnel("primary", "127.0.0.1", echo_port)
+            .await
+            .expect("probe reachable");
+        assert!(probe_ok.reachable);
+        assert!(probe_ok.resolved_addr.is_some());
+        assert!(probe_ok.error_code.is_none());
+
+        let probe_refused = client_a
+            .probe_tcp_tunnel("primary", "127.0.0.1", closed_port)
+            .await
+            .expect("probe refused returns structured outcome");
+        assert!(!probe_refused.reachable);
+        assert_eq!(
+            probe_refused.error_code.as_deref(),
+            Some("TARGET_CONNECT_REFUSED")
+        );
+
+        let probe_self = client_a
+            .probe_tcp_tunnel("primary", "127.0.0.1", 17581)
+            .await
+            .expect("probe self port returns structured outcome");
+        assert!(!probe_self.reachable);
+        assert_eq!(
+            probe_self.error_code.as_deref(),
+            Some("PERM_TUNNEL_TARGET_BLOCKED")
+        );
+
+        let open_self_err = client_a
+            .call_rpc(
+                KrpRpcRequest::OpenTcpTunnel {
+                    stream_id: 70_001,
+                    target_id: "primary".into(),
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: 17581,
+                    mcp_origin: false,
+                },
+                5,
+            )
+            .await
+            .expect_err("self port 17581 must be blocked");
+        assert!(open_self_err.starts_with("PERM_TUNNEL_TARGET_BLOCKED:"));
+        assert!(
+            host_a
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "tcp_tunnel_self_port_blocked")
+        );
+
+        // 2. TCP forward error surface (`last_error_code` + `on_state_change`) on refused port
+        let state_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc_cb = Arc::clone(&state_changes);
+        let refused_fwd = client_a
+            .open_local_port_forward_ext(
+                "primary",
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                closed_port,
+                Some("refused-check".into()),
+                None,
+                crate::client::PortForwardMode::Tcp,
+                crate::client::TunnelOrigin::UserRule("rule-refused".into()),
+                4,
+                Some(Arc::new(move || {
+                    sc_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })),
+            )
+            .await
+            .expect("open refused forward");
+        assert_eq!(refused_fwd.mode, "tcp");
+        assert_eq!(refused_fwd.origin, "user_rule");
+        assert_eq!(refused_fwd.rule_id.as_deref(), Some("rule-refused"));
+        assert_eq!(refused_fwd.max_streams, 4);
+
+        let mut refused_sock = tokio::net::TcpStream::connect(("127.0.0.1", refused_fwd.local_port))
+            .await
+            .unwrap();
+        let mut tmp_buf = [0u8; 32];
+        let _ = tokio::time::timeout(Duration::from_secs(3), refused_sock.read(&mut tmp_buf)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let listed_refused = client_a.list_local_port_forwards();
+        let rec = listed_refused
+            .iter()
+            .find(|f| f.tunnel_id == refused_fwd.tunnel_id)
+            .unwrap();
+        assert_eq!(
+            rec.last_error_code.as_deref(),
+            Some("TARGET_CONNECT_REFUSED")
+        );
+        assert!(state_changes.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        client_a.close_local_port_forward(Some(&refused_fwd.tunnel_id));
+
+        // 3. Per-rule `max_streams = 2` enforcement + `on_port_mapping_streams_changed`
+        let cap_fwd = client_a
+            .open_local_port_forward_ext(
+                "primary",
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                echo_port,
+                None,
+                None,
+                crate::client::PortForwardMode::Tcp,
+                crate::client::TunnelOrigin::UserRule("rule-cap".into()),
+                2,
+                None,
+            )
+            .await
+            .expect("open capped forward");
+        let mut s1 = tokio::net::TcpStream::connect(("127.0.0.1", cap_fwd.local_port))
+            .await
+            .unwrap();
+        s1.write_all(b"ping1").await.unwrap();
+        let mut s2 = tokio::net::TcpStream::connect(("127.0.0.1", cap_fwd.local_port))
+            .await
+            .unwrap();
+        s2.write_all(b"ping2").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // 3rd concurrent stream exceeds max_streams=2 and must be dropped promptly
+        let mut s3 = tokio::net::TcpStream::connect(("127.0.0.1", cap_fwd.local_port))
+            .await
+            .unwrap();
+        let mut b3 = [0u8; 16];
+        let r3 = tokio::time::timeout(Duration::from_secs(2), s3.read(&mut b3))
+            .await
+            .expect("3rd stream dropped by max_streams cap");
+        assert!(matches!(r3, Ok(0) | Err(_)));
+        drop(s1);
+        drop(s2);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            host_a
+                .stream_counts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&c| c >= 1)
+        );
+        client_a.close_local_port_forward(Some(&cap_fwd.tunnel_id));
+
+        // 4. SOCKS5 dynamic proxy: IPv4, Domain, non-CONNECT 0x07, refused 0x05 + last_error + clear
+        let socks_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let socks_cb = Arc::clone(&socks_changes);
+        let socks_fwd = client_a
+            .open_local_port_forward_ext(
+                "primary",
+                "127.0.0.1",
+                0,
+                "",
+                0,
+                Some("socks5-gw".into()),
+                None,
+                crate::client::PortForwardMode::Socks5,
+                crate::client::TunnelOrigin::UserRule("rule-socks".into()),
+                8,
+                Some(Arc::new(move || {
+                    socks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })),
+            )
+            .await
+            .expect("open socks5 listener");
+        assert_eq!(socks_fwd.mode, "socks5");
+        assert_eq!(socks_fwd.remote_port, 0);
+
+        // 4a. Refused port via SOCKS5 -> REP=0x05 + last_error_code = TARGET_CONNECT_REFUSED
+        {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", socks_fwd.local_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x00]);
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&closed_port.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[0], 0x05);
+            assert_eq!(rep[1], 0x05);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let snap_err = client_a
+            .list_local_port_forwards()
+            .into_iter()
+            .find(|f| f.tunnel_id == socks_fwd.tunnel_id)
+            .unwrap();
+        assert_eq!(
+            snap_err.last_error_code.as_deref(),
+            Some("TARGET_CONNECT_REFUSED")
+        );
+
+        // 4b. IPv4 CONNECT succeeds + clears last_error
+        {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", socks_fwd.local_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x00]);
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&echo_port.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(&rep[..2], &[0x05, 0x00]);
+            c.write_all(b"hello-socks5-v4").await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"hello-socks5-v4-PM-OK");
+        }
+        let snap_cleared = client_a
+            .list_local_port_forwards()
+            .into_iter()
+            .find(|f| f.tunnel_id == socks_fwd.tunnel_id)
+            .unwrap();
+        assert!(snap_cleared.last_error_code.is_none());
+
+        // 4c. Domain ATYP=0x03 ("localhost") CONNECT succeeds
+        {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", socks_fwd.local_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            let domain = b"localhost";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+            req.extend_from_slice(domain);
+            req.extend_from_slice(&echo_port.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(&rep[..2], &[0x05, 0x00]);
+            c.write_all(b"hello-socks5-dom").await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"hello-socks5-dom-PM-OK");
+        }
+
+        // 4d. Non-CONNECT (CMD=0x02 BIND) rejected with REP=0x07
+        {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", socks_fwd.local_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            c.read_exact(&mut m).await.unwrap();
+            c.write_all(&[0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x07);
+        }
+
+        client_a.close_local_port_forward(Some(&socks_fwd.tunnel_id));
+        client_a.disconnect();
+        let _ = shut_a_tx.send(true);
+
+        // Part B: Cross-account guest block (`bound_uid: Some("owner-u1")`, no matching lease)
+        let host_b = Arc::new(PortMapTestHost {
+            host_id: format!("host-pm-b-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            allow_terminal: true,
+            allow_port_map: true,
+            scope: "routable",
+            bound_uid: Some("owner-u1".into()),
+            events: std::sync::Mutex::new(Vec::new()),
+            stream_counts: std::sync::Mutex::new(Vec::new()),
+        });
+        let (shut_b_tx, shut_b_rx) = watch::channel(false);
+        let port_b = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host_b) as Arc<dyn RemoteHostBackend>,
+            shut_b_rx,
+        )
+        .unwrap();
+        let client_b = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port_b}"),
+            "GuestCtrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect guest with PIN");
+        let guest_targets = client_b.cached_targets();
+        assert_eq!(guest_targets.len(), 1);
+        let guest_pm = guest_targets[0]
+            .capabilities
+            .port_mapping
+            .as_ref()
+            .expect("guest Welcome.targets includes clamped port_mapping");
+        assert!(guest_pm.guest_blocked);
+        assert!(!guest_pm.supported);
+        assert_eq!(guest_pm.scope, "disabled");
+        let guest_term = guest_targets[0]
+            .capabilities
+            .terminal
+            .as_ref()
+            .expect("terminal capabilities present");
+        assert!(!guest_term.supports_tcp_tunnel);
+        assert_eq!(guest_term.tcp_tunnel_scope, "disabled");
+        let guest_open_err = client_b
+            .call_rpc(
+                KrpRpcRequest::OpenTcpTunnel {
+                    stream_id: 70_002,
+                    target_id: "primary".into(),
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: echo_port,
+                    mcp_origin: false,
+                },
+                5,
+            )
+            .await
+            .expect_err("guest session must be blocked");
+        assert!(guest_open_err.starts_with("HOST_GUEST_BLOCKED:"));
+        let guest_probe = client_b
+            .probe_tcp_tunnel("primary", "127.0.0.1", echo_port)
+            .await
+            .expect("guest probe returns structured result");
+        assert!(!guest_probe.reachable);
+        assert_eq!(
+            guest_probe.error_code.as_deref(),
+            Some("HOST_GUEST_BLOCKED")
+        );
+        assert!(
+            host_b
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "port_mapping_guest_blocked")
+        );
+        client_b.disconnect();
+        let _ = shut_b_tx.send(true);
+
+        // Part C: Host policy disabled (`allows_port_mapping == false`)
+        let host_c = Arc::new(PortMapTestHost {
+            host_id: format!("host-pm-c-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            allow_terminal: true,
+            allow_port_map: false,
+            scope: "disabled",
+            bound_uid: None,
+            events: std::sync::Mutex::new(Vec::new()),
+            stream_counts: std::sync::Mutex::new(Vec::new()),
+        });
+        let (shut_c_tx, shut_c_rx) = watch::channel(false);
+        let port_c = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host_c) as Arc<dyn RemoteHostBackend>,
+            shut_c_rx,
+        )
+        .unwrap();
+        let client_c = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port_c}"),
+            "DisabledCtrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect disabled host");
+        let disabled_err = client_c
+            .call_rpc(
+                KrpRpcRequest::OpenTcpTunnel {
+                    stream_id: 70_003,
+                    target_id: "primary".into(),
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: echo_port,
+                    mcp_origin: false,
+                },
+                5,
+            )
+            .await
+            .expect_err("disabled port mapping must reject");
+        assert!(disabled_err.starts_with("HOST_POLICY_DISABLED:"));
+        let disabled_probe = client_c
+            .probe_tcp_tunnel("primary", "127.0.0.1", echo_port)
+            .await
+            .expect("disabled probe");
+        assert!(!disabled_probe.reachable);
+        assert_eq!(
+            disabled_probe.error_code.as_deref(),
+            Some("HOST_POLICY_DISABLED")
+        );
+        client_c.disconnect();
+        let _ = shut_c_tx.send(true);
+
+        let _ = echo_stop_tx.send(true);
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn apply_session_port_mapping_policy_clamps_guest_targets() {
+        let mut targets = vec![RemoteTargetSummary {
+            id: "primary".into(),
+            name: "Primary".into(),
+            status: "online".into(),
+            resolution: (1920, 1080),
+            refresh_rate: 60,
+            android_api: None,
+            capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                kuku_proto::RemoteNodeKind::MacOsDesktop,
+                1,
+                60,
+            ),
+            battery_percent: None,
+        }];
+
+        // Non-guest leaves capabilities untouched
+        let orig_pm = targets[0].capabilities.port_mapping.clone();
+        let orig_term_tunnel = targets[0]
+            .capabilities
+            .terminal
+            .as_ref()
+            .unwrap()
+            .supports_tcp_tunnel;
+        apply_session_port_mapping_policy_to_targets(&mut targets, false);
+        assert_eq!(targets[0].capabilities.port_mapping, orig_pm);
+        assert_eq!(
+            targets[0]
+                .capabilities
+                .terminal
+                .as_ref()
+                .unwrap()
+                .supports_tcp_tunnel,
+            orig_term_tunnel
+        );
+
+        // Cross-account guest clamps both port_mapping and legacy terminal tunnel flags
+        apply_session_port_mapping_policy_to_targets(&mut targets, true);
+        let pm = targets[0]
+            .capabilities
+            .port_mapping
+            .as_ref()
+            .expect("guest port_mapping capability set");
+        assert!(pm.guest_blocked);
+        assert!(!pm.supported);
+        assert_eq!(pm.scope, "disabled");
+        assert!(!pm.supports_probe);
+        assert!(!pm.supports_socks5_via_tcp);
+        assert_eq!(pm.max_concurrent_streams, 0);
+        let term = targets[0].capabilities.terminal.as_ref().unwrap();
+        assert!(!term.supports_tcp_tunnel);
+        assert_eq!(term.tcp_tunnel_scope, "disabled");
+    }
+
+    #[tokio::test]
+    async fn host_tcp_tunnels_enforce_live_policy_resets_streams_without_closing_session() {
+        let table = HostSessionTcpTunnels::new();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ServerCtrlOutbound>();
+
+        // 1. Register loopback stream (sid=10) and non-loopback routable stream (sid=11)
+        let (loop_host, _loop_peer) = tokio::io::duplex(4096);
+        let resv_loop = table.try_reserve_dial(10).unwrap();
+        register_and_bridge_host_tcp_tunnel(
+            &table,
+            resv_loop,
+            10,
+            "127.0.0.1:8080".parse().unwrap(),
+            Some(10),
+            loop_host,
+            ctrl_tx.clone(),
+        );
+        let _ = ctrl_rx.recv().await.unwrap();
+
+        let (routable_host, _routable_peer) = tokio::io::duplex(4096);
+        let resv_routable = table.try_reserve_dial(11).unwrap();
+        register_and_bridge_host_tcp_tunnel(
+            &table,
+            resv_routable,
+            11,
+            "10.0.0.5:8080".parse().unwrap(),
+            Some(11),
+            routable_host,
+            ctrl_tx.clone(),
+        );
+        let _ = ctrl_rx.recv().await.unwrap();
+
+        // 2. Narrow scope to `loopback_only`: non-loopback stream 11 must RST, loopback stream 10 stays!
+        table.enforce_live_policy(true, "loopback_only", &ctrl_tx);
+        let mut saw_rst_11 = false;
+        while let Ok(item) = ctrl_rx.try_recv() {
+            if let ServerCtrlOutbound::Binary(bin) = item
+                && bin.first().copied() == Some(kuku_proto::OP_TUNNEL_CLOSE)
+            {
+                let pkt = kuku_proto::TunnelClosePacket::decode(&bin).unwrap();
+                if pkt.stream_id == 11 && pkt.is_reset() {
+                    saw_rst_11 = true;
+                } else if pkt.stream_id == 10 {
+                    panic!("loopback stream 10 should not be reset under loopback_only");
+                }
+            }
+        }
+        assert!(saw_rst_11, "expected OP_TUNNEL_CLOSE RST for non-loopback stream 11");
+        assert!(table.streams.lock().unwrap().contains_key(&10));
+        assert!(!table.streams.lock().unwrap().contains_key(&11));
+
+        // 3. Disable port mapping completely: remaining stream 10 must RST, session remains open!
+        table.enforce_live_policy(false, "disabled", &ctrl_tx);
+        let mut saw_rst_10 = false;
+        while let Ok(item) = ctrl_rx.try_recv() {
+            if let ServerCtrlOutbound::Binary(bin) = item
+                && bin.first().copied() == Some(kuku_proto::OP_TUNNEL_CLOSE)
+            {
+                let pkt = kuku_proto::TunnelClosePacket::decode(&bin).unwrap();
+                if pkt.stream_id == 10 && pkt.is_reset() {
+                    saw_rst_10 = true;
+                }
+            }
+        }
+        assert!(saw_rst_10, "expected OP_TUNNEL_CLOSE RST for stream 10 on disable");
+        assert!(table.streams.lock().unwrap().is_empty());
+        assert!(
+            !table
+                .session_closed
+                .load(std::sync::atomic::Ordering::Acquire),
+            "enforce_live_policy must NOT set session_closed"
+        );
+        // Reservation still works (if policy is later re-enabled, session was never killed)
+        let resv_after = table.try_reserve_dial(12).expect("session not killed");
+        drop(resv_after);
+    }
+
+    #[tokio::test]
+    async fn live_policy_revocation_over_krp_session_resets_tunnel_without_dropping_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct RevokeTestHost {
+            host_id: String,
+            staging: PathBuf,
+            allow_port_map: std::sync::atomic::AtomicBool,
+            topo_epoch: std::sync::atomic::AtomicU64,
+            events: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        }
+        impl RemoteHostBackend for RevokeTestHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "RevokeHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("135790")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "135790",
+                ))
+            }
+            fn allows_remote_terminal(&self) -> bool {
+                true
+            }
+            fn allows_port_mapping(&self) -> bool {
+                self.allow_port_map
+                    .load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn port_mapping_scope(&self) -> &'static str {
+                if self.allows_port_mapping() {
+                    "routable"
+                } else {
+                    "disabled"
+                }
+            }
+            fn targets_topology_epoch(&self) -> u64 {
+                self.topo_epoch.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn on_security_event(&self, event: &str, _session_id: &str, detail: Option<&str>) {
+                if let Ok(mut g) = self.events.lock() {
+                    g.push((event.to_owned(), detail.map(str::to_owned)));
+                }
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let (echo_stop_tx, mut echo_stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                let sock = tokio::select! {
+                    _ = echo_stop_rx.changed() => break,
+                    r = echo_listener.accept() => match r {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(sock);
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 || w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_revoke_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&stage_dir);
+        let host = Arc::new(RevokeTestHost {
+            host_id: format!("host-revoke-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            allow_port_map: std::sync::atomic::AtomicBool::new(true),
+            topo_epoch: std::sync::atomic::AtomicU64::new(1),
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let krp_port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+        let client = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{krp_port}"),
+            "RevokeCtrl",
+            "macos",
+            Some("135790".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let fwd = client
+            .open_local_port_forward(
+                "primary",
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                echo_port,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", fwd.local_port))
+            .await
+            .unwrap();
+        sock.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        sock.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
+        assert!(
+            host.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(ev, detail)| ev == "tcp_tunnel_open"
+                    && detail.as_deref().is_some_and(|d| d.contains("->"))),
+            "expected tcp_tunnel_open security audit event with resolved peer"
+        );
+
+        // Revoke port mapping policy dynamically and bump topology epoch
+        host.allow_port_map
+            .store(false, std::sync::atomic::Ordering::Release);
+        host.topo_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        let mut eof_buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut eof_buf))
+            .await
+            .expect("revoked tunnel stream must close promptly");
+        assert!(matches!(read_res, Ok(0) | Err(_)));
+        assert!(
+            client.is_connected(),
+            "KRP session must remain connected after tunnel policy revocation"
+        );
+
+        client.close_local_port_forward(Some(&fwd.tunnel_id));
+        client.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = echo_stop_tx.send(true);
         let _ = fs::remove_dir_all(&stage_dir);
     }
 

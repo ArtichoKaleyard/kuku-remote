@@ -4,6 +4,7 @@ import {
   type ThemePreferencesV2,
 } from "../theme/themeEngine";
 import type {
+  PortMappingRule,
   RelayConnectionMode,
   RelayLinkMode,
   SelfHostedRelayNode,
@@ -51,12 +52,20 @@ export interface SyncedSelfHostedRelaysEnvelope {
   deletedIds?: Record<string, number>;
 }
 
+export interface SyncedPortMappingEnvelope {
+  enabled: boolean;
+  updatedAtMs: number;
+  rules: PortMappingRule[];
+  deletedIds?: Record<string, number>;
+}
+
 export interface CloudClientPreferencesPayload {
   version: 1;
   updatedAtMs: number;
   theme?: ThemePreferencesV2;
   devices?: DeviceUserMetaMap;
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope;
+  portMapping?: SyncedPortMappingEnvelope;
 }
 
 export const DEVICE_META_STORAGE_KEY = "kuku-remote-device-meta-v1";
@@ -293,10 +302,20 @@ export async function buildSyncedSelfHostedRelaysEnvelope(opts: {
   };
 }
 
+const MAX_CLOUD_CLIENT_PREFS_BYTES = 28 * 1024;
+
+function measureUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  return text.length * 2;
+}
+
 export function serializeCloudClientPreferences(
   theme: ThemePreferencesV2,
   devices: DeviceUserMetaMap,
-  selfHostedRelays?: SyncedSelfHostedRelaysEnvelope
+  selfHostedRelays?: SyncedSelfHostedRelaysEnvelope,
+  portMapping?: SyncedPortMappingEnvelope
 ): string {
   // Prune empty tombstones older than active entries to keep payload compact (< 16 KiB)
   const compactDevices: DeviceUserMetaMap = {};
@@ -317,7 +336,51 @@ export function serializeCloudClientPreferences(
   if (selfHostedRelays && selfHostedRelays.enabled) {
     payload.selfHostedRelays = selfHostedRelays;
   }
-  return JSON.stringify(payload);
+  if (portMapping && portMapping.enabled) {
+    payload.portMapping = {
+      enabled: true,
+      updatedAtMs: portMapping.updatedAtMs,
+      rules: portMapping.rules.map((r) => ({ ...r })),
+      deletedIds: portMapping.deletedIds ? { ...portMapping.deletedIds } : undefined,
+    };
+  }
+
+  let serialized = JSON.stringify(payload);
+  if (payload.portMapping && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+    const deletedIdsMap = payload.portMapping.deletedIds;
+    if (deletedIdsMap) {
+      const oldestDeleted = Object.entries(deletedIdsMap).sort((a, b) => a[1] - b[1]);
+      while (oldestDeleted.length > 0 && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
+        const next = oldestDeleted.shift();
+        if (next) {
+          delete deletedIdsMap[next[0]];
+        }
+        if (oldestDeleted.length === 0) {
+          payload.portMapping.deletedIds = undefined;
+        }
+        serialized = JSON.stringify(payload);
+      }
+    }
+    while (
+      measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES &&
+      payload.portMapping.rules.length > 0
+    ) {
+      let oldestDisabledIdx = -1;
+      let oldestTs = Infinity;
+      for (let i = 0; i < payload.portMapping.rules.length; i += 1) {
+        const rule = payload.portMapping.rules[i];
+        if (!rule.enabled && rule.updated_at_ms <= oldestTs) {
+          oldestTs = rule.updated_at_ms;
+          oldestDisabledIdx = i;
+        }
+      }
+      if (oldestDisabledIdx < 0) break;
+      payload.portMapping.rules.splice(oldestDisabledIdx, 1);
+      serialized = JSON.stringify(payload);
+    }
+  }
+
+  return serialized;
 }
 
 function sanitizeSyncedRelaysEnvelope(
@@ -387,6 +450,106 @@ function sanitizeSyncedRelaysEnvelope(
   };
 }
 
+function sanitizeSyncedPortMappingEnvelope(
+  raw: unknown
+): SyncedPortMappingEnvelope | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Partial<SyncedPortMappingEnvelope>;
+  if (typeof rec.enabled !== "boolean") return undefined;
+  const updatedAtMs =
+    typeof rec.updatedAtMs === "number" && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs >= 0
+      ? Math.trunc(rec.updatedAtMs)
+      : 0;
+  const rules: PortMappingRule[] = Array.isArray(rec.rules)
+    ? rec.rules
+        .filter((item): item is PortMappingRule => {
+          if (!item || typeof item !== "object") return false;
+          if (typeof item.rule_id !== "string" || !item.rule_id.trim()) return false;
+          if (typeof item.device_id !== "string" || !item.device_id.trim()) return false;
+          if (
+            typeof item.local_port !== "number" ||
+            !Number.isInteger(item.local_port) ||
+            item.local_port < 1 ||
+            item.local_port > 65535
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .slice(0, 160)
+        .map((item, idx) => {
+          const mode = item.mode === "socks5" ? "socks5" : "tcp";
+          const targetPortRaw =
+            typeof item.target_port === "number" && Number.isInteger(item.target_port)
+              ? item.target_port
+              : 0;
+          const maxStreamsRaw =
+            typeof item.max_streams === "number" && Number.isInteger(item.max_streams)
+              ? item.max_streams
+              : 32;
+          return {
+            rule_id: item.rule_id.trim().slice(0, 64),
+            device_id: item.device_id.trim().slice(0, 96),
+            name:
+              typeof item.name === "string" && item.name.trim()
+                ? item.name.trim().slice(0, 48)
+                : `Rule ${idx + 1}`,
+            mode,
+            bind_ip:
+              typeof item.bind_ip === "string" && item.bind_ip.trim()
+                ? item.bind_ip.trim().slice(0, 64)
+                : "127.0.0.1",
+            local_port: item.local_port,
+            target_host:
+              typeof item.target_host === "string" && item.target_host.trim()
+                ? item.target_host.trim().slice(0, 128)
+                : "127.0.0.1",
+            target_port: Math.max(0, Math.min(65535, targetPortRaw)),
+            enabled: Boolean(item.enabled),
+            auto_start: item.auto_start !== false,
+            max_streams: Math.max(1, Math.min(64, maxStreamsRaw)),
+            preset_tag:
+              typeof item.preset_tag === "string" && item.preset_tag.trim()
+                ? item.preset_tag.trim().slice(0, 32)
+                : null,
+            sort_order:
+              typeof item.sort_order === "number" && Number.isFinite(item.sort_order)
+                ? Math.trunc(item.sort_order)
+                : idx,
+            created_at_ms:
+              typeof item.created_at_ms === "number" && Number.isFinite(item.created_at_ms)
+                ? Math.trunc(item.created_at_ms)
+                : 0,
+            updated_at_ms:
+              typeof item.updated_at_ms === "number" && Number.isFinite(item.updated_at_ms)
+                ? Math.trunc(item.updated_at_ms)
+                : 0,
+          };
+        })
+    : [];
+
+  let deletedIds: Record<string, number> | undefined;
+  if (rec.deletedIds && typeof rec.deletedIds === "object") {
+    const entries = Object.entries(rec.deletedIds)
+      .filter(([id, ts]) => Boolean(id) && typeof ts === "number" && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 128);
+    if (entries.length > 0) {
+      deletedIds = {};
+      for (const [id, ts] of entries) {
+        deletedIds[id] = Math.trunc(ts);
+      }
+    }
+  }
+
+  return {
+    enabled: rec.enabled,
+    updatedAtMs,
+    rules,
+    deletedIds,
+  };
+}
+
 export function parseCloudClientPreferences(
   rawJson: string | null | undefined
 ): CloudClientPreferencesPayload | null {
@@ -401,6 +564,7 @@ export function parseCloudClientPreferences(
       devices:
         parsed.devices && typeof parsed.devices === "object" ? parsed.devices : undefined,
       selfHostedRelays: sanitizeSyncedRelaysEnvelope(parsed.selfHostedRelays),
+      portMapping: sanitizeSyncedPortMappingEnvelope(parsed.portMapping),
     };
   } catch {
     return null;

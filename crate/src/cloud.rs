@@ -1913,6 +1913,48 @@ fn is_relay_open_target_allowed(
     true
 }
 
+/// Builds the host's outbound WebSocket relay dial URL from a `RelayOpen` directive while
+/// defensively stripping any pre-existing `role` / `token` query parameters so legacy controllers
+/// never trigger `400 Bad Request: duplicate field 'role'` in `kuku-relay`.
+fn build_host_relay_dial_url(relay_ws_url: &str, host_token: &str) -> String {
+    let trimmed = relay_ws_url.trim();
+    let (base, opt_query) = match trimmed.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (trimmed, None),
+    };
+    let mut kept_pairs: Vec<&str> = Vec::new();
+    if let Some(q) = opt_query {
+        for pair in q.split('&') {
+            let clean_pair = pair.trim();
+            if clean_pair.is_empty() {
+                continue;
+            }
+            let key = clean_pair
+                .split_once('=')
+                .map_or(clean_pair, |(k, _)| k)
+                .trim();
+            if key.eq_ignore_ascii_case("role") || key.eq_ignore_ascii_case("token") {
+                continue;
+            }
+            kept_pairs.push(clean_pair);
+        }
+    }
+    let encoded_tok = percent_encode(host_token.trim());
+    if kept_pairs.is_empty() {
+        format!("{base}?role=host&token={encoded_tok}")
+    } else {
+        format!(
+            "{base}?{}&role=host&token={encoded_tok}",
+            kept_pairs.join("&")
+        )
+    }
+}
+
+/// Strips query parameters from a relay WebSocket URL so access tokens never leak into logs.
+fn redact_relay_url_for_log(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
 /// Filters `PunchHoleOffer.peer_addrs` to safe unicast endpoints (`port >= 1024`), preserving up
 /// to 4 same-subnet local RFC1918 LAN endpoints FIRST (for Windows Firewall stateful LAN UDP/TCP
 /// hole-punching) plus up to 8 public WAN IPv4/IPv6 unicast endpoints while dropping broadcast,
@@ -2474,15 +2516,25 @@ impl CloudClient {
             .map_err(|e| format!("invalid cloud refresh response: {}", format_reqwest_error(&e)))
     }
 
-    pub async fn logout(&self, access_token: &str, refresh_token: Option<&str>) -> Result<(), String> {
+    pub async fn logout(
+        &self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<(), String> {
+        let payload = serde_json::json!({
+            "refresh_token": refresh_token.unwrap_or(""),
+            "device_id": device_id.unwrap_or("").trim(),
+            "unbind_device": true,
+        });
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/logout", self.base_url))
-            .bearer_auth(access_token)
-            .json(&serde_json::json!({ "refresh_token": refresh_token.unwrap_or("") }))
-            .send()
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/logout"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
             .await
-            .map_err(|e| format!("cloud logout failed: {e}"))?;
+            .map_err(|e| format!("cloud logout failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -3355,32 +3407,72 @@ impl CloudClient {
             .map_err(|e| format!("invalid enroll redeem JSON: {e}"))
     }
 
+    async fn sign_out_remote_device_once(
+        &self,
+        access_token: &str,
+        caller_platform: &str,
+        target_device_id: &str,
+    ) -> Result<Result<(), String>, reqwest::Error> {
+        let body = CloudRemoteDeviceSignOutRequest {
+            caller_platform: caller_platform.to_owned(),
+        };
+        let encoded_did = percent_encode(target_device_id);
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/mesh/devices/{encoded_did}/signout"))
+                    .bearer_auth(access_token)
+                    .json(&body)
+            })
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Ok(Err(Self::extract_err_message(status, &text)));
+        }
+        Ok(Ok(()))
+    }
+
     pub async fn sign_out_remote_device(
         &self,
         access_token: &str,
         caller_platform: &str,
         target_device_id: &str,
     ) -> Result<(), String> {
-        let resp = self
-            .http
-            .post(format!(
-                "{}/v1/mesh/devices/{}/signout",
-                self.base_url,
-                percent_encode(target_device_id)
-            ))
-            .bearer_auth(access_token)
-            .json(&CloudRemoteDeviceSignOutRequest {
-                caller_platform: caller_platform.to_owned(),
-            })
-            .send()
+        let is_transient_socket_err = |e: &reqwest::Error| {
+            e.is_request() || e.is_body() || e.is_connect() || e.is_timeout()
+        };
+        match self
+            .sign_out_remote_device_once(access_token, caller_platform, target_device_id)
             .await
-            .map_err(|e| format!("remote device signout failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(Self::extract_err_message(status, &text));
+        {
+            Ok(res) => res,
+            Err(first_err) if is_transient_socket_err(&first_err) => {
+                tracing::debug!(
+                    error = %format_reqwest_error(&first_err),
+                    "sign_out_remote_device transient socket error; retrying once with fresh connection"
+                );
+                let fresh_client = Self {
+                    base_url: self.base_url.clone(),
+                    fallback_base_urls: self.fallback_base_urls.clone(),
+                    http: make_fresh_single_shot_http_client(false),
+                    direct_http: make_fresh_single_shot_http_client(true),
+                };
+                match fresh_client
+                    .sign_out_remote_device_once(access_token, caller_platform, target_device_id)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(retry_err) => Err(format!(
+                        "remote device signout failed: {}",
+                        format_reqwest_error(&retry_err)
+                    )),
+                }
+            }
+            Err(e) => Err(format!(
+                "remote device signout failed: {}",
+                format_reqwest_error(&e)
+            )),
         }
-        Ok(())
     }
 }
 
@@ -7589,6 +7681,23 @@ impl CloudMeshHandle {
         (rev, list)
     }
 
+    /// Removes `device_id` from the local cached node directory and advances `nodes_rev` so
+    /// subsequent snapshot fallbacks do not resurrect a removed device.
+    pub fn remove_cached_node(&self, device_id: &str) {
+        let target = device_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.nodes.write() {
+            let before = g.len();
+            g.retain(|n| n.device_id != target);
+            if g.len() != before {
+                self.nodes_rev
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
     pub fn matches_session(&self, cloud_url: &str, access_token: &str) -> bool {
         self.session_cloud_url.trim().trim_end_matches('/')
             == cloud_url.trim().trim_end_matches('/')
@@ -8169,9 +8278,7 @@ fn spawn_cloud_mesh_agent_inner(
                                                 && let Ok(permit) = Arc::clone(&relay_dial_slots).try_acquire_owned()
                                             {
                                                 relay_open_window.push_back(now_inst);
-                                                let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
-                                                let encoded_tok = percent_encode(host_token.trim());
-                                                let host_url = format!("{relay_ws_url}{sep}role=host&token={encoded_tok}");
+                                                let host_url = build_host_relay_dial_url(&relay_ws_url, &host_token);
                                                 if !is_self_hosted && !cloud_is_local {
                                                     crate::ws::mark_public_wan_relay_target(&host_url);
                                                 }
@@ -8225,12 +8332,28 @@ fn spawn_cloud_mesh_agent_inner(
                                                                 }
                                                             }
                                                         });
-                                                        let _ = connect_host_to_relay_ws(
+                                                        if let Err(err) = connect_host_to_relay_ws(
                                                             &host_url,
                                                             backend_clone,
                                                             effective_policy,
                                                         )
-                                                        .await;
+                                                        .await
+                                                        {
+                                                            let safe_url = redact_relay_url_for_log(&host_url);
+                                                            kuku_proto::record_diag(
+                                                                kuku_proto::DiagLevel::Warn,
+                                                                "net.signal",
+                                                                &format!(
+                                                                    "host outbound relay dial failed url={safe_url} self_hosted={is_self_hosted}: {err}"
+                                                                ),
+                                                            );
+                                                            tracing::warn!(
+                                                                url = %safe_url,
+                                                                is_self_hosted,
+                                                                err = %err,
+                                                                "host outbound relay dial failed"
+                                                            );
+                                                        }
                                                         let _ = done_tx.send(true);
                                                         let tx_final = host_meter.tx_bytes.load(std::sync::atomic::Ordering::Relaxed);
                                                         let rx_final = host_meter.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
@@ -8245,13 +8368,27 @@ fn spawn_cloud_mesh_agent_inner(
                                                                 closed: true,
                                                             },
                                                         ).await;
-                                                    } else {
-                                                        let _ = connect_host_to_relay_ws(
-                                                            &host_url,
-                                                            backend_clone,
-                                                            effective_policy,
-                                                        )
-                                                        .await;
+                                                    } else if let Err(err) = connect_host_to_relay_ws(
+                                                        &host_url,
+                                                        backend_clone,
+                                                        effective_policy,
+                                                    )
+                                                    .await
+                                                    {
+                                                        let safe_url = redact_relay_url_for_log(&host_url);
+                                                        kuku_proto::record_diag(
+                                                            kuku_proto::DiagLevel::Warn,
+                                                            "net.signal",
+                                                            &format!(
+                                                                "host outbound relay dial failed url={safe_url} self_hosted={is_self_hosted}: {err}"
+                                                            ),
+                                                        );
+                                                        tracing::warn!(
+                                                            url = %safe_url,
+                                                            is_self_hosted,
+                                                            err = %err,
+                                                            "host outbound relay dial failed"
+                                                        );
                                                     }
                                                 });
                                             } else if !target_ok {
@@ -11005,5 +11142,116 @@ mod tests {
         assert_eq!(second[0].device_id, "node-fresh-1");
 
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn remove_cached_node_updates_snapshot_and_bumps_revision() {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let (reconn_tx, _reconn_rx) = tokio::sync::watch::channel(0u64);
+        let (rereg_tx, _rereg_rx) = tokio::sync::watch::channel(0u64);
+        let handle = CloudMeshHandle {
+            nodes: Arc::new(std::sync::RwLock::new(vec![
+                MeshNodeSummary {
+                    device_id: "pc-1".into(),
+                    user_id: "u1".into(),
+                    display_name: "PC 1".into(),
+                    os_platform: "windows".into(),
+                    node_kind: RemoteNodeKind::WindowsDesktop,
+                    apk_flavor: None,
+                    public_key_hex: None,
+                    online: false,
+                    krp_port: 17582,
+                    lan_addrs: vec![],
+                    wan_addrs: vec![],
+                    requires_pin: false,
+                    targets: vec![],
+                    last_seen_ms: 100,
+                    ext: Default::default(),
+                },
+                MeshNodeSummary {
+                    device_id: "pc-2".into(),
+                    user_id: "u1".into(),
+                    display_name: "PC 2".into(),
+                    os_platform: "macos".into(),
+                    node_kind: RemoteNodeKind::MacOsDesktop,
+                    apk_flavor: None,
+                    public_key_hex: None,
+                    online: true,
+                    krp_port: 17582,
+                    lan_addrs: vec![],
+                    wan_addrs: vec![],
+                    requires_pin: false,
+                    targets: vec![],
+                    last_seen_ms: 200,
+                    ext: Default::default(),
+                },
+            ])),
+            nodes_rev: Arc::new(std::sync::atomic::AtomicU64::new(5)),
+            policy: Arc::new(std::sync::RwLock::new(EntitlementPolicy::pioneer_free())),
+            profile: Arc::new(std::sync::RwLock::new(None)),
+            client_prefs_json: Arc::new(std::sync::RwLock::new(None)),
+            profile_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            feedback_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            latest_feedback_event: Arc::new(std::sync::RwLock::new(None)),
+            connected: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            last_error: Arc::new(std::sync::RwLock::new(None)),
+            auth_expired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_cloud_url: "https://control-remote.kukuvm.com".into(),
+            session_access_token: "tok".into(),
+            has_host_backend: false,
+            registration_state: Arc::new(std::sync::RwLock::new(MeshDeviceRegistration {
+                device_id: "phone".into(),
+                display_name: "Phone".into(),
+                os_platform: "ios".into(),
+                node_kind: RemoteNodeKind::AndroidDevice,
+                apk_flavor: None,
+                public_key_hex: String::new(),
+                krp_port: 0,
+                lan_addrs: vec![],
+                wan_addrs: vec![],
+                requires_pin: false,
+                targets: vec![],
+                ext: Default::default(),
+            })),
+            shutdown_tx: tx,
+            reconnect_tx: reconn_tx,
+            reregister_tx: rereg_tx,
+        };
+
+        handle.remove_cached_node("pc-1");
+        let (rev, nodes) = handle.latest_nodes();
+        assert_eq!(rev, 6);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].device_id, "pc-2");
+
+        // Removing a non-existent id is a no-op on revision.
+        handle.remove_cached_node("non-existent");
+        assert_eq!(handle.nodes_revision(), 6);
+    }
+
+    #[test]
+    fn build_host_relay_dial_url_deduplicates_role_and_token_queries() {
+        assert_eq!(
+            build_host_relay_dial_url("wss://relay.example.com/v1/relay/web-1", "k+1/2"),
+            "wss://relay.example.com/v1/relay/web-1?role=host&token=k%2B1%2F2"
+        );
+        assert_eq!(
+            build_host_relay_dial_url(
+                "wss://relay.example.com/v1/relay/web-1?role=host&token=oldtok",
+                "newtok"
+            ),
+            "wss://relay.example.com/v1/relay/web-1?role=host&token=newtok"
+        );
+        assert_eq!(
+            build_host_relay_dial_url(
+                "wss://relay.example.com/v1/relay/web-1?v=2&ROLE=controller&token=old&foo=bar",
+                "secret"
+            ),
+            "wss://relay.example.com/v1/relay/web-1?v=2&foo=bar&role=host&token=secret"
+        );
+        assert_eq!(
+            redact_relay_url_for_log("wss://relay.example.com/v1/relay/web-1?role=host&token=secret"),
+            "wss://relay.example.com/v1/relay/web-1"
+        );
     }
 }

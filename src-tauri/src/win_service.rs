@@ -39,6 +39,9 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
             let _ = fs::copy(&p, dst_dir.join(fname));
         }
     }
+    if !src_dir.join("cloud_session.json").is_file() {
+        let _ = fs::remove_file(dst_dir.join("cloud_session.json"));
+    }
 }
 
 pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, String> {
@@ -79,6 +82,29 @@ pub fn sync_from_registered_user_dir_to_system() {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
+    let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    if !sys_dir.is_dir() || sys_dir == user_data_dir {
+        return;
+    }
+    let src_matches = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE))
+        .ok()
+        .is_some_and(|raw| Path::new(raw.trim()) == user_data_dir);
+    let dev_matches = match (
+        fs::read_to_string(sys_dir.join("device-id.txt")),
+        fs::read_to_string(user_data_dir.join("device-id.txt")),
+    ) {
+        (Ok(a), Ok(b)) => !a.trim().is_empty() && a.trim() == b.trim(),
+        _ => false,
+    };
+    if !src_matches && !dev_matches {
+        return;
+    }
+    let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+    let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+}
+
 pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
     let src_marker = sys_dir.join(SOURCE_USER_DIR_FILE);
     let Ok(raw) = fs::read_to_string(&src_marker) else {
@@ -86,6 +112,18 @@ pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
     };
     let user_dir = PathBuf::from(raw.trim());
     if !user_dir.is_dir() || user_dir == sys_dir {
+        return;
+    }
+    let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
+        return;
+    };
+    let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
+        // User signed out while service was running/idle; never resurrect stale SystemHost creds.
+        let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+        let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+        return;
+    };
+    if user_sess.lease.user_id != sys_sess.lease.user_id {
         return;
     }
     for fname in ["cloud_session.json", "account.json"] {

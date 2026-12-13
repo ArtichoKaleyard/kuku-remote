@@ -33,6 +33,7 @@ import {
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_SYNC_EVENT,
+  type MacWinKeymapMode,
   type StageShortcutPreferences,
 } from "../utils/stageViewportPreferences";
 import {
@@ -179,8 +180,11 @@ interface RemoteStageViewProps {
   onToggleForceSafeRelay?: () => void;
   onEnterMiniWindow?: () => void;
   onOpenFileTransfer?: () => void;
+  onOpenPortMapping?: () => void;
+  portMappingActiveCount?: number;
   onDisconnectSession?: () => void;
   smartMacWinMap?: boolean;
+  macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
@@ -666,8 +670,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onToggleForceSafeRelay,
     onEnterMiniWindow,
     onOpenFileTransfer,
+    onOpenPortMapping,
+    portMappingActiveCount,
     onDisconnectSession,
-    smartMacWinMap = true,
+    smartMacWinMap = false,
+    macWinKeymapMode,
     onToggleSmartMacWinMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
@@ -2819,6 +2826,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           viewOnlyMode={viewOnlyMode}
           onToggleViewOnlyMode={onToggleViewOnlyMode}
           smartMacWinMap={smartMacWinMap}
+          macWinKeymapMode={macWinKeymapMode}
           onToggleSmartMacWinMap={onToggleSmartMacWinMap}
           captureSystemShortcuts={captureSystemShortcuts}
           onToggleCaptureSystemShortcuts={onToggleCaptureSystemShortcuts}
@@ -2846,6 +2854,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onPushClipboard={onPushClipboard}
           onPullClipboard={onPullClipboard}
           onOpenFileTransfer={onOpenFileTransfer}
+          onOpenPortMapping={onOpenPortMapping}
+          portMappingActiveCount={portMappingActiveCount}
           remoteAudioEnabled={remoteAudioEnabled}
           onToggleRemoteAudio={onToggleRemoteAudio}
           hostMuted={hostMuted}
@@ -5511,6 +5521,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     autoHideCursor={autoHideCursor}
                     onToggleAutoHideCursor={() => onToggleAutoHideCursor?.()}
                     smartMacWinMap={smartMacWinMap}
+                    macWinKeymapMode={macWinKeymapMode}
                     onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
                     gamepadConnected={gamepadConnected}
                     viewOnlyMode={viewOnlyMode}
@@ -5569,6 +5580,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleFullscreen={toggleFullscreen}
                     onEnterMiniWindow={() => onEnterMiniWindow?.()}
                     onOpenFileTransfer={() => onOpenFileTransfer?.()}
+                    onOpenPortMapping={onOpenPortMapping}
+                    portMappingActiveCount={portMappingActiveCount}
                     onOpenGestureGuide={() => setGestureGuideOpen(true)}
                     onExitKeepBackground={onBackToDevices}
                     onDisconnectSession={() => onDisconnectSession?.()}

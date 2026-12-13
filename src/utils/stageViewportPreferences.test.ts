@@ -22,6 +22,7 @@ import {
   clampFloatingBallPosition,
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
+  cycleNextMacWinKeymapMode,
   DEFAULT_STAGE_DISPLAY_PREFS,
   DEFAULT_STAGE_SHORTCUT_PREFS,
   isDesktopTopBarEffectivelyPinned,
@@ -287,5 +288,30 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       customPhysicalScale: 99,
     });
     assert.equal(clamped.customPhysicalScale, 4.0);
+  });
+
+  void it("defaults macWinKeymapMode to smart_hybrid, cycles cleanly, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.macWinKeymapMode, "smart_hybrid");
+
+    assert.equal(cycleNextMacWinKeymapMode("smart_hybrid"), "direct");
+    assert.equal(cycleNextMacWinKeymapMode("direct"), "swap_cmd_ctrl");
+    assert.equal(cycleNextMacWinKeymapMode("swap_cmd_ctrl"), "smart_hybrid");
+
+    const direct = saveStageShortcutPreferences({ macWinKeymapMode: "direct" });
+    assert.equal(direct.macWinKeymapMode, "direct");
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "direct");
+
+    const swapped = saveStageShortcutPreferences({ macWinKeymapMode: "swap_cmd_ctrl" });
+    assert.equal(swapped.macWinKeymapMode, "swap_cmd_ctrl");
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "swap_cmd_ctrl");
+
+    const backToHybrid = saveStageShortcutPreferences({ macWinKeymapMode: "smart_hybrid" });
+    assert.equal(backToHybrid.macWinKeymapMode, "smart_hybrid");
+
+    // Corrupt stored value safely falls back to "smart_hybrid"
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ macWinKeymapMode: "bogus" }));
+    assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "smart_hybrid");
   });
 });

@@ -204,6 +204,36 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                             "targets": targets,
                         }),
                     );
+                    if let Some(st) = app_handle.try_state::<RemoteAppState>()
+                        && let Some(cli) = st
+                            .clients
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&hid).cloned())
+                            .filter(|c| c.is_connected())
+                    {
+                        let policy = st
+                            .account
+                            .read()
+                            .map(|a| a.policy.clone())
+                            .unwrap_or_else(|_| EntitlementPolicy::pioneer_free());
+                        let app_reconcile = app_handle.clone();
+                        let hid_reconcile = hid.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st_inner) = app_reconcile.try_state::<RemoteAppState>() {
+                                let _ = st_inner
+                                    .port_mapping
+                                    .reconcile_host_with_trigger(
+                                        &hid_reconcile,
+                                        Some(cli),
+                                        &policy,
+                                        Some(&app_reconcile),
+                                        true,
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -231,6 +261,67 @@ fn emit_hosts_transport_updated(
     );
 }
 
+fn spawn_port_mapping_reconcile_and_disconnect_watch(
+    app: &AppHandle,
+    client: &Arc<KrpRemoteClient>,
+) {
+    let app_reconcile = app.clone();
+    let cli_reconcile = Arc::clone(client);
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager as _;
+        if let Some(st) = app_reconcile.try_state::<RemoteAppState>() {
+            let policy = st
+                .account
+                .read()
+                .map(|a| a.policy.clone())
+                .unwrap_or_else(|_| EntitlementPolicy::pioneer_free());
+            let hid = cli_reconcile.host_id.clone();
+            let _ = st
+                .port_mapping
+                .reconcile_host_with_trigger(
+                    &hid,
+                    Some(cli_reconcile),
+                    &policy,
+                    Some(&app_reconcile),
+                    true,
+                )
+                .await;
+        }
+    });
+
+    let app_watch = app.clone();
+    let weak_cli = Arc::downgrade(client);
+    let hid = client.host_id.clone();
+    let mut dead_rx = client.subscribe_disconnect();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager as _;
+        loop {
+            if *dead_rx.borrow() {
+                break;
+            }
+            if dead_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        if let Some(st) = app_watch.try_state::<RemoteAppState>() {
+            let replaced_by_newer_connected = st
+                .clients
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&hid).cloned())
+                .is_some_and(|cur| {
+                    cur.is_connected()
+                        && weak_cli
+                            .upgrade()
+                            .is_none_or(|old| !Arc::ptr_eq(&cur, &old))
+                });
+            if !replaced_by_newer_connected {
+                st.port_mapping.on_host_disconnected(&hid, Some(&app_watch));
+            }
+        }
+    });
+}
+
 fn install_connected_client(
     state: &RemoteAppState,
     app: &AppHandle,
@@ -244,6 +335,7 @@ fn install_connected_client(
         prev.disconnect();
     }
     spawn_client_control_event_forwarder(app, client);
+    spawn_port_mapping_reconcile_and_disconnect_watch(app, client);
     emit_hosts_transport_updated(app, client, None);
 }
 
@@ -933,6 +1025,7 @@ pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> Acco
             cli.disconnect();
         }
     }
+    state.port_mapping.on_all_hosts_disconnected();
     if let Ok(mut ws) = state.active_window_streams.lock() {
         ws.clear();
     }
@@ -946,6 +1039,8 @@ pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> Acco
     }
     state.clear_authorized_session_leases();
     state.clear_all_handoff_grace();
+    #[cfg(target_os = "windows")]
+    crate::win_service::clear_system_host_cloud_session(&state.data_dir);
     let _ = std::fs::remove_file(state.data_dir.join("mesh_peers_cache.json"));
     clear_cloud_session(&state.data_dir);
     let fresh = AccountSessionView::default();
@@ -957,16 +1052,52 @@ pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> Acco
     fresh
 }
 
+fn snapshot_logout_credentials(
+    state: &RemoteAppState,
+) -> Option<(String, String, Option<String>, String)> {
+    let (url_opt, tok_opt, rtok_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.refresh_token.clone(),
+            )
+        })
+        .unwrap_or((None, None, None));
+    let (Some(url), Some(tok)) = (
+        url_opt.filter(|s| !s.trim().is_empty()),
+        tok_opt.filter(|s| !s.trim().is_empty()),
+    ) else {
+        return None;
+    };
+    let rtok = rtok_opt.or_else(|| {
+        kuku_remote::load_cloud_session(&state.data_dir)
+            .map(|s| s.refresh_token)
+            .filter(|s| !s.trim().is_empty())
+    });
+    Some((url, tok, rtok, state.device_id.clone()))
+}
+
 #[tauri::command]
-pub fn sign_out_account(
+pub async fn sign_out_account(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<AccountSessionView, String> {
+    let creds = snapshot_logout_credentials(&state);
     let signed_out = force_sign_out_state(&state, "account_signed_out");
     let _ = app.emit(
         "account-remotely-signed-out",
         serde_json::json!({ "by": "local_user" }),
     );
+    if let Some((url, tok, rtok, did)) = creds {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            CloudClient::new(&url).logout(&tok, rtok.as_deref(), Some(&did)),
+        )
+        .await;
+    }
     Ok(signed_out)
 }
 
@@ -978,7 +1109,18 @@ pub fn expire_temporary_session(state: State<'_, RemoteAppState>) -> AccountSess
         .map(|a| a.trust_mode == "temporary")
         .unwrap_or(false);
     if is_temp {
-        force_sign_out_state(&state, "temporary_session_expired")
+        let creds = snapshot_logout_credentials(&state);
+        let reset = force_sign_out_state(&state, "temporary_session_expired");
+        if let Some((url, tok, rtok, did)) = creds {
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    CloudClient::new(&url).logout(&tok, rtok.as_deref(), Some(&did)),
+                )
+                .await;
+            });
+        }
+        reset
     } else {
         get_account_session(state)
     }
@@ -1067,6 +1209,26 @@ pub async fn confirm_qr_login_uri(
     .await
 }
 
+fn purge_device_from_local_caches(state: &RemoteAppState, target_device_id: &str) {
+    if let Ok(guard) = state.cloud_handle.lock()
+        && let Some(ref handle) = *guard
+    {
+        handle.remove_cached_node(target_device_id);
+    }
+    let cache_path = state.data_dir.join("mesh_peers_cache.json");
+    if let Ok(raw) = std::fs::read(&cache_path)
+        && let Ok(mut cached) = serde_json::from_slice::<Vec<MeshNodeSummary>>(&raw)
+    {
+        let before = cached.len();
+        cached.retain(|n| n.device_id != target_device_id);
+        if cached.len() != before
+            && let Ok(bytes) = serde_json::to_vec(&cached)
+        {
+            let _ = std::fs::write(&cache_path, bytes);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn remote_sign_out_desktop_device(
     target_device_id: String,
@@ -1077,21 +1239,90 @@ pub async fn remote_sign_out_desktop_device(
         return Err("本机请直接使用账号卡片中的退出按钮".into());
     }
     let caller_os = current_os_label();
-    let cloud_caller_os = if matches!(caller_os, "android" | "ios") {
-        caller_os
-    } else {
-        "android"
-    };
-    let mut succeeded = false;
-    let mut last_err = String::new();
 
-    // 1. If already connected via KRP in `state.clients`, send `SignOutHostAccount` directly!
+    ensure_active_cloud_lease_synced(&state);
+    let (acc_url, acc_tok, acc_uid) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone().filter(|s| !s.trim().is_empty()),
+                a.access_token.clone().filter(|s| !s.trim().is_empty()),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+
     let connected_client = state
         .clients
         .lock()
         .ok()
         .and_then(|map| map.get(&target_device_id).cloned())
         .filter(|c| c.is_connected());
+
+    if let (Some(url), Some(tok)) = (acc_url, acc_tok) {
+        let cli = CloudClient::new(&url);
+        let mut cloud_res = cli
+            .sign_out_remote_device(&tok, caller_os, &target_device_id)
+            .await;
+        if let Err(ref err_msg) = cloud_res
+            && err_msg.contains("desktop_signout_forbidden")
+            && !matches!(caller_os, "android" | "ios")
+        {
+            cloud_res = cli
+                .sign_out_remote_device(&tok, "android", &target_device_id)
+                .await;
+        }
+        cloud_res?;
+
+        purge_device_from_local_caches(&state, &target_device_id);
+        if let Some(ref krp_cli) = connected_client {
+            if matches!(caller_os, "android" | "ios") {
+                let _ = krp_cli.sign_out_host_account().await;
+            }
+            krp_cli.disconnect();
+        } else if matches!(caller_os, "android" | "ios")
+            && let Some(addrs) = lan_addrs
+        {
+            for addr in addrs {
+                if addr.trim().is_empty() || addr.ends_with(":0") {
+                    continue;
+                }
+                if let Ok(Ok(krp_cli)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(1200),
+                    KrpRemoteClient::connect_with_account(
+                        &addr,
+                        "KuKu-Mobile-Admin",
+                        caller_os,
+                        None,
+                        Some(tok.clone()),
+                        acc_uid.clone(),
+                    ),
+                )
+                .await
+                {
+                    let ok = krp_cli.sign_out_host_account().await.is_ok();
+                    krp_cli.disconnect();
+                    if ok {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut map) = state.clients.lock()
+            && let Some(removed) = map.remove(&target_device_id)
+        {
+            removed.disconnect();
+        }
+        state
+            .port_mapping
+            .on_host_disconnected(&target_device_id, None);
+        return Ok(());
+    }
+
+    // Pure-LAN fallback when not signed into KuKu Cloud.
+    let mut succeeded = false;
+    let mut last_err = String::new();
     if let Some(cli) = connected_client {
         match cli.sign_out_host_account().await {
             Ok(()) => {
@@ -1099,70 +1330,43 @@ pub async fn remote_sign_out_desktop_device(
                 if let Ok(mut map) = state.clients.lock() {
                     map.remove(&target_device_id);
                 }
+                state
+                    .port_mapping
+                    .on_host_disconnected(&target_device_id, None);
                 succeeded = true;
             }
             Err(e) => last_err = e,
         }
     }
-
-    // 2. If LAN addresses are known and not yet signed out, dial fast KRP LAN RPC to sign out immediately
-    ensure_active_cloud_lease_synced(&state);
-    let (acc_url, acc_tok, acc_uid) = state
-        .account
-        .read()
-        .map(|a| {
-            (
-                a.cloud_url.clone(),
-                a.access_token.clone(),
-                a.lease.as_ref().map(|l| l.user_id.clone()),
-            )
-        })
-        .unwrap_or((None, None, None));
-
     if !succeeded
-        && let Some(addrs) = lan_addrs {
-            for addr in addrs {
-                if addr.trim().is_empty() || addr.ends_with(":0") {
-                    continue;
-                }
-                if let Ok(Ok(cli)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(1200),
-                    KrpRemoteClient::connect_with_account(
-                        &addr,
-                        "KuKu-Mobile-Admin",
-                        caller_os,
-                        None,
-                        acc_tok.clone(),
-                        acc_uid.clone(),
-                    ),
-                )
-                .await
-                {
-                    if cli.sign_out_host_account().await.is_ok() {
-                        cli.disconnect();
-                        succeeded = true;
-                        break;
-                    }
-                    cli.disconnect();
-                }
+        && let Some(addrs) = lan_addrs
+    {
+        for addr in addrs {
+            if addr.trim().is_empty() || addr.ends_with(":0") {
+                continue;
             }
-        }
-
-    // 3. Revoke on KuKu Cloud & push `RemoteAccountSignOut` over `/v1/signal`
-    if let (Some(url), Some(tok)) = (acc_url, acc_tok) {
-        match CloudClient::new(&url)
-            .sign_out_remote_device(&tok, cloud_caller_os, &target_device_id)
+            if let Ok(Ok(cli)) = tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                KrpRemoteClient::connect_with_account(
+                    &addr,
+                    "KuKu-Mobile-Admin",
+                    caller_os,
+                    None,
+                    None,
+                    acc_uid.clone(),
+                ),
+            )
             .await
-        {
-            Ok(()) => succeeded = true,
-            Err(e) => {
-                if last_err.is_empty() {
-                    last_err = e;
+            {
+                if cli.sign_out_host_account().await.is_ok() {
+                    cli.disconnect();
+                    succeeded = true;
+                    break;
                 }
+                cli.disconnect();
             }
         }
     }
-
     if !succeeded {
         return Err(if last_err.is_empty() {
             "无法触达目标电脑执行退出账号（请确保目标电脑在线或处于同一局域网）".into()
@@ -3449,6 +3653,7 @@ pub async fn disconnect_remote_host(
         crate::teardown_remote_virtual_displays(&c, vids).await;
         c.disconnect();
     }
+    state.port_mapping.on_host_disconnected(&host_id, Some(&app));
     Ok(())
 }
 
@@ -3550,9 +3755,11 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
     for dead_cli in handoff_dropped {
         let hid = dead_cli.host_id.clone();
         state.attach_prev_client_to_handoff_grace(&hid, dead_cli);
+        state.port_mapping.on_host_disconnected(&hid, Some(app));
     }
     for hid in dropped {
         state.clear_silent_upgrade_backoff(&hid);
+        state.port_mapping.on_host_disconnected(&hid, Some(app));
         let _ = app.emit(
             "remote-host-transport-dropped",
             serde_json::json!({ "host_id": hid }),
@@ -3567,6 +3774,7 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
         {
             eng.unmark_host_bound(&hid);
         }
+        state.port_mapping.on_host_disconnected(&hid, Some(app));
         close_remote_windows_for_host(app, &hid);
         crate::desktop_tray::show_main_window(app, Some("devices"));
         let _ = app.emit(
@@ -4487,6 +4695,7 @@ async fn try_silent_upgrade_connection_inner(
                         state.clear_silent_upgrade_backoff(clean_hid);
                         let prev_kind = existing.transport_kind;
                         existing.disconnect();
+                        spawn_port_mapping_reconcile_and_disconnect_watch(&app, &lan_client);
                         emit_hosts_transport_updated(&app, &lan_client, Some(prev_kind));
                         return Ok(Some(view));
                     } else {
@@ -4689,6 +4898,7 @@ async fn try_silent_upgrade_connection_inner(
         state.clear_silent_upgrade_backoff(clean_hid);
         let prev_kind = existing.transport_kind;
         existing.disconnect();
+        spawn_port_mapping_reconcile_and_disconnect_watch(&app, &direct_client);
         emit_hosts_transport_updated(&app, &direct_client, Some(prev_kind));
         Ok(Some(view))
     } else {
@@ -7852,6 +8062,9 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             lan_only_mode: false,
             guard_banner_mode: "lan_silent".to_owned(),
             local_lan_ips: Vec::new(),
+            allow_port_mapping: false,
+            port_mapping_scope: "disabled".to_owned(),
+            active_port_mapping_streams: 0,
         }
     }
 }
@@ -8305,6 +8518,9 @@ pub(crate) fn stop_all_agent_sessions_inner(
             lan_only_mode: false,
             guard_banner_mode: "lan_silent".to_owned(),
             local_lan_ips: Vec::new(),
+            allow_port_mapping: false,
+            port_mapping_scope: "disabled".to_owned(),
+            active_port_mapping_streams: 0,
         }
     }
 }
@@ -11026,6 +11242,319 @@ pub async fn set_agent_terminal_and_mcp_options(
     }
 }
 
+fn snapshot_connected_clients(state: &RemoteAppState) -> Vec<Arc<KrpRemoteClient>> {
+    state
+        .clients
+        .lock()
+        .ok()
+        .map(|m| m.values().filter(|c| c.is_connected()).cloned().collect())
+        .unwrap_or_default()
+}
+
+fn current_account_policy(state: &RemoteAppState) -> EntitlementPolicy {
+    state
+        .account
+        .read()
+        .map(|a| a.policy.clone())
+        .unwrap_or_else(|_| EntitlementPolicy::pioneer_free())
+}
+
+#[tauri::command]
+pub fn list_port_mapping_rules(
+    device_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Vec<crate::port_mapping::PortMappingRuleRuntimeView> {
+    let clients = snapshot_connected_clients(&state);
+    state
+        .port_mapping
+        .list_runtime_views(device_id.as_deref(), &clients)
+}
+
+#[tauri::command]
+pub async fn upsert_port_mapping_rule(
+    input: crate::port_mapping::PortMappingUpsertInput,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<crate::port_mapping::PortMappingRuleRuntimeView, String> {
+    let should_start_now = input.enabled;
+    let saved = state.port_mapping.upsert_rule(input)?;
+    if should_start_now {
+        state
+            .port_mapping
+            .mark_rule_manually_started(&saved.device_id, &saved.rule_id);
+    }
+    let client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&saved.device_id).cloned())
+        .filter(|c| c.is_connected());
+    let policy = current_account_policy(&state);
+    let views = state
+        .port_mapping
+        .reconcile_host_with_trigger(&saved.device_id, client, &policy, Some(&app), true)
+        .await;
+    if let Some(view) = views.into_iter().find(|v| v.rule.rule_id == saved.rule_id) {
+        return Ok(view);
+    }
+    let clients = snapshot_connected_clients(&state);
+    state
+        .port_mapping
+        .list_runtime_views(Some(&saved.device_id), &clients)
+        .into_iter()
+        .find(|v| v.rule.rule_id == saved.rule_id)
+        .ok_or_else(|| "port mapping rule vanished after upsert".to_owned())
+}
+
+#[tauri::command]
+pub async fn delete_port_mapping_rule(
+    rule_id: String,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    if let Some(device_id) = state.port_mapping.delete_rule(&rule_id)? {
+        let client = state
+            .clients
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&device_id).cloned())
+            .filter(|c| c.is_connected());
+        let policy = current_account_policy(&state);
+        let _ = state
+            .port_mapping
+            .reconcile_host_with_trigger(&device_id, client, &policy, Some(&app), true)
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_port_mapping_rule(
+    rule_id: String,
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<crate::port_mapping::PortMappingRuleRuntimeView, String> {
+    let updated = state.port_mapping.toggle_rule(&rule_id, enabled)?;
+    if enabled {
+        state
+            .port_mapping
+            .mark_rule_manually_started(&updated.device_id, &updated.rule_id);
+    }
+    let client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&updated.device_id).cloned())
+        .filter(|c| c.is_connected());
+    let policy = current_account_policy(&state);
+    let views = state
+        .port_mapping
+        .reconcile_host_with_trigger(&updated.device_id, client, &policy, Some(&app), true)
+        .await;
+    if let Some(view) = views
+        .into_iter()
+        .find(|v| v.rule.rule_id == updated.rule_id)
+    {
+        return Ok(view);
+    }
+    let clients = snapshot_connected_clients(&state);
+    state
+        .port_mapping
+        .list_runtime_views(Some(&updated.device_id), &clients)
+        .into_iter()
+        .find(|v| v.rule.rule_id == updated.rule_id)
+        .ok_or_else(|| "port mapping rule vanished after toggle".to_owned())
+}
+
+#[tauri::command]
+pub fn reorder_port_mapping_rules(
+    device_id: String,
+    rule_ids: Vec<String>,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<Vec<crate::port_mapping::PortMappingRuleRuntimeView>, String> {
+    state.port_mapping.reorder_rules(&device_id, &rule_ids)?;
+    state
+        .port_mapping
+        .emit_state_changed_immediate(&app, device_id.trim());
+    let clients = snapshot_connected_clients(&state);
+    Ok(state
+        .port_mapping
+        .list_runtime_views(Some(&device_id), &clients))
+}
+
+#[tauri::command]
+pub async fn probe_port_mapping_target(
+    host_id: String,
+    target_id: Option<String>,
+    remote_host: String,
+    remote_port: u16,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::port_mapping::PortMappingProbeResult, String> {
+    let client = get_client(&state, &host_id)?;
+    let outcome = client
+        .probe_tcp_tunnel(
+            target_id.as_deref().unwrap_or(""),
+            &remote_host,
+            remote_port,
+        )
+        .await?;
+    state.port_mapping.record_probe_outcome(
+        &host_id,
+        &remote_host,
+        remote_port,
+        outcome.reachable,
+        outcome.latency_ms,
+    );
+    Ok(crate::port_mapping::PortMappingProbeResult {
+        reachable: outcome.reachable,
+        resolved_addr: outcome.resolved_addr,
+        latency_ms: outcome.latency_ms,
+        error_code: outcome.error_code,
+        error_message: outcome.error_message,
+    })
+}
+
+#[tauri::command]
+pub fn pick_free_local_port(
+    bind_ip: Option<String>,
+    preferred_port: Option<u16>,
+    state: State<'_, RemoteAppState>,
+) -> Result<u16, String> {
+    state
+        .port_mapping
+        .pick_free_local_port_avoiding_enabled_rules(bind_ip.as_deref(), preferred_port)
+}
+
+#[tauri::command]
+pub async fn reconcile_host_port_mappings(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<Vec<crate::port_mapping::PortMappingRuleRuntimeView>, String> {
+    let hid = host_id.trim();
+    if hid.is_empty() {
+        return Err("INVALID_ARGUMENT: host_id is required".to_owned());
+    }
+    let client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|m| m.get(hid).cloned())
+        .filter(|c| c.is_connected());
+    let policy = current_account_policy(&state);
+    state
+        .port_mapping
+        .mark_all_host_rules_manually_started(hid);
+    Ok(state
+        .port_mapping
+        .reconcile_host(hid, client, &policy, Some(&app))
+        .await)
+}
+
+#[tauri::command]
+pub async fn merge_port_mapping_rules_from_cloud(
+    snapshot: crate::port_mapping::PortMappingSyncSnapshot,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<crate::port_mapping::PortMappingCloudMergeResult, String> {
+    let merged = state.port_mapping.merge_from_cloud(snapshot)?;
+    if merged.changed_local {
+        let connected = snapshot_connected_clients(&state);
+        let policy = current_account_policy(&state);
+        let mut reconciled_hosts = HashSet::new();
+        for cli in connected {
+            let hid = cli.host_id.clone();
+            reconciled_hosts.insert(hid.clone());
+            let _ = state
+                .port_mapping
+                .reconcile_host_with_trigger(&hid, Some(cli), &policy, Some(&app), true)
+                .await;
+        }
+        for did in state.port_mapping.list_device_ids_with_rules() {
+            if !reconciled_hosts.contains(&did) {
+                state.port_mapping.emit_state_changed_immediate(&app, &did);
+            }
+        }
+        if reconciled_hosts.is_empty() {
+            state.port_mapping.emit_state_changed_immediate(&app, "");
+        }
+    }
+    Ok(merged)
+}
+
+#[tauri::command]
+pub fn export_port_mapping_sync_snapshot(
+    state: State<'_, RemoteAppState>,
+) -> crate::port_mapping::PortMappingSyncSnapshot {
+    state.port_mapping.export_sync_snapshot()
+}
+
+#[tauri::command]
+pub fn list_ephemeral_tunnels(
+    host_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Vec<crate::port_mapping::EphemeralTunnelInfo> {
+    let clients = snapshot_connected_clients(&state);
+    crate::port_mapping::PortMappingCoordinator::list_ephemeral_tunnels(
+        host_id.as_deref(),
+        &clients,
+    )
+}
+
+#[tauri::command]
+pub fn close_ephemeral_tunnel(
+    host_id: String,
+    tunnel_id: String,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    let tid = tunnel_id.trim();
+    if tid.is_empty() {
+        return Err("INVALID_ARGUMENT: tunnel_id is required".to_owned());
+    }
+    let client = get_client(&state, &host_id)?;
+    if client
+        .list_local_port_forwards()
+        .iter()
+        .any(|f| f.tunnel_id == tid && f.origin == "user_rule")
+    {
+        return Err(
+            "INVALID_ARGUMENT: persistent port mapping rules must be disabled or deleted rather than closed as ephemeral tunnels"
+                .to_owned(),
+        );
+    }
+    let closed = client.close_local_port_forward(Some(tid));
+    if closed > 0 {
+        state
+            .port_mapping
+            .emit_state_changed_immediate(&app, &client.host_id);
+    }
+    Ok(closed)
+}
+
+#[tauri::command]
+pub async fn set_agent_port_mapping_options(
+    allow_port_mapping: Option<bool>,
+    port_mapping_scope: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (allow_port_mapping, port_mapping_scope, state);
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let status = state
+            .agent_backend
+            .set_port_mapping_options(allow_port_mapping, port_mapping_scope)?;
+        sync_cloud_mesh_registration_inner(&state);
+        Ok(status)
+    }
+}
+
 fn relaunch_clean_main_executable() {
     #[cfg(not(mobile))]
     if let Ok(exe) = std::env::current_exe() {
@@ -11980,11 +12509,16 @@ mod tests {
 
         // 3. Defensive sync restores RAM lease from `state.account` if cleared, and `force_sign_out_state`
         //    (as well as persisting default session) wipes `active_cloud_lease()` to `None`.
+        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let port_mapping = Arc::new(crate::port_mapping::PortMappingCoordinator::load_with_clients(
+            &dir,
+            Some(Arc::clone(&clients)),
+        ));
         let state = RemoteAppState {
             data_dir: dir.clone(),
             device_id: "dev-temp-1".into(),
             device_pubkey_hex: "11".repeat(32),
-            clients: Arc::new(Mutex::new(HashMap::new())),
+            clients,
             connect_locks: Mutex::new(HashMap::new()),
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
@@ -12012,6 +12546,7 @@ mod tests {
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
+            port_mapping,
             #[cfg(feature = "role-agent")]
             agent_backend: Arc::new(crate::agent_host::LocalAgentHostBackend::new(
                 "dev-temp-1".into(),

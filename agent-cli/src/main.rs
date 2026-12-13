@@ -26,9 +26,10 @@ use kuku_proto::{
     CloudDeviceEnrollRedeemRequest, CloudLoginRequest, CloudQrCreateRequest,
     DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL,
     KnownUserPaths, KrpInputPacket, LanDiscoveryBeacon, McpTargetCapabilities,
-    MeshDeviceRegistration, ParsedKeyAction, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind,
-    RemoteSystemTelemetry, RemoteTargetSummary, TargetCapabilities, account_hint_for_user,
-    derive_peer_code, percent_encode, private_node_scope_id,
+    MeshDeviceRegistration, ParsedKeyAction, PortMappingTargetCapabilities, RemoteAppEntry,
+    RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
+    TargetCapabilities, account_hint_for_user, derive_peer_code, percent_encode,
+    private_node_scope_id,
 };
 use kuku_remote::{
     CloudClient, HostIdentityKeypair, KrpRemoteClient, PersistedCloudSession,
@@ -58,6 +59,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_port_mapping_scope() -> String {
+    "routable".to_owned()
+}
+
+pub fn normalize_port_mapping_scope(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "routable" => "routable",
+        "loopback_only" | "loopback" => "loopback_only",
+        "disabled" | "off" | "false" | "none" => "disabled",
+        _ => "routable",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDaemonConfig {
     pub device_id: String,
@@ -75,6 +89,11 @@ pub struct AgentDaemonConfig {
     pub bound_user_id: Option<String>,
     #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
+    #[serde(default = "default_true")]
+    pub allow_port_mapping: bool,
+    /// `"routable"` | `"loopback_only"` | `"disabled"`
+    #[serde(default = "default_port_mapping_scope")]
+    pub port_mapping_scope: String,
     #[serde(default)]
     pub mcp_allowed: bool,
     #[serde(default = "default_true")]
@@ -86,6 +105,28 @@ pub struct AgentDaemonConfig {
     /// Optional non-root Unix username to drop privileges to when spawning interactive shells.
     #[serde(default)]
     pub run_shell_as_user: Option<String>,
+}
+
+impl Default for AgentDaemonConfig {
+    fn default() -> Self {
+        Self {
+            device_id: format!("kcsrv-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            host_name: detect_server_hostname(),
+            krp_port: DEFAULT_KRP_PORT,
+            filesystem_scope: default_fs_scope(),
+            pin_argon2_hash: None,
+            sealed_pin_verifier_b64: None,
+            bound_user_id: None,
+            allow_remote_terminal: true,
+            allow_port_mapping: true,
+            port_mapping_scope: default_port_mapping_scope(),
+            mcp_allowed: false,
+            mcp_allow_terminal_exec: true,
+            mcp_allow_file_read: true,
+            mcp_allow_file_write: false,
+            run_shell_as_user: None,
+        }
+    }
 }
 
 fn ensure_dir_0700(data_dir: &Path) -> Result<(), String> {
@@ -100,28 +141,29 @@ fn ensure_dir_0700(data_dir: &Path) -> Result<(), String> {
 }
 
 impl AgentDaemonConfig {
+    pub fn sanitized_port_mapping_scope(&self) -> &'static str {
+        if !self.allow_port_mapping {
+            "disabled"
+        } else {
+            normalize_port_mapping_scope(&self.port_mapping_scope)
+        }
+    }
+
+    pub fn is_port_mapping_enabled(&self) -> bool {
+        self.allow_port_mapping && normalize_port_mapping_scope(&self.port_mapping_scope) != "disabled"
+    }
+
     pub fn load_or_init(data_dir: &Path) -> Result<Self, String> {
         ensure_dir_0700(data_dir)?;
         let cfg_path = data_dir.join("agent_config.json");
         if let Ok(raw) = fs::read_to_string(&cfg_path)
-            && let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-                return Ok(parsed);
-            }
-        let fresh = Self {
-            device_id: format!("kcsrv-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-            host_name: detect_server_hostname(),
-            krp_port: DEFAULT_KRP_PORT,
-            filesystem_scope: "user_home".to_owned(),
-            pin_argon2_hash: None,
-            sealed_pin_verifier_b64: None,
-            bound_user_id: None,
-            allow_remote_terminal: true,
-            mcp_allowed: false,
-            mcp_allow_terminal_exec: true,
-            mcp_allow_file_read: true,
-            mcp_allow_file_write: false,
-            run_shell_as_user: None,
-        };
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
+        {
+            parsed.port_mapping_scope =
+                normalize_port_mapping_scope(&parsed.port_mapping_scope).to_owned();
+            return Ok(parsed);
+        }
+        let fresh = Self::default();
         fresh.save_atomic(data_dir)?;
         Ok(fresh)
     }
@@ -415,6 +457,34 @@ impl HeadlessServerBackend {
             g.bound_user_id = uid;
             let _ = g.save_atomic(&self.data_dir);
         }
+    }
+
+    pub fn effective_port_mapping_enabled(&self) -> bool {
+        self.cfg
+            .read()
+            .map(|c| c.is_port_mapping_enabled())
+            .unwrap_or(true)
+    }
+
+    pub fn effective_port_mapping_scope(&self) -> &'static str {
+        self.cfg
+            .read()
+            .map(|c| c.sanitized_port_mapping_scope())
+            .unwrap_or("routable")
+    }
+
+    pub fn effective_port_mapping_blocked_local_ports(&self) -> Vec<u16> {
+        self.cfg
+            .read()
+            .ok()
+            .map(|c| {
+                if c.krp_port > 0 {
+                    vec![c.krp_port]
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default()
     }
 
     fn detect_user_home_dir() -> PathBuf {
@@ -808,6 +878,22 @@ impl RemoteHostBackend for HeadlessServerBackend {
             .unwrap_or(true)
     }
 
+    fn tcp_tunnel_scope(&self) -> &'static str {
+        self.effective_port_mapping_scope()
+    }
+
+    fn allows_port_mapping(&self) -> bool {
+        self.effective_port_mapping_enabled()
+    }
+
+    fn port_mapping_scope(&self) -> &'static str {
+        self.effective_port_mapping_scope()
+    }
+
+    fn port_mapping_blocked_local_ports(&self) -> Vec<u16> {
+        self.effective_port_mapping_blocked_local_ports()
+    }
+
     fn check_mcp_permission(&self, mcp_origin: bool, scope: &str) -> Result<(), String> {
         if !mcp_origin {
             return Ok(());
@@ -1041,12 +1127,22 @@ impl RemoteHostBackend for HeadlessServerBackend {
             ..Default::default()
         };
         let mut capabilities = TargetCapabilities::for_linux_server(&cfg.filesystem_scope, mcp);
+        let pm_scope = cfg.sanitized_port_mapping_scope();
+        let pm_supported = cfg.is_port_mapping_enabled();
+        capabilities.port_mapping = Some(PortMappingTargetCapabilities {
+            supported: pm_supported,
+            scope: pm_scope.to_owned(),
+            supports_probe: true,
+            supports_socks5_via_tcp: true,
+            max_concurrent_streams: 128,
+            guest_blocked: false,
+        });
         if !cfg.allow_remote_terminal {
             capabilities.terminal = None;
         } else if let Some(ref mut term_caps) = capabilities.terminal {
             term_caps.known_paths = Some(detect_known_user_paths());
             term_caps.supports_tcp_tunnel = self.allows_remote_terminal();
-            term_caps.tcp_tunnel_scope = self.tcp_tunnel_scope().to_owned();
+            term_caps.tcp_tunnel_scope = pm_scope.to_owned();
         }
         vec![RemoteTargetSummary {
             id: "primary".to_owned(),
@@ -2456,6 +2552,8 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 "trusted_controller_count": trusted_count,
                 "active_local_mux_sessions": local_mux_count,
                 "allow_remote_terminal": cfg.allow_remote_terminal,
+                "allow_port_mapping": cfg.allow_port_mapping,
+                "port_mapping_scope": cfg.sanitized_port_mapping_scope(),
                 "mcp_allowed": cfg.mcp_allowed,
                 "mcp_scopes": {
                     "terminal_exec": cfg.mcp_allow_terminal_exec,
@@ -3278,6 +3376,19 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                 cfg.mcp_allow_file_write = true;
                 changed = true;
                 j += 1;
+            }
+            "--port-mapping-scope" if j + 1 < rest.len() => {
+                let sc = rest[j + 1].trim();
+                if !matches!(sc, "routable" | "loopback_only" | "disabled") {
+                    return Err(
+                        "--port-mapping-scope must be 'routable', 'loopback_only', or 'disabled'"
+                            .to_owned(),
+                    );
+                }
+                cfg.allow_port_mapping = sc != "disabled";
+                cfg.port_mapping_scope = sc.to_owned();
+                changed = true;
+                j += 2;
             }
             _ => j += 1,
         }
@@ -4194,6 +4305,58 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&outside_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_daemon_config_port_mapping_defaults_and_scopes() {
+        let legacy_json = r#"{"device_id":"kcsrv-legacy","host_name":"srv-legacy"}"#;
+        let legacy: AgentDaemonConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.allow_port_mapping);
+        assert_eq!(legacy.port_mapping_scope, "routable");
+        assert!(legacy.is_port_mapping_enabled());
+        assert_eq!(legacy.sanitized_port_mapping_scope(), "routable");
+
+        let loopback_json = r#"{"device_id":"kcsrv-lb","host_name":"srv-lb","port_mapping_scope":"loopback_only"}"#;
+        let loopback: AgentDaemonConfig = serde_json::from_str(loopback_json).unwrap();
+        assert!(loopback.allow_port_mapping);
+        assert!(loopback.is_port_mapping_enabled());
+        assert_eq!(loopback.sanitized_port_mapping_scope(), "loopback_only");
+
+        let disabled_json = r#"{"device_id":"kcsrv-dis","host_name":"srv-dis","port_mapping_scope":"disabled"}"#;
+        let disabled: AgentDaemonConfig = serde_json::from_str(disabled_json).unwrap();
+        assert!(!disabled.is_port_mapping_enabled());
+        assert_eq!(disabled.sanitized_port_mapping_scope(), "disabled");
+
+        let flag_off_json = r#"{"device_id":"kcsrv-off","host_name":"srv-off","allow_port_mapping":false,"port_mapping_scope":"routable"}"#;
+        let flag_off: AgentDaemonConfig = serde_json::from_str(flag_off_json).unwrap();
+        assert!(!flag_off.is_port_mapping_enabled());
+        assert_eq!(flag_off.sanitized_port_mapping_scope(), "disabled");
+
+        let dir =
+            std::env::temp_dir().join(format!("kuku-agent-cli-pm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AgentDaemonConfig::load_or_init(&dir).unwrap();
+        cfg.allow_remote_terminal = false;
+        cfg.allow_port_mapping = true;
+        cfg.port_mapping_scope = "loopback_only".to_owned();
+        let backend = HeadlessServerBackend::new(dir.clone(), cfg).unwrap();
+        assert!(backend.effective_port_mapping_enabled());
+        assert_eq!(backend.effective_port_mapping_scope(), "loopback_only");
+        assert_eq!(backend.tcp_tunnel_scope(), "loopback_only");
+        let targets = backend.list_targets();
+        assert!(targets[0].capabilities.terminal.is_none());
+        let pm = targets[0]
+            .capabilities
+            .port_mapping
+            .as_ref()
+            .expect("port_mapping capability must be populated");
+        assert!(pm.supported);
+        assert_eq!(pm.scope, "loopback_only");
+        assert!(pm.supports_probe);
+        assert!(pm.supports_socks5_via_tcp);
+        assert_eq!(pm.max_concurrent_streams, 128);
+        assert!(!pm.guest_blocked);
         let _ = fs::remove_dir_all(&dir);
     }
 }

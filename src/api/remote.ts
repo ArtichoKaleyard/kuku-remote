@@ -18,6 +18,7 @@ import type {
   CreatedShortcutArtifact,
   DesktopPermissionStatus,
   DiscoveredPeer,
+  EphemeralTunnelInfo,
   InputDomainEvent,
   KeymapProfile,
   LocalClipboardBundle,
@@ -29,6 +30,10 @@ import type {
   NetworkProxySettingsView,
   NetworkProxyTestResult,
   OfficialRelayNodeCert,
+  PortMappingProbeResult,
+  PortMappingRuleRuntimeView,
+  PortMappingSyncSnapshot,
+  PortMappingUpsertInput,
   PrivateCloudStatusView,
   RelayConnectionMode,
   RelayLinkMode,
@@ -2888,6 +2893,101 @@ export const remoteApi = {
     } catch {
       // ignore on unsupported shells
     }
+  },
+
+  listPortMappingRules(deviceId?: string | null): Promise<PortMappingRuleRuntimeView[]> {
+    return invoke<PortMappingRuleRuntimeView[]>("list_port_mapping_rules", {
+      deviceId: deviceId ?? null,
+    });
+  },
+
+  upsertPortMappingRule(input: PortMappingUpsertInput): Promise<PortMappingRuleRuntimeView> {
+    return invoke<PortMappingRuleRuntimeView>("upsert_port_mapping_rule", { input });
+  },
+
+  deletePortMappingRule(ruleId: string): Promise<void> {
+    return invoke<void>("delete_port_mapping_rule", { ruleId });
+  },
+
+  togglePortMappingRule(
+    ruleId: string,
+    enabled: boolean
+  ): Promise<PortMappingRuleRuntimeView> {
+    return invoke<PortMappingRuleRuntimeView>("toggle_port_mapping_rule", {
+      ruleId,
+      enabled,
+    });
+  },
+
+  reorderPortMappingRules(
+    deviceId: string,
+    ruleIds: string[]
+  ): Promise<PortMappingRuleRuntimeView[]> {
+    return invoke<PortMappingRuleRuntimeView[]>("reorder_port_mapping_rules", {
+      deviceId,
+      ruleIds,
+    });
+  },
+
+  probePortMappingTarget(params: {
+    hostId: string;
+    targetId?: string | null;
+    remoteHost: string;
+    remotePort: number;
+  }): Promise<PortMappingProbeResult> {
+    return invoke<PortMappingProbeResult>("probe_port_mapping_target", {
+      hostId: params.hostId,
+      targetId: params.targetId ?? null,
+      remoteHost: params.remoteHost,
+      remotePort: params.remotePort,
+    });
+  },
+
+  pickFreeLocalPort(
+    bindIp?: string | null,
+    preferredPort?: number | null
+  ): Promise<number> {
+    return invoke<number>("pick_free_local_port", {
+      bindIp: bindIp ?? null,
+      preferredPort: preferredPort ?? null,
+    });
+  },
+
+  reconcileHostPortMappings(hostId: string): Promise<PortMappingRuleRuntimeView[]> {
+    return invoke<PortMappingRuleRuntimeView[]>("reconcile_host_port_mappings", { hostId });
+  },
+
+  mergePortMappingRulesFromCloud(
+    snapshot: PortMappingSyncSnapshot
+  ): Promise<{ snapshot: PortMappingSyncSnapshot; changedLocal: boolean }> {
+    return invoke<{ snapshot: PortMappingSyncSnapshot; changedLocal: boolean }>(
+      "merge_port_mapping_rules_from_cloud",
+      { snapshot }
+    );
+  },
+
+  exportPortMappingSyncSnapshot(): Promise<PortMappingSyncSnapshot> {
+    return invoke<PortMappingSyncSnapshot>("export_port_mapping_sync_snapshot");
+  },
+
+  listEphemeralTunnels(hostId?: string | null): Promise<EphemeralTunnelInfo[]> {
+    return invoke<EphemeralTunnelInfo[]>("list_ephemeral_tunnels", {
+      hostId: hostId ?? null,
+    });
+  },
+
+  closeEphemeralTunnel(hostId: string, tunnelId: string): Promise<number> {
+    return invoke<number>("close_ephemeral_tunnel", { hostId, tunnelId });
+  },
+
+  setAgentPortMappingOptions(opts: {
+    allowPortMapping?: boolean;
+    portMappingScope?: string;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_agent_port_mapping_options", {
+      allowPortMapping: opts.allowPortMapping ?? null,
+      portMappingScope: opts.portMappingScope ?? null,
+    });
   },
 };
 

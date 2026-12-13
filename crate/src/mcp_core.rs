@@ -3037,19 +3037,29 @@ impl McpAdapterEngine {
                 let (client, target) = self.resolve_client_and_target(args).await?;
                 let _ = self.require_background_or_operate_mode(&client.host_id)?;
                 check_target_mcp_scope(&target, "terminal_exec")?;
-                let remote_host = required_str(args, "remote_host")?;
-                let remote_port_u64 = args
-                    .get("remote_port")
-                    .and_then(|v| v.as_u64())
-                    .filter(|&p| (1..=65_535).contains(&p))
-                    .ok_or_else(|| {
-                        McpStructuredError::new(
-                            "INVALID_ARGUMENT",
-                            "remote_port must be an integer in 1..=65535",
-                            false,
-                            false,
-                        )
-                    })?;
+                let mode = match args.get("mode") {
+                    None | Some(Value::Null) => "tcp",
+                    Some(v) => v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            McpStructuredError::new(
+                                "INVALID_ARGUMENT",
+                                "mode must be 'tcp' or 'socks5'",
+                                false,
+                                false,
+                            )
+                        })?,
+                };
+                if mode != "tcp" && mode != "socks5" {
+                    return Err(McpStructuredError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unsupported tunnel mode '{mode}'; expected 'tcp' or 'socks5'"),
+                        false,
+                        false,
+                    ));
+                }
                 let local_port_u64 = args.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0);
                 if local_port_u64 > 65_535 {
                     return Err(McpStructuredError::new(
@@ -3071,19 +3081,47 @@ impl McpAdapterEngine {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned);
                 let ttl_secs = args.get("ttl_secs").and_then(|v| v.as_u64());
-                let info = client
-                    .open_local_port_forward_with_origin(
-                        &target.id,
-                        &bind_ip,
-                        local_port_u64 as u16,
+                let (pf_mode, eff_remote_host, eff_remote_port) = if mode == "socks5" {
+                    (
+                        crate::client::PortForwardMode::Socks5,
+                        "socks5-dynamic",
+                        0u16,
+                    )
+                } else {
+                    let remote_host = required_str(args, "remote_host")?;
+                    let remote_port_u64 = args
+                        .get("remote_port")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&p| (1..=65_535).contains(&p))
+                        .ok_or_else(|| {
+                            McpStructuredError::new(
+                                "INVALID_ARGUMENT",
+                                "remote_port must be an integer in 1..=65535",
+                                false,
+                                false,
+                            )
+                        })?;
+                    (
+                        crate::client::PortForwardMode::Tcp,
                         remote_host,
                         remote_port_u64 as u16,
-                        label,
-                        ttl_secs,
-                        true,
                     )
-                    .await
-                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                };
+                let info = Box::pin(client.open_local_port_forward_ext(
+                    &target.id,
+                    &bind_ip,
+                    local_port_u64 as u16,
+                    eff_remote_host,
+                    eff_remote_port,
+                    label,
+                    ttl_secs,
+                    pf_mode,
+                    crate::client::TunnelOrigin::Mcp,
+                    32,
+                    None,
+                ))
+                .await
+                .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
                 Ok((
                     json!({ "ok": true, "tunnel": info }),
                     IdemDeliveryState::Acked,
@@ -7213,21 +7251,22 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "kuku_tunnel_open",
-            "Opens a local loopback TCP port forward over the E2EE KRP channel to remote_host:remote_port (allowed in 'background' and 'operate'; local_port=0 picks an ephemeral port).",
+            "Opens a local loopback TCP port forward or SOCKS5 dynamic proxy (mode='socks5') over the E2EE KRP channel (allowed in 'background' and 'operate'; local_port=0 picks an ephemeral port; remote_host/remote_port are required for mode='tcp' and omitted for mode='socks5').",
             false,
             false,
             true,
             json!({
                 "host_id": { "type": "string" },
                 "target_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["tcp", "socks5"], "description": "Tunnel mode: 'tcp' (default fixed port forward) or 'socks5' (local dynamic SOCKS5 proxy)" },
                 "local_port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "Local TCP port to bind (0 selects an available ephemeral port)" },
                 "bind_ip": { "type": "string", "description": "Local loopback bind IP (default '127.0.0.1'; must be loopback)" },
-                "remote_host": { "type": "string", "description": "Target host reachable from the remote node (e.g. '127.0.0.1')" },
-                "remote_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "remote_host": { "type": "string", "description": "Target host reachable from the remote node (required when mode='tcp')" },
+                "remote_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Target TCP port (required when mode='tcp')" },
                 "label": { "type": "string" },
                 "ttl_secs": { "type": "integer", "minimum": 5, "maximum": 86400 }
             }),
-            &["remote_host", "remote_port"],
+            &[],
         ),
         tool_def(
             "kuku_tunnel_list",
@@ -8260,7 +8299,7 @@ mod tests {
         let call = |id: u64, name: &str, arguments: Value| {
             let eng = Arc::clone(&engine);
             let name_owned = name.to_owned();
-            async move {
+            Box::pin(async move {
                 eng.handle_jsonrpc_value(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -8269,7 +8308,7 @@ mod tests {
                 }))
                 .await
                 .expect("jsonrpc response")
-            }
+            })
         };
 
         // 1. initialize + notifications/initialized + tools/list (41 tools)
@@ -8391,6 +8430,41 @@ mod tests {
         )
         .await;
         assert_eq!(tun_close["result"]["structuredContent"]["closed_count"], 1);
+
+        // SOCKS5 mode via kuku_tunnel_open (omitting remote_host/remote_port) + invalid mode guard
+        let bad_mode = call(
+            407,
+            "kuku_tunnel_open",
+            json!({"host_id":"mcp-e2e-host","mode":"udp"}),
+        )
+        .await;
+        assert_eq!(bad_mode["result"]["isError"], true);
+        assert_eq!(
+            bad_mode["result"]["structuredContent"]["error"]["code"],
+            "INVALID_ARGUMENT"
+        );
+        let socks_open = call(
+            408,
+            "kuku_tunnel_open",
+            json!({"host_id":"mcp-e2e-host","mode":"socks5","label":"e2e-socks5"}),
+        )
+        .await;
+        assert_eq!(socks_open["result"]["isError"], false, "socks5 open failed: {socks_open}");
+        assert_eq!(
+            socks_open["result"]["structuredContent"]["tunnel"]["mode"],
+            "socks5"
+        );
+        let socks_id = socks_open["result"]["structuredContent"]["tunnel"]["tunnel_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let socks_close = call(
+            409,
+            "kuku_tunnel_close",
+            json!({"host_id":"mcp-e2e-host","tunnel_id":socks_id}),
+        )
+        .await;
+        assert_eq!(socks_close["result"]["structuredContent"]["closed_count"], 1);
 
         // Switch to 'operate' mode -> exec + idem replay + conflict
         let op_mode = call(5, "kuku_set_mode", json!({"host_id":"mcp-e2e-host","mode":"operate"})).await;
@@ -9132,6 +9206,23 @@ mod tests {
         assert_eq!(redacted["path"], "spinning.png");
         assert_eq!(redacted["security_pin"], "[REDACTED]");
         assert_eq!(redacted["snapshot_token"], "snap_1_abc");
+
+        // kuku_tunnel_open schema includes mode=["tcp","socks5"] and allows omitting remote_host/remote_port
+        let tools = build_mcp_tool_definitions();
+        let tun_schema = tools
+            .into_iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("kuku_tunnel_open"))
+            .expect("kuku_tunnel_open schema present");
+        let mode_enum = tun_schema["inputSchema"]["properties"]["mode"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(mode_enum, &vec![json!("tcp"), json!("socks5")]);
+        assert!(
+            tun_schema["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

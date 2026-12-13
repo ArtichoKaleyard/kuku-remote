@@ -258,6 +258,8 @@ export interface BentoDeviceHomeViewProps {
   onInstallApkQuick: () => void;
   onLaunchAndroidApp: (hostId: string, target: RemoteTargetSummary, pkg: string) => void;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
+  onOpenPortMapping?: (deviceId?: string) => void;
+  portMappingActiveCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelogModal: () => void;
@@ -267,6 +269,10 @@ export interface BentoDeviceHomeViewProps {
     item: WorkbenchDeviceItem,
     preferredTarget?: RemoteTargetSummary
   ) => void;
+  canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
+  onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
+  effectiveSelfHostedRelayId?: string | null;
+  selectedOfficialNodeId?: string | null;
 }
 
 export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
@@ -296,12 +302,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onInstallApkQuick,
     onLaunchAndroidApp,
     onOpenWirelessSecondDisplay,
+    onOpenPortMapping,
+    portMappingActiveCountByDevice,
     onSetDeviceRemark,
     onToggleDeviceFavorite,
     onOpenChangelogModal,
     onOpenFaqFeedbackModal,
     onShowToast,
     onStartControlWithRecording,
+    canDeleteDevice,
+    onRequestDeleteDevice,
+    effectiveSelfHostedRelayId = null,
+    selectedOfficialNodeId = null,
   } = props;
 
   const [telemetry, setTelemetry] = useState<RemoteSystemTelemetry | null>(
@@ -583,7 +595,12 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       const savedPin =
         savedBookmarks.find((b) => b.host_id === selectedItem.node.device_id)?.security_pin ??
         null;
-      const connected = await remoteApi.smartConnectMeshNode(selectedItem.node, savedPin);
+      const connected = await remoteApi.smartConnectMeshNode(
+        selectedItem.node,
+        savedPin,
+        effectiveSelfHostedRelayId ?? null,
+        selectedOfficialNodeId || null
+      );
       onRefreshDevice(selectedItem);
       const firstTg = connected.targets[0]?.id ?? activeDisplay?.id ?? "display-0";
       return { hostId: connected.host_id, targetId: firstTg };
@@ -914,6 +931,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       {t("proHome.moreDisconnect")}
                     </button>
                   )}
+                  {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(selectedItem)) && (
+                    <button
+                      type="button"
+                      className="kr-pro-dropdown-item danger"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onRequestDeleteDevice(selectedItem);
+                      }}
+                    >
+                      {t("hosts.deleteDeviceBtn")}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1044,6 +1073,55 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <span>{t("secondDisplay.shortBtn")}</span>
             </button>
           )}
+
+          {onOpenPortMapping && (() => {
+            const activePortCount = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
+            return (
+              <button
+                type="button"
+                className={`kr-bento-action-pill${activePortCount > 0 ? " selected" : ""}`}
+                onClick={() => onOpenPortMapping(selectedItem.deviceId)}
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="17 2 21 6 17 10" />
+                  <path d="M3 6h18" />
+                  <polyline points="7 14 3 18 7 22" />
+                  <path d="M21 18H3" />
+                </svg>
+                <span>{t("portMapping.entryBtn")}</span>
+                {activePortCount > 0 && (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      minWidth: 18,
+                      height: 18,
+                      padding: "0 5px",
+                      borderRadius: 999,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      lineHeight: 1,
+                      background: "var(--online-soft)",
+                      color: "var(--online-text)",
+                      border: "1px solid var(--online-border)",
+                    }}
+                  >
+                    {activePortCount}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
         </div>
       </section>
 
@@ -2024,6 +2102,8 @@ export function WorkbenchDeviceManagerView({
   onOpenGroupModal,
   onToggleFavorite,
   onSetRemark,
+  canDeleteDevice,
+  onRequestDeleteDevice,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
@@ -2035,6 +2115,10 @@ export function WorkbenchDeviceManagerView({
   onOpenGroupModal: () => void;
   onToggleFavorite: (deviceId: string) => void;
   onSetRemark: (deviceId: string, currentRemark: string, rawTitle: string) => void;
+  canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
+  onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
+  effectiveSelfHostedRelayId?: string | null;
+  selectedOfficialNodeId?: string | null;
 }) {
   const [filter, setFilter] = useState<"all" | "online" | "fav" | "offline">("all");
 
@@ -2199,6 +2283,16 @@ export function WorkbenchDeviceManagerView({
                 >
                   {t("bento.detailBtn")}
                 </button>
+                {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(item)) && (
+                  <button
+                    type="button"
+                    className="kr-btn danger"
+                    style={{ height: 30, fontSize: 12 }}
+                    onClick={() => onRequestDeleteDevice(item)}
+                  >
+                    {t("hosts.deleteAction")}
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -2218,6 +2312,8 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay,
   onInstallApk,
   onOpenSettings,
+  onOpenPortMapping,
+  portMappingTotalActiveCount = 0,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   selectedItem: WorkbenchDeviceItem | null;
@@ -2228,6 +2324,9 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay: () => void;
   onInstallApk: () => void;
   onOpenSettings: () => void;
+  onOpenPortMapping?: (deviceId?: string) => void;
+  portMappingTotalActiveCount?: number;
+  portMappingActiveCountByDevice?: Record<string, number>;
 }) {
   const cards = [
     {
@@ -2361,6 +2460,33 @@ export function WorkbenchToolboxView({
         </svg>
       ),
       onClick: onInstallApk,
+    },
+    {
+      id: "port_mapping",
+      title: t("portMapping.entryBtn"),
+      desc: t("portMapping.toolboxDesc"),
+      disabled: false,
+      badge: portMappingTotalActiveCount > 0 ? String(portMappingTotalActiveCount) : "TCP / SOCKS5",
+      badgeTone: portMappingTotalActiveCount > 0 ? ("online" as const) : ("accent" as const),
+      targetLabel: selectedItem?.displayTitle ?? null,
+      icon: (
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <polyline points="17 2 21 6 17 10" />
+          <path d="M3 6h18" />
+          <polyline points="7 14 3 18 7 22" />
+          <path d="M21 18H3" />
+        </svg>
+      ),
+      onClick: () => onOpenPortMapping?.(selectedItem?.deviceId),
     },
     {
       id: "settings_mcp",

@@ -18,6 +18,7 @@ import type {
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
+import { KrSelect } from "./KrSelect";
 
 export interface RemoteTerminalViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -27,6 +28,8 @@ export interface RemoteTerminalViewProps {
   onBack: () => void;
   onSwitchToDesktopStage?: () => void;
   onOpenFileTransfer?: () => void;
+  onOpenPortMapping?: (prefill?: { targetPort?: number; name?: string }) => void;
+  portMappingActiveCount?: number;
   onShowToast: (msg: string) => void;
 }
 
@@ -70,6 +73,51 @@ function shellEscapePath(p: string, isWindowsHost = false): string {
 const TERM_FONT_STACK =
   "'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, Menlo, Monaco, 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', 'Liberation Mono', monospace";
 
+const COMMON_LISTEN_PORTS = new Set([
+  80, 443, 3000, 5173, 8000, 8080, 3306, 5432, 6379, 11434,
+]);
+const LISTEN_PORT_RE = /(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{2,5})\b/g;
+
+function stripAnsiForPortScan(raw: string): string {
+  return raw
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "");
+}
+
+function decodeBase64PlainChunk(b64: string): string {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return stripAnsiForPortScan(new TextDecoder("utf-8", { fatal: false }).decode(bytes));
+  } catch {
+    return "";
+  }
+}
+
+function detectNewlyPrintedListenPort(prevTail: string, chunk: string): number | null {
+  if (!chunk) return null;
+  const overlap = prevTail.slice(-32);
+  const combined = overlap + chunk;
+  LISTEN_PORT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = null;
+  let detected: number | null = null;
+  while ((match = LISTEN_PORT_RE.exec(combined)) !== null) {
+    if (match.index + match[0].length <= overlap.length) continue;
+    const port = Number(match[1]);
+    if (
+      Number.isInteger(port) &&
+      ((port >= 1024 && port <= 65535) || COMMON_LISTEN_PORTS.has(port))
+    ) {
+      detected = port;
+    }
+  }
+  return detected;
+}
+
 function measureMonoCharWidth(fontSizePx: number): number {
   try {
     const c = document.createElement("canvas");
@@ -96,6 +144,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     onBack,
     onSwitchToDesktopStage,
     onOpenFileTransfer,
+    onOpenPortMapping,
+    portMappingActiveCount = 0,
     onShowToast,
   } = props;
 
@@ -138,9 +188,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   } | null>(null);
   const [skipMultilinePastePrompt, setSkipMultilinePastePrompt] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
+  const [detectedListenPort, setDetectedListenPort] = useState<number | null>(null);
   const [, setRenderTick] = useState(0);
 
   const runtimesRef = useRef<Map<string, AttachedPaneRuntime>>(new Map());
+  const plainTailByTermRef = useRef<Map<string, string>>(new Map());
   const primaryBoxRef = useRef<HTMLDivElement | null>(null);
   const primaryInputRef = useRef<HTMLTextAreaElement | null>(null);
   const splitInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -225,6 +277,18 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         }
         if (ev.detectedAuthUrl) rt.detectedAuthUrl = ev.detectedAuthUrl;
         if (ev.detectedLocalhostPort) rt.detectedOauthPort = ev.detectedLocalhostPort;
+        const plain = decodeBase64PlainChunk(attached.payload_base64);
+        if (plain) {
+          const prevTail = plainTailByTermRef.current.get(attached.summary.term_id) ?? "";
+          const foundPort = detectNewlyPrintedListenPort(prevTail, plain);
+          plainTailByTermRef.current.set(
+            attached.summary.term_id,
+            (prevTail + plain).slice(-512)
+          );
+          if (foundPort !== null) {
+            setDetectedListenPort(foundPort);
+          }
+        }
       }
       rt.knownOffset = attached.summary.current_offset;
       rt.exitedCode = attached.summary.exit_code ?? rt.exitedCode;
@@ -553,6 +617,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             }
             if (ev.detectedLocalhostPort) {
               rt.detectedOauthPort = ev.detectedLocalhostPort;
+            }
+            const plain = decodeBase64PlainChunk(poll.data_base64);
+            if (plain) {
+              const prevTail = plainTailByTermRef.current.get(tid) ?? "";
+              const foundPort = detectNewlyPrintedListenPort(prevTail, plain);
+              plainTailByTermRef.current.set(tid, (prevTail + plain).slice(-512));
+              if (foundPort !== null) {
+                setDetectedListenPort(foundPort);
+              }
             }
           }
           if (typeof poll.latest_offset === "number") {
@@ -1402,6 +1475,105 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 {t("terminal.openAuthLink")}
               </button>
             ) : null}
+            {onOpenPortMapping && detectedListenPort !== null ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "1px 6px 1px 8px",
+                  borderRadius: 999,
+                  border: "1px solid rgba(34, 197, 94, 0.45)",
+                  background: "rgba(34, 197, 94, 0.16)",
+                  color: "#86efac",
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onOpenPortMapping({ targetPort: detectedListenPort });
+                  }}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "inherit",
+                    fontSize: "inherit",
+                    fontWeight: "inherit",
+                    padding: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("portMapping.terminalDetectedChip", { port: detectedListenPort })}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    setDetectedListenPort(null);
+                  }}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "inherit",
+                    fontSize: 12,
+                    lineHeight: 1,
+                    padding: "0 2px",
+                    cursor: "pointer",
+                    opacity: 0.8,
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+            {onOpenPortMapping ? (
+              <button
+                type="button"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onOpenPortMapping();
+                }}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  padding: "2px 8px",
+                  borderRadius: 5,
+                  border:
+                    portMappingActiveCount > 0
+                      ? "1px solid rgba(56, 189, 248, 0.48)"
+                      : "1px solid rgba(148, 163, 184, 0.28)",
+                  background:
+                    portMappingActiveCount > 0
+                      ? "rgba(56, 189, 248, 0.16)"
+                      : "rgba(30, 41, 59, 0.72)",
+                  color: portMappingActiveCount > 0 ? "#7dd3fc" : "#cbd5e1",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                <span>{t("portMapping.entryBtn")}</span>
+                {portMappingActiveCount > 0 ? (
+                  <span
+                    style={{
+                      padding: "0 5px",
+                      borderRadius: 999,
+                      background: "rgba(34, 197, 94, 0.22)",
+                      color: "#4ade80",
+                      fontSize: 10,
+                      fontWeight: 700,
+                    }}
+                  >
+                    {portMappingActiveCount}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
             {pane === "split" ? (
               <button
                 type="button"
@@ -1788,25 +1960,28 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <select
+          <KrSelect
+            className="kr-input"
+            ariaLabel={t("terminal.defaultShell")}
             value={selectedShell}
-            onChange={(ev) => setSelectedShell(ev.target.value)}
+            onChange={(val) => setSelectedShell(val)}
             style={{
-              padding: "4px 8px",
+              height: 28,
+              minHeight: 28,
+              width: "auto",
+              minWidth: 110,
+              padding: "0 8px",
               borderRadius: 6,
               border: "1px solid rgba(148, 163, 184, 0.24)",
               background: "#0f172a",
               color: "#cbd5e1",
               fontSize: 12,
             }}
-          >
-            <option value="">{t("terminal.defaultShell")}</option>
-            {availableShells.map((sh) => (
-              <option key={sh} value={sh}>
-                {sh}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: t("terminal.defaultShell") },
+              ...availableShells.map((sh) => ({ value: sh, label: sh })),
+            ]}
+          />
 
           <button
             type="button"

@@ -25,6 +25,10 @@ pub(crate) const LLKHF_EXTENDED: u32 = 0x01;
 pub(crate) const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const LLKHF_INJECTED: u32 = 0x10;
+/// Tagged on KuKu's own Windows `SendInput` keyboard events so `WH_KEYBOARD_LL` skips only
+/// self-loopback while preserving OEM/vendor keyboard filter/remapper `LLKHF_INJECTED` Win keys.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const KUKU_SYNTHETIC_WIN_EXTRA_INFO: usize = 0x4B55_4B55;
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
@@ -406,6 +410,36 @@ impl WinSystemKeyFilter {
         was
     }
 
+    pub(crate) fn is_system_key_candidate(
+        &self,
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        extra_info: usize,
+    ) -> bool {
+        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        if is_self_injected || vk_code == 0 || vk_code >= 256 {
+            return false;
+        }
+        let canon_vk = canonical_win_vk(vk_code, scan_code, flags);
+        let vk = canon_vk as usize;
+        let was_held = Self::is_bit_set(&self.held_vks, vk);
+        let was_swallowed = Self::is_bit_set(&self.swallowed_vks, vk);
+        if was_held && !was_swallowed {
+            return false;
+        }
+        let next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
+        let any_win = (next_mods & (MOD_LWIN | MOD_RWIN)) != 0;
+        let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
+        let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        was_swallowed
+            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C)
+            || any_win
+            || any_alt
+            || (canon_vk == 0x1B && any_ctrl)
+    }
+
     /// Evaluates an incoming `WH_KEYBOARD_LL` event and returns:
     /// `(should_swallow, Option<(dom_code, is_repeat, current_phys_mods)>)`.
     pub(crate) fn process_key(
@@ -413,13 +447,13 @@ impl WinSystemKeyFilter {
         vk_code: u32,
         scan_code: u32,
         flags: u32,
+        extra_info: usize,
         is_down: bool,
         stage_focused: bool,
     ) -> (bool, Option<(&'static str, bool, u8)>) {
-        if (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-            || vk_code == 0
-            || vk_code >= 256
-        {
+        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        if is_self_injected || vk_code == 0 || vk_code >= 256 {
             return (false, None);
         }
 
@@ -493,9 +527,10 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Instant;
 
     use tauri::Emitter;
 
@@ -509,12 +544,14 @@ mod imp {
     const HC_ACTION: i32 = 0;
     const GA_ROOT: u32 = 2;
     const GA_ROOTOWNER: u32 = 3;
-    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+    const GW_OWNER: u32 = 4;
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
     const WM_APP_SYNC_HOOK: u32 = 0x804B;
+    const WM_APP_REFRESH_HOOK: u32 = 0x804C;
     const PM_NOREMOVE: u32 = 0x0000;
     const MAX_ARMED_WINDOWS: usize = 16;
 
@@ -569,7 +606,7 @@ mod imp {
         ) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
-        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
@@ -623,8 +660,14 @@ mod imp {
         Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>,
     > = OnceLock::new();
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static LAST_HOOK_INSTALL_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
     static EMIT_TX: OnceLock<SyncSender<HookEmitEvent>> = OnceLock::new();
+
+    fn monotonic_ms() -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 
     // Accessed exclusively on the single `"kuku-win-kbd-hook"` thread (zero cross-thread contention).
     static mut THREAD_LOCAL_FILTER: WinSystemKeyFilter = WinSystemKeyFilter::new();
@@ -660,7 +703,7 @@ mod imp {
     #[inline]
     fn current_input_desktop_is_default() -> bool {
         unsafe {
-            let h_desk = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+            let h_desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
             if h_desk.is_null() {
                 return false;
             }
@@ -710,12 +753,20 @@ mod imp {
         {
             return Some(m);
         }
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        if !owner.is_null()
+            && owner != hwnd
+            && owner != root
+            && owner != root_owner
+            && let Some(m) = find_non_iconic_armed_slot(owner)
+        {
+            return Some(m);
+        }
         None
     }
 
     fn active_armed_foreground_hwnd() -> Option<isize> {
-        let armed_count = ARMED_COUNT.load(Ordering::Acquire);
-        if armed_count == 0 {
+        if ARMED_COUNT.load(Ordering::Acquire) == 0 {
             return None;
         }
         unsafe {
@@ -735,26 +786,7 @@ mod imp {
                 }
             }
 
-            if matched.is_none() && armed_count == 1 && !fg.is_null() && IsIconic(fg) == 0 {
-                let mut pid: u32 = 0;
-                let _ = GetWindowThreadProcessId(fg, &mut pid);
-                if pid != 0 && pid == std::process::id() {
-                    for slot in &ARMED_TOP_HWNDS {
-                        let cur = slot.load(Ordering::Acquire);
-                        if cur != 0 {
-                            if IsIconic(cur as *mut c_void) == 0 {
-                                matched = Some(cur);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
             let top_val = matched?;
-            if !current_input_desktop_is_default() {
-                return None;
-            }
             LAST_ACTIVE_TOP_HWND.store(top_val, Ordering::Release);
             Some(top_val)
         }
@@ -839,14 +871,36 @@ mod imp {
 
         let kb = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
         let fg_hwnd = active_armed_foreground_hwnd();
-        let stage_focused = fg_hwnd.is_some();
 
         let (swallow, emit_opt) = unsafe {
             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
-            if stage_focused {
+            if fg_hwnd.is_some() {
                 sync_unswallowed_os_modifiers(filter);
             }
-            filter.process_key(kb.vk_code, kb.scan_code, kb.flags, is_down, stage_focused)
+            let effective_focused = if fg_hwnd.is_some() {
+                if is_down
+                    && filter.is_system_key_candidate(
+                        kb.vk_code,
+                        kb.scan_code,
+                        kb.flags,
+                        kb.dw_extra_info,
+                    )
+                {
+                    current_input_desktop_is_default()
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            filter.process_key(
+                kb.vk_code,
+                kb.scan_code,
+                kb.flags,
+                kb.dw_extra_info,
+                is_down,
+                effective_focused,
+            )
         };
 
         if let Some((code, repeat, mods)) = emit_opt {
@@ -968,6 +1022,24 @@ mod imp {
                         }
                         continue;
                     }
+                    if msg.message == WM_APP_REFRESH_HOOK {
+                        if ARMED_COUNT.load(Ordering::Acquire) > 0 {
+                            let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
+                            if active_hook.is_null() {
+                                filter.seed_os_modifiers(query_async_os_modifiers());
+                                active_hook = try_install_low_level_keyboard_hook();
+                            } else if !filter.has_any_swallowed()
+                                && monotonic_ms()
+                                    .saturating_sub(LAST_HOOK_INSTALL_MS.load(Ordering::Acquire))
+                                    >= 300
+                            {
+                                let _ = UnhookWindowsHookEx(active_hook);
+                                active_hook = try_install_low_level_keyboard_hook();
+                                filter.seed_os_modifiers(query_async_os_modifiers());
+                            }
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
                 }
@@ -1010,15 +1082,18 @@ mod imp {
                     "input.keyhook",
                     &format!("WH_KEYBOARD_LL install failed err={err}"),
                 );
-            } else if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed) {
-                kuku_proto::record_diag(
-                    kuku_proto::DiagLevel::Info,
-                    "input.keyhook",
-                    &format!(
-                        "WH_KEYBOARD_LL active (armed_windows={})",
-                        ARMED_COUNT.load(Ordering::Acquire)
-                    ),
-                );
+            } else {
+                LAST_HOOK_INSTALL_MS.store(monotonic_ms(), Ordering::Release);
+                if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "input.keyhook",
+                        &format!(
+                            "WH_KEYBOARD_LL active (armed_windows={})",
+                            ARMED_COUNT.load(Ordering::Acquire)
+                        ),
+                    );
+                }
             }
             hook
         }
@@ -1089,6 +1164,25 @@ mod imp {
     ) -> Result<bool, String> {
         let _ = (window, enabled);
         Ok(false)
+    }
+
+    pub fn on_window_focused(window_label: &str) {
+        if cfg!(test) || ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let is_armed = armed_windows_map()
+            .lock()
+            .map(|map| map.contains_key(window_label))
+            .unwrap_or(false);
+        if !is_armed {
+            return;
+        }
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 0, 0);
+            }
+        }
     }
 
     pub fn clear_window_capture(window_label: &str) {
@@ -1310,6 +1404,23 @@ impl MacSystemKeyFilter {
             != 0
     }
 
+    /// Drains all keys still marked in `swallowed_kcs` (for example when capture is disarmed
+    /// while `Command` is held) so synthetic key-up releases can be emitted before reset.
+    pub(crate) fn drain_swallowed_releases(&mut self) -> Vec<(&'static str, u8)> {
+        let mut releases = Vec::new();
+        for kc in 0usize..256usize {
+            if Self::clear_bit(&mut self.swallowed_kcs, kc) {
+                Self::clear_bit(&mut self.held_kcs, kc);
+                let mod_bit = modifier_bit_for_macos_keycode(kc as u16);
+                self.phys_mods &= !mod_bit;
+                if let Some(code) = macos_keycode_to_dom_code(kc as u16) {
+                    releases.push((code, self.phys_mods));
+                }
+            }
+        }
+        releases
+    }
+
     #[inline]
     fn is_bit_set(words: &[u64; 4], kc: usize) -> bool {
         (words[kc >> 6] & (1u64 << (kc & 63))) != 0
@@ -1330,26 +1441,47 @@ impl MacSystemKeyFilter {
     }
 
     /// Reconciles `phys_mods` against live `CGEventFlags` so modifiers pressed before our window
-    /// gained focus are reflected accurately when evaluating `Cmd+Tab` / `Ctrl+Arrow` chords.
-    fn sync_mods_from_cg_flags(base: u8, cg_flags: u64) -> u8 {
+    /// gained focus are reflected accurately when evaluating `Cmd+Tab` / `Ctrl+Arrow` chords,
+    /// without clearing modifiers currently marked in `swallowed_kcs`.
+    fn sync_mods_from_cg_flags(&self, base: u8, cg_flags: u64) -> u8 {
         let mut m = base;
         if (cg_flags & 0x0004_0000) == 0 {
-            m &= !(MOD_LCTRL | MOD_RCTRL);
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x3B) {
+                m &= !MOD_LCTRL;
+            }
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x3E) {
+                m &= !MOD_RCTRL;
+            }
         } else if (m & (MOD_LCTRL | MOD_RCTRL)) == 0 {
             m |= MOD_LCTRL;
         }
         if (cg_flags & 0x0002_0000) == 0 {
-            m &= !(MOD_LSHIFT | MOD_RSHIFT);
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x38) {
+                m &= !MOD_LSHIFT;
+            }
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x3C) {
+                m &= !MOD_RSHIFT;
+            }
         } else if (m & (MOD_LSHIFT | MOD_RSHIFT)) == 0 {
             m |= MOD_LSHIFT;
         }
         if (cg_flags & 0x0008_0000) == 0 {
-            m &= !(MOD_LALT | MOD_RALT);
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x3A) {
+                m &= !MOD_LALT;
+            }
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x3D) {
+                m &= !MOD_RALT;
+            }
         } else if (m & (MOD_LALT | MOD_RALT)) == 0 {
             m |= MOD_LALT;
         }
         if (cg_flags & 0x0010_0000) == 0 {
-            m &= !(MOD_LMETA_ALIAS | MOD_RMETA_ALIAS);
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x37) {
+                m &= !MOD_LMETA_ALIAS;
+            }
+            if !Self::is_bit_set(&self.swallowed_kcs, 0x36) {
+                m &= !MOD_RMETA_ALIAS;
+            }
         } else if (m & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) == 0 {
             m |= MOD_LMETA_ALIAS;
         }
@@ -1370,6 +1502,7 @@ impl MacSystemKeyFilter {
         let kc = keycode as usize;
         let mod_bit = modifier_bit_for_macos_keycode(keycode);
         let was_held = Self::is_bit_set(&self.held_kcs, kc);
+        let was_swallowed = Self::is_bit_set(&self.swallowed_kcs, kc);
         if is_down {
             Self::set_bit(&mut self.held_kcs, kc);
         } else {
@@ -1382,7 +1515,7 @@ impl MacSystemKeyFilter {
             self.phys_mods & !mod_bit
         };
         let next_mods = if cg_flags != 0 || mod_bit == 0 {
-            Self::sync_mods_from_cg_flags(raw_next_mods, cg_flags)
+            self.sync_mods_from_cg_flags(raw_next_mods, cg_flags)
         } else {
             raw_next_mods
         };
@@ -1402,6 +1535,11 @@ impl MacSystemKeyFilter {
             return (false, None);
         }
 
+        if was_held && !was_swallowed {
+            self.phys_mods = next_mods;
+            return (false, None);
+        }
+
         let Some(code) = macos_keycode_to_dom_code(keycode) else {
             self.phys_mods = next_mods;
             return (false, None);
@@ -1411,10 +1549,12 @@ impl MacSystemKeyFilter {
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
 
-        let should_swallow = Self::is_bit_set(&self.swallowed_kcs, kc)
+        let should_swallow = was_swallowed
             || matches!(
                 keycode,
-                0x3F
+                0x36
+                    | 0x37
+                    | 0x3F
                     | 0x40
                     | 0x48..=0x4A
                     | 0x4F..=0x51
@@ -1428,13 +1568,7 @@ impl MacSystemKeyFilter {
                     | 0x71
                     | 0x76
             )
-            || (any_cmd
-                && matches!(
-                    keycode,
-                    0x30 | 0x31 | 0x0C | 0x0D | 0x04 | 0x2E | 0x2B | 0x32
-                ))
-            || (any_cmd && any_alt && keycode == 0x35)
-            || (any_cmd && any_ctrl && matches!(keycode, 0x03 | 0x0C | 0x31))
+            || any_cmd
             || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
             || (any_ctrl && !any_alt && !any_cmd && keycode == 0x30);
 
@@ -1496,6 +1630,15 @@ mod imp {
     enum MacEmitEvent {
         Key {
             ns_win: usize,
+            code: &'static str,
+            down: bool,
+            repeat: bool,
+            mods: u8,
+            caps_lock: bool,
+        },
+        DirectKey {
+            label: String,
+            window: Box<tauri::WebviewWindow>,
             code: &'static str,
             down: bool,
             repeat: bool,
@@ -1651,6 +1794,29 @@ mod imp {
                                     let _ = win.emit("native-system-key-event", payload);
                                 }
                             }
+                            MacEmitEvent::DirectKey {
+                                label,
+                                window,
+                                code,
+                                down,
+                                repeat,
+                                mods,
+                                caps_lock,
+                            } => {
+                                let payload = NativeSystemKeyPayload {
+                                    window_label: label,
+                                    code,
+                                    down,
+                                    repeat,
+                                    ctrl: (mods & (MOD_LCTRL | MOD_RCTRL)) != 0,
+                                    shift: (mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0,
+                                    alt: (mods & (MOD_LALT | MOD_RALT)) != 0,
+                                    meta: (mods & (MOD_LWIN | MOD_RWIN)) != 0,
+                                    caps_lock,
+                                    num_lock: true,
+                                };
+                                let _ = window.emit("native-system-key-event", payload);
+                            }
                             MacEmitEvent::Trackpad {
                                 ns_win,
                                 kind,
@@ -1710,7 +1876,7 @@ mod imp {
         ensure_mac_input_bridge_started();
 
         let label = window.label().to_owned();
-        let (sys_keys, trackpad) = {
+        let (was_sys_keys, sys_keys, trackpad, remaining_sys) = {
             let mut map = mac_windows_map()
                 .lock()
                 .map_err(|_| "mac_windows_map poisoned".to_owned())?;
@@ -1722,7 +1888,7 @@ mod imp {
                 map.remove(&label);
             } else {
                 map.insert(
-                    label,
+                    label.clone(),
                     MacWindowCaptureEntry {
                         ns_win,
                         window: window.clone(),
@@ -1731,8 +1897,32 @@ mod imp {
                     },
                 );
             }
-            (next_sys, next_tp)
+            let rem_sys = map.values().filter(|e| e.sys_keys).count();
+            (cur_sys, next_sys, next_tp, rem_sys)
         };
+
+        if was_sys_keys
+            && !sys_keys
+            && remaining_sys == 0
+            && let Ok(mut filter) = mac_key_filter().lock()
+        {
+            let releases = filter.drain_swallowed_releases();
+            if !releases.is_empty()
+                && let Some(tx) = MAC_EMIT_TX.get()
+            {
+                for (code, mods) in releases {
+                    let _ = tx.try_send(MacEmitEvent::DirectKey {
+                        label: label.clone(),
+                        window: Box::new(window.clone()),
+                        code,
+                        down: false,
+                        repeat: false,
+                        mods,
+                        caps_lock: false,
+                    });
+                }
+            }
+        }
 
         unsafe {
             kuku_macos_set_window_input_capture(ns_win, i32::from(sys_keys), i32::from(trackpad));
@@ -1757,6 +1947,8 @@ mod imp {
         update_window_flags(window, None, Some(enabled))
     }
 
+    pub fn on_window_focused(_window_label: &str) {}
+
     pub fn clear_window_capture(window_label: &str) {
         if cfg!(test) {
             return;
@@ -1765,15 +1957,41 @@ mod imp {
         if trimmed.is_empty() {
             return;
         }
-        let removed_ptr = mac_windows_map()
+        let (removed, remaining_sys) = mac_windows_map()
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(trimmed).map(|e| e.ns_win));
-        if let Some(ns_win) = removed_ptr
-            && ns_win != 0
-        {
-            unsafe {
-                kuku_macos_clear_window_input_capture(ns_win);
+            .map(|mut map| {
+                let entry = map.remove(trimmed);
+                let rem = map.values().filter(|e| e.sys_keys).count();
+                (entry, rem)
+            })
+            .unwrap_or((None, 0));
+        if let Some(entry) = removed {
+            if entry.sys_keys
+                && remaining_sys == 0
+                && let Ok(mut filter) = mac_key_filter().lock()
+            {
+                let releases = filter.drain_swallowed_releases();
+                if !releases.is_empty()
+                    && let Some(tx) = MAC_EMIT_TX.get()
+                {
+                    for (code, mods) in releases {
+                        let _ = tx.try_send(MacEmitEvent::DirectKey {
+                            label: trimmed.to_owned(),
+                            window: Box::new(entry.window.clone()),
+                            code,
+                            down: false,
+                            repeat: false,
+                            mods,
+                            caps_lock: false,
+                        });
+                    }
+                }
+            }
+            if entry.ns_win != 0 {
+                unsafe {
+                    kuku_macos_clear_window_input_capture(entry.ns_win);
+                }
             }
         }
     }
@@ -1810,6 +2028,8 @@ mod imp {
         Ok(enabled)
     }
 
+    pub fn on_window_focused(_window_label: &str) {}
+
     pub fn clear_window_capture(_window_label: &str) {
         if !cfg!(test) {
             unsafe {
@@ -1838,6 +2058,8 @@ mod imp {
         Ok(false)
     }
 
+    pub fn on_window_focused(_window_label: &str) {}
+
     pub fn clear_window_capture(window_label: &str) {
         let _ = window_label;
     }
@@ -1860,6 +2082,12 @@ pub fn set_trackpad_capture(window: &tauri::WebviewWindow, enabled: bool) -> Res
     imp::set_trackpad_capture(window, enabled)
 }
 
+/// Notifies the native key-hook backend that `window_label` gained OS focus so Windows can
+/// refresh `WH_KEYBOARD_LL` health if evicted or stacked behind another hook.
+pub fn on_window_focused(window_label: &str) {
+    imp::on_window_focused(window_label);
+}
+
 /// Removes `window_label` from the armed system-shortcut capture set on window close/destroy.
 pub fn clear_window_capture(window_label: &str) {
     imp::clear_window_capture(window_label);
@@ -1872,11 +2100,11 @@ mod tests {
     #[test]
     fn win_tap_swallowed_both_down_and_up_preventing_local_start_menu() {
         let mut f = WinSystemKeyFilter::new();
-        let (sw_down, ev_down) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, true, true);
+        let (sw_down, ev_down) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true);
         assert!(sw_down);
         assert_eq!(ev_down, Some(("MetaLeft", false, MOD_LWIN)));
 
-        let (sw_up, ev_up) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, false, true);
+        let (sw_up, ev_up) = f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, true);
         assert!(sw_up);
         assert_eq!(ev_up, Some(("MetaLeft", false, 0)));
         assert!(!f.has_any_swallowed());
@@ -1886,21 +2114,21 @@ mod tests {
     fn win_plus_d_and_win_released_before_d_never_leaks_keyup() {
         let mut f = WinSystemKeyFilter::new();
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, true, true),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
             (true, Some(("MetaLeft", false, MOD_LWIN)))
         );
         assert_eq!(
-            f.process_key(0x44, 0x20, 0, true, true),
+            f.process_key(0x44, 0x20, 0, 0, true, true),
             (true, Some(("KeyD", false, MOD_LWIN)))
         );
         // User releases Left Win BEFORE releasing D:
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, false, true),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, true),
             (true, Some(("MetaLeft", false, 0)))
         );
         // D keyup MUST still be swallowed and emitted via the same channel!
         assert_eq!(
-            f.process_key(0x44, 0x20, 0, false, true),
+            f.process_key(0x44, 0x20, 0, 0, false, true),
             (true, Some(("KeyD", false, 0)))
         );
         assert!(!f.has_any_swallowed());
@@ -1910,32 +2138,32 @@ mod tests {
     fn alt_plus_tab_multi_cycle_and_shift_before_alt_stay_paired() {
         let mut f = WinSystemKeyFilter::new();
         // Shift pressed first -> goes to WebView2 (not swallowed), tracked passively
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
         // Alt pressed -> swallowed
         assert_eq!(
-            f.process_key(0xA4, 0x38, 0, true, true),
+            f.process_key(0xA4, 0x38, 0, 0, true, true),
             (true, Some(("AltLeft", false, MOD_LSHIFT | MOD_LALT)))
         );
         // First Tab press + auto-repeat + release -> swallowed
         assert_eq!(
-            f.process_key(0x09, 0x0F, 0, true, true),
+            f.process_key(0x09, 0x0F, 0, 0, true, true),
             (true, Some(("Tab", false, MOD_LSHIFT | MOD_LALT)))
         );
         assert_eq!(
-            f.process_key(0x09, 0x0F, 0, true, true),
+            f.process_key(0x09, 0x0F, 0, 0, true, true),
             (true, Some(("Tab", true, MOD_LSHIFT | MOD_LALT)))
         );
         assert_eq!(
-            f.process_key(0x09, 0x0F, 0, false, true),
+            f.process_key(0x09, 0x0F, 0, 0, false, true),
             (true, Some(("Tab", false, MOD_LSHIFT | MOD_LALT)))
         );
         // Alt released -> swallowed
         assert_eq!(
-            f.process_key(0xA4, 0x38, 0, false, true),
+            f.process_key(0xA4, 0x38, 0, 0, false, true),
             (true, Some(("AltLeft", false, MOD_LSHIFT)))
         );
         // Shift released -> goes to WebView2 (not swallowed) so WebView2 keydown/keyup stay paired!
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
         assert_eq!(f.phys_mods, 0);
     }
 
@@ -1943,50 +2171,68 @@ mod tests {
     fn ctrl_esc_and_ctrl_shift_esc_swallowed_while_plain_esc_and_ctrl_v_pass_through() {
         let mut f = WinSystemKeyFilter::new();
         // Plain Esc passes through so Double-Tap Esc works natively
-        assert_eq!(f.process_key(0x1B, 0x01, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0x1B, 0x01, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0x1B, 0x01, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x1B, 0x01, 0, 0, false, true), (false, None));
 
         // Ctrl+V passes through so clipboard pre-sync works natively
-        assert_eq!(f.process_key(0xA2, 0x1D, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0x56, 0x2F, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0x56, 0x2F, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x56, 0x2F, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x56, 0x2F, 0, 0, false, true), (false, None));
 
         // Adding Shift + Esc while Ctrl is held -> swallowed for remote Task Manager!
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
         assert_eq!(
-            f.process_key(0x1B, 0x01, 0, true, true),
+            f.process_key(0x1B, 0x01, 0, 0, true, true),
             (true, Some(("Escape", false, MOD_LCTRL | MOD_LSHIFT)))
         );
         assert_eq!(
-            f.process_key(0x1B, 0x01, 0, false, true),
+            f.process_key(0x1B, 0x01, 0, 0, false, true),
             (true, Some(("Escape", false, MOD_LCTRL | MOD_LSHIFT)))
         );
-        assert_eq!(f.process_key(0xA0, 0x2A, 0, false, true), (false, None));
-        assert_eq!(f.process_key(0xA2, 0x1D, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
     }
 
     #[test]
     fn injected_sendinput_events_and_orphan_keyup_after_focus_loss_behave_safely() {
         let mut f = WinSystemKeyFilter::new();
-        // Self-injected SendInput Win key must NEVER be re-captured
+        // Self-injected SendInput Win key (tagged with KUKU_SYNTHETIC_WIN_EXTRA_INFO) must NEVER be re-captured
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED | LLKHF_INJECTED, true, true),
+            f.process_key(
+                0x5B,
+                0x5B,
+                LLKHF_EXTENDED | LLKHF_INJECTED,
+                KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                true,
+                true
+            ),
             (false, None)
         );
+        // OEM / ASUS / remapper LLKHF_INJECTED Win key (extra_info != KUKU_SYNTHETIC_WIN_EXTRA_INFO) MUST be captured!
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED | LLKHF_INJECTED, 0, true, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED | LLKHF_INJECTED, 0, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
         // Physical Win down while focused -> swallowed
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, true, true),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
             (true, Some(("MetaLeft", false, MOD_LWIN)))
         );
         // Focus moves away (`stage_focused == false`) before user lifts finger off Win ->
         // orphan keyup is STILL swallowed so local Explorer does not pop Start Menu!
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, false, false),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, false),
             (true, Some(("MetaLeft", false, 0)))
         );
         // Subsequent Win tap while unfocused passes straight to local Windows OS
         assert_eq!(
-            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, true, false),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, false),
             (false, None)
         );
         f.reset();
@@ -1998,37 +2244,37 @@ mod tests {
     fn alt_held_across_focus_entry_or_stale_async_state_never_sticks_subsequent_f() {
         let mut f = WinSystemKeyFilter::new();
         // 1. User starts Alt+Tab outside our window (`stage_focused == false`) -> NOT swallowed:
-        assert_eq!(f.process_key(0xA4, 0x38, 0, true, false), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, false), (false, None));
         assert!(!f.has_any_swallowed());
         // 2. Focus lands on KuKu Remote while Alt auto-repeats -> MUST NOT start swallowing
         //    mid-hold (otherwise Alt key-up would be stolen from Windows and poison GetAsyncKeyState):
-        assert_eq!(f.process_key(0xA4, 0x38, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, true), (false, None));
         assert!(!f.has_any_swallowed());
         // 3. User releases Alt -> passes through to Windows, phys_mods clears to 0:
-        assert_eq!(f.process_key(0xA4, 0x38, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, false, true), (false, None));
         assert_eq!(f.phys_mods, 0);
         // 4. Even if GetAsyncKeyState still reported stale MOD_LALT, reconcile_os_modifiers MUST
         //    NOT resurrect Alt on subsequent `KeyF`!
         f.reconcile_os_modifiers(MOD_LALT);
         assert_eq!(f.phys_mods, 0);
-        assert_eq!(f.process_key(0x46, 0x21, 0, true, true), (false, None));
-        assert_eq!(f.process_key(0x46, 0x21, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, false, true), (false, None));
 
         // 5. Generic VK_MENU (0x12) down paired with VK_LMENU (0xA4) up clears swallowed state:
         assert_eq!(
-            f.process_key(0x12, 0x38, 0, true, true),
+            f.process_key(0x12, 0x38, 0, 0, true, true),
             (true, Some(("AltLeft", false, MOD_LALT)))
         );
         assert_eq!(
-            f.process_key(0xA4, 0x38, 0, false, true),
+            f.process_key(0xA4, 0x38, 0, 0, false, true),
             (true, Some(("AltLeft", false, 0)))
         );
         assert!(!f.has_any_swallowed());
-        assert_eq!(f.process_key(0x46, 0x21, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, true, true), (false, None));
 
         // 6. Disarming hook while AltLeft is held drains synthetic AltLeft release cleanly:
         assert_eq!(
-            f.process_key(0xA4, 0x38, 0, true, true),
+            f.process_key(0xA4, 0x38, 0, 0, true, true),
             (true, Some(("AltLeft", false, MOD_LALT)))
         );
         assert_eq!(f.drain_swallowed_releases(), vec![("AltLeft", 0)]);
@@ -2038,22 +2284,77 @@ mod tests {
         // 7. Seeding on hook install while Shift+Alt are already held marks them held without
         //    swallowing, and downward reconciliation clears them once released:
         f.seed_os_modifiers(MOD_LSHIFT | MOD_LALT);
-        assert_eq!(f.process_key(0xA4, 0x38, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, true), (false, None));
         f.reconcile_os_modifiers(MOD_LSHIFT);
         assert_eq!(f.phys_mods, MOD_LSHIFT);
     }
 
     #[test]
-    fn mac_magic_keyboard_cmd_tab_cmd_q_ctrl_arrows_and_globe_swallowed_cleanly() {
-        let mut f = MacSystemKeyFilter::new();
-        // 1. Left Command (`0x37`) passes through to WebKit, tracked passively in `phys_mods`
+    fn win_plus_r_and_system_key_candidate_checks_work_cleanly() {
+        let mut f = WinSystemKeyFilter::new();
+        // Plain KeyA / Ctrl+C are NOT system key candidates (no OpenInputDesktop churn)
+        assert!(!f.is_system_key_candidate(0x41, 0x1E, 0, 0));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert!(!f.is_system_key_candidate(0x43, 0x2E, 0, 0));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+
+        // Left Win + R IS a system key candidate and fully swallowed down+up
+        assert!(f.is_system_key_candidate(0x5B, 0x5B, LLKHF_EXTENDED, 0));
         assert_eq!(
-            f.process_key(0x37, 0x0010_0008, true, false, true),
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert!(f.is_system_key_candidate(0x52, 0x13, 0, 0));
+        assert_eq!(
+            f.process_key(0x52, 0x13, 0, 0, true, true),
+            (true, Some(("KeyR", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x52, 0x13, 0, 0, false, true),
+            (true, Some(("KeyR", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // Win held across focus entry (`stage_focused: false -> true`) never hijacks mid-hold
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, false),
             (false, None)
         );
-        assert_eq!(f.phys_mods, MOD_LWIN);
+        assert!(!f.is_system_key_candidate(0x5B, 0x5B, LLKHF_EXTENDED, 0));
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, true),
+            (false, None)
+        );
+        assert!(!f.has_any_swallowed());
+    }
 
-        // 2. `Cmd + Tab` (`0x30`) is swallowed for remote Mac App Switcher!
+    #[test]
+    fn mac_magic_keyboard_cmd_tab_cmd_q_ctrl_arrows_and_globe_swallowed_cleanly() {
+        let mut f = MacSystemKeyFilter::new();
+        // 1. Standalone Left Command (`0x37`) down/up is swallowed in FIFO order so direct Win tap works
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x37, 0, false, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // 2. Holding Left Command + `Cmd + Tab` (`0x30`) + `Cmd + R` (`0x0F`) + `Cmd + V` (`0x09`)
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
         assert_eq!(
             f.process_key(0x30, 0x0010_0008, true, false, true),
             (true, Some(("Tab", false, MOD_LWIN)))
@@ -2062,36 +2363,61 @@ mod tests {
             f.process_key(0x30, 0x0010_0008, false, false, true),
             (true, Some(("Tab", false, MOD_LWIN)))
         );
+        assert_eq!(
+            f.process_key(0x0F, 0x0010_0008, true, false, true),
+            (true, Some(("KeyR", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x0F, 0x0010_0008, false, false, true),
+            (true, Some(("KeyR", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0010_0008, true, false, true),
+            (true, Some(("KeyV", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0010_0008, false, false, true),
+            (true, Some(("KeyV", false, MOD_LWIN)))
+        );
 
-        // 3. `Cmd + Q` (`0x0C`) is swallowed so local `KuKu Remote.app` never quits accidentally!
+        // 3. `Cmd + Q` (`0x0C`) is swallowed so local `KuKu Remote.app` never quits accidentally;
+        //    even if Command is released before `Q`, `Q` keyUp is still swallowed 1-to-1:
         assert_eq!(
             f.process_key(0x0C, 0x0010_0008, true, false, true),
             (true, Some(("KeyQ", false, MOD_LWIN)))
         );
-        // Even if Command is released before `Q`, `Q` keyUp is still swallowed 1-to-1:
-        assert_eq!(f.process_key(0x37, 0, false, false, true), (false, None));
+        assert_eq!(
+            f.process_key(0x37, 0, false, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
         assert_eq!(
             f.process_key(0x0C, 0, false, false, true),
             (true, Some(("KeyQ", false, 0)))
         );
         assert!(!f.has_any_swallowed());
 
-        // 4. `Cmd + V` (`0x09`) passes through to WebKit `onKeyDown` so clipboard pre-sync runs!
+        // 4. Swallowed Command modifier stays asserted in `phys_mods` even if cg_flags momentarily drops
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(f.sync_mods_from_cg_flags(MOD_LWIN, 0), MOD_LWIN);
+        assert_eq!(f.drain_swallowed_releases(), vec![("MetaLeft", 0)]);
+        assert!(!f.has_any_swallowed());
+
+        // 5. Command held across focus entry (`stage_focused: false -> true`) never swallows mid-hold
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, false),
+            (false, None)
+        );
         assert_eq!(
             f.process_key(0x37, 0x0010_0008, true, false, true),
             (false, None)
         );
-        assert_eq!(
-            f.process_key(0x09, 0x0010_0008, true, false, true),
-            (false, None)
-        );
-        assert_eq!(
-            f.process_key(0x09, 0x0010_0008, false, false, true),
-            (false, None)
-        );
         assert_eq!(f.process_key(0x37, 0, false, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
 
-        // 5. `Ctrl + Right` (`0x7C`) and Magic Keyboard `Fn/Globe` (`0x3F`) + `NumpadEqual` (`0x51`)
+        // 6. `Ctrl + Right` (`0x7C`) and Magic Keyboard `Fn/Globe` (`0x3F`) + `NumpadEqual` (`0x51`)
         assert_eq!(
             f.process_key(0x3B, 0x0004_0001, true, false, true),
             (false, None)

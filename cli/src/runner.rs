@@ -1399,13 +1399,30 @@ async fn run_remote_command(cmd: RemoteCommand) -> i32 {
                         println!("No active port-forward tunnels.");
                     } else {
                         for t in arr {
+                            let tid = t.get("tunnel_id").and_then(|v| v.as_str()).unwrap_or("-");
+                            let mode = t.get("mode").and_then(|v| v.as_str()).unwrap_or("tcp");
+                            let local_disp = t
+                                .get("local_addr")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "{}:{}",
+                                        t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or("127.0.0.1"),
+                                        t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    )
+                                });
+                            let remote_disp = if mode == "socks5" {
+                                "socks5-dynamic".to_owned()
+                            } else {
+                                format!(
+                                    "{}:{}",
+                                    t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
+                                    t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                                )
+                            };
                             println!(
-                                "{}: {}:{} -> {}:{} (active={}, tx={}B, rx={}B)",
-                                t.get("tunnel_id").and_then(|v| v.as_str()).unwrap_or("-"),
-                                t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or("127.0.0.1"),
-                                t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
-                                t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
-                                t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                                "{tid} [mode={mode}]: {local_disp} -> {remote_disp} (active={}, tx={}B, rx={}B)",
                                 t.get("active_streams").and_then(|v| v.as_u64()).unwrap_or(0),
                                 t.get("bytes_tx").and_then(|v| v.as_u64()).unwrap_or(0),
                                 t.get("bytes_rx").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1441,12 +1458,21 @@ async fn run_remote_command(cmd: RemoteCommand) -> i32 {
                         return 1;
                     }
                 };
-                let mut args = json!({
-                    "bind_ip": spec.bind_ip,
-                    "local_port": spec.local_port,
-                    "remote_host": spec.remote_host,
-                    "remote_port": spec.remote_port,
-                });
+                let mut args = if spec.socks5 {
+                    json!({
+                        "mode": "socks5",
+                        "bind_ip": spec.bind_ip,
+                        "local_port": spec.local_port,
+                    })
+                } else {
+                    json!({
+                        "mode": "tcp",
+                        "bind_ip": spec.bind_ip,
+                        "local_port": spec.local_port,
+                        "remote_host": spec.remote_host,
+                        "remote_port": spec.remote_port,
+                    })
+                };
                 if let Some(ref hid) = resolved_hid {
                     args["host_id"] = json!(hid);
                 }
@@ -1472,14 +1498,28 @@ async fn run_remote_command(cmd: RemoteCommand) -> i32 {
                     println!("{}", serde_json::to_string_pretty(&sc).unwrap_or_default());
                 } else {
                     let t = sc.get("tunnel").cloned().unwrap_or(Value::Null);
-                    println!(
-                        "Opened tunnel {}: {}:{} -> {}:{}",
-                        t.get("tunnel_id").and_then(|v| v.as_str()).unwrap_or(""),
-                        t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or("127.0.0.1"),
-                        t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
-                        t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
-                        t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
-                    );
+                    let tid = t.get("tunnel_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mode = t.get("mode").and_then(|v| v.as_str()).unwrap_or("tcp");
+                    let local_disp = t
+                        .get("local_addr")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{}:{}",
+                                t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or(&spec.bind_ip),
+                                t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                            )
+                        });
+                    if mode == "socks5" {
+                        println!("Opened tunnel {tid} [mode=socks5]: socks5://{local_disp}");
+                    } else {
+                        println!(
+                            "Opened tunnel {tid} [mode={mode}]: {local_disp} -> {}:{}",
+                            t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
+                            t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                    }
                 }
                 0
             }
@@ -1543,13 +1583,23 @@ async fn run_foreground_port_forwards(
 ) -> i32 {
     let mut opened_ids: Vec<String> = Vec::new();
     for spec in specs {
-        let mut args = json!({
-            "bind_ip": spec.bind_ip,
-            "local_port": spec.local_port,
-            "remote_host": spec.remote_host,
-            "remote_port": spec.remote_port,
-            "label": "kuku-cli-forward",
-        });
+        let mut args = if spec.socks5 {
+            json!({
+                "mode": "socks5",
+                "bind_ip": spec.bind_ip,
+                "local_port": spec.local_port,
+                "label": "kuku-cli-socks5",
+            })
+        } else {
+            json!({
+                "mode": "tcp",
+                "bind_ip": spec.bind_ip,
+                "local_port": spec.local_port,
+                "remote_host": spec.remote_host,
+                "remote_port": spec.remote_port,
+                "label": "kuku-cli-forward",
+            })
+        };
         if let Some(hid) = host_id {
             args["host_id"] = json!(hid);
         }
@@ -1580,14 +1630,27 @@ async fn run_foreground_port_forwards(
         }
         let t = res["structuredContent"]["tunnel"].clone();
         let tid = t.get("tunnel_id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        println!(
-            "Forwarding {}:{} -> {}:{} (tunnel_id={})",
-            t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or("127.0.0.1"),
-            t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
-            t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
-            t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
-            tid
-        );
+        let mode = t.get("mode").and_then(|v| v.as_str()).unwrap_or("tcp");
+        let local_disp = t
+            .get("local_addr")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}:{}",
+                    t.get("bind_ip").and_then(|v| v.as_str()).unwrap_or(&spec.bind_ip),
+                    t.get("local_port").and_then(|v| v.as_u64()).unwrap_or(0),
+                )
+            });
+        if mode == "socks5" {
+            println!("Forwarding SOCKS5 socks5://{local_disp} (tunnel_id={tid})");
+        } else {
+            println!(
+                "Forwarding {local_disp} -> {}:{} (tunnel_id={tid})",
+                t.get("remote_host").and_then(|v| v.as_str()).unwrap_or(""),
+                t.get("remote_port").and_then(|v| v.as_u64()).unwrap_or(0),
+            );
+        }
         opened_ids.push(tid);
     }
 

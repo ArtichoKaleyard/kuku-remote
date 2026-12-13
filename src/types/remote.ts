@@ -533,6 +533,15 @@ export interface DesktopPermissionStatus {
   firewall_ready?: boolean;
 }
 
+export interface PortMappingTargetCapabilities {
+  supported: boolean;
+  scope: string;
+  supports_probe?: boolean;
+  supports_socks5_via_tcp?: boolean;
+  max_concurrent_streams?: number;
+  guest_blocked?: boolean;
+}
+
 export interface TargetCapabilities {
   node_kind: RemoteNodeKind;
   media: {
@@ -557,6 +566,7 @@ export interface TargetCapabilities {
   desktop?: DesktopTargetCapabilities | null;
   terminal?: TerminalTargetCapabilities | null;
   mcp?: McpTargetCapabilities | null;
+  port_mapping?: PortMappingTargetCapabilities | null;
 }
 
 export interface RemoteTargetSummary {
@@ -830,6 +840,9 @@ export interface AgentHostStatusView {
   active_pty_sessions?: number;
   host_identity_pubkey_hex?: string | null;
   trusted_controller_count?: number;
+  allow_port_mapping?: boolean;
+  port_mapping_scope?: string;
+  active_port_mapping_streams?: number;
 }
 
 export interface TrustedControllerEntry {
@@ -1159,4 +1172,101 @@ export interface AnonymousCrashReportResponse {
   accepted: boolean;
   crash_id: string;
   fingerprint: string;
+}
+
+export type PortMappingMode = "tcp" | "socks5";
+
+export type PortMappingRuntimeStatus =
+  | "disabled"
+  | "waiting_connection"
+  | "connecting"
+  | "active"
+  | "degraded"
+  | "failed";
+
+export interface PortMappingRule {
+  rule_id: string;
+  device_id: string;
+  name: string;
+  mode: PortMappingMode;
+  bind_ip: string;
+  local_port: number;
+  target_host: string;
+  target_port: number;
+  enabled: boolean;
+  auto_start: boolean;
+  max_streams: number;
+  preset_tag?: string | null;
+  sort_order: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface PortMappingFailureDetail {
+  code: string;
+  message: string;
+  occurred_at_ms: number;
+}
+
+export interface PortMappingRuleRuntimeView {
+  rule: PortMappingRule;
+  status: PortMappingRuntimeStatus;
+  tunnel_id?: string | null;
+  active_streams: number;
+  total_connections: number;
+  bytes_tx: number;
+  bytes_rx: number;
+  tx_bps: number;
+  rx_bps: number;
+  last_probe_ok?: boolean | null;
+  last_probe_latency_ms?: number | null;
+  failure?: PortMappingFailureDetail | null;
+}
+
+export interface PortMappingUpsertInput {
+  rule_id?: string | null;
+  device_id: string;
+  name: string;
+  mode: PortMappingMode;
+  bind_ip: string;
+  local_port: number;
+  target_host: string;
+  target_port: number;
+  enabled: boolean;
+  auto_start: boolean;
+  max_streams?: number | null;
+  preset_tag?: string | null;
+}
+
+export interface PortMappingProbeResult {
+  reachable: boolean;
+  resolved_addr?: string | null;
+  latency_ms: number;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
+export interface PortMappingSyncSnapshot {
+  rules: PortMappingRule[];
+  deleted_ids: Record<string, number>;
+  updated_at_ms: number;
+}
+
+export interface EphemeralTunnelInfo {
+  tunnel_id: string;
+  host_id: string;
+  target_id: string;
+  local_addr: string;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+  label?: string | null;
+  mode: string;
+  origin: string;
+  active_streams: number;
+  total_connections: number;
+  bytes_tx: number;
+  bytes_rx: number;
+  created_at_ms: number;
+  expires_at_ms?: number | null;
 }

@@ -2110,9 +2110,24 @@ impl OhosRemoteRuntime {
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
             "sign_out_account" => {
+                let snap = self.snapshot_account();
+                let did = self.current_device_id();
                 let reset = self.force_sign_out_state("account_signed_out");
                 self.events
                     .emit("account-remotely-signed-out", json!({ "by": "local_user" }));
+                if let (Some(url), Some(tok)) = (
+                    snap.cloud_url.filter(|s| !s.trim().is_empty()),
+                    snap.access_token.filter(|s| !s.trim().is_empty()),
+                ) {
+                    let rtok = snap.refresh_token.or_else(|| {
+                        load_cloud_session(&self.current_files_dir()).map(|s| s.refresh_token)
+                    });
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        CloudClient::new(&url).logout(&tok, rtok.as_deref(), Some(&did)),
+                    )
+                    .await;
+                }
                 serde_json::to_value(reset).map_err(|e| e.to_string())
             }
             "expire_temporary_session" => {
@@ -2122,7 +2137,25 @@ impl OhosRemoteRuntime {
                     .map(|a| a.trust_mode == "temporary")
                     .unwrap_or(false);
                 let view = if is_temp {
-                    self.force_sign_out_state("temporary_session_expired")
+                    let snap = self.snapshot_account();
+                    let did = self.current_device_id();
+                    let reset = self.force_sign_out_state("temporary_session_expired");
+                    if let (Some(url), Some(tok)) = (
+                        snap.cloud_url.filter(|s| !s.trim().is_empty()),
+                        snap.access_token.filter(|s| !s.trim().is_empty()),
+                    ) {
+                        let rtok = snap.refresh_token.or_else(|| {
+                            load_cloud_session(&self.current_files_dir()).map(|s| s.refresh_token)
+                        });
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                CloudClient::new(&url).logout(&tok, rtok.as_deref(), Some(&did)),
+                            )
+                            .await;
+                        });
+                    }
+                    reset
                 } else {
                     self.snapshot_account()
                 };
@@ -2324,15 +2357,70 @@ impl OhosRemoteRuntime {
                 let lan_addrs: Option<Vec<String>> = args
                     .get("lanAddrs")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
-                let mut succeeded = false;
-                let mut last_err = String::new();
-
+                let snap = self.snapshot_account();
+                let acc_uid = snap
+                    .lease
+                    .as_ref()
+                    .map(|l| l.user_id.clone())
+                    .or(snap.user_id.clone());
                 let connected = self
                     .clients
                     .lock()
                     .ok()
                     .and_then(|m| m.get(&target_device_id).cloned())
                     .filter(|c| c.is_connected());
+
+                if let (Some(url), Some(tok)) = (
+                    snap.cloud_url.filter(|s| !s.trim().is_empty()),
+                    snap.access_token.filter(|s| !s.trim().is_empty()),
+                ) {
+                    CloudClient::new(&url)
+                        .sign_out_remote_device(&tok, "android", &target_device_id)
+                        .await?;
+                    if let Ok(guard) = self.cloud_handle.lock()
+                        && let Some(ref handle) = *guard
+                    {
+                        handle.remove_cached_node(&target_device_id);
+                    }
+                    if let Some(ref cli) = connected {
+                        let _ = cli.sign_out_host_account().await;
+                        cli.disconnect();
+                    } else if let Some(addrs) = lan_addrs {
+                        for addr in addrs {
+                            if addr.trim().is_empty() || addr.ends_with(":0") {
+                                continue;
+                            }
+                            if let Ok(Ok(cli)) = tokio::time::timeout(
+                                Duration::from_millis(1200),
+                                KrpRemoteClient::connect_with_account(
+                                    &addr,
+                                    "KuKu-HarmonyOS-Admin",
+                                    "android",
+                                    None,
+                                    Some(tok.clone()),
+                                    acc_uid.clone(),
+                                ),
+                            )
+                            .await
+                            {
+                                let ok = cli.sign_out_host_account().await.is_ok();
+                                cli.disconnect();
+                                if ok {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut m) = self.clients.lock()
+                        && let Some(removed) = m.remove(&target_device_id)
+                    {
+                        removed.disconnect();
+                    }
+                    return Ok(Value::Null);
+                }
+
+                let mut succeeded = false;
+                let mut last_err = String::new();
                 if let Some(cli) = connected {
                     match cli.sign_out_host_account().await {
                         Ok(()) => {
@@ -2345,13 +2433,6 @@ impl OhosRemoteRuntime {
                         Err(e) => last_err = e,
                     }
                 }
-
-                let snap = self.snapshot_account();
-                let acc_uid = snap
-                    .lease
-                    .as_ref()
-                    .map(|l| l.user_id.clone())
-                    .or(snap.user_id.clone());
                 if !succeeded
                     && let Some(addrs) = lan_addrs
                 {
@@ -2366,7 +2447,7 @@ impl OhosRemoteRuntime {
                                 "KuKu-HarmonyOS-Admin",
                                 "android",
                                 None,
-                                snap.access_token.clone(),
+                                None,
                                 acc_uid.clone(),
                             ),
                         )
@@ -2381,21 +2462,6 @@ impl OhosRemoteRuntime {
                         }
                     }
                 }
-
-                if let (Some(url), Some(tok)) = (
-                    snap.cloud_url.filter(|s| !s.trim().is_empty()),
-                    snap.access_token.filter(|s| !s.trim().is_empty()),
-                ) {
-                    match CloudClient::new(&url)
-                        .sign_out_remote_device(&tok, "android", &target_device_id)
-                        .await
-                    {
-                        Ok(()) => succeeded = true,
-                        Err(e) if last_err.is_empty() => last_err = e,
-                        Err(_) => {}
-                    }
-                }
-
                 if !succeeded {
                     return Err(if last_err.is_empty() {
                         "无法触达目标电脑执行退出账号（请确保目标电脑在线或处于同一局域网）".into()

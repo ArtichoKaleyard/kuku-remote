@@ -8,6 +8,7 @@
  */
 import type {
   EntitlementPolicy,
+  RelayLinkMode,
   SavedHostBookmark,
   SelfHostedRelayNode,
 } from "../types/remote";
@@ -85,6 +86,8 @@ export interface WebUiPreferences {
 
 export interface WebPrivateCloudConfig {
   ws_url: string;
+  https_url?: string | null;
+  link_mode?: RelayLinkMode;
   access_key: string | null;
 }
 
@@ -388,8 +391,14 @@ export function saveSelfHostedRelays(nodes: SelfHostedRelayNode[]): SelfHostedRe
 
 export function loadPrivateCloudConfig(): WebPrivateCloudConfig {
   const cfg = readJson<WebPrivateCloudConfig>(safeGetStorage("local"), KEY_PRIVATE_CLOUD);
+  const linkMode: RelayLinkMode =
+    cfg?.link_mode === "https_stream" || cfg?.link_mode === "https_poll"
+      ? cfg.link_mode
+      : "auto";
   return {
     ws_url: typeof cfg?.ws_url === "string" ? cfg.ws_url : "",
+    https_url: typeof cfg?.https_url === "string" ? cfg.https_url : null,
+    link_mode: linkMode,
     access_key: typeof cfg?.access_key === "string" ? cfg.access_key : null,
   };
 }

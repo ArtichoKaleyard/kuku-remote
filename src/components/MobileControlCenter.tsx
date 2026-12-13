@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { KrSelect } from "./KrSelect";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -41,6 +42,7 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type MacWinKeymapMode,
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
@@ -98,6 +100,7 @@ interface MobileControlCenterProps {
   autoHideCursor: boolean;
   onToggleAutoHideCursor: () => void;
   smartMacWinMap: boolean;
+  macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap: () => void;
   gamepadConnected: boolean;
   viewOnlyMode: boolean;
@@ -163,6 +166,8 @@ interface MobileControlCenterProps {
   onToggleFullscreen: () => void;
   onEnterMiniWindow: () => void;
   onOpenFileTransfer: () => void;
+  onOpenPortMapping?: () => void;
+  portMappingActiveCount?: number;
   onOpenGestureGuide: () => void;
   onExitKeepBackground: () => void;
   onDisconnectSession: () => void;
@@ -394,6 +399,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     autoHideCursor,
     onToggleAutoHideCursor,
     smartMacWinMap,
+    macWinKeymapMode,
     onToggleSmartMacWinMap,
     gamepadConnected,
     viewOnlyMode,
@@ -452,6 +458,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleFullscreen,
     onEnterMiniWindow,
     onOpenFileTransfer,
+    onOpenPortMapping,
+    portMappingActiveCount = 0,
     onOpenGestureGuide,
     onExitKeepBackground,
     onDisconnectSession,
@@ -1278,128 +1286,124 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {t("stage.proHostDisplayResLabel")}
                     </div>
                     <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 10 }}>
-                      <select
-                        aria-label="mobile-host-display-resolution"
-                        className="kr-input"
-                        disabled={switchingDisplayRes}
-                        value={(() => {
-                          const cur = matchedModes?.current ?? activeTarget.resolution;
-                          const orig = matchedModes?.original ?? activeTarget.resolution;
-                          if (cur[0] === orig[0] && cur[1] === orig[1]) return "restore";
-                          return `${cur[0]}x${cur[1]}`;
-                        })()}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          let w = 0;
-                          let h = 0;
-                          if (raw !== "restore") {
-                            const parts = raw.split("x").map(Number);
-                            if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
-                              w = parts[0];
-                              h = parts[1];
-                            } else {
-                              return;
-                            }
-                          }
-                          const reqHiDpi =
-                            raw === "restore"
-                              ? null
-                              : hostSupportsHiDpi
-                              ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
-                              : null;
-                          if (onRequestDisplayResolution) {
-                            const orig = matchedModes?.original ?? activeTarget.resolution;
-                            onRequestDisplayResolution(
-                              raw === "restore"
-                                ? {
-                                    kind: "restore",
-                                    width: 0,
-                                    height: 0,
-                                    hiDpi: null,
-                                    displayLabel: t("stage.proHostDisplayResRestore", {
-                                      w: orig[0],
-                                      h: orig[1],
-                                    }),
-                                  }
-                                : {
-                                    kind: "fixed",
-                                    width: w,
-                                    height: h,
-                                    hiDpi: reqHiDpi,
-                                    displayLabel: `${w}×${h}${reqHiDpi ? " (HiDPI)" : ""}`,
-                                  }
-                            );
-                            return;
-                          }
-                          setSwitchingDisplayRes(true);
-                          void remoteApi
-                            .setRemoteDisplayResolution(
-                              activeHost.host_id,
-                              activeTarget.id,
-                              w,
-                              h,
-                              reqHiDpi
-                            )
-                            .then((detail) =>
-                              remoteApi
-                                .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
-                                .catch(() => null)
-                                .then((fresh) => ({ detail, fresh }))
-                            )
-                            .then(({ detail, fresh }) => {
-                              if (fresh) setDisplayModesInfo(fresh);
-                              const applied =
-                                fresh?.current ??
-                                (w > 0 && h > 0 ? [w, h] : activeTarget.resolution);
-                              const actualHiDpi =
-                                fresh?.current_hi_dpi !== undefined
-                                  ? Boolean(fresh.current_hi_dpi)
-                                  : typeof detail === "string" && detail.includes("(HiDPI)");
-                              onSyncAppliedDisplayState?.({
-                                width: applied[0],
-                                height: applied[1],
-                                hiDpi: actualHiDpi,
-                                supportsHiDpi: fresh?.supports_hi_dpi,
-                              });
+                      {(() => {
+                        const cur = matchedModes?.current ?? activeTarget.resolution;
+                        const orig = matchedModes?.original ?? activeTarget.resolution;
+                        const modes = matchedModes?.modes ?? [
+                          { width: orig[0], height: orig[1], is_native: true },
+                        ];
+                        const selectVal =
+                          cur[0] === orig[0] && cur[1] === orig[1]
+                            ? "restore"
+                            : `${cur[0]}x${cur[1]}`;
+                        const resOptions = [
+                          {
+                            value: "restore",
+                            label: t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] }),
+                          },
+                          ...modes
+                            .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                            .map((m) => ({
+                              value: `${m.width}x${m.height}`,
+                              label: `${m.width}×${m.height}${
+                                hostSupportsHiDpi &&
+                                m.has_hi_dpi &&
+                                (effectiveHiDpiEnabled || !m.has_lo_dpi)
+                                  ? " (HiDPI)"
+                                  : ""
+                              }`,
+                            })),
+                        ];
+                        return (
+                          <KrSelect
+                            ariaLabel="mobile-host-display-resolution"
+                            className="kr-input"
+                            disabled={switchingDisplayRes}
+                            value={selectVal}
+                            options={resOptions}
+                            style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                            onChange={(raw) => {
+                              let w = 0;
+                              let h = 0;
+                              if (raw !== "restore") {
+                                const parts = raw.split("x").map(Number);
+                                if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+                                  w = parts[0];
+                                  h = parts[1];
+                                } else {
+                                  return;
+                                }
+                              }
+                              const reqHiDpi =
+                                raw === "restore"
+                                  ? null
+                                  : hostSupportsHiDpi
+                                  ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
+                                  : null;
+                              if (onRequestDisplayResolution) {
+                                onRequestDisplayResolution(
+                                  raw === "restore"
+                                    ? {
+                                        kind: "restore",
+                                        width: 0,
+                                        height: 0,
+                                        hiDpi: null,
+                                        displayLabel: t("stage.proHostDisplayResRestore", {
+                                          w: orig[0],
+                                          h: orig[1],
+                                        }),
+                                      }
+                                    : {
+                                        kind: "fixed",
+                                        width: w,
+                                        height: h,
+                                        hiDpi: reqHiDpi,
+                                        displayLabel: `${w}×${h}${reqHiDpi ? " (HiDPI)" : ""}`,
+                                      }
+                                );
+                                return;
+                              }
+                              setSwitchingDisplayRes(true);
                               void remoteApi
-                                .refreshHostTargets(activeHost.host_id)
-                                .then(() => onRefreshHosts?.())
-                                .catch(() => {});
-                            })
-                            .catch(() => {})
-                            .finally(() => setSwitchingDisplayRes(false));
-                        }}
-                        style={{ width: "100%", height: 34, fontSize: 12.5 }}
-                      >
-                        {(() => {
-                          const orig = matchedModes?.original ?? activeTarget.resolution;
-                          const modes = matchedModes?.modes ?? [
-                            { width: orig[0], height: orig[1], is_native: true },
-                          ];
-                          return (
-                            <>
-                              <option value="restore">
-                                {t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] })}
-                              </option>
-                              {modes
-                                .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                                .map((m) => (
-                                  <option
-                                    key={`${m.width}x${m.height}`}
-                                    value={`${m.width}x${m.height}`}
-                                  >
-                                    {m.width}×{m.height}
-                                    {hostSupportsHiDpi &&
-                                    m.has_hi_dpi &&
-                                    (effectiveHiDpiEnabled || !m.has_lo_dpi)
-                                      ? " (HiDPI)"
-                                      : ""}
-                                  </option>
-                                ))}
-                            </>
-                          );
-                        })()}
-                      </select>
+                                .setRemoteDisplayResolution(
+                                  activeHost.host_id,
+                                  activeTarget.id,
+                                  w,
+                                  h,
+                                  reqHiDpi
+                                )
+                                .then((detail) =>
+                                  remoteApi
+                                    .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                                    .catch(() => null)
+                                    .then((fresh) => ({ detail, fresh }))
+                                )
+                                .then(({ detail, fresh }) => {
+                                  if (fresh) setDisplayModesInfo(fresh);
+                                  const applied =
+                                    fresh?.current ??
+                                    (w > 0 && h > 0 ? [w, h] : activeTarget.resolution);
+                                  const actualHiDpi =
+                                    fresh?.current_hi_dpi !== undefined
+                                      ? Boolean(fresh.current_hi_dpi)
+                                      : typeof detail === "string" && detail.includes("(HiDPI)");
+                                  onSyncAppliedDisplayState?.({
+                                    width: applied[0],
+                                    height: applied[1],
+                                    hiDpi: actualHiDpi,
+                                    supportsHiDpi: fresh?.supports_hi_dpi,
+                                  });
+                                  void remoteApi
+                                    .refreshHostTargets(activeHost.host_id)
+                                    .then(() => onRefreshHosts?.())
+                                    .catch(() => {});
+                                })
+                                .catch(() => {})
+                                .finally(() => setSwitchingDisplayRes(false));
+                            }}
+                          />
+                        );
+                      })()}
 
                       {savedDisplayResPolicy && (
                         <div
@@ -1967,10 +1971,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuPeripherals"))}
 
             <div className="kr-kuku-card-group">
-              <div className="kr-kuku-row-item">
-                <span>{isMacTarget ? t("kuku.periphKbdMac") : t("kuku.periphKbdStd")}</span>
-                <ToggleSwitch checked={smartMacWinMap} onChange={onToggleSmartMacWinMap} />
-              </div>
+              {(() => {
+                const effMode: MacWinKeymapMode =
+                  macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
+                const modeLabelKey =
+                  effMode === "smart_hybrid"
+                    ? "kuku.periphKbdHybrid"
+                    : effMode === "swap_cmd_ctrl"
+                    ? "kuku.periphKbdSwap"
+                    : "kuku.periphKbdDirect";
+                return (
+                  <div className="kr-kuku-row-item">
+                    <span>{t(modeLabelKey)}</span>
+                    <ToggleSwitch checked={effMode !== "direct"} onChange={onToggleSmartMacWinMap} />
+                  </div>
+                );
+              })()}
 
               <div className="kr-kuku-row-item">
                 <div style={{ minWidth: 0, paddingRight: 8 }}>
@@ -2185,6 +2201,46 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </span>
                 <span className="kr-kuku-nav-right">›</span>
               </button>
+
+              {onOpenPortMapping && (
+                <button
+                  type="button"
+                  className="kr-kuku-nav-row"
+                  onClick={() => {
+                    onClose();
+                    onOpenPortMapping();
+                  }}
+                >
+                  <span className="kr-kuku-nav-left">
+                    <span>⇄</span>
+                    <span>{t("portMapping.entryBtn")}</span>
+                  </span>
+                  <span className="kr-kuku-nav-right">
+                    {portMappingActiveCount > 0 && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          minWidth: 18,
+                          height: 18,
+                          padding: "0 5px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          lineHeight: 1,
+                          background: "rgba(52, 211, 153, 0.18)",
+                          color: "#34d399",
+                          border: "1px solid rgba(52, 211, 153, 0.36)",
+                        }}
+                      >
+                        {portMappingActiveCount}
+                      </span>
+                    )}
+                    <span>›</span>
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use kuku_proto::{
     CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT, KnownUserPaths, KrpInputPacket,
-    LanDiscoveryBeacon, McpTargetCapabilities, RemoteAppEntry, RemoteFileEntry,
-    RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary, TargetCapabilities,
-    TerminalTargetCapabilities, account_hint_for_user,
+    LanDiscoveryBeacon, McpTargetCapabilities, PortMappingTargetCapabilities, RemoteAppEntry,
+    RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
+    TargetCapabilities, TerminalTargetCapabilities, account_hint_for_user,
 };
 use kuku_remote::{
     HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
@@ -25,6 +25,18 @@ const KICKED_RECONNECT_COOLDOWN_MS: u64 = 5_000;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_port_mapping_scope() -> String {
+    "routable".to_owned()
+}
+
+fn normalize_port_mapping_scope_lossy(raw: &str) -> String {
+    match raw.trim() {
+        "loopback_only" => "loopback_only".to_owned(),
+        "disabled" => "disabled".to_owned(),
+        _ => "routable".to_owned(),
+    }
 }
 
 pub fn default_guard_banner_mode() -> String {
@@ -130,6 +142,10 @@ pub struct PersistedHostSecuritySettings {
     pub lan_only_mode: bool,
     #[serde(default = "default_guard_banner_mode")]
     pub guard_banner_mode: String,
+    #[serde(default = "default_true")]
+    pub allow_port_mapping: bool,
+    #[serde(default = "default_port_mapping_scope")]
+    pub port_mapping_scope: String,
 }
 
 impl Default for PersistedHostSecuritySettings {
@@ -156,6 +172,8 @@ impl Default for PersistedHostSecuritySettings {
             mcp_allow_gui_input: false,
             lan_only_mode: false,
             guard_banner_mode: default_guard_banner_mode(),
+            allow_port_mapping: true,
+            port_mapping_scope: default_port_mapping_scope(),
         }
     }
 }
@@ -391,6 +409,10 @@ pub struct LocalAgentHostBackend {
     mcp_allow_file_write: AtomicBool,
     mcp_allow_screen_capture: AtomicBool,
     mcp_allow_gui_input: AtomicBool,
+    allow_port_mapping: AtomicBool,
+    port_mapping_scope: RwLock<String>,
+    active_port_mapping_streams: AtomicU32,
+    targets_policy_epoch: AtomicU64,
     host_identity_key: Option<HostIdentityKeypair>,
     pty_mgr: PtySessionManager,
     held_hid_keys: Mutex<std::collections::BTreeSet<u16>>,
@@ -634,6 +656,12 @@ impl LocalAgentHostBackend {
             mcp_allow_file_write: AtomicBool::new(saved_sec.mcp_allow_file_write),
             mcp_allow_screen_capture: AtomicBool::new(saved_sec.mcp_allow_screen_capture),
             mcp_allow_gui_input: AtomicBool::new(saved_sec.mcp_allow_gui_input),
+            allow_port_mapping: AtomicBool::new(saved_sec.allow_port_mapping),
+            port_mapping_scope: RwLock::new(normalize_port_mapping_scope_lossy(
+                &saved_sec.port_mapping_scope,
+            )),
+            active_port_mapping_streams: AtomicU32::new(0),
+            targets_policy_epoch: AtomicU64::new(0),
             host_identity_key,
             pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
             held_hid_keys: Mutex::new(std::collections::BTreeSet::new()),
@@ -1181,6 +1209,8 @@ impl LocalAgentHostBackend {
             mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
             lan_only_mode: self.lan_only_mode.load(Ordering::SeqCst),
             guard_banner_mode: self.current_guard_banner_mode(),
+            allow_port_mapping: self.allow_port_mapping.load(Ordering::SeqCst),
+            port_mapping_scope: self.current_port_mapping_scope(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
@@ -1242,6 +1272,64 @@ impl LocalAgentHostBackend {
         }
         self.persist_security_settings();
         self.notify_guard_ui_changed();
+    }
+
+    fn current_port_mapping_scope(&self) -> String {
+        self.port_mapping_scope
+            .read()
+            .ok()
+            .map(|g| normalize_port_mapping_scope_lossy(&g))
+            .unwrap_or_else(default_port_mapping_scope)
+    }
+
+    pub fn set_port_mapping_options(
+        &self,
+        allow_port_mapping: Option<bool>,
+        port_mapping_scope: Option<String>,
+    ) -> Result<AgentHostStatusView, String> {
+        let validated_scope = match port_mapping_scope {
+            Some(ref raw) => match raw.trim() {
+                "routable" => Some("routable".to_owned()),
+                "loopback_only" => Some("loopback_only".to_owned()),
+                "disabled" => Some("disabled".to_owned()),
+                other => {
+                    return Err(format!(
+                        "INVALID_ARGUMENT: invalid port_mapping_scope '{other}'; expected 'routable', 'loopback_only', or 'disabled'"
+                    ));
+                }
+            },
+            None => None,
+        };
+
+        let mut changed = false;
+        if let Some(allow) = allow_port_mapping
+            && self.allow_port_mapping.swap(allow, Ordering::SeqCst) != allow
+        {
+            changed = true;
+        }
+        if let Some(scope) = validated_scope
+            && let Ok(mut g) = self.port_mapping_scope.write()
+            && *g != scope
+        {
+            *g = scope;
+            changed = true;
+        }
+
+        if changed {
+            self.targets_policy_epoch.fetch_add(1, Ordering::SeqCst);
+            self.record_local_audit(
+                "host_port_mapping_options_updated",
+                "local_ui",
+                Some(&format!(
+                    "allow_port_mapping={} port_mapping_scope={}",
+                    self.allow_port_mapping.load(Ordering::SeqCst),
+                    self.current_port_mapping_scope()
+                )),
+            );
+        }
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+        Ok(self.status_view())
     }
 
     pub fn mark_hosting_remembered(&self, remembered: bool) {
@@ -2493,6 +2581,9 @@ impl LocalAgentHostBackend {
             lan_only_mode: self.is_lan_only_mode(),
             guard_banner_mode: self.current_guard_banner_mode(),
             local_lan_ips: collect_clean_local_lan_ips(),
+            allow_port_mapping: self.allow_port_mapping.load(Ordering::SeqCst),
+            port_mapping_scope: self.current_port_mapping_scope(),
+            active_port_mapping_streams: self.active_port_mapping_streams.load(Ordering::Relaxed),
         }
     }
 
@@ -2759,6 +2850,38 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         !self.is_shield_paused()
             && self.is_desktop_host()
             && self.allow_remote_terminal.load(Ordering::SeqCst)
+    }
+
+    fn allows_port_mapping(&self) -> bool {
+        !self.is_shield_paused()
+            && self.is_desktop_host()
+            && self.allow_port_mapping.load(Ordering::SeqCst)
+    }
+
+    fn port_mapping_scope(&self) -> &'static str {
+        if !self.allows_port_mapping() {
+            return "disabled";
+        }
+        match self.current_port_mapping_scope().as_str() {
+            "disabled" => "disabled",
+            "loopback_only" => "loopback_only",
+            _ => "routable",
+        }
+    }
+
+    fn port_mapping_blocked_local_ports(&self) -> Vec<u16> {
+        let mut ports = vec![17580, 17581];
+        let krp = self.krp_port.load(Ordering::Relaxed);
+        if krp > 0 && !ports.contains(&krp) {
+            ports.push(krp);
+        }
+        ports
+    }
+
+    fn on_port_mapping_streams_changed(&self, active_streams: u32) {
+        self.active_port_mapping_streams
+            .store(active_streams, Ordering::Relaxed);
+        self.notify_guard_ui_changed();
     }
 
     fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
@@ -3657,6 +3780,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 None
             };
             let mcp_caps = Some(self.current_mcp_capabilities());
+            let pm_scope = self.port_mapping_scope();
+            let pm_caps = Some(PortMappingTargetCapabilities {
+                supported: self.allows_port_mapping() && pm_scope != "disabled",
+                scope: pm_scope.to_owned(),
+                supports_probe: true,
+                supports_socks5_via_tcp: true,
+                max_concurrent_streams: 128,
+                guest_blocked: false,
+            });
             let (supports_hide_cursor, vdd_ready) = self.refresh_capabilities();
             if monitors.is_empty() {
                 let (screen_ok, _) = self.permission_grants();
@@ -3684,6 +3816,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 };
                 caps.terminal = term_caps;
                 caps.mcp = mcp_caps;
+                caps.port_mapping = pm_caps;
                 return vec![RemoteTargetSummary {
                     id: "display-0".into(),
                     name: format!("{} · Display 1", self.current_host_name()),
@@ -3712,6 +3845,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                     caps.terminal = term_caps.clone();
                     caps.mcp = mcp_caps.clone();
+                    caps.port_mapping = pm_caps.clone();
                     RemoteTargetSummary {
                         id: m.id,
                         name: m.name,
@@ -3740,6 +3874,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
                 caps.terminal = term_caps;
                 caps.mcp = mcp_caps;
+                caps.port_mapping = pm_caps;
                 summaries.push(RemoteTargetSummary {
                     id: all_mon.id,
                     name: "全部显示器 (All Displays)".to_owned(),
@@ -5047,6 +5182,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn targets_topology_epoch(&self) -> u64 {
         if self.is_desktop_host() {
             desktop_host::monitor_topology_epoch()
+                .saturating_add(self.targets_policy_epoch.load(Ordering::Relaxed))
         } else {
             0
         }

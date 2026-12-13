@@ -33,6 +33,7 @@ import type {
   MacosPreloginStatus,
   MeshNodeSummary,
   OfficialRelayNodeCert,
+  PortMappingSyncSnapshot,
   PrivateCloudStatusView,
   PublicChangelogEntry,
   PublicOAuthProviderBrief,
@@ -57,10 +58,15 @@ import type {
   WindowsPreloginStatus,
 } from "../types/remote";
 import {
-  OFFICIAL_RELAY_OVERRIDE_ID,
   resolveStreamQualityWire,
   SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
 } from "../types/remote";
+import {
+  buildSelfHostedBridgeHostRelayUrl,
+  deriveDeterministicPeerCode,
+  isDeterministicBridgeRejectionError,
+  resolveActiveWebSelfHostedRelayFromParts,
+} from "./webRelayRouting";
 import { logDiag } from "../utils/diagLogger";
 import {
   decodeRelayBundleCode,
@@ -949,7 +955,11 @@ async function notifySelfHostedRelayBridge(
       accessToken
     );
     return true;
-  } catch {
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (isDeterministicBridgeRejectionError(errMsg)) {
+      throw err;
+    }
     if (signalWs && signalWs.readyState === WebSocket.OPEN) {
       signalWs.send(
         JSON.stringify({
@@ -967,28 +977,12 @@ function resolveActiveWebSelfHostedRelay(
   explicitSelfHostedRelayId: string | null,
   uiPrefs = loadWebUiPreferences()
 ): SelfHostedRelayNode | null {
-  const saved = loadSelfHostedRelays();
-  if (saved.length === 0) return null;
-
-  const explicit = (explicitSelfHostedRelayId ?? "").trim();
-  if (explicit === OFFICIAL_RELAY_OVERRIDE_ID) {
-    return null;
-  }
-  if (explicit) {
-    const matched = saved.find((n) => n.id === explicit);
-    if (matched) return matched;
-  }
-
-  const prefId = (uiPrefs.preferred_self_hosted_relay_id ?? "").trim();
-  if (prefId === OFFICIAL_RELAY_OVERRIDE_ID) {
-    return null;
-  }
-  if (prefId) {
-    const matchedPref = saved.find((n) => n.id === prefId);
-    if (matchedPref) return matchedPref;
-  }
-
-  return saved.find((n) => Boolean(n.access_token && n.access_token.trim())) ?? null;
+  return resolveActiveWebSelfHostedRelayFromParts(
+    loadSelfHostedRelays(),
+    loadPrivateCloudConfig(),
+    explicitSelfHostedRelayId,
+    uiPrefs.preferred_self_hosted_relay_id
+  );
 }
 
 async function openRelayConnectedSession(
@@ -1021,11 +1015,14 @@ async function openRelayConnectedSession(
           : userTransportMode;
       const sid = `web-${crypto.randomUUID()}`;
       const sharedKey = (shNode.access_token ?? "").trim();
+      if (!sharedKey) {
+        throw new Error("Self-hosted relay access key is required");
+      }
       const ctrlUrl =
         shEffectiveMode === "auto"
           ? `${endpoints.wsUrl}/v1/relay/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`
           : `${endpoints.httpsUrl}/v1/relay-http/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`;
-      const hostUrl = `${endpoints.wsUrl}/v1/relay/${encodeURIComponent(sid)}?role=host&token=${encodeURIComponent(sharedKey)}`;
+      const hostUrl = buildSelfHostedBridgeHostRelayUrl(endpoints.wsUrl, sid);
 
       const bridged = await notifySelfHostedRelayBridge(
         sess.cloud_base_url,
@@ -1080,11 +1077,11 @@ async function openRelayConnectedSession(
       return shRes.view;
     } catch (shErr) {
       const errMsg = shErr instanceof Error ? shErr.message : String(shErr);
-      const isHostAuthPrompt =
-        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|target_hosting_disabled/i.test(
+      const isNonFallbackError =
+        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|target_hosting_disabled|target device is offline|target_offline|plan does not allow self-hosted relay|self_hosted_denied/i.test(
           errMsg
         );
-      if (isHostAuthPrompt) {
+      if (isNonFallbackError) {
         throw shErr;
       }
       if (!allowOfficialRelayFallback) {
@@ -1585,10 +1582,19 @@ export async function webInvoke<T>(
     case "sign_out_account":
     case "expire_temporary_session": {
       const cur = loadWebAuthSession();
+      const dev = getOrCreateWebDeviceIdentity();
       if (cur?.access_token) {
         void fetch(`${cur.cloud_base_url}/v1/auth/logout`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${cur.access_token}` },
+          headers: {
+            Authorization: `Bearer ${cur.access_token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            refresh_token: cur.refresh_token ?? "",
+            device_id: dev.device_id,
+            unbind_device: true,
+          }),
         }).catch(() => {});
       }
       saveWebAuthSession(null);
@@ -2090,6 +2096,7 @@ export async function webInvoke<T>(
         },
         cur.access_token
       );
+      cachedMeshNodes = cachedMeshNodes.filter((n) => n.device_id !== targetDeviceId);
       return undefined as unknown as T;
     }
 
@@ -2263,7 +2270,7 @@ export async function webInvoke<T>(
         enabled: Boolean(cfg.ws_url),
         ws_url: cfg.ws_url,
         has_key: Boolean(cfg.access_key),
-        peer_code: dev.device_id.slice(4, 13).toUpperCase(),
+        peer_code: await deriveDeterministicPeerCode(dev.device_id),
         device_id: dev.device_id,
       } satisfies PrivateCloudStatusView as unknown as T;
     }
@@ -2274,7 +2281,12 @@ export async function webInvoke<T>(
         typeof args.accessKey === "string" && args.accessKey.trim()
           ? args.accessKey.trim()
           : null;
-      savePrivateCloudConfig({ ws_url: endpoints.wsUrl, access_key: accessKey });
+      savePrivateCloudConfig({
+        ws_url: endpoints.wsUrl,
+        https_url: endpoints.httpsUrl,
+        link_mode: endpoints.enteredAsHttps ? "https_stream" : "auto",
+        access_key: accessKey,
+      });
       return webInvoke<T>("get_private_cloud_config");
     }
 
@@ -3396,6 +3408,40 @@ export async function webInvoke<T>(
     case "show_main_app_window":
     case "close_current_remote_window":
       return undefined as unknown as T;
+
+    case "list_port_mapping_rules":
+    case "list_ephemeral_tunnels":
+    case "reconcile_host_port_mappings":
+    case "reorder_port_mapping_rules":
+      return [] as unknown as T;
+
+    case "export_port_mapping_sync_snapshot":
+      return {
+        rules: [],
+        deleted_ids: {},
+        updated_at_ms: 0,
+      } satisfies PortMappingSyncSnapshot as unknown as T;
+
+    case "merge_port_mapping_rules_from_cloud":
+      return {
+        snapshot: (args.snapshot as PortMappingSyncSnapshot | undefined) ?? {
+          rules: [],
+          deleted_ids: {},
+          updated_at_ms: 0,
+        },
+        changedLocal: false,
+      } as unknown as T;
+
+    case "upsert_port_mapping_rule":
+    case "delete_port_mapping_rule":
+    case "toggle_port_mapping_rule":
+    case "probe_port_mapping_target":
+    case "pick_free_local_port":
+    case "close_ephemeral_tunnel":
+    case "set_agent_port_mapping_options":
+      throw new Error(
+        "PORT_MAPPING_WEB_UNSUPPORTED: Port mapping requires the KuKu Remote desktop or mobile app."
+      );
 
     default:
       pushWebDiag("WARN", `Unhandled webInvoke command: ${cmd}`);

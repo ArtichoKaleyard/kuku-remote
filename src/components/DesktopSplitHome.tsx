@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { copyTextSafe, remoteApi } from "../api/remote";
 import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
@@ -147,10 +147,16 @@ export interface DesktopSplitHomeProps {
   } | null;
   onCancelPendingConnect?: () => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
+  onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   localAvatar?: string;
   onOpenAvatarPicker?: () => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
+  onOpenPortMapping?: (deviceId?: string) => void;
+  portMappingActiveCountByDevice?: Record<string, number>;
+  portMappingTotalActiveCount?: number;
+  effectiveSelfHostedRelayId?: string | null;
+  selectedOfficialNodeId?: string | null;
 }
 
 type SidebarItem = WorkbenchDeviceItem;
@@ -266,11 +272,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     pendingConnect = null,
     onCancelPendingConnect,
     onRemoveBookmark,
+    onRemoveCloudDevice,
     onUpdateHostPreferences,
     localAvatar = "",
     onOpenAvatarPicker,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
+    onOpenPortMapping,
+    portMappingActiveCountByDevice,
+    portMappingTotalActiveCount = 0,
+    effectiveSelfHostedRelayId = null,
+    selectedOfficialNodeId = null,
   } = props;
 
   const isMacClient =
@@ -281,6 +293,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     deviceId: string;
     rawTitle: string;
     draft: string;
+  } | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
+    deviceId: string;
+    lanAddrs: string[];
+    displayName: string;
   } | null>(null);
   const [editingSelfName, setEditingSelfName] = useState(false);
   const [selfNameDraft, setSelfNameDraft] = useState("");
@@ -332,6 +349,34 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
   const q = searchQuery.trim().toLowerCase();
+
+  const cloudNodeMap = useMemo(
+    () => new Map(cloudNodes.map((n) => [n.device_id, n])),
+    [cloudNodes]
+  );
+
+  const resolveRemovableDevice = useCallback(
+    (item: WorkbenchDeviceItem): { deviceId: string; lanAddrs: string[]; displayName: string } | null => {
+      if (!onRemoveCloudDevice) return null;
+      if (item.kind === "cloud") {
+        return {
+          deviceId: item.node.device_id,
+          lanAddrs: item.node.lan_addrs ?? [],
+          displayName: item.platformKind === "vm" ? item.node.display_name : item.displayTitle,
+        };
+      }
+      const matched = cloudNodeMap.get(item.host.host_id);
+      if (matched) {
+        return {
+          deviceId: item.host.host_id,
+          lanAddrs: matched.lan_addrs?.length ? matched.lan_addrs : [item.host.addr],
+          displayName: item.platformKind === "vm" ? item.host.host_name : item.displayTitle,
+        };
+      }
+      return null;
+    },
+    [cloudNodeMap, onRemoveCloudDevice]
+  );
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const out: SidebarItem[] = [];
@@ -1323,6 +1368,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
               }
+              canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
+              onRequestDeleteDevice={(item) => {
+                const target = resolveRemovableDevice(item);
+                if (target) setDeleteConfirmTarget(target);
+              }}
             />
           ) : paneMode === "toolbox" ? (
             <WorkbenchToolboxView
@@ -1346,6 +1396,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
               onInstallApk={() => void handleInstallApkQuick()}
               onOpenSettings={() => onOpenSettings("security")}
+              onOpenPortMapping={onOpenPortMapping}
+              portMappingTotalActiveCount={portMappingTotalActiveCount}
+              portMappingActiveCountByDevice={portMappingActiveCountByDevice}
             />
           ) : paneMode === "assist" ? (
             /* KuKu Pro Two-Column Remote Assist Page (`DeviceAssist`) */
@@ -1891,6 +1944,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       allItems={sidebarItems}
                       deviceMetaMap={deviceMetaMap}
                       thumbnails={thumbnails}
+                      effectiveSelfHostedRelayId={effectiveSelfHostedRelayId}
+                      selectedOfficialNodeId={selectedOfficialNodeId}
                       onWall={onWall}
                       connecting={connecting}
                       nowMs={nowTickMs}
@@ -1961,6 +2016,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           .catch((e) => onShowToast(String(e)));
                       }}
                       onOpenWirelessSecondDisplay={onOpenWirelessSecondDisplay}
+                      onOpenPortMapping={onOpenPortMapping}
+                      portMappingActiveCountByDevice={portMappingActiveCountByDevice}
                       onSetDeviceRemark={onSetDeviceRemark}
                       onToggleDeviceFavorite={onToggleDeviceFavorite}
                       onOpenChangelogModal={() => {
@@ -1986,6 +2043,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             }
                           : undefined
                       }
+                      canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
+                      onRequestDeleteDevice={(item) => {
+                        const target = resolveRemovableDevice(item);
+                        if (target) setDeleteConfirmTarget(target);
+                      }}
                     />
 
                     {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
@@ -2210,6 +2272,60 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           </button>
                         )}
 
+                      {onOpenPortMapping && (() => {
+                        const devId = selectedItem.deviceId;
+                        const deviceActiveCount = portMappingActiveCountByDevice?.[devId] ?? 0;
+                        const badgeCount =
+                          deviceActiveCount > 0
+                            ? deviceActiveCount
+                            : portMappingTotalActiveCount;
+                        return (
+                          <button
+                            type="button"
+                            className={`kr-btn kr-pro-tool-btn${deviceActiveCount > 0 ? " selected" : ""}`}
+                            onClick={() => onOpenPortMapping(devId)}
+                          >
+                            <svg
+                              width="16"
+                              height="16"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.85"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <polyline points="17 2 21 6 17 10" />
+                              <path d="M3 6h18" />
+                              <polyline points="7 14 3 18 7 22" />
+                              <path d="M21 18H3" />
+                            </svg>
+                            <span>{t("portMapping.entryBtn")}</span>
+                            {badgeCount > 0 && (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  minWidth: 18,
+                                  height: 18,
+                                  padding: "0 5px",
+                                  borderRadius: 999,
+                                  fontSize: 11,
+                                  fontWeight: 700,
+                                  lineHeight: 1,
+                                  background: "var(--online-soft)",
+                                  color: "var(--online-text)",
+                                  border: "1px solid var(--online-border)",
+                                }}
+                              >
+                                {badgeCount}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })()}
+
                       <button
                         type="button"
                         className="kr-pro-tool-btn"
@@ -2345,45 +2461,65 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         <span>{t("proHome.toolRefresh")}</span>
                       </button>
 
-                      {selectedItem.kind === "connected" && (
-                        <div ref={moreMenuRef} style={{ position: "relative", zIndex: 32 }}>
-                          <button
-                            type="button"
-                            className={`kr-pro-tool-btn${moreMenuOpen ? " selected" : ""}`}
-                            onClick={() => setMoreMenuOpen((v) => !v)}
-                          >
-                            <span>⋯ {t("proHome.toolMore")}</span>
-                          </button>
-
-                          {moreMenuOpen && (
-                            <div
-                              className="kr-pro-dropdown"
-                              style={{ right: 0, top: 40, minWidth: 176, zIndex: 50 }}
+                      {(() => {
+                        const removableSelected = resolveRemovableDevice(selectedItem);
+                        if (selectedItem.kind !== "connected" && !removableSelected) return null;
+                        return (
+                          <div ref={moreMenuRef} style={{ position: "relative", zIndex: 32 }}>
+                            <button
+                              type="button"
+                              className={`kr-pro-tool-btn${moreMenuOpen ? " selected" : ""}`}
+                              onClick={() => setMoreMenuOpen((v) => !v)}
                             >
-                              <button
-                                type="button"
-                                className="kr-pro-dropdown-item"
-                                onClick={() => {
-                                  setMoreMenuOpen(false);
-                                  handlePrimaryEnter(selectedItem, false);
-                                }}
+                              <span>⋯ {t("proHome.toolMore")}</span>
+                            </button>
+
+                            {moreMenuOpen && (
+                              <div
+                                className="kr-pro-dropdown"
+                                style={{ right: 0, top: 40, minWidth: 176, zIndex: 50 }}
                               >
-                                {t("proHome.moreEnterDesktop")}
-                              </button>
-                              <button
-                                type="button"
-                                className="kr-pro-dropdown-item danger"
-                                onClick={() => {
-                                  setMoreMenuOpen(false);
-                                  onDisconnectHost(selectedItem.host.host_id);
-                                }}
-                              >
-                                {t("proHome.moreDisconnect")}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                                {selectedItem.kind === "connected" && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="kr-pro-dropdown-item"
+                                      onClick={() => {
+                                        setMoreMenuOpen(false);
+                                        handlePrimaryEnter(selectedItem, false);
+                                      }}
+                                    >
+                                      {t("proHome.moreEnterDesktop")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="kr-pro-dropdown-item danger"
+                                      onClick={() => {
+                                        setMoreMenuOpen(false);
+                                        onDisconnectHost(selectedItem.host.host_id);
+                                      }}
+                                    >
+                                      {t("proHome.moreDisconnect")}
+                                    </button>
+                                  </>
+                                )}
+                                {removableSelected && (
+                                  <button
+                                    type="button"
+                                    className="kr-pro-dropdown-item danger"
+                                    onClick={() => {
+                                      setMoreMenuOpen(false);
+                                      setDeleteConfirmTarget(removableSelected);
+                                    }}
+                                  >
+                                    {t("hosts.deleteDeviceBtn")}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -2801,6 +2937,47 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   {t("bento.saveBtn")}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteConfirmTarget && (
+        <div
+          className="kr-modal-backdrop"
+          onClick={() => setDeleteConfirmTarget(null)}
+          style={{ zIndex: 120 }}
+        >
+          <div
+            className="kr-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: 380, maxWidth: "92vw", padding: "18px 20px" }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>
+              {t("hosts.deleteDeviceBtn")}
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 8, lineHeight: 1.55 }}>
+              {t("hosts.confirmDeleteDeviceHint", { name: deleteConfirmTarget.displayName })}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => setDeleteConfirmTarget(null)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="kr-btn danger"
+                onClick={() => {
+                  const target = deleteConfirmTarget;
+                  setDeleteConfirmTarget(null);
+                  onRemoveCloudDevice?.(target.deviceId, target.lanAddrs, target.displayName);
+                }}
+              >
+                {t("hosts.confirmDeleteBtn")}
+              </button>
             </div>
           </div>
         </div>

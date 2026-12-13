@@ -1,4 +1,5 @@
 import type { RemoteNodeKind } from "../types/remote";
+import type { MacWinKeymapMode } from "./stageViewportPreferences";
 
 /**
  * Full USB HID Usage Page 0x07 key table for KuKu-Remote-grade desktop & VM keyboard feel
@@ -318,9 +319,144 @@ export function keyboardEventLockFlags(e: KeyboardEvent): number {
 }
 
 /**
- * KuKu-Remote-style smart cross-OS shortcut adapter:
- * - Mac controlling Windows: maps Command (Meta) ↔ Ctrl so Cmd+C/V/X/A/Z/S/F/W/T work natively on Windows.
- * - Windows/Linux controlling macOS: maps Ctrl ↔ Command so Ctrl+C/V/X/A/Z/S/F/W/T work natively on macOS.
+ * Returns `true` when modifier chords (`Command+...` / `Control+...`) should swap
+ * `Command (Meta) <-> Ctrl` for ergonomic copy/paste/editing on cross-OS desktop sessions.
+ */
+export function shouldSwapMacWinChords(mode: MacWinKeymapMode): boolean {
+  return mode === "smart_hybrid" || mode === "swap_cmd_ctrl";
+}
+
+type HybridMetaResolution = "pending" | "ctrl_held" | "consumed_chord";
+
+interface PendingHybridMeta {
+  domCode: "MetaLeft" | "MetaRight";
+  winUsage: 0xe3 | 0xe7;
+  ctrlUsage: 0xe0 | 0xe4;
+  lockFlags: number;
+  resolution: HybridMetaResolution;
+}
+
+export type HybridMetaKeyUpOutcome =
+  | { kind: "tap_win"; usage: 0xe3 | 0xe7; lockFlags: number }
+  | { kind: "release_ctrl"; domCode: "MetaLeft" | "MetaRight"; usage: 0xe0 | 0xe4; lockFlags: number }
+  | { kind: "noop" };
+
+/**
+ * Pure state machine for `"smart_hybrid"` mode (default on macOS controlling Windows/Linux):
+ * - Defers `MetaLeft`/`MetaRight` key-down until either:
+ *   - Released cleanly with no chord/click -> emits a crisp `Win` tap (`0xE3`/`0xE7`), opening Start Menu.
+ *   - Combined with another key or mouse click/wheel -> promotes `Meta` to `Ctrl` (`0xE0`/`0xE4`)
+ *     for `Cmd+C/V/X/A/Z/S/F/W/T`, `Cmd+Click`, `Cmd+Wheel`, etc.
+ */
+export class SmartHybridMetaController {
+  private pending: PendingHybridMeta | null = null;
+
+  private static canonicalMetaCode(code: string): "MetaLeft" | "MetaRight" | null {
+    if (code === "MetaLeft" || code === "OSLeft") return "MetaLeft";
+    if (code === "MetaRight" || code === "OSRight") return "MetaRight";
+    return null;
+  }
+
+  isActive(params: {
+    mode: MacWinKeymapMode;
+    targetNodeKind: RemoteNodeKind;
+    localMac?: boolean;
+  }): boolean {
+    const localMac = params.localMac ?? isLocalMacClient();
+    return (
+      params.mode === "smart_hybrid" &&
+      localMac &&
+      (params.targetNodeKind === "windows_desktop" || params.targetNodeKind === "linux_desktop")
+    );
+  }
+
+  onMetaKeyDown(code: string, repeat: boolean, lockFlags: number): "defer" | "ignore" {
+    const canon = SmartHybridMetaController.canonicalMetaCode(code);
+    if (!canon) return "ignore";
+    if (repeat || (this.pending && this.pending.domCode === canon)) {
+      return "ignore";
+    }
+    const isRight = canon === "MetaRight";
+    this.pending = {
+      domCode: canon,
+      winUsage: isRight ? 0xe7 : 0xe3,
+      ctrlUsage: isRight ? 0xe4 : 0xe0,
+      lockFlags,
+      resolution: "pending",
+    };
+    return "defer";
+  }
+
+  promoteForChord(): {
+    domCode: "MetaLeft" | "MetaRight";
+    ctrlUsage: 0xe0 | 0xe4;
+    lockFlags: number;
+  } | null {
+    if (!this.pending || this.pending.resolution === "ctrl_held") {
+      return null;
+    }
+    this.pending.resolution = "ctrl_held";
+    return {
+      domCode: this.pending.domCode,
+      ctrlUsage: this.pending.ctrlUsage,
+      lockFlags: this.pending.lockFlags,
+    };
+  }
+
+  markConsumedByClipboardPaste(): boolean {
+    if (!this.pending || this.pending.resolution !== "pending") {
+      return false;
+    }
+    this.pending.resolution = "consumed_chord";
+    return true;
+  }
+
+  onMetaKeyUp(code: string, lockFlags: number): HybridMetaKeyUpOutcome | null {
+    const canon = SmartHybridMetaController.canonicalMetaCode(code);
+    if (!canon || !this.pending || this.pending.domCode !== canon) {
+      return null;
+    }
+    const cur = this.pending;
+    this.pending = null;
+    if (cur.resolution === "pending") {
+      return { kind: "tap_win", usage: cur.winUsage, lockFlags };
+    }
+    if (cur.resolution === "ctrl_held") {
+      return {
+        kind: "release_ctrl",
+        domCode: cur.domCode,
+        usage: cur.ctrlUsage,
+        lockFlags,
+      };
+    }
+    return { kind: "noop" };
+  }
+
+  reconcileMetaReleased(metaCurrentlyDown: boolean): {
+    domCode: "MetaLeft" | "MetaRight";
+    usage: 0xe0 | 0xe4;
+  } | null {
+    if (metaCurrentlyDown || !this.pending) {
+      return null;
+    }
+    const cur = this.pending;
+    this.pending = null;
+    if (cur.resolution === "ctrl_held") {
+      return { domCode: cur.domCode, usage: cur.ctrlUsage };
+    }
+    return null;
+  }
+
+  reset(): void {
+    this.pending = null;
+  }
+}
+
+/**
+ * Cross-OS modifier key adapter between Apple (`Command`/`Control`) and Windows/Linux (`Win`/`Ctrl`):
+ * - Direct mode (`smartMacWinMap = false`): `Command (Meta) <-> Win (Meta)` and `Control <-> Ctrl` 1:1.
+ * - Chord swap (`smartMacWinMap = true`, active in `"smart_hybrid"` & `"swap_cmd_ctrl"`): swaps `Command (Meta) <-> Ctrl`
+ *   so `Cmd+C/V/X/A/Z/S/F/W/T` trigger `Ctrl+...` on Windows/Linux (and `Ctrl+...` triggers `Cmd+...` on macOS).
  */
 export function adaptHidForTargetDesktop(
   usage: number,
@@ -348,6 +484,35 @@ export function adaptHidForTargetDesktop(
   if (hasMeta) mappedMods |= 0x01;
 
   return { usage: mappedUsage, modifiers: mappedMods };
+}
+
+/**
+ * Determines whether a keystroke represents the target OS's primary clipboard shortcut modifier
+ * (`Ctrl` on Windows/Linux, `Command` on macOS) without intercepting `Win+V` / `Win+C` when
+ * direct `Command <-> Win` mapping is active.
+ */
+export function isPrimaryClipboardChord(params: {
+  isDesktopTarget: boolean;
+  targetNodeKind: RemoteNodeKind;
+  adaptedModifiers: number;
+  rawCtrl: boolean;
+  rawMeta: boolean;
+  rawAlt: boolean;
+  rawShift: boolean;
+  localMac?: boolean;
+}): boolean {
+  if (params.rawAlt || params.rawShift) {
+    return false;
+  }
+  if (params.isDesktopTarget) {
+    const targetPrimaryMask = params.targetNodeKind === "mac_os_desktop" ? 0x88 : 0x11;
+    return (
+      (params.adaptedModifiers & targetPrimaryMask) !== 0 &&
+      (params.adaptedModifiers & ~targetPrimaryMask) === 0
+    );
+  }
+  const localMac = params.localMac ?? isLocalMacClient();
+  return (localMac && params.rawMeta && !params.rawCtrl) || (params.rawCtrl && !params.rawMeta);
 }
 
 export interface LiveModifierFlags {

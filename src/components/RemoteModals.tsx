@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
+import { KrSelect } from "./KrSelect";
 import {
   decodeRelayQuickCodeSync,
   isEncryptedRelayBundleCode,
@@ -1073,22 +1074,25 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
                 {officialNodes.length > 0 && (
-                  <select
+                  <KrSelect
                     className="kr-input"
+                    ariaLabel={t("hosts.officialNodeSelectLabel")}
                     value={selectedOfficialNodeId}
-                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-                  >
-                    <option value="">{t("hosts.officialNodeAuto")}</option>
-                    {officialNodes.map((node) => (
-                      <option key={node.node_id} value={node.node_id}>
-                        {node.display_name} ({node.region}) ·{" "}
-                        {node.supports_http_tunnel ? "WSS + HTTPS" : "WSS"}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setSelectedOfficialNodeId(val)}
+                    options={[
+                      { value: "", label: t("hosts.officialNodeAuto") },
+                      ...officialNodes.map((node) => ({
+                        value: node.node_id,
+                        label: `${node.display_name} (${node.region}) · ${
+                          node.supports_http_tunnel ? "WSS + HTTPS" : "WSS"
+                        }`,
+                      })),
+                    ]}
+                  />
                 )}
-                <select
+                <KrSelect
                   className="kr-input"
+                  ariaLabel={t("hosts.selfHostedSelectLabel")}
                   value={
                     selfHostedNodes.length === 0
                       ? ""
@@ -1100,27 +1104,26 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                             selfHostedNodes[0]?.id ??
                             "")
                   }
-                  onChange={(e) => setSelectedSelfHostedId(e.target.value)}
-                >
-                  {selfHostedNodes.length === 0 ? (
-                    <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-                  ) : (
-                    <>
-                      {selfHostedNodes.map((sh) => (
-                        <option key={sh.id} value={sh.id}>
-                          {sh.name} (
-                          {sh.link_mode && sh.link_mode !== "auto" && sh.https_url
-                            ? sh.https_url
-                            : sh.ws_url}
-                          )
-                        </option>
-                      ))}
-                      <option value={OFFICIAL_RELAY_OVERRIDE_ID}>
-                        {t("hosts.selfHostedOfficialOverrideOpt")}
-                      </option>
-                    </>
-                  )}
-                </select>
+                  onChange={(val) => setSelectedSelfHostedId(val)}
+                  options={
+                    selfHostedNodes.length === 0
+                      ? [{ value: "", label: t("hosts.selfHostedDisabledOpt") }]
+                      : [
+                          ...selfHostedNodes.map((sh) => ({
+                            value: sh.id,
+                            label: `${sh.name} (${
+                              sh.link_mode && sh.link_mode !== "auto" && sh.https_url
+                                ? sh.https_url
+                                : sh.ws_url
+                            })`,
+                          })),
+                          {
+                            value: OFFICIAL_RELAY_OVERRIDE_ID,
+                            label: t("hosts.selfHostedOfficialOverrideOpt"),
+                          },
+                        ]
+                  }
+                />
                 <details
                   style={{
                     padding: "6px 8px",
@@ -1190,15 +1193,16 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   placeholder={t("hosts.selfHostedUrlPlaceholder")}
                 />
                 {isWebControllerRuntime() && setShLinkModeInput && (
-                  <select
+                  <KrSelect
                     className="kr-input"
                     value={shLinkModeInput}
-                    onChange={(e) => setShLinkModeInput(e.target.value as RelayLinkMode)}
-                  >
-                    <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
-                    <option value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</option>
-                    <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
-                  </select>
+                    onChange={(val) => setShLinkModeInput(val as RelayLinkMode)}
+                    options={[
+                      { value: "auto", label: t("hosts.relayLinkModeAuto") },
+                      { value: "https_stream", label: t("hosts.relayLinkModeHttpsStream") },
+                      { value: "https_poll", label: t("hosts.relayLinkModeHttpsPoll") },
+                    ]}
+                  />
                 )}
                 <input
                   className="kr-input"

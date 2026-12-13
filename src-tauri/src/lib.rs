@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod pointer_lock;
+pub mod port_mapping;
 pub mod qr_login;
 pub mod system_key_hook;
 pub mod win_service;
@@ -353,6 +354,12 @@ pub struct AgentHostStatusView {
     pub guard_banner_mode: String,
     #[serde(default)]
     pub local_lan_ips: Vec<String>,
+    #[serde(default)]
+    pub allow_port_mapping: bool,
+    #[serde(default)]
+    pub port_mapping_scope: String,
+    #[serde(default)]
+    pub active_port_mapping_streams: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -458,6 +465,7 @@ pub struct RemoteAppState {
     #[allow(clippy::type_complexity)]
     pub cached_update_check:
         RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
+    pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
 }
@@ -1296,11 +1304,16 @@ impl RemoteAppState {
             }
 
         let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
+        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
+            &data_dir,
+            Some(Arc::clone(&clients)),
+        ));
         Self {
             data_dir,
             device_id,
             device_pubkey_hex,
-            clients: Arc::new(Mutex::new(HashMap::new())),
+            clients,
             connect_locks: Mutex::new(HashMap::new()),
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
@@ -1330,6 +1343,7 @@ impl RemoteAppState {
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
+            port_mapping,
             #[cfg(feature = "role-agent")]
             agent_backend,
         }
@@ -2816,6 +2830,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(not(mobile))]
             match event {
+                tauri::WindowEvent::Focused(true) => {
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        crate::system_key_hook::on_window_focused(window.label());
+                    }
+                }
                 tauri::WindowEvent::Focused(false) => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
                         && crate::pointer_lock::is_pointer_locked()
@@ -3489,6 +3508,19 @@ pub fn run() {
             commands::paste_image_to_remote_terminal,
             commands::set_agent_terminal_and_mcp_options,
             commands::host_power_control,
+            commands::list_port_mapping_rules,
+            commands::upsert_port_mapping_rule,
+            commands::delete_port_mapping_rule,
+            commands::toggle_port_mapping_rule,
+            commands::reorder_port_mapping_rules,
+            commands::probe_port_mapping_target,
+            commands::pick_free_local_port,
+            commands::reconcile_host_port_mappings,
+            commands::merge_port_mapping_rules_from_cloud,
+            commands::export_port_mapping_sync_snapshot,
+            commands::list_ephemeral_tunnels,
+            commands::close_ephemeral_tunnel,
+            commands::set_agent_port_mapping_options,
             mcp::get_mcp_gateway_status,
             mcp::set_mcp_gateway_enabled,
             mcp::get_mcp_control_states,

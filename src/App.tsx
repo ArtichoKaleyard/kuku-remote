@@ -33,12 +33,15 @@ import {
   HID_LOCK_CAPS_SYNC,
   HID_LOCK_NUM_ON,
   HID_LOCK_NUM_SYNC,
+  isPrimaryClipboardChord,
   keyboardEventLockFlags,
   keyboardEventModifiersMask,
   modifierBitForDomCode,
   normalizeModifiersForKeyUp,
   reconcileStaleHeldModifiers,
   resolveKeyboardEventHid,
+  shouldSwapMacWinChords,
+  SmartHybridMetaController,
 } from "./utils/hidKeyMap";
 import {
   applyLayoutBoxZoomToElement,
@@ -96,6 +99,11 @@ import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView, type SettingsMenuSection } from "./components/SettingsCenterView";
+import {
+  PortMappingPanel,
+  type PortMappingDeviceOption,
+  type PortMappingPrefillRequest,
+} from "./components/PortMappingPanel";
 import {
   AvatarPickerModal,
   loadLocalAvatar,
@@ -157,6 +165,7 @@ import { WebLoginPersistenceToggle } from "./components/WebLocalStateCard";
 import { QuickExitController } from "./utils/quickExitDetector";
 import {
   computeToggleLockHideTopBarPatch,
+  cycleNextMacWinKeymapMode,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
   resolveInitialStageDisplayPrefs,
@@ -165,6 +174,7 @@ import {
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   type CssStageRotationDeg,
+  type MacWinKeymapMode,
   type MobileNativeOrientationCommand,
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
@@ -196,6 +206,7 @@ import type {
   ConnectedHostView,
   DesktopPermissionStatus,
   DiscoveredPeer,
+  EphemeralTunnelInfo,
   InputDomainEvent,
   KeymapProfile,
   LocalCrashPendingReport,
@@ -203,6 +214,7 @@ import type {
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
+  PortMappingRuleRuntimeView,
   PrivateCloudStatusView,
   RemoteAppEntry,
   RemoteAppLaunchUri,
@@ -488,6 +500,13 @@ export default function App() {
   const themePrefsLatestRef = useRef<ThemePreferencesV2>(themePrefs);
   themePrefsLatestRef.current = themePrefs;
   const deviceMetaLatestRef = useRef<DeviceUserMetaMap>({});
+  const [portMappingRules, setPortMappingRules] = useState<PortMappingRuleRuntimeView[]>([]);
+  const [ephemeralTunnels, setEphemeralTunnels] = useState<EphemeralTunnelInfo[]>([]);
+  const [portMappingModalOpen, setPortMappingModalOpen] = useState<boolean>(false);
+  const [portMappingDeviceId, setPortMappingDeviceId] = useState<string>("");
+  const [portMappingPrefill, setPortMappingPrefill] =
+    useState<PortMappingPrefillRequest | null>(null);
+  const [disconnectConfirmHostId, setDisconnectConfirmHostId] = useState<string | null>(null);
   const localRelaySyncOptOutRef = useRef<boolean>(
     typeof window !== "undefined" &&
       window.localStorage.getItem("kuku-remote-relay-sync-local-optout") === "1"
@@ -519,10 +538,20 @@ export default function App() {
             deletedIds: loadRelayTombstones(),
           })
         : undefined;
+      const pmSnap = await remoteApi.exportPortMappingSyncSnapshot().catch(() => null);
+      const portMappingEnvelope = pmSnap
+        ? {
+            enabled: true,
+            updatedAtMs: pmSnap.updated_at_ms || Date.now(),
+            rules: pmSnap.rules,
+            deletedIds: pmSnap.deleted_ids,
+          }
+        : undefined;
       const json = serializeCloudClientPreferences(
         overrides?.theme ?? themePrefsLatestRef.current,
         overrides?.devices ?? deviceMetaLatestRef.current,
-        relayEnvelope
+        relayEnvelope,
+        portMappingEnvelope
       );
       lastAppliedCloudPrefsRef.current = json;
       const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
@@ -714,6 +743,9 @@ export default function App() {
     if (selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID) {
       return OFFICIAL_RELAY_OVERRIDE_ID;
     }
+    if (selectedSelfHostedId === "private-cloud" && privateCloud?.enabled) {
+      return "private-cloud";
+    }
     if (
       selectedSelfHostedId &&
       selfHostedNodes.some((n) => n.id === selectedSelfHostedId)
@@ -726,8 +758,11 @@ export default function App() {
       );
       return withKey?.id ?? selfHostedNodes[0].id;
     }
+    if (privateCloud?.enabled) {
+      return "private-cloud";
+    }
     return null;
-  }, [selectedSelfHostedId, selfHostedNodes]);
+  }, [selectedSelfHostedId, selfHostedNodes, privateCloud?.enabled]);
   const [shNameInput, setShNameInput] = useState("");
   const [shUrlInput, setShUrlInput] = useState("");
   const [shLinkModeInput, setShLinkModeInput] = useState<"auto" | "https_stream" | "https_poll">("auto");
@@ -807,10 +842,11 @@ export default function App() {
   }>({ x: 0.5, y: 0.5, visible: false, dragging: false });
   const virtualCursorRef = useRef({ x: 0.5, y: 0.5, visible: false, dragging: false });
   const virtualCursorDomRef = useRef<HTMLDivElement | null>(null);
-  const [smartMacWinMap, setSmartMacWinMap] = useState<boolean>(true);
   const [stickyModifiers, setStickyModifiers] = useState<number>(0);
   const stickyModifiersRef = useRef<number>(0);
   const heldHidUsagesRef = useRef<Map<string, number>>(new Map());
+  const hybridMetaCtrlRef = useRef<SmartHybridMetaController>(new SmartHybridMetaController());
+  const promoteHybridMetaForPointerRef = useRef<(() => void) | null>(null);
   const [initialStageDisplayPrefs] = useState(() => {
     const bootHostId =
       windowView.kind === "vm"
@@ -842,6 +878,8 @@ export default function App() {
   );
   const stageShortcutPrefsRef = useRef<StageShortcutPreferences>(stageShortcutPrefs);
   stageShortcutPrefsRef.current = stageShortcutPrefs;
+  const macWinKeymapMode: MacWinKeymapMode = stageShortcutPrefs.macWinKeymapMode;
+  const smartMacWinMap = shouldSwapMacWinChords(macWinKeymapMode);
   const manualStageOrientationSessionRef = useRef<string | null>(null);
   const lastAppliedStageOrientRef = useRef<MobileNativeOrientationCommand | null>(null);
   const nativeOrientationSupportedRef = useRef<boolean | null>(null);
@@ -1513,6 +1551,22 @@ export default function App() {
         saveDeviceUserMetaMap(merged, { silentEvent: true });
         setDeviceMetaMap(merged);
       }
+    }
+
+    if (remotePrefs.portMapping?.enabled) {
+      const remotePm = remotePrefs.portMapping;
+      void remoteApi
+        .mergePortMappingRulesFromCloud({
+          rules: remotePm.rules,
+          deleted_ids: remotePm.deletedIds ?? {},
+          updated_at_ms: remotePm.updatedAtMs ?? 0,
+        })
+        .then((res) => {
+          if (res.changedLocal) {
+            void remoteApi.listPortMappingRules().then(setPortMappingRules).catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
 
     const remoteRelayEnv = remotePrefs.selfHostedRelays;
@@ -5715,7 +5769,40 @@ export default function App() {
       }
     };
 
+    const isHybridMetaActive = (targetKind: RemoteTargetSummary["capabilities"]["node_kind"]) =>
+      hybridMetaCtrlRef.current.isActive({
+        mode: stageShortcutPrefsRef.current.macWinKeymapMode,
+        targetNodeKind: targetKind,
+        localMac: isLocalMacClient(),
+      });
+
+    const flushPromoteHybridMeta = (
+      hostId: string,
+      targetKind: RemoteTargetSummary["capabilities"]["node_kind"],
+      lockFlagsOverride?: number
+    ) => {
+      if (!isHybridMetaActive(targetKind)) return;
+      const promoted = hybridMetaCtrlRef.current.promoteForChord();
+      if (!promoted) return;
+      heldHidUsagesRef.current.set(promoted.domCode, promoted.ctrlUsage);
+      void remoteApi.sendRemoteHidKey(
+        hostId,
+        promoted.ctrlUsage,
+        true,
+        0x01,
+        lockFlagsOverride ?? promoted.lockFlags
+      );
+    };
+
+    promoteHybridMetaForPointerRef.current = () => {
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow || viewOnlyModeRef.current) return;
+      flushPromoteHybridMeta(hostNow.host_id, targetNow.capabilities.node_kind);
+    };
+
     const releaseAllHeldKeys = (forceRemoteRelease = false) => {
+      hybridMetaCtrlRef.current.reset();
       for (const tId of macChordTimers.values()) {
         window.clearTimeout(tId);
       }
@@ -5866,11 +5953,27 @@ export default function App() {
         }
 
         // 2. Desktop Stage Scale Shortcuts (`Ctrl/Cmd` + `=` / `-` / `0` -> 1:1 / `9` -> adaptive) when mouse is unlocked
-        if (!relativeMouseLockedRef.current && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        //    (preserve `Cmd+=` / `Cmd+-` / `Cmd+0` as `Win+...` when macOS Command maps directly to Windows/Linux Win)
+        const cmdDirectToWinOrLinux =
+          isLocalMacClient() &&
+          !smartMacWinMap &&
+          (targetNow.capabilities.node_kind === "windows_desktop" ||
+            targetNow.capabilities.node_kind === "linux_desktop") &&
+          e.metaKey &&
+          !e.ctrlKey;
+        if (
+          !relativeMouseLockedRef.current &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.altKey &&
+          !cmdDirectToWinOrLinux
+        ) {
           const metrics = stageMetricsRef.current;
           if (metrics) {
             if (e.code === "Equal" || e.code === "NumpadAdd" || e.key === "+" || e.key === "=") {
               e.preventDefault();
+              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
+                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+              }
               const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, 1);
               const nextState = zoomStageAtAnchor({
                 prevMetrics: metrics,
@@ -5890,6 +5993,9 @@ export default function App() {
             }
             if (e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-") {
               e.preventDefault();
+              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
+                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+              }
               const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, -1);
               const nextState = zoomStageAtAnchor({
                 prevMetrics: metrics,
@@ -5908,6 +6014,9 @@ export default function App() {
             }
             if (e.code === "Digit0" || e.code === "Numpad0") {
               e.preventDefault();
+              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
+                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+              }
               const nextState: StageViewportState = {
                 ...stageViewportStateRef.current,
                 scaleMode: "actual_1_1",
@@ -5924,6 +6033,9 @@ export default function App() {
             }
             if (e.code === "Digit9" || e.code === "Numpad9") {
               e.preventDefault();
+              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
+                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+              }
               const nextState: StageViewportState = {
                 ...stageViewportStateRef.current,
                 scaleMode: "adaptive",
@@ -5968,6 +6080,34 @@ export default function App() {
 
       const resolvedKey = resolveKeyboardEventHid(e);
       const effCode = resolvedKey?.code ?? e.code;
+      const hybridActive = isHybridMetaActive(targetNow.capabilities.node_kind);
+      const preLockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+      if (hybridActive) {
+        if (
+          effCode === "MetaLeft" ||
+          effCode === "MetaRight" ||
+          effCode === "OSLeft" ||
+          effCode === "OSRight"
+        ) {
+          e.preventDefault();
+          lastStageUserInputAtRef.current = performance.now();
+          hybridMetaCtrlRef.current.onMetaKeyDown(effCode, e.repeat, preLockFlags);
+          return;
+        }
+        if (!e.metaKey) {
+          const staleHybrid = hybridMetaCtrlRef.current.reconcileMetaReleased(false);
+          if (staleHybrid) {
+            heldHidUsagesRef.current.delete(staleHybrid.domCode);
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              staleHybrid.usage,
+              false,
+              keyboardEventModifiersMask(e),
+              preLockFlags
+            );
+          }
+        }
+      }
       const chordMods = keyboardEventModifiersMask(e) | stickyModifiersRef.current;
       const adaptedChordProbe = activeIsDesktop
         ? adaptHidForTargetDesktop(
@@ -5977,23 +6117,25 @@ export default function App() {
             smartMacWinMap
           )
         : null;
-      const targetPrimaryModMask =
-        targetNow.capabilities.node_kind === "mac_os_desktop" ? 0x88 : 0x11;
-      const isPrimaryClipboardMod =
-        !e.altKey &&
-        !e.shiftKey &&
-        (((isLocalMacClient() && e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey)) ||
-          Boolean(
-            adaptedChordProbe &&
-              (adaptedChordProbe.modifiers & targetPrimaryModMask) !== 0 &&
-              (adaptedChordProbe.modifiers & ~targetPrimaryModMask) === 0
-          ));
+      const isPrimaryClipboardMod = isPrimaryClipboardChord({
+        isDesktopTarget: activeIsDesktop,
+        targetNodeKind: targetNow.capabilities.node_kind,
+        adaptedModifiers: adaptedChordProbe ? adaptedChordProbe.modifiers : chordMods,
+        rawCtrl: e.ctrlKey,
+        rawMeta: e.metaKey,
+        rawAlt: e.altKey,
+        rawShift: e.shiftKey,
+        localMac: isLocalMacClient(),
+      });
       const canSyncClipboardTarget =
         activeIsDesktop || targetNow.capabilities?.transfer?.clipboard_sync !== false;
       const isPasteChord =
         canSyncClipboardTarget && !e.repeat && effCode === "KeyV" && isPrimaryClipboardMod;
       if (isPasteChord) {
         e.preventDefault();
+        if (hybridActive && e.metaKey) {
+          hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+        }
         lastStageUserInputAtRef.current = performance.now();
         void syncLocalClipboardBeforePaste(hostNow, targetNow, chordMods, true);
         return;
@@ -6063,6 +6205,9 @@ export default function App() {
         }
 
         clearMacChordTimer(effCode);
+        if (hybridActive && e.metaKey) {
+          flushPromoteHybridMeta(hostNow.host_id, targetNow.capabilities.node_kind, lockFlags);
+        }
         if (!isLatchingLockKey) {
           heldHidUsagesRef.current.set(effCode, adapted.usage);
         }
@@ -6130,6 +6275,58 @@ export default function App() {
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
+
+      if (
+        !isEditableTarget &&
+        isHybridMetaActive(targetNow.capabilities.node_kind) &&
+        (effUpCode === "MetaLeft" ||
+          effUpCode === "MetaRight" ||
+          effUpCode === "OSLeft" ||
+          effUpCode === "OSRight")
+      ) {
+        const lockFlagsUp = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+        const hybridOutcome = hybridMetaCtrlRef.current.onMetaKeyUp(effUpCode, lockFlagsUp);
+        if (hybridOutcome !== null) {
+          e.preventDefault();
+          clearMacChordTimer(effUpCode);
+          if (hybridOutcome.kind === "tap_win") {
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              true,
+              0x08,
+              hybridOutcome.lockFlags
+            );
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              false,
+              0x00,
+              hybridOutcome.lockFlags
+            );
+          } else if (hybridOutcome.kind === "release_ctrl") {
+            heldHidUsagesRef.current.delete(hybridOutcome.domCode);
+            const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
+            const relMods = normalizeModifiersForKeyUp(
+              keyboardEventModifiersMask(e) | stickyMask,
+              hybridOutcome.domCode,
+              heldHidUsagesRef.current,
+              stickyMask
+            );
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              false,
+              relMods,
+              hybridOutcome.lockFlags
+            );
+          }
+          if (isLocalMacClient()) {
+            flushHeldNonModifierKeys();
+          }
+          return;
+        }
+      }
 
       const rawUsage = fullHidKeyboard
         ? resolvedUp?.usage
@@ -6344,6 +6541,72 @@ export default function App() {
           lockFlags |= HID_LOCK_NUM_SYNC | (numLock ? HID_LOCK_NUM_ON : 0);
         }
       }
+      const hybridActive = isHybridMetaActive(targetNow.capabilities.node_kind);
+      if (
+        hybridActive &&
+        (code === "MetaLeft" ||
+          code === "MetaRight" ||
+          code === "OSLeft" ||
+          code === "OSRight")
+      ) {
+        if (down) {
+          lastStageUserInputAtRef.current = performance.now();
+          hybridMetaCtrlRef.current.onMetaKeyDown(code, repeat, lockFlags);
+          return;
+        }
+        const hybridOutcome = hybridMetaCtrlRef.current.onMetaKeyUp(code, lockFlags);
+        if (hybridOutcome !== null) {
+          lastStageUserInputAtRef.current = performance.now();
+          if (hybridOutcome.kind === "tap_win") {
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              true,
+              0x08,
+              hybridOutcome.lockFlags
+            );
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              false,
+              0x00,
+              hybridOutcome.lockFlags
+            );
+          } else if (hybridOutcome.kind === "release_ctrl") {
+            heldHidUsagesRef.current.delete(hybridOutcome.domCode);
+            const relMods = normalizeModifiersForKeyUp(
+              rawMods,
+              hybridOutcome.domCode,
+              heldHidUsagesRef.current,
+              stickyMask
+            );
+            void remoteApi.sendRemoteHidKey(
+              hostNow.host_id,
+              hybridOutcome.usage,
+              false,
+              relMods,
+              hybridOutcome.lockFlags
+            );
+          }
+          if (isLocalMacClient()) {
+            flushHeldNonModifierKeys();
+          }
+          return;
+        }
+      }
+      if (hybridActive && down && !meta) {
+        const staleHybrid = hybridMetaCtrlRef.current.reconcileMetaReleased(false);
+        if (staleHybrid) {
+          heldHidUsagesRef.current.delete(staleHybrid.domCode);
+          void remoteApi.sendRemoteHidKey(
+            hostNow.host_id,
+            staleHybrid.usage,
+            false,
+            rawMods,
+            lockFlags
+          );
+        }
+      }
       const adapted = activeIsDesktop
         ? adaptHidForTargetDesktop(
             rawUsage,
@@ -6352,14 +6615,16 @@ export default function App() {
             smartMacWinMap
           )
         : { usage: rawUsage, modifiers: rawMods };
-      const hwTargetPrimaryModMask =
-        targetNow.capabilities.node_kind === "mac_os_desktop" ? 0x88 : 0x11;
-      const hwIsPrimaryClipMod =
-        !alt &&
-        !shift &&
-        (((isLocalMacClient() && meta && !ctrl) || (ctrl && !meta)) ||
-          ((adapted.modifiers & hwTargetPrimaryModMask) !== 0 &&
-            (adapted.modifiers & ~hwTargetPrimaryModMask) === 0));
+      const hwIsPrimaryClipMod = isPrimaryClipboardChord({
+        isDesktopTarget: activeIsDesktop,
+        targetNodeKind: targetNow.capabilities.node_kind,
+        adaptedModifiers: adapted.modifiers,
+        rawCtrl: ctrl,
+        rawMeta: meta,
+        rawAlt: alt,
+        rawShift: shift,
+        localMac: isLocalMacClient(),
+      });
       if (
         down &&
         !repeat &&
@@ -6367,6 +6632,9 @@ export default function App() {
         (activeIsDesktop || targetNow.capabilities?.transfer?.clipboard_sync !== false)
       ) {
         if (code === "KeyV") {
+          if (hybridActive && meta) {
+            hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+          }
           lastStageUserInputAtRef.current = performance.now();
           void syncLocalClipboardBeforePaste(hostNow, targetNow, rawMods, true);
           return;
@@ -6376,6 +6644,9 @@ export default function App() {
         }
       }
       lastStageUserInputAtRef.current = performance.now();
+      if (down && hybridActive && meta) {
+        flushPromoteHybridMeta(hostNow.host_id, targetNow.capabilities.node_kind, lockFlags);
+      }
       if (activeIsDesktop) {
         const staleModUsages = reconcileStaleHeldModifiers(
           heldHidUsagesRef.current,
@@ -6727,6 +6998,7 @@ export default function App() {
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      promoteHybridMetaForPointerRef.current = null;
       delete winAny.__kukuOnNativeHardwareKey;
       delete winAny.__kukuOnNativeTrackpadGesture;
       window.removeEventListener("touchstart", onTrackDirectTouch);
@@ -6748,6 +7020,7 @@ export default function App() {
     activeTargetId,
     activeTargetNodeKind,
     activeIsDesktop,
+    macWinKeymapMode,
     smartMacWinMap,
     windowView.kind,
     hasStandaloneReq,
@@ -6894,7 +7167,13 @@ export default function App() {
         stageVisible
     );
 
-    const syncDesktopSystemKeyCapture = () => {
+    const syncDesktopSystemKeyCapture = (overrideActiveEl?: Element | null) => {
+      const activeEl =
+        overrideActiveEl !== undefined
+          ? overrideActiveEl
+          : typeof document !== "undefined"
+          ? document.activeElement
+          : null;
       const effectiveCapture =
         shouldCaptureNativeHwKeys && !windowBlurredForGrabRef.current && !document.hidden;
       winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(effectiveCapture);
@@ -6905,11 +7184,20 @@ export default function App() {
         : !isMobileClient();
       const isIosOs = knownOs ? knownOs === "ios" : isIosClient();
 
+      // Keep desktop OS native hooks (`WH_KEYBOARD_LL` / macOS tap) armed across transient
+      // WebView2 blur transitions so returning via Alt+Tab / Esc / taskbar never races unhooked;
+      // the native hook itself gates interception strictly on foreground HWND ownership.
+      const desktopCaptureReady =
+        shouldCaptureNativeHwKeys && !document.hidden && !isEditableElement(activeEl);
       const allowDesktopGrab = Boolean(
-        effectiveCapture &&
-          ((isDesktopOs && activeIsDesktop && stageShortcutPrefs.captureSystemShortcuts) ||
-            (isIosOs && stageShortcutPrefs.captureSystemShortcuts)) &&
-          !isEditableElement(document.activeElement)
+        (isDesktopOs &&
+          desktopCaptureReady &&
+          activeIsDesktop &&
+          stageShortcutPrefs.captureSystemShortcuts) ||
+          (isIosOs &&
+            effectiveCapture &&
+            stageShortcutPrefs.captureSystemShortcuts &&
+            !isEditableElement(activeEl))
       );
       if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
         lastSentSystemKeyGrabRef.current = allowDesktopGrab;
@@ -6939,21 +7227,27 @@ export default function App() {
       syncDesktopSystemKeyCapture();
     };
     const onPointerDownForGrab = () => {
-      if (windowBlurredForGrabRef.current && !document.hidden) {
+      if (
+        (windowBlurredForGrabRef.current || lastSentSystemKeyGrabRef.current === false) &&
+        !document.hidden
+      ) {
         windowBlurredForGrabRef.current = false;
         lastSentSystemKeyGrabRef.current = null;
         lastSentTrackpadGrabRef.current = null;
         syncDesktopSystemKeyCapture();
+        queueMicrotask(() => syncDesktopSystemKeyCapture());
       }
     };
-    const onFocusInForGrab = () => {
+    const onFocusInForGrab = (ev: FocusEvent) => {
       if (!document.hidden) {
         windowBlurredForGrabRef.current = false;
       }
-      syncDesktopSystemKeyCapture();
+      syncDesktopSystemKeyCapture(ev.target instanceof Element ? ev.target : undefined);
     };
-    const onFocusOutForGrab = () => {
-      syncDesktopSystemKeyCapture();
+    const onFocusOutForGrab = (ev: FocusEvent) => {
+      const nextEl = ev.relatedTarget instanceof Element ? ev.relatedTarget : null;
+      syncDesktopSystemKeyCapture(nextEl);
+      queueMicrotask(() => syncDesktopSystemKeyCapture());
     };
     const onVisibilityForGrab = () => {
       if (document.hidden) {
@@ -9347,6 +9641,9 @@ export default function App() {
           quickExitRef.current.notifyPointerInteraction();
         }
         if (viewOnlyModeRef.current) return;
+        if (phase === "down") {
+          promoteHybridMetaForPointerRef.current?.();
+        }
 
         // ---- Desktop Native Mouse / Trackpad Control (Zero-Lag, rAF-Coalesced Hover, Side Buttons) ----
         if (virtualCursorRef.current.visible) {
@@ -10699,6 +10996,7 @@ export default function App() {
       }
 
       if (viewOnlyModeRef.current) return;
+      promoteHybridMetaForPointerRef.current?.();
       const now = performance.now();
       lastStageUserInputAtRef.current = now;
       const { lineUnits, dx, dy } = normalizeDesktopWheel(e);
@@ -11746,6 +12044,194 @@ export default function App() {
       }
     },
     [hosts, lockHostOnExit, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
+  );
+
+  const refreshPortMappingState = useCallback(async () => {
+    const [rules, tunnels] = await Promise.all([
+      remoteApi.listPortMappingRules().catch(() => [] as PortMappingRuleRuntimeView[]),
+      remoteApi.listEphemeralTunnels().catch(() => [] as EphemeralTunnelInfo[]),
+    ]);
+    setPortMappingRules(rules);
+    setEphemeralTunnels(tunnels);
+  }, []);
+
+  useEffect(() => {
+    void refreshPortMappingState();
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
+    void listen("port-mapping-state-changed", () => {
+      if (!cancelled) {
+        void refreshPortMappingState();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenFn = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlistenFn) unlistenFn();
+    };
+  }, [refreshPortMappingState]);
+
+  useEffect(() => {
+    if (!portMappingModalOpen) return;
+    void refreshPortMappingState();
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshPortMappingState();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [portMappingModalOpen, refreshPortMappingState]);
+
+  const { portMappingActiveCountByDevice, portMappingTotalActiveCount } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const item of portMappingRules) {
+      if (item.status === "active" || item.status === "degraded") {
+        counts[item.rule.device_id] = (counts[item.rule.device_id] ?? 0) + 1;
+        total += 1;
+      }
+    }
+    return { portMappingActiveCountByDevice: counts, portMappingTotalActiveCount: total };
+  }, [portMappingRules]);
+
+  const portMappingDevices = useMemo<PortMappingDeviceOption[]>(() => {
+    const map = new Map<string, PortMappingDeviceOption>();
+    for (const h of hosts) {
+      const supportsPm = h.targets.some((tg) =>
+        tg.capabilities.port_mapping
+          ? tg.capabilities.port_mapping.supported
+          : Boolean(
+              tg.capabilities.terminal?.supports_tcp_tunnel &&
+                tg.capabilities.terminal.tcp_tunnel_scope !== "disabled"
+            )
+      );
+      const guestBlocked = h.targets.some((tg) =>
+        Boolean(tg.capabilities.port_mapping?.guest_blocked)
+      );
+      map.set(h.host_id, {
+        id: h.host_id,
+        name: deviceMetaMap[h.host_id]?.remark || h.host_name || h.host_id,
+        online: true,
+        connected: h.connected,
+        platformKind: h.host_platform,
+        supportsPortMapping: supportsPm,
+        guestBlocked,
+      });
+    }
+    for (const n of cloudNodes) {
+      if (agentHostStatus?.host_id && n.device_id === agentHostStatus.host_id) continue;
+      if (map.has(n.device_id)) continue;
+      const supportsPm = n.targets.some((tg) =>
+        tg.capabilities.port_mapping
+          ? tg.capabilities.port_mapping.supported
+          : Boolean(
+              tg.capabilities.terminal?.supports_tcp_tunnel &&
+                tg.capabilities.terminal.tcp_tunnel_scope !== "disabled"
+            )
+      );
+      map.set(n.device_id, {
+        id: n.device_id,
+        name: deviceMetaMap[n.device_id]?.remark || n.display_name || n.device_id,
+        online: n.online,
+        connected: false,
+        platformKind: n.os_platform,
+        supportsPortMapping: n.targets.length > 0 ? supportsPm : true,
+        guestBlocked: false,
+      });
+    }
+    for (const bm of bookmarks) {
+      if (map.has(bm.host_id)) continue;
+      map.set(bm.host_id, {
+        id: bm.host_id,
+        name: deviceMetaMap[bm.host_id]?.remark || bm.host_name || bm.host_id,
+        online: false,
+        connected: false,
+        supportsPortMapping: true,
+        guestBlocked: false,
+      });
+    }
+    return Array.from(map.values());
+  }, [hosts, cloudNodes, bookmarks, deviceMetaMap, agentHostStatus?.host_id]);
+
+  const requestDisconnectHostWithConfirm = useCallback(
+    (hostId: string) => {
+      if ((portMappingActiveCountByDevice[hostId] ?? 0) > 0) {
+        setDisconnectConfirmHostId(hostId);
+        return;
+      }
+      void disconnectHostCleanly(hostId);
+    },
+    [disconnectHostCleanly, portMappingActiveCountByDevice]
+  );
+
+  const handleRemoveCloudDevice = useCallback(
+    (
+      deviceId: string,
+      lanAddrs: string[],
+      displayName: string,
+      toastKey: "hosts.deviceRemovedToast" | "kuku.deviceSignedOutToast" = "hosts.deviceRemovedToast"
+    ) => {
+      void remoteApi
+        .remoteSignOutDesktopDevice(deviceId, lanAddrs)
+        .then(() => {
+          cloudSyncSeqRef.current += 1;
+          const reqSeq = cloudSyncSeqRef.current;
+          void disconnectHostCleanly(deviceId);
+          applyCloudNodeSources({
+            official: officialCloudNodesRef.current.filter((n) => n.device_id !== deviceId),
+          });
+          if (accountLatestRef.current?.signed_in && accountLatestRef.current.cloud_url) {
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => {
+                if (reqSeq !== cloudSyncSeqRef.current) return;
+                applyCloudNodeSources({ official: nodes });
+              })
+              .catch(() => {});
+          }
+          showToast(t(toastKey, { name: displayName }));
+        })
+        .catch((e) => showToast(String(e)));
+    },
+    [applyCloudNodeSources, disconnectHostCleanly, showToast, t]
+  );
+
+  const handleOpenPortMapping = useCallback(
+    (deviceId?: string, prefill?: PortMappingPrefillRequest) => {
+      const cleanId =
+        (deviceId ?? "").trim() ||
+        selectedHostId ||
+        hosts[0]?.host_id ||
+        portMappingDevices[0]?.id ||
+        "";
+      setPortMappingDeviceId(cleanId);
+      setPortMappingPrefill(prefill ?? null);
+      setPortMappingModalOpen(true);
+      void refreshPortMappingState();
+    },
+    [hosts, portMappingDevices, refreshPortMappingState, selectedHostId]
+  );
+
+  const handleConnectTunnelOnly = useCallback(
+    (deviceId: string) => {
+      const node = cloudNodes.find((n) => n.device_id === deviceId);
+      if (node) {
+        handleConnectCloudMesh(node, node.targets[0]?.id, "none", false);
+        return;
+      }
+      const bm = bookmarks.find((b) => b.host_id === deviceId);
+      if (bm) {
+        void handleConnect(bm.addr, bm.security_pin || null, bm.host_name);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bookmarks, cloudNodes]
   );
 
   const handleSelectConnectedTarget = (
@@ -12881,6 +13367,10 @@ export default function App() {
         }
         setActiveSection("transfer");
       }}
+      onOpenPortMapping={() => handleOpenPortMapping(activeHost?.host_id)}
+      portMappingActiveCount={
+        activeHost ? portMappingActiveCountByDevice[activeHost.host_id] ?? 0 : 0
+      }
       onDisconnectSession={() => {
         const targetHid =
           activeHost?.host_id ?? (windowView.kind === "vm" ? windowView.hostId : null);
@@ -12915,7 +13405,16 @@ export default function App() {
         setActiveSection("devices");
       }}
       smartMacWinMap={smartMacWinMap}
-      onToggleSmartMacWinMap={() => setSmartMacWinMap((v) => !v)}
+      macWinKeymapMode={macWinKeymapMode}
+      onToggleSmartMacWinMap={() => {
+        const nextPrefs = saveStageShortcutPreferences({
+          macWinKeymapMode: cycleNextMacWinKeymapMode(
+            stageShortcutPrefsRef.current.macWinKeymapMode
+          ),
+        });
+        stageShortcutPrefsRef.current = nextPrefs;
+        setStageShortcutPrefs(nextPrefs);
+      }}
       captureSystemShortcuts={stageShortcutPrefs.captureSystemShortcuts}
       onToggleCaptureSystemShortcuts={() => {
         const nextPrefs = saveStageShortcutPreferences({
@@ -13322,24 +13821,9 @@ export default function App() {
             .catch((e) => showToast(String(e)));
         }
       }}
-      onRemoteSignOutDevice={(deviceId, lanAddrs, displayName) => {
-        void remoteApi
-          .remoteSignOutDesktopDevice(deviceId, lanAddrs)
-          .then(() => {
-            disconnectHostCleanly(deviceId);
-            applyCloudNodeSources({
-              official: officialCloudNodesRef.current.filter((n) => n.device_id !== deviceId),
-            });
-            if (account?.signed_in && account.cloud_url) {
-              void remoteApi
-                .listCloudMeshNodes()
-                .then((nodes) => applyCloudNodeSources({ official: nodes }))
-                .catch(() => {});
-            }
-            showToast(t("kuku.deviceSignedOutToast", { name: displayName }));
-          })
-          .catch((e) => showToast(String(e)));
-      }}
+      onRemoteSignOutDevice={(deviceId, lanAddrs, displayName) =>
+        handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "kuku.deviceSignedOutToast")
+      }
       agentPinDraft={agentPinDraft}
       setAgentPinDraft={setAgentPinDraft}
       language={language}
@@ -13352,6 +13836,9 @@ export default function App() {
       officialNodes={officialNodes}
       selectedOfficialNodeId={selectedOfficialNodeId}
       setSelectedOfficialNodeId={setSelectedOfficialNodeId}
+      onRefreshOfficialNodes={() => {
+        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+      }}
       selfHostedNodes={selfHostedNodes}
       selectedSelfHostedId={selectedSelfHostedId}
       setSelectedSelfHostedId={(val) => {
@@ -13427,6 +13914,12 @@ export default function App() {
       onUpdateHostPreferences={(opts) => {
         void remoteApi
           .setAgentHostPreferences(opts)
+          .then(setAgentHostStatus)
+          .catch((e) => showToast(String(e)));
+      }}
+      onUpdatePortMappingOptions={(opts) => {
+        void remoteApi
+          .setAgentPortMappingOptions(opts)
           .then(setAgentHostStatus)
           .catch((e) => showToast(String(e)));
       }}
@@ -14387,6 +14880,79 @@ export default function App() {
         }}
       />
 
+      <PortMappingPanel
+        open={portMappingModalOpen}
+        devices={portMappingDevices}
+        selectedDeviceId={portMappingDeviceId}
+        onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
+        rules={portMappingRules}
+        ephemeralTunnels={ephemeralTunnels}
+        isWebRuntime={isWebControllerRuntime()}
+        isMobilePlatform={isMobileClient()}
+        connectingDevice={connecting}
+        onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
+        onRefresh={() => {
+          void refreshPortMappingState();
+        }}
+        onRulesChanged={() => {
+          void refreshPortMappingState();
+          scheduleCloudPrefsUpload();
+        }}
+        onTriggerRemoteUpgrade={(hostId) => {
+          void remoteApi
+            .triggerRemoteHostUpdate(hostId)
+            .then(() => showToast(t("portMapping.upgradeHostBtn")))
+            .catch((e) => showToast(localizeRemoteError(e, t)));
+        }}
+        onClose={() => {
+          setPortMappingModalOpen(false);
+          setPortMappingPrefill(null);
+        }}
+        onShowToast={showToast}
+        prefillRequest={portMappingPrefill}
+      />
+
+      {disconnectConfirmHostId && (
+        <div
+          className="kr-modal-backdrop"
+          onClick={() => setDisconnectConfirmHostId(null)}
+        >
+          <div
+            className="kr-card kr-pm-confirm-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
+              {t("portMapping.disconnectConfirmTitle")}
+            </div>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+              {t("portMapping.disconnectConfirmMessage", {
+                count: portMappingActiveCountByDevice[disconnectConfirmHostId] ?? 0,
+              })}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => setDisconnectConfirmHostId(null)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="kr-btn danger"
+                onClick={() => {
+                  const target = disconnectConfirmHostId;
+                  setDisconnectConfirmHostId(null);
+                  void disconnectHostCleanly(target);
+                }}
+              >
+                {t("kuku.disconnectNow")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <AboutAndFeedbackModal
         open={aboutModalOpen}
         initialTab={aboutInitialTab}
@@ -14426,6 +14992,7 @@ export default function App() {
             t={t}
             floatingTopRight
             controllers={agentHostStatus?.active_controllers ?? []}
+            activePortMappingStreams={agentHostStatus?.active_port_mapping_streams}
             pendingApproval={agentHostStatus?.pending_approval ?? null}
             pendingApprovals={agentHostStatus?.pending_approvals}
             onResolveApproval={(requestId, approved, trustDevice) => {
@@ -15262,6 +15829,14 @@ export default function App() {
           setSelectedTargetId(termTarget.id);
           setActiveSection("transfer");
         }}
+        onOpenPortMapping={(prefill) =>
+          handleOpenPortMapping(termHost.host_id, {
+            deviceId: termHost.host_id,
+            targetPort: prefill?.targetPort,
+            name: prefill?.name,
+          })
+        }
+        portMappingActiveCount={portMappingActiveCountByDevice[termHost.host_id] ?? 0}
         onShowToast={showToast}
       />
     );
@@ -15626,6 +16201,8 @@ export default function App() {
           }
           account={account}
           privateCloud={privateCloud}
+          effectiveSelfHostedRelayId={effectiveSelfHostedRelayId}
+          selectedOfficialNodeId={selectedOfficialNodeId || null}
           hosts={hosts}
           cloudNodes={cloudNodes}
           cloudNodesLoading={Boolean(
@@ -15759,7 +16336,7 @@ export default function App() {
                 void refreshHosts();
               });
           }}
-          onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
+          onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
           onToggleLocalHosting={(enable) => {
             if (enable) {
               setPendingEnableHostAction(() => () => {
@@ -15811,12 +16388,18 @@ export default function App() {
               })
               .catch((e) => showToast(String(e)));
           }}
+          onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
+            handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
+          }
           localAvatar={localAvatar}
           onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
           hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
           onOpenWirelessSecondDisplay={(preferredHostId) =>
             handleOpenWirelessSecondDisplay(preferredHostId)
           }
+          onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
+          portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+          portMappingTotalActiveCount={portMappingTotalActiveCount}
         />
         {sharedModals}
       </div>
@@ -15914,6 +16497,7 @@ export default function App() {
           <InAppHostGuardStrip
             t={t}
             controllers={agentHostStatus?.active_controllers ?? []}
+            activePortMappingStreams={agentHostStatus?.active_port_mapping_streams}
             pendingApproval={agentHostStatus?.pending_approval ?? null}
             pendingApprovals={agentHostStatus?.pending_approvals}
             onResolveApproval={(requestId, approved, trustDevice) => {
@@ -16046,27 +16630,12 @@ export default function App() {
                   void refreshHosts();
                 });
             }}
-            onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
+            onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
             deviceMetaMap={deviceMetaMap}
             onSetDeviceRemark={setDeviceRemark}
-            onRemoveCloudDevice={(deviceId, lanAddrs, displayName) => {
-              void remoteApi
-                .remoteSignOutDesktopDevice(deviceId, lanAddrs)
-                .then(() => {
-                  disconnectHostCleanly(deviceId);
-                  applyCloudNodeSources({
-                    official: officialCloudNodesRef.current.filter((n) => n.device_id !== deviceId),
-                  });
-                  if (account?.signed_in && account.cloud_url) {
-                    void remoteApi
-                      .listCloudMeshNodes()
-                      .then((nodes) => applyCloudNodeSources({ official: nodes }))
-                      .catch(() => {});
-                  }
-                  showToast(t("hosts.deviceRemovedToast", { name: displayName }));
-                })
-                .catch((e) => showToast(String(e)));
-            }}
+            onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
+              handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
+            }
             onRemoveBookmark={(hostId, addr, label) => {
               void remoteApi
                 .removeSavedBookmark(hostId, addr)
@@ -16081,6 +16650,9 @@ export default function App() {
             onOpenWirelessSecondDisplay={(preferredHostId) =>
               handleOpenWirelessSecondDisplay(preferredHostId)
             }
+            onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
+            portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+            portMappingTotalActiveCount={portMappingTotalActiveCount}
           />
         )}
 

@@ -51,6 +51,7 @@ pub struct ForwardSpec {
     pub local_port: u16,
     pub remote_host: String,
     pub remote_port: u16,
+    pub socks5: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,8 +240,8 @@ REMOTE SUBCOMMANDS:\n  \
   key <chord> [--host <id>] [--modifiers ctrl,shift] [--after-snap <path>]\n  \
   type <text> [--host <id>] [--paste] [--crlf] [--sync-delay-ms 150] [--restore-clipboard] [--enter]\n  \
   sys <sleep|hibernate|lock|home|back|recents|ctrl_alt_del> [--host <id>]\n  \
-  forward [--host <id>] -L [bind_ip:]<local_port>:<remote_host>:<remote_port> [-L ...]\n  \
-  tunnel <open|list|close> [options]\n\n\
+  forward [--host <id>] (-L [bind_ip:]<local_port>:<remote_host>:<remote_port> | -D [bind_ip:]<local_port> | --socks5 [[bind_ip:]<local_port>]) ...\n  \
+  tunnel <open|list|close> [options]   (open supports -L ... or -D/--socks5 [[bind_ip:]<local_port>])\n\n\
 MCP SUBCOMMANDS:\n  \
   kuku mcp stdio               Run fail-closed JSON-RPC 2.0 MCP stdio server/proxy\n  \
   kuku mcp status [--json]     Probe live GUI MCP gateway & local data directory status\n  \
@@ -345,15 +346,7 @@ fn parse_loopback_bind_ip(raw: &str, context_spec: &str) -> Result<String, Strin
     Ok(ip.to_string())
 }
 
-/// Parses `-L [bind_ip:]<local_port>:<remote_host>:<remote_port>` supporting bracketed IPv6
-/// addresses such as `[::1]:8080:[::1]:80` or `8080:127.0.0.1:3000`.
-pub fn parse_forward_spec(raw: &str) -> Result<ForwardSpec, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty -L port-forward specification".into());
-    }
-
-    // Tokenize `:` while keeping `[ipv6]` blocks intact.
+fn split_colon_outside_brackets(trimmed: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_brackets = false;
@@ -374,6 +367,18 @@ pub fn parse_forward_spec(raw: &str) -> Result<ForwardSpec, String> {
         }
     }
     parts.push(cur);
+    parts
+}
+
+/// Parses `-L [bind_ip:]<local_port>:<remote_host>:<remote_port>` supporting bracketed IPv6
+/// addresses such as `[::1]:8080:[::1]:80` or `8080:127.0.0.1:3000`.
+pub fn parse_forward_spec(raw: &str) -> Result<ForwardSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty -L port-forward specification".into());
+    }
+
+    let parts = split_colon_outside_brackets(trimmed);
 
     let (bind_ip_raw, lp_str, rh_raw, rp_str) = match parts.as_slice() {
         [lp, rh, rp] => ("127.0.0.1", lp.as_str(), rh.as_str(), rp.as_str()),
@@ -420,6 +425,45 @@ pub fn parse_forward_spec(raw: &str) -> Result<ForwardSpec, String> {
         local_port,
         remote_host: clean_rh.to_owned(),
         remote_port,
+        socks5: false,
+    })
+}
+
+/// Parses `-D [bind_ip:]<local_port>` / `--socks5 [bind_ip:]<local_port>` supporting bracketed
+/// IPv6 loopback addresses such as `[::1]:1080`, `127.0.0.1:1080`, or bare `1080`.
+pub fn parse_socks5_spec(raw: &str) -> Result<ForwardSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty -D/--socks5 dynamic proxy specification".into());
+    }
+    let parts = split_colon_outside_brackets(trimmed);
+    let (bind_ip_raw, lp_str) = match parts.as_slice() {
+        [lp] => ("127.0.0.1", lp.as_str()),
+        [bip, lp] => (
+            if bip.trim().is_empty() {
+                "127.0.0.1"
+            } else {
+                bip.trim()
+            },
+            lp.as_str(),
+        ),
+        _ => {
+            return Err(format!(
+                "invalid -D/--socks5 spec '{raw}'; expected [bind_ip:]<local_port>"
+            ));
+        }
+    };
+    let bind_ip = parse_loopback_bind_ip(bind_ip_raw, raw)?;
+    let local_port = lp_str
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid local_port '{lp_str}' in -D/--socks5 spec '{raw}'"))?;
+    Ok(ForwardSpec {
+        bind_ip,
+        local_port,
+        remote_host: "socks5-dynamic".to_owned(),
+        remote_port: 0,
+        socks5: true,
     })
 }
 
@@ -1338,12 +1382,41 @@ fn parse_remote_subcommand(args: &[String]) -> Result<RemoteCommand, String> {
                     i += 1;
                     continue;
                 }
+                if let Some(inline_spec) = rest[i].strip_prefix("-D")
+                    && !inline_spec.is_empty()
+                    && !inline_spec.starts_with('-')
+                {
+                    let clean = inline_spec.strip_prefix('=').unwrap_or(inline_spec);
+                    specs.push(parse_socks5_spec(clean)?);
+                    i += 1;
+                    continue;
+                }
                 match flag_name(&rest[i]) {
                     "-h" | "--help" => return Ok(RemoteCommand::Help),
                     "--host" => host_id = Some(next_val(rest, &mut i, "--host")?),
                     "-L" | "--local-forward" => {
                         let v = next_val(rest, &mut i, "-L")?;
                         specs.push(parse_forward_spec(&v)?);
+                    }
+                    "-D" | "--dynamic" => {
+                        let v = next_val(rest, &mut i, "-D")?;
+                        specs.push(parse_socks5_spec(&v)?);
+                    }
+                    "--socks5" => {
+                        if let Some((_, inline)) = rest[i].split_once('=') {
+                            specs.push(parse_socks5_spec(inline)?);
+                        } else if rest.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                            i += 1;
+                            specs.push(parse_socks5_spec(&rest[i])?);
+                        } else {
+                            specs.push(ForwardSpec {
+                                bind_ip: "127.0.0.1".to_owned(),
+                                local_port: 0,
+                                remote_host: "socks5-dynamic".to_owned(),
+                                remote_port: 0,
+                                socks5: true,
+                            });
+                        }
                     }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown option '{other}' for 'kuku remote forward'"));
@@ -1354,7 +1427,7 @@ fn parse_remote_subcommand(args: &[String]) -> Result<RemoteCommand, String> {
             }
             if specs.is_empty() {
                 return Err(
-                    "usage: kuku remote forward [--host <id>] -L [bind_ip:]<local_port>:<remote_host>:<remote_port>".to_owned(),
+                    "usage: kuku remote forward [--host <id>] (-L [bind_ip:]<local_port>:<remote_host>:<remote_port> | -D [bind_ip:]<local_port> | --socks5 [[bind_ip:]<local_port>])".to_owned(),
                 );
             }
             Ok(RemoteCommand::Forward { host_id, specs })
@@ -1393,6 +1466,8 @@ fn parse_tunnel_subcommand(args: &[String]) -> Result<TunnelSubcommand, String> 
         "open" => {
             let mut host_id = None;
             let mut spec_opt: Option<ForwardSpec> = None;
+            let mut socks5_spec_opt: Option<ForwardSpec> = None;
+            let mut socks5_flag = false;
             let mut bind_ip = "127.0.0.1".to_owned();
             let mut local_port: u16 = 0;
             let mut remote_host: Option<String> = None;
@@ -1402,11 +1477,34 @@ fn parse_tunnel_subcommand(args: &[String]) -> Result<TunnelSubcommand, String> 
             let mut json = false;
             let mut i = 0;
             while i < rest.len() {
+                if let Some(inline_spec) = rest[i].strip_prefix("-D")
+                    && !inline_spec.is_empty()
+                    && !inline_spec.starts_with('-')
+                {
+                    let clean = inline_spec.strip_prefix('=').unwrap_or(inline_spec);
+                    socks5_spec_opt = Some(parse_socks5_spec(clean)?);
+                    i += 1;
+                    continue;
+                }
                 match flag_name(&rest[i]) {
                     "--host" => host_id = Some(next_val(rest, &mut i, "--host")?),
                     "-L" => {
                         let v = next_val(rest, &mut i, "-L")?;
                         spec_opt = Some(parse_forward_spec(&v)?);
+                    }
+                    "-D" | "--dynamic" => {
+                        let v = next_val(rest, &mut i, "-D")?;
+                        socks5_spec_opt = Some(parse_socks5_spec(&v)?);
+                    }
+                    "--socks5" => {
+                        if let Some((_, inline)) = rest[i].split_once('=') {
+                            socks5_spec_opt = Some(parse_socks5_spec(inline)?);
+                        } else if rest.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                            i += 1;
+                            socks5_spec_opt = Some(parse_socks5_spec(&rest[i])?);
+                        } else {
+                            socks5_flag = true;
+                        }
                     }
                     "--bind-ip" => bind_ip = next_val(rest, &mut i, "--bind-ip")?,
                     "--local-port" => {
@@ -1436,7 +1534,25 @@ fn parse_tunnel_subcommand(args: &[String]) -> Result<TunnelSubcommand, String> 
                 }
                 i += 1;
             }
-            let spec = if let Some(s) = spec_opt {
+            if (socks5_flag || socks5_spec_opt.is_some())
+                && (spec_opt.is_some() || remote_host.is_some() || remote_port.is_some())
+            {
+                return Err(
+                    "cannot combine -D/--socks5 with -L/--remote-host/--remote-port in 'kuku remote tunnel open'".to_owned(),
+                );
+            }
+            let spec = if let Some(s) = socks5_spec_opt {
+                s
+            } else if socks5_flag {
+                let checked_bind = parse_loopback_bind_ip(&bind_ip, "--bind-ip")?;
+                ForwardSpec {
+                    bind_ip: checked_bind,
+                    local_port,
+                    remote_host: "socks5-dynamic".to_owned(),
+                    remote_port: 0,
+                    socks5: true,
+                }
+            } else if let Some(s) = spec_opt {
                 s
             } else if let (Some(rh), Some(rp)) = (remote_host, remote_port) {
                 let checked_bind = parse_loopback_bind_ip(&bind_ip, "--bind-ip")?;
@@ -1445,10 +1561,11 @@ fn parse_tunnel_subcommand(args: &[String]) -> Result<TunnelSubcommand, String> 
                     local_port,
                     remote_host: rh,
                     remote_port: rp,
+                    socks5: false,
                 }
             } else {
                 return Err(
-                    "usage: kuku remote tunnel open [-L [bind_ip:]local_port:remote_host:remote_port | --remote-host H --remote-port P]".to_owned(),
+                    "usage: kuku remote tunnel open [-L [bind_ip:]local_port:remote_host:remote_port | -D [bind_ip:]local_port | --socks5 | --remote-host H --remote-port P]".to_owned(),
                 );
             };
             Ok(TunnelSubcommand::Open {

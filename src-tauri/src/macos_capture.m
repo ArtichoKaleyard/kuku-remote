@@ -6256,6 +6256,11 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
         flags,
         1
     );
+    // Keep Command modifier state intact in WindowServer for Cmd+Click while forwarding
+    // MetaLeft/MetaRight in strict FIFO order via `keyCb`.
+    if (type == kCGEventFlagsChanged && (keycode == 0x37 || keycode == 0x36)) {
+        return event;
+    }
     return swallowed ? NULL : event;
 }
 
@@ -6511,9 +6516,16 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
             }
         }
 
-        // 2. Fallback in-app Magic Keyboard & media-key interception when `CGEventTap` is inactive
-        //    (zero TCC / Accessibility permission required for `Cmd+Q/W/H/M/,/\``, `Fn/Globe`, Media keys!)
-        if (atomic_load_explicit(&gMacCgTapActive, memory_order_acquire) == 0) {
+        // 2. When `CGEventTap` is active, suppress duplicate WKWebView DOM `FlagsChanged` for Command
+        //    so `MetaLeft`/`MetaRight` only flow through the tap's strict FIFO stream.
+        if (atomic_load_explicit(&gMacCgTapActive, memory_order_acquire) != 0) {
+            if (sysKeys && win != nil && [win isKeyWindow] && evType == NSEventTypeFlagsChanged) {
+                uint16_t kc = [ev keyCode];
+                if (kc == 0x37 || kc == 0x36) {
+                    return nil;
+                }
+            }
+        } else {
             KukuMacMediaKeyHookCallback mediaCb =
                 atomic_load_explicit(&gMacMediaCb, memory_order_acquire);
             if (evType == NSEventTypeSystemDefined && [ev subtype] == 8 && sysKeys && mediaCb != NULL) {

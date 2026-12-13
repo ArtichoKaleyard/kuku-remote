@@ -10829,7 +10829,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                         w_scan: scan,
                         dw_flags: KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE | ext,
                         time: 0,
-                        dw_extra_info: 0,
+                        dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                     },
                 },
             });
@@ -10842,7 +10842,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                     w_scan: scan,
                     dw_flags: KEYEVENTF_KEYUP | ext,
                     time: 0,
-                    dw_extra_info: 0,
+                    dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                 },
             },
         });
@@ -10857,7 +10857,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                     w_scan: scan,
                     dw_flags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dw_extra_info: 0,
+                    dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                 },
             },
         });
@@ -11027,7 +11027,7 @@ fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
                     KEYEVENTF_UNICODE
                 },
                 time: 0,
-                dw_extra_info: 0,
+                dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
             },
         },
     }
@@ -11226,7 +11226,7 @@ fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
                 w_scan: scan,
                 dw_flags: flags,
                 time: 0,
-                dw_extra_info: 0,
+                dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
             },
         },
     }

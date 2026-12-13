@@ -15,6 +15,7 @@ import {
   triggerHapticSafe,
 } from "../api/remote";
 import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
+import { KrSelect } from "./KrSelect";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePalettePopover";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
@@ -69,6 +70,7 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type MacWinKeymapMode,
   type MobileStageOrientationMode,
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
@@ -121,6 +123,7 @@ interface SettingsCenterViewProps {
   officialNodes: OfficialRelayNodeCert[];
   selectedOfficialNodeId: string;
   setSelectedOfficialNodeId: (val: string) => void;
+  onRefreshOfficialNodes?: () => void;
   selfHostedNodes: SelfHostedRelayNode[];
   selectedSelfHostedId: string;
   setSelectedSelfHostedId: (val: string) => void;
@@ -165,6 +168,10 @@ interface SettingsCenterViewProps {
     mcpAllowScreenCapture?: boolean;
     mcpAllowGuiInput?: boolean;
   }) => void;
+  onUpdatePortMappingOptions?: (opts: {
+    allowPortMapping?: boolean;
+    portMappingScope?: string;
+  }) => Promise<void> | void;
   onRotateDynamicToken: () => void;
   onCopyDynamicToken: (token: string) => void;
   onRefreshAgentStatus: () => void;
@@ -272,6 +279,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     officialNodes,
     selectedOfficialNodeId,
     setSelectedOfficialNodeId,
+    onRefreshOfficialNodes,
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
@@ -466,8 +474,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   useEffect(() => {
     if (activeMenu === "private_net") {
       refreshNetworkProxySettings(!proxyDirty);
+      onRefreshOfficialNodes?.();
     }
-  }, [activeMenu, proxyDirty, refreshNetworkProxySettings]);
+  }, [activeMenu, onRefreshOfficialNodes, proxyDirty, refreshNetworkProxySettings]);
 
   useEffect(() => {
     if (isWebControllerRuntime()) return;
@@ -1693,7 +1702,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </div>
                               </div>
 
-                              {isMobile && onRemoteSignOutDevice ? (
+                              {onRemoteSignOutDevice ? (
                                 isConfirming ? (
                                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
                                     <button
@@ -1705,7 +1714,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                         onRemoteSignOutDevice(dev.device_id, addrs, dev.display_name);
                                       }}
                                     >
-                                      {t("kuku.myDevicesConfirmSignOutBtn")}
+                                      {isOnline
+                                        ? t("kuku.myDevicesConfirmSignOutBtn")
+                                        : t("hosts.confirmDeleteBtn")}
                                     </button>
                                     <button
                                       type="button"
@@ -1723,7 +1734,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
                                     onClick={() => setConfirmSignOutDeviceId(dev.device_id)}
                                   >
-                                    {t("kuku.myDevicesSignOutBtn")}
+                                    {isOnline
+                                      ? t("kuku.myDevicesSignOutBtn")
+                                      : t("hosts.deleteDeviceBtn")}
                                   </button>
                                 )
                               ) : null}
@@ -2215,18 +2228,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 {/* Per-Device Self-Hosted Relay Priority Selector & Saved Node Cards */}
                 {(() => {
+                  const hasPrivateCloud = Boolean(privateCloud?.enabled && privateCloud?.ws_url);
+                  const hasAnySelfHosted = selfHostedNodes.length > 0 || hasPrivateCloud;
                   const effectiveSelfHostedSelectVal =
-                    selfHostedNodes.length === 0
+                    !hasAnySelfHosted
                       ? ""
                       : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
                         ? OFFICIAL_RELAY_OVERRIDE_ID
-                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
-                          ? selectedSelfHostedId
-                          : (selfHostedNodes.find((s) =>
-                              Boolean(s.access_token && s.access_token.trim())
-                            )?.id ??
-                            selfHostedNodes[0]?.id ??
-                            "");
+                        : selectedSelfHostedId === "private-cloud" && hasPrivateCloud
+                          ? "private-cloud"
+                          : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
+                            ? selectedSelfHostedId
+                            : (selfHostedNodes.find((s) =>
+                                Boolean(s.access_token && s.access_token.trim())
+                              )?.id ??
+                              selfHostedNodes[0]?.id ??
+                              (hasPrivateCloud ? "private-cloud" : ""));
 
                   const handleUpdateNodeField = (patch: {
                     id: string;
@@ -2250,26 +2267,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
                           {t("hosts.selfHostedSelectLabel")}
                         </span>
-                        <select
+                        <KrSelect
                           className="kr-input"
+                          ariaLabel={t("hosts.selfHostedSelectLabel")}
                           value={effectiveSelfHostedSelectVal}
-                          onChange={(e) => setSelectedSelfHostedId(e.target.value)}
-                        >
-                          {selfHostedNodes.length === 0 ? (
-                            <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-                          ) : (
-                            <>
-                              {selfHostedNodes.map((sh) => (
-                                <option key={sh.id} value={sh.id}>
-                                  {sh.name}
-                                </option>
-                              ))}
-                              <option value={OFFICIAL_RELAY_OVERRIDE_ID}>
-                                {t("hosts.selfHostedOfficialOverrideOpt")}
-                              </option>
-                            </>
-                          )}
-                        </select>
+                          onChange={(val) => setSelectedSelfHostedId(val)}
+                          options={
+                            !hasAnySelfHosted
+                              ? [{ value: "", label: t("hosts.selfHostedDisabledOpt") }]
+                              : [
+                                  ...selfHostedNodes.map((sh) => ({
+                                    value: sh.id,
+                                    label: sh.name,
+                                  })),
+                                  ...(hasPrivateCloud
+                                    ? [
+                                        {
+                                          value: "private-cloud",
+                                          label: `${t("hosts.privateCloudTitle")} (${privateCloud?.ws_url})`,
+                                        },
+                                      ]
+                                    : []),
+                                  {
+                                    value: OFFICIAL_RELAY_OVERRIDE_ID,
+                                    label: t("hosts.selfHostedOfficialOverrideOpt"),
+                                  },
+                                ]
+                          }
+                        />
                       </div>
 
                       {selfHostedNodes.map((sh) => {
@@ -2393,7 +2418,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               }}
                             >
                               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                <select
+                                <KrSelect
                                   className="kr-input"
                                   style={{
                                     height: 26,
@@ -2403,21 +2428,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     width: "auto",
                                   }}
                                   value={connModeVal}
-                                  onChange={(e) =>
+                                  onChange={(val) =>
                                     handleUpdateNodeField({
                                       id: sh.id,
-                                      connectionMode: e.target.value as RelayConnectionMode,
+                                      connectionMode: val as RelayConnectionMode,
                                     })
                                   }
-                                >
-                                  <option value="auto">{t("hosts.relayConnModeAutoShort")}</option>
-                                  <option value="relay_only">
-                                    {t("hosts.relayConnModeRelayOnlyShort")}
-                                  </option>
-                                </select>
+                                  options={[
+                                    { value: "auto", label: t("hosts.relayConnModeAutoShort") },
+                                    { value: "relay_only", label: t("hosts.relayConnModeRelayOnlyShort") },
+                                  ]}
+                                />
 
                                 {isWebControllerRuntime() && (
-                                  <select
+                                  <KrSelect
                                     className="kr-input"
                                     style={{
                                       height: 26,
@@ -2427,21 +2451,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       width: "auto",
                                     }}
                                     value={modeVal}
-                                    onChange={(e) =>
+                                    onChange={(val) =>
                                       handleUpdateNodeField({
                                         id: sh.id,
-                                        linkMode: e.target.value as RelayLinkMode,
+                                        linkMode: val as RelayLinkMode,
                                       })
                                     }
-                                  >
-                                    <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
-                                    <option value="https_stream">
-                                      {t("hosts.relayLinkModeHttpsStream")}
-                                    </option>
-                                    <option value="https_poll">
-                                      {t("hosts.relayLinkModeHttpsPoll")}
-                                    </option>
-                                  </select>
+                                    options={[
+                                      { value: "auto", label: t("hosts.relayLinkModeAuto") },
+                                      { value: "https_stream", label: t("hosts.relayLinkModeHttpsStream") },
+                                      { value: "https_poll", label: t("hosts.relayLinkModeHttpsPoll") },
+                                    ]}
+                                  />
                                 )}
                               </div>
 
@@ -2573,25 +2594,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
                     {t("hosts.officialNodeSelectLabel")}
                   </span>
-                  <select
+                  <KrSelect
                     className="kr-input"
+                    ariaLabel={t("hosts.officialNodeSelectLabel")}
                     value={selectedOfficialNodeId}
-                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-                  >
-                    <option value="">{t("hosts.officialNodeAuto")}</option>
-                    {officialNodes.map((node) => {
-                      const protoTag = node.supports_http_tunnel
-                        ? "WSS + HTTPS"
-                        : node.ws_url.toLowerCase().startsWith("wss://")
-                          ? "WSS"
-                          : "WS";
-                      return (
-                        <option key={node.node_id} value={node.node_id}>
-                          {node.display_name} ({node.region}) · {protoTag}
-                        </option>
-                      );
-                    })}
-                  </select>
+                    onChange={(val) => setSelectedOfficialNodeId(val)}
+                    onOpen={() => onRefreshOfficialNodes?.()}
+                    options={[
+                      { value: "", label: t("hosts.officialNodeAuto") },
+                      ...officialNodes.map((node) => {
+                        const protoTag = node.supports_http_tunnel
+                          ? "WSS + HTTPS"
+                          : node.ws_url.toLowerCase().startsWith("wss://")
+                            ? "WSS"
+                            : "WS";
+                        return {
+                          value: node.node_id,
+                          label: `${node.display_name} (${node.region}) · ${protoTag}`,
+                        };
+                      }),
+                    ]}
+                  />
                   {isWebControllerRuntime() && officialNodes.length === 0 && (
                     <span style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
                       {t("hosts.officialNodeWebBuiltinHint")}
@@ -4119,6 +4142,125 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
+                      {!isMobile && props.onUpdatePortMappingOptions && (
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-subtle)",
+                            paddingTop: 9,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 700,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {t("portMapping.policyTitle")}
+                            </div>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                padding: "2px 8px",
+                                borderRadius: 999,
+                                background: "rgba(245, 158, 11, 0.14)",
+                                border: "1px solid rgba(245, 158, 11, 0.35)",
+                                color: "#f59e0b",
+                              }}
+                            >
+                              {t("portMapping.policyGuestLocked")}
+                            </span>
+                          </div>
+
+                          <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("portMapping.policyAllowLabel")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("portMapping.policyAllowDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={agentHostStatus.allow_port_mapping !== false}
+                                onChange={(e) =>
+                                  void props.onUpdatePortMappingOptions?.({
+                                    allowPortMapping: e.target.checked,
+                                  })
+                                }
+                              />
+                            </label>
+
+                            <div
+                              style={{
+                                ...desktopToggleTileStyle,
+                                cursor: "default",
+                                flexDirection: "column",
+                                alignItems: "stretch",
+                                gap: 6,
+                                opacity: agentHostStatus.allow_port_mapping === false ? 0.55 : 1,
+                              }}
+                            >
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("portMapping.policyScopeLabel")}
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                {(["routable", "loopback_only"] as const).map((scope) => {
+                                  const currentScope =
+                                    agentHostStatus.port_mapping_scope === "loopback_only"
+                                      ? "loopback_only"
+                                      : "routable";
+                                  const active = currentScope === scope;
+                                  const disabled = agentHostStatus.allow_port_mapping === false;
+                                  return (
+                                    <button
+                                      key={scope}
+                                      type="button"
+                                      className={`kr-btn${active ? " active" : ""}`}
+                                      disabled={disabled}
+                                      style={{ height: 28, fontSize: 11.5, padding: "0 10px" }}
+                                      onClick={() => {
+                                        if (!disabled && currentScope !== scope) {
+                                          void props.onUpdatePortMappingOptions?.({
+                                            portMappingScope: scope,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      {scope === "routable"
+                                        ? t("portMapping.policyScopeRoutable")
+                                        : t("portMapping.policyScopeLoopback")}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       <div
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
@@ -4298,12 +4440,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("kuku.guardBannerModeDesc")}
                                 </div>
                               </div>
-                              <select
+                              <KrSelect
                                 className="kr-input"
+                                ariaLabel={t("kuku.guardBannerModeTitle")}
                                 style={{ height: 32, fontSize: 12.5 }}
                                 value={agentHostStatus.guard_banner_mode || "lan_silent"}
-                                onChange={(e) => {
-                                  const nextMode = e.target.value;
+                                onChange={(nextMode) => {
                                   if (onUpdateHostPreferences) {
                                     onUpdateHostPreferences({ guardBannerMode: nextMode });
                                   } else {
@@ -4312,17 +4454,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       .then(() => onRefreshAgentStatus());
                                   }
                                 }}
-                              >
-                                <option value="lan_silent">
-                                  {t("kuku.guardBannerModeLanSilent")}
-                                </option>
-                                <option value="always_show">
-                                  {t("kuku.guardBannerModeAlwaysShow")}
-                                </option>
-                                <option value="always_silent">
-                                  {t("kuku.guardBannerModeAlwaysSilent")}
-                                </option>
-                              </select>
+                                options={[
+                                  { value: "lan_silent", label: t("kuku.guardBannerModeLanSilent") },
+                                  { value: "always_show", label: t("kuku.guardBannerModeAlwaysShow") },
+                                  { value: "always_silent", label: t("kuku.guardBannerModeAlwaysSilent") },
+                                ]}
+                              />
                             </div>
 
                             {isMacDesktop && macPrelogin?.supported && (
@@ -5117,18 +5254,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
                   {t("mobile.meLanguageLabel")}
                 </span>
-                <select
+                <KrSelect
                   className="kr-input"
+                  ariaLabel={t("mobile.meLanguageLabel")}
                   value={language}
-                  onChange={(e) => setLanguage(e.target.value)}
+                  onChange={(val) => setLanguage(val)}
                   style={{ width: 170 }}
-                >
-                  {locales.map((loc) => (
-                    <option key={loc.code} value={loc.code}>
-                      {loc.nativeName}
-                    </option>
-                  ))}
-                </select>
+                  options={locales.map((loc) => ({
+                    value: loc.code,
+                    label: loc.nativeName,
+                  }))}
+                />
               </div>
               {props.themePrefs && props.onChangeThemePrefs ? (
                 <div
@@ -5669,6 +5805,96 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                     <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
                       {t("stage.shortcutPrefsDesc")}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                      padding: "9px 10px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefMacWinKeymapTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 1, lineHeight: 1.4 }}>
+                        {t("stage.prefMacWinKeymapDesc")}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 4,
+                        padding: 3,
+                        borderRadius: 8,
+                        background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                      }}
+                    >
+                      {(
+                        [
+                          {
+                            mode: "smart_hybrid" as MacWinKeymapMode,
+                            label: t("stage.prefMacWinKeymapHybrid"),
+                          },
+                          {
+                            mode: "direct" as MacWinKeymapMode,
+                            label: t("stage.prefMacWinKeymapDirect"),
+                          },
+                          {
+                            mode: "swap_cmd_ctrl" as MacWinKeymapMode,
+                            label: t("stage.prefMacWinKeymapSwap"),
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = stagePrefs.macWinKeymapMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ macWinKeymapMode: opt.mode });
+                            }}
+                            style={{
+                              flex: "1 0 0px",
+                              minWidth: 0,
+                              height: 30,
+                              borderRadius: 6,
+                              border: active
+                                ? "1px solid var(--border-subtle)"
+                                : "1px solid transparent",
+                              background: active ? "var(--bg-surface)" : "transparent",
+                              color: active ? "var(--text-strong)" : "var(--text-secondary)",
+                              fontSize: 12,
+                              fontWeight: active ? 600 : 500,
+                              cursor: "pointer",
+                              boxShadow: active ? "var(--shadow-sm)" : "none",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              padding: "0 8px",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                      {t(
+                        stagePrefs.macWinKeymapMode === "smart_hybrid"
+                          ? "stage.prefMacWinKeymapHybridHint"
+                          : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
+                          ? "stage.prefMacWinKeymapSwapHint"
+                          : "stage.prefMacWinKeymapDirectHint"
+                      )}
                     </div>
                   </div>
 

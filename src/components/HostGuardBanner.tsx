@@ -74,6 +74,8 @@ export function formatControllerActivityText(
     case "mcp_screen_capture":
     case "mcp_ui_tree":
       return "MCP";
+    case "tcp_tunnel_open":
+      return t("portMapping.entryBtn");
     default:
       return t("kuku.guardActViewing");
   }
@@ -779,6 +781,27 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
             <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
               {primaryTransport.label}
             </span>
+            {(status?.active_port_mapping_streams ?? 0) > 0 && (
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 600,
+                  padding: "1px 6px",
+                  borderRadius: 999,
+                  background: isDark ? "rgba(34, 197, 94, 0.16)" : "rgba(22, 163, 74, 0.12)",
+                  border: isDark
+                    ? "1px solid rgba(34, 197, 94, 0.38)"
+                    : "1px solid rgba(22, 163, 74, 0.3)",
+                  color: isDark ? "#4ade80" : "#15803d",
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {t("portMapping.guardActivePill", {
+                  count: status!.active_port_mapping_streams!,
+                })}
+              </span>
+            )}
           </div>
           <div
             style={{
@@ -865,6 +888,7 @@ export function InAppHostGuardStrip({
   controllers,
   pendingApproval = null,
   pendingApprovals,
+  activePortMappingStreams = 0,
   onResolveApproval,
   floatingTopRight = false,
   onDisconnectActive,
@@ -874,6 +898,7 @@ export function InAppHostGuardStrip({
   controllers: ActiveControllerSessionView[];
   pendingApproval?: PendingControlApprovalView | null;
   pendingApprovals?: PendingControlApprovalView[];
+  activePortMappingStreams?: number;
   onResolveApproval?: (requestId: string, approved: boolean, trustDevice: boolean) => void;
   floatingTopRight?: boolean;
   onDisconnectActive: () => void;
@@ -1210,6 +1235,23 @@ export function InAppHostGuardStrip({
             <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
               {primaryTransport.label}
             </span>
+            {activePortMappingStreams > 0 && (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  padding: "1px 6px",
+                  borderRadius: 999,
+                  background: "var(--online-soft, rgba(34, 197, 94, 0.14))",
+                  border: "1px solid var(--online-border, rgba(34, 197, 94, 0.35))",
+                  color: "var(--online-text, #16a34a)",
+                  whiteSpace: "nowrap",
+                  marginLeft: 5,
+                }}
+              >
+                {t("portMapping.guardActivePill", { count: activePortMappingStreams })}
+              </span>
+            )}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--accent-text)" }}>{actText}</div>
         </div>

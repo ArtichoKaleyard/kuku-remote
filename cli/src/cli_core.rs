@@ -20,7 +20,7 @@ mod tests {
     use super::args::{
         AuthCommand, CopyEndpoint, ForwardSpec, McpCommand, RemoteCommand, TopCommand,
         TunnelSubcommand, parse_cli_args, parse_copy_endpoint, parse_duration_ms,
-        parse_forward_spec,
+        parse_forward_spec, parse_socks5_spec,
     };
     use super::state::CliState;
 
@@ -304,7 +304,7 @@ mod tests {
             }))
         );
 
-        // forward & tunnel specs (IPv4, 0-ephemeral port, and bracketed IPv6)
+        // forward & tunnel specs (IPv4, 0-ephemeral port, bracketed IPv6, and -D/--socks5)
         assert_eq!(
             parse_forward_spec("15432:127.0.0.1:5432").unwrap(),
             ForwardSpec {
@@ -312,6 +312,7 @@ mod tests {
                 local_port: 15432,
                 remote_host: "127.0.0.1".into(),
                 remote_port: 5432,
+                socks5: false,
             }
         );
         assert_eq!(
@@ -321,7 +322,51 @@ mod tests {
                 local_port: 0,
                 remote_host: "::1".into(),
                 remote_port: 8080,
+                socks5: false,
             }
+        );
+        assert_eq!(
+            parse_socks5_spec("1080").unwrap(),
+            ForwardSpec {
+                bind_ip: "127.0.0.1".into(),
+                local_port: 1080,
+                remote_host: "socks5-dynamic".into(),
+                remote_port: 0,
+                socks5: true,
+            }
+        );
+        assert_eq!(
+            parse_socks5_spec("[::1]:1080").unwrap(),
+            ForwardSpec {
+                bind_ip: "::1".into(),
+                local_port: 1080,
+                remote_host: "socks5-dynamic".into(),
+                remote_port: 0,
+                socks5: true,
+            }
+        );
+        assert!(parse_socks5_spec("0.0.0.0:1080").is_err());
+        assert_eq!(
+            parse_cli_args(&vec_str(&["remote", "forward", "-D", "1080", "--socks5"])).unwrap(),
+            TopCommand::Remote(Box::new(RemoteCommand::Forward {
+                host_id: None,
+                specs: vec![
+                    ForwardSpec {
+                        bind_ip: "127.0.0.1".into(),
+                        local_port: 1080,
+                        remote_host: "socks5-dynamic".into(),
+                        remote_port: 0,
+                        socks5: true,
+                    },
+                    ForwardSpec {
+                        bind_ip: "127.0.0.1".into(),
+                        local_port: 0,
+                        remote_host: "socks5-dynamic".into(),
+                        remote_port: 0,
+                        socks5: true,
+                    },
+                ],
+            }))
         );
         assert_eq!(
             parse_cli_args(&vec_str(&[
@@ -341,8 +386,58 @@ mod tests {
                     local_port: 0,
                     remote_host: "127.0.0.1".into(),
                     remote_port: 3000,
+                    socks5: false,
                 },
                 label: Some("vite-dev".into()),
+                ttl_secs: None,
+                json: false,
+            })))
+        );
+        assert_eq!(
+            parse_cli_args(&vec_str(&[
+                "remote",
+                "tunnel",
+                "open",
+                "--socks5",
+                "127.0.0.1:1080",
+                "--label",
+                "proxy"
+            ]))
+            .unwrap(),
+            TopCommand::Remote(Box::new(RemoteCommand::Tunnel(TunnelSubcommand::Open {
+                host_id: None,
+                spec: ForwardSpec {
+                    bind_ip: "127.0.0.1".into(),
+                    local_port: 1080,
+                    remote_host: "socks5-dynamic".into(),
+                    remote_port: 0,
+                    socks5: true,
+                },
+                label: Some("proxy".into()),
+                ttl_secs: None,
+                json: false,
+            })))
+        );
+        assert_eq!(
+            parse_cli_args(&vec_str(&[
+                "remote",
+                "tunnel",
+                "open",
+                "--socks5",
+                "--local-port",
+                "1081"
+            ]))
+            .unwrap(),
+            TopCommand::Remote(Box::new(RemoteCommand::Tunnel(TunnelSubcommand::Open {
+                host_id: None,
+                spec: ForwardSpec {
+                    bind_ip: "127.0.0.1".into(),
+                    local_port: 1081,
+                    remote_host: "socks5-dynamic".into(),
+                    remote_port: 0,
+                    socks5: true,
+                },
+                label: None,
                 ttl_secs: None,
                 json: false,
             })))

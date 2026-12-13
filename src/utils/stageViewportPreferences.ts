@@ -22,6 +22,8 @@ export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
 
 export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">;
 
+export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
+
 export type MobileNativeOrientationCommand =
   | "auto"
   | "auto_landscape"
@@ -53,6 +55,8 @@ export interface StageShortcutPreferences {
   mobileAutoPipOnBackground: boolean;
   /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Cmd+Tab`, `Cmd+Space`, `Ctrl+Arrows`) while the remote desktop window is focused. */
   captureSystemShortcuts: boolean;
+  /** Cross-OS Command / Win / Ctrl modifier mapping mode (`"smart_hybrid"` [default]: single-tap Command = Win, chords/clicks Command+... = Ctrl+..., Control = Win; `"direct"`: 1:1 Command <-> Win & Control <-> Ctrl; `"swap_cmd_ctrl"`: full Command <-> Ctrl swap). */
+  macWinKeymapMode: MacWinKeymapMode;
   /** Forward multi-touch trackpad gestures (pinch zoom, rotate, smart zoom, 2/3/4-finger swipes, Force Touch) directly to the remote host instead of zooming the local stage canvas. */
   trackpadGesturePassthrough: boolean;
   /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
@@ -95,6 +99,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   keepConnectionOnStageExit: true,
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
+  macWinKeymapMode: "smart_hybrid",
   trackpadGesturePassthrough: true,
   mobileImeShortcutBarMode: "landscape_auto",
   mobileDefaultOrientation: "auto_landscape",
@@ -178,6 +183,22 @@ export function normalizeStageNonLockedTopBarMode(
     return val;
   }
   return fallback;
+}
+
+export function normalizeMacWinKeymapMode(
+  val: unknown,
+  fallback: MacWinKeymapMode = DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+): MacWinKeymapMode {
+  if (val === "smart_hybrid" || val === "direct" || val === "swap_cmd_ctrl") {
+    return val;
+  }
+  return fallback;
+}
+
+export function cycleNextMacWinKeymapMode(cur: MacWinKeymapMode): MacWinKeymapMode {
+  if (cur === "smart_hybrid") return "direct";
+  if (cur === "direct") return "swap_cmd_ctrl";
+  return "smart_hybrid";
 }
 
 export function clampNormalizedRatio(
@@ -377,6 +398,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.captureSystemShortcuts === "boolean"
         ? parsed.captureSystemShortcuts
         : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
+    macWinKeymapMode: normalizeMacWinKeymapMode(
+      parsed.macWinKeymapMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+    ),
     trackpadGesturePassthrough:
       typeof parsed.trackpadGesturePassthrough === "boolean"
         ? parsed.trackpadGesturePassthrough

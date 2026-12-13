@@ -94,6 +94,54 @@ interface DeviceDashboardProps {
   onSetDeviceRemark?: (deviceId: string, remark: string) => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
+  onOpenPortMapping?: (deviceId?: string) => void;
+  portMappingActiveCountByDevice?: Record<string, number>;
+  portMappingTotalActiveCount?: number;
+}
+
+function PortMappingIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <polyline points="17 2 21 6 17 10" />
+      <path d="M3 6h18" />
+      <polyline points="7 14 3 18 7 22" />
+      <path d="M21 18H3" />
+    </svg>
+  );
+}
+
+function renderPortMappingBadge(count: number) {
+  if (count <= 0) return null;
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        minWidth: 16,
+        height: 16,
+        padding: "0 4px",
+        borderRadius: 999,
+        fontSize: 10.5,
+        fontWeight: 700,
+        lineHeight: 1,
+        background: "var(--online-soft)",
+        color: "var(--online-text)",
+        border: "1px solid var(--online-border)",
+      }}
+    >
+      {count}
+    </span>
+  );
 }
 
 function isDesktopHostNode(
@@ -202,6 +250,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onSetDeviceRemark,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
+    onOpenPortMapping,
+    portMappingActiveCountByDevice,
+    portMappingTotalActiveCount = 0,
   } = props;
 
   type MobileDeviceSheetTarget =
@@ -610,6 +661,20 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             >
               <WirelessSecondDisplayIcon size={15} />
               <span className="kr-hide-mobile">{t("secondDisplay.shortBtn")}</span>
+            </button>
+          )}
+          {onOpenPortMapping && (
+            <button
+              type="button"
+              className="kr-btn"
+              title={t("portMapping.panelTitle")}
+              aria-label={t("portMapping.panelTitle")}
+              onClick={() => onOpenPortMapping(undefined)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <PortMappingIcon size={14} />
+              <span>{t("portMapping.entryBtn")}</span>
+              {renderPortMappingBadge(portMappingTotalActiveCount)}
             </button>
           )}
           <button
@@ -1119,6 +1184,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                     {t("secondDisplay.shortBtn")}
                                   </button>
                                 )}
+                              {onOpenPortMapping && (
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ gap: 5 }}
+                                  onClick={() => onOpenPortMapping(entry.host.host_id)}
+                                >
+                                  <span>{t("portMapping.entryBtn")}</span>
+                                  {renderPortMappingBadge(
+                                    portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0
+                                  )}
+                                </button>
+                              )}
                               <button
                                 className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}
@@ -1227,6 +1305,20 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {t("secondDisplay.shortBtn")}
                             </button>
                           )}
+                        {onOpenPortMapping && (
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            disabled={connecting}
+                            style={{ gap: 5 }}
+                            onClick={() => onOpenPortMapping(n.device_id)}
+                          >
+                            <span>{t("portMapping.entryBtn")}</span>
+                            {renderPortMappingBadge(
+                              portMappingActiveCountByDevice?.[n.device_id] ?? 0
+                            )}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1871,6 +1963,23 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       <span>{t("secondDisplay.shortBtn")}</span>
                     </button>
                   )}
+
+                {(d.kind === "connected" || d.kind === "cloud") && onOpenPortMapping && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ width: "100%", height: 38, gap: 6 }}
+                    onClick={() => {
+                      setMobileDetail(null);
+                      setSheetDeleteConfirm(false);
+                      onOpenPortMapping(devId);
+                    }}
+                  >
+                    <PortMappingIcon size={15} />
+                    <span>{t("portMapping.entryBtn")}</span>
+                    {renderPortMappingBadge(portMappingActiveCountByDevice?.[devId] ?? 0)}
+                  </button>
+                )}
 
                 {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
                   <button

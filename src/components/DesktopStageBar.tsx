@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { KrSelect } from "./KrSelect";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -35,6 +36,7 @@ import {
   isDesktopTopBarEffectivelyPinned,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  type MacWinKeymapMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
@@ -113,6 +115,7 @@ export interface DesktopStageBarProps {
   viewOnlyMode: boolean;
   onToggleViewOnlyMode?: () => void;
   smartMacWinMap: boolean;
+  macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
@@ -142,6 +145,8 @@ export interface DesktopStageBarProps {
   onPushClipboard: () => void;
   onPullClipboard: () => void;
   onOpenFileTransfer?: () => void;
+  onOpenPortMapping?: () => void;
+  portMappingActiveCount?: number;
   remoteAudioEnabled?: boolean;
   onToggleRemoteAudio?: () => void;
   hostMuted: boolean;
@@ -328,6 +333,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     viewOnlyMode,
     onToggleViewOnlyMode,
     smartMacWinMap,
+    macWinKeymapMode,
     onToggleSmartMacWinMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
@@ -354,6 +360,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onPushClipboard,
     onPullClipboard,
     onOpenFileTransfer,
+    onOpenPortMapping,
+    portMappingActiveCount = 0,
     remoteAudioEnabled = true,
     onToggleRemoteAudio,
     hostMuted,
@@ -904,7 +912,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       const insideBar = Boolean(rootRef.current?.contains(target));
       const insidePullTab = Boolean(pullTabRef.current?.contains(target));
       const insideFb = Boolean(fbAnchorRef.current?.contains(target));
-      if (!insideBar && !insidePullTab && !insideFb) {
+      const insideSelectMenu = target instanceof Element && Boolean(target.closest(".kr-select-menu"));
+      if (!insideBar && !insidePullTab && !insideFb && !insideSelectMenu) {
         if (openMenu !== "none") {
           setOpenMenu("none");
         }
@@ -2398,6 +2407,32 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </button>
               )}
 
+              {onOpenPortMapping && (
+                <button
+                  type="button"
+                  className={`kr-pro-badge-pill${portMappingActiveCount > 0 ? " accent" : ""}`}
+                  title={t("portMapping.entryBtn")}
+                  onClick={onOpenPortMapping}
+                >
+                  <span>{t("portMapping.entryBtn")}</span>
+                  {portMappingActiveCount > 0 && (
+                    <span
+                      style={{
+                        padding: "0 5px",
+                        borderRadius: 999,
+                        background: "var(--online-soft)",
+                        color: "var(--online-text)",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        lineHeight: "15px",
+                      }}
+                    >
+                      {portMappingActiveCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 className={`kr-pro-icon-btn${topBarMode === "pinned" ? " active" : ""}`}
@@ -2637,78 +2672,76 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                             {t("stage.proHostDisplayResLabel")}
                           </span>
-                          <select
-                            aria-label="host-display-resolution"
-                            className="kr-input"
-                            disabled={!isTargetRunning || switchingDisplayRes}
-                            value={(() => {
-                              if (fitWindowResolution) return "fit_window";
-                              const cur = matchedModes?.current ?? activeTarget.resolution;
-                              const orig = matchedModes?.original ?? activeTarget.resolution;
-                              if (cur[0] === orig[0] && cur[1] === orig[1]) {
-                                return "restore";
-                              }
-                              return `${cur[0]}x${cur[1]}`;
-                            })()}
-                            onChange={(e) => handleSelectHostDisplayRes(e.target.value)}
-                            style={{
-                              height: 26,
-                              minHeight: 26,
-                              padding: "0 8px",
-                              fontSize: 11.5,
-                              width: 166,
-                            }}
-                          >
-                            {(() => {
-                              const cur = matchedModes?.current ?? activeTarget.resolution;
-                              const orig = matchedModes?.original ?? activeTarget.resolution;
-                              const modes = matchedModes?.modes ?? [
-                                { width: orig[0], height: orig[1], is_native: true },
-                              ];
-                              const hasCurrentInList =
-                                (cur[0] === orig[0] && cur[1] === orig[1]) ||
-                                modes.some((m) => m.width === cur[0] && m.height === cur[1]);
-                              return (
-                                <>
-                                  <option value="fit_window">
-                                    {fitWindowResolution
-                                      ? t("stage.proHostDisplayResFitWindowActive", {
-                                          w: cur[0],
-                                          h: cur[1],
-                                        })
-                                      : t("stage.proHostDisplayResFitWindow")}
-                                  </option>
-                                  <option value="restore">
-                                    {t("stage.proHostDisplayResRestore", {
-                                      w: orig[0],
-                                      h: orig[1],
-                                    })}
-                                  </option>
-                                  {!fitWindowResolution && !hasCurrentInList && (
-                                    <option value={`${cur[0]}x${cur[1]}`}>
-                                      {cur[0]}×{cur[1]}
-                                      {effectiveHiDpiEnabled ? " (HiDPI)" : ""}
-                                    </option>
-                                  )}
-                                  {modes
-                                    .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
-                                    .map((m) => (
-                                      <option
-                                        key={`${m.width}x${m.height}`}
-                                        value={`${m.width}x${m.height}`}
-                                      >
-                                        {m.width}×{m.height}
-                                        {hostSupportsHiDpi &&
-                                        m.has_hi_dpi &&
-                                        (effectiveHiDpiEnabled || !m.has_lo_dpi)
-                                          ? " (HiDPI)"
-                                          : ""}
-                                      </option>
-                                    ))}
-                                </>
-                              );
-                            })()}
-                          </select>
+                          {(() => {
+                            const cur = matchedModes?.current ?? activeTarget.resolution;
+                            const orig = matchedModes?.original ?? activeTarget.resolution;
+                            const modes = matchedModes?.modes ?? [
+                              { width: orig[0], height: orig[1], is_native: true },
+                            ];
+                            const hasCurrentInList =
+                              (cur[0] === orig[0] && cur[1] === orig[1]) ||
+                              modes.some((m) => m.width === cur[0] && m.height === cur[1]);
+                            const selectVal = fitWindowResolution
+                              ? "fit_window"
+                              : cur[0] === orig[0] && cur[1] === orig[1]
+                                ? "restore"
+                                : `${cur[0]}x${cur[1]}`;
+                            const resOptions = [
+                              {
+                                value: "fit_window",
+                                label: fitWindowResolution
+                                  ? t("stage.proHostDisplayResFitWindowActive", {
+                                      w: cur[0],
+                                      h: cur[1],
+                                    })
+                                  : t("stage.proHostDisplayResFitWindow"),
+                              },
+                              {
+                                value: "restore",
+                                label: t("stage.proHostDisplayResRestore", {
+                                  w: orig[0],
+                                  h: orig[1],
+                                }),
+                              },
+                              ...(!fitWindowResolution && !hasCurrentInList
+                                ? [
+                                    {
+                                      value: `${cur[0]}x${cur[1]}`,
+                                      label: `${cur[0]}×${cur[1]}${effectiveHiDpiEnabled ? " (HiDPI)" : ""}`,
+                                    },
+                                  ]
+                                : []),
+                              ...modes
+                                .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                                .map((m) => ({
+                                  value: `${m.width}x${m.height}`,
+                                  label: `${m.width}×${m.height}${
+                                    hostSupportsHiDpi &&
+                                    m.has_hi_dpi &&
+                                    (effectiveHiDpiEnabled || !m.has_lo_dpi)
+                                      ? " (HiDPI)"
+                                      : ""
+                                  }`,
+                                })),
+                            ];
+                            return (
+                              <KrSelect
+                                ariaLabel="host-display-resolution"
+                                className="kr-input"
+                                disabled={!isTargetRunning || switchingDisplayRes}
+                                value={selectVal}
+                                onChange={(val) => handleSelectHostDisplayRes(val)}
+                                options={resOptions}
+                                style={{
+                                  height: 26,
+                                  minHeight: 26,
+                                  padding: "0 8px",
+                                  fontSize: 11.5,
+                                  width: 166,
+                                }}
+                              />
+                            );
+                          })()}
                         </div>
 
                         {savedDisplayResPolicy && (
@@ -2804,13 +2837,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                           {t("stage.proBitrateCapLabel")}
                         </span>
-                        <select
-                          aria-label="custom-bitrate"
+                        <KrSelect
+                          ariaLabel="custom-bitrate"
                           className="kr-input"
                           disabled={!isTargetRunning}
                           value={customBitrateMbps != null ? String(customBitrateMbps) : ""}
-                          onChange={(e) => {
-                            const raw = e.target.value;
+                          onChange={(raw) => {
                             onApplyStreamQuality(
                               qualityPreset,
                               raw === "" ? null : Number(raw)
@@ -2823,17 +2855,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             fontSize: 11.5,
                             width: 124,
                           }}
-                        >
-                          <option value="">{t("stage.bitrateAuto")}</option>
-                          <option value="2">2 Mbps</option>
-                          <option value="4">4 Mbps</option>
-                          <option value="8">8 Mbps</option>
-                          <option value="12">12 Mbps</option>
-                          <option value="16">16 Mbps</option>
-                          <option value="20">20 Mbps</option>
-                          <option value="30">30 Mbps</option>
-                          <option value="50">50 Mbps</option>
-                        </select>
+                          options={[
+                            { value: "", label: t("stage.bitrateAuto") },
+                            { value: "2", label: "2 Mbps" },
+                            { value: "4", label: "4 Mbps" },
+                            { value: "8", label: "8 Mbps" },
+                            { value: "12", label: "12 Mbps" },
+                            { value: "16", label: "16 Mbps" },
+                            { value: "20", label: "20 Mbps" },
+                            { value: "30", label: "30 Mbps" },
+                            { value: "50", label: "50 Mbps" },
+                          ]}
+                        />
                       </div>
                     )}
                   </section>
@@ -3046,15 +3079,32 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </button>
                       )}
 
-                      {isDesktopTarget && onToggleSmartMacWinMap ? (
-                        <button
-                          type="button"
-                          className={`kr-pro-tile-btn${smartMacWinMap ? " active" : ""}`}
-                          onClick={onToggleSmartMacWinMap}
-                        >
-                          {t("stage.proSmartKeymap")}
-                        </button>
-                      ) : (
+                      {isDesktopTarget && onToggleSmartMacWinMap ? (() => {
+                        const effKeymapMode: MacWinKeymapMode =
+                          macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
+                        const keymapLabelKey =
+                          effKeymapMode === "smart_hybrid"
+                            ? "stage.proSmartKeymapHybrid"
+                            : effKeymapMode === "swap_cmd_ctrl"
+                            ? "stage.proSmartKeymapSwap"
+                            : "stage.proSmartKeymapDirect";
+                        const keymapDescKey =
+                          effKeymapMode === "smart_hybrid"
+                            ? "stage.proSmartKeymapHybridDesc"
+                            : effKeymapMode === "swap_cmd_ctrl"
+                            ? "stage.proSmartKeymapSwapDesc"
+                            : "stage.proSmartKeymapDirectDesc";
+                        return (
+                          <button
+                            type="button"
+                            className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
+                            title={t(keymapDescKey)}
+                            onClick={onToggleSmartMacWinMap}
+                          >
+                            {t(keymapLabelKey)}
+                          </button>
+                        );
+                      })() : (
                         onToggleKeymapMaster && (
                           <button
                             type="button"
@@ -3400,6 +3450,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           {t("stage.proFileTransferBtn")}
+                        </button>
+                      )}
+                      {onOpenPortMapping && (
+                        <button
+                          type="button"
+                          className={`kr-pro-chip-btn${portMappingActiveCount > 0 ? " active" : ""}`}
+                          onClick={() => {
+                            setOpenMenu("none");
+                            onOpenPortMapping();
+                          }}
+                        >
+                          {t("portMapping.entryBtn")}
+                          {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
                         </button>
                       )}
                       <button
@@ -3841,6 +3904,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   onClick={onOpenFileTransfer}
                 >
                   <span>{t("proHome.fbFiles")}</span>
+                </button>
+              )}
+              {onOpenPortMapping && (
+                <button
+                  type="button"
+                  className={`kr-pro-fb-item${portMappingActiveCount > 0 ? " active" : ""}`}
+                  onClick={() => {
+                    setFloatingBallExpanded(false);
+                    onOpenPortMapping();
+                  }}
+                >
+                  <span>
+                    {t("portMapping.entryBtn")}
+                    {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
+                  </span>
                 </button>
               )}
               <button

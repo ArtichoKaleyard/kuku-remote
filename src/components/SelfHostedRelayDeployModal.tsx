@@ -19,7 +19,8 @@ import {
   isRelayBundleCode,
 } from "../utils/relayNodeCode";
 
-export type RelayDeployMode = "systemd" | "docker" | "upgrade";
+export type RelayDeployMode = "systemd" | "docker" | "upgrade" | "uninstall";
+export type RelayDockerFlavor = "script" | "compose";
 export type RelayScriptMirror = "cn" | "github";
 
 const DEFAULT_RELAY_PORT = "17690";
@@ -134,6 +135,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   } = props;
 
   const [deployMode, setDeployMode] = useState<RelayDeployMode>("systemd");
+  const [dockerFlavor, setDockerFlavor] = useState<RelayDockerFlavor>("script");
   const [mirror, setMirror] = useState<RelayScriptMirror>(() =>
     language.toLowerCase().startsWith("zh-cn") ? "cn" : "github"
   );
@@ -141,6 +143,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [portInput, setPortInput] = useState<string>(DEFAULT_RELAY_PORT);
   const [publicPortInput, setPublicPortInput] = useState<string>("");
   const [embedKey, setEmbedKey] = useState<boolean>(false);
+  const [keepConfigOnUninstall, setKeepConfigOnUninstall] = useState<boolean>(false);
   const [copiedJustNow, setCopiedJustNow] = useState<boolean>(false);
   const [copiedQuickCode, setCopiedQuickCode] = useState<boolean>(false);
 
@@ -186,6 +189,39 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     if (deployMode === "upgrade") {
       return `curl -fsSL ${base}/upgrade.sh | sudo bash`;
     }
+    if (deployMode === "uninstall") {
+      return keepConfigOnUninstall
+        ? `curl -fsSL ${base}/uninstall.sh | sudo bash -s -- --keep-config`
+        : `curl -fsSL ${base}/uninstall.sh | sudo bash`;
+    }
+    if (deployMode === "docker" && dockerFlavor === "compose") {
+      const composeKey = embedKey && keyValidForScript ? trimmedKey : "kuku_replace_with_your_key";
+      const composeLines = [
+        "services:",
+        "  kuku-relay:",
+        "    image: ghcr.io/kukuvm/kuku-relay:latest",
+        "    container_name: kuku-relay",
+        "    restart: unless-stopped",
+        "    security_opt:",
+        "      - no-new-privileges:true",
+        "    cap_drop:",
+        "      - ALL",
+        "    ports:",
+        `      - "${dialPort}:${effectivePort}/tcp"`,
+        `      - "${dialPort}:${effectivePort}/udp"`,
+        "    environment:",
+        '      RELAY_HOST: "0.0.0.0"',
+        `      RELAY_PORT: "${effectivePort}"`,
+        `      RELAY_PUBLIC_PORT: "${dialPort}"`,
+        '      RELAY_MODE: "self-hosted"',
+        `      KUKU_RELAY_KEY: "${composeKey}"`,
+        "    volumes:",
+        "      - kuku-relay-state:/data",
+        "volumes:",
+        "  kuku-relay-state: {}",
+      ];
+      return composeLines.join("\n");
+    }
     const args: string[] = ["--port", String(effectivePort)];
     if (effectivePublicPort && effectivePublicPort !== effectivePort) {
       args.push("--public-port", String(effectivePublicPort));
@@ -200,16 +236,33 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
     }
     args.push("--pull");
     return `curl -fsSL ${base}/docker-start.sh | bash -s -- ${args.join(" ")}`;
-  }, [deployMode, mirror, effectivePort, effectivePublicPort, embedKey, keyValidForScript, trimmedKey]);
+  }, [
+    deployMode,
+    dockerFlavor,
+    mirror,
+    effectivePort,
+    effectivePublicPort,
+    dialPort,
+    embedKey,
+    keyValidForScript,
+    trimmedKey,
+    keepConfigOnUninstall,
+  ]);
 
   const handleCopyCommand = useCallback(() => {
     void copyTextSafe(generatedCommand).then((ok) => {
       if (ok) {
         setCopiedJustNow(true);
-        onShowToast?.(t("relayDeploy.copiedToast"));
+        const toastKey =
+          deployMode === "uninstall"
+            ? "relayDeploy.uninstallCopiedToast"
+            : deployMode === "docker" && dockerFlavor === "compose"
+              ? "relayDeploy.composeCopiedToast"
+              : "relayDeploy.copiedToast";
+        onShowToast?.(t(toastKey));
       }
     });
-  }, [generatedCommand, onShowToast, t]);
+  }, [deployMode, dockerFlavor, generatedCommand, onShowToast, t]);
 
   const handleCopyLiveQuickCode = useCallback(() => {
     if (!liveQuickCode) return;
@@ -284,13 +337,14 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         {t("relayDeploy.cardDesc")}
       </div>
 
-      {/* Mode Tabs: systemd | Docker | Manual Upgrade */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+      {/* Mode Tabs: systemd | Docker | Manual Upgrade | Uninstall */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 6 }}>
         {(
           [
             ["systemd", "relayDeploy.modeSystemd"],
             ["docker", "relayDeploy.modeDocker"],
             ["upgrade", "relayDeploy.modeUpgrade"],
+            ["uninstall", "relayDeploy.modeUninstall"],
           ] as const
         ).map(([mKey, labelKey]) => (
           <button
@@ -305,27 +359,72 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         ))}
       </div>
 
-      {/* Script Mirror Toggle */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-        <button
-          type="button"
-          className={`kr-btn ${mirror === "cn" ? "primary" : ""}`}
-          style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
-          onClick={() => setMirror("cn")}
-        >
-          {t("relayDeploy.mirrorCn")}
-        </button>
-        <button
-          type="button"
-          className={`kr-btn ${mirror === "github" ? "primary" : ""}`}
-          style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
-          onClick={() => setMirror("github")}
-        >
-          {t("relayDeploy.mirrorGithub")}
-        </button>
-      </div>
+      {/* Docker Flavor Toggle: docker-start.sh vs docker-compose.yml */}
+      {deployMode === "docker" && (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+          <button
+            type="button"
+            className={`kr-btn ${dockerFlavor === "script" ? "primary" : ""}`}
+            style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+            onClick={() => setDockerFlavor("script")}
+          >
+            {t("relayDeploy.dockerFlavorScript")}
+          </button>
+          <button
+            type="button"
+            className={`kr-btn ${dockerFlavor === "compose" ? "primary" : ""}`}
+            style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+            onClick={() => setDockerFlavor("compose")}
+          >
+            {t("relayDeploy.dockerFlavorCompose")}
+          </button>
+        </div>
+      )}
 
-      {deployMode !== "upgrade" && (
+      {/* Script Mirror Toggle */}
+      {!(deployMode === "docker" && dockerFlavor === "compose") && (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+          <button
+            type="button"
+            className={`kr-btn ${mirror === "cn" ? "primary" : ""}`}
+            style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+            onClick={() => setMirror("cn")}
+          >
+            {t("relayDeploy.mirrorCn")}
+          </button>
+          <button
+            type="button"
+            className={`kr-btn ${mirror === "github" ? "primary" : ""}`}
+            style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+            onClick={() => setMirror("github")}
+          >
+            {t("relayDeploy.mirrorGithub")}
+          </button>
+        </div>
+      )}
+
+      {deployMode === "uninstall" && (
+        <label
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+            cursor: "pointer",
+            userSelect: "none",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={keepConfigOnUninstall}
+            onChange={(e) => setKeepConfigOnUninstall(e.target.checked)}
+          />
+          <span>{t("relayDeploy.keepConfigToggle")}</span>
+        </label>
+      )}
+
+      {deployMode !== "upgrade" && deployMode !== "uninstall" && (
         <>
           <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
             <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
@@ -457,6 +556,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
           fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
           fontSize: 11.5,
           lineHeight: 1.55,
+          whiteSpace: "pre-wrap",
           wordBreak: "break-all",
           userSelect: "all",
         }}
@@ -468,7 +568,11 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
         <span style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4, flex: 1, minWidth: 180 }}>
           {deployMode === "upgrade"
             ? t("relayDeploy.upgradeHint")
-            : t("relayDeploy.firewallHint", { port: dialPort })}
+            : deployMode === "uninstall"
+              ? t("relayDeploy.uninstallHint")
+              : deployMode === "docker" && dockerFlavor === "compose"
+                ? t("relayDeploy.composeHint", { port: dialPort })
+                : t("relayDeploy.firewallHint", { port: dialPort })}
         </span>
         <button
           type="button"
@@ -476,11 +580,17 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
           style={{ flexShrink: 0 }}
           onClick={handleCopyCommand}
         >
-          {copiedJustNow ? `✓ ${t("relayDeploy.copiedBtn")}` : t("relayDeploy.copyCmdBtn")}
+          {copiedJustNow
+            ? `✓ ${t("relayDeploy.copiedBtn")}`
+            : deployMode === "uninstall"
+              ? t("relayDeploy.copyUninstallCmdBtn")
+              : deployMode === "docker" && dockerFlavor === "compose"
+                ? t("relayDeploy.copyComposeBtn")
+                : t("relayDeploy.copyCmdBtn")}
         </button>
       </div>
 
-      {deployMode !== "upgrade" && liveQuickCode && (
+      {deployMode !== "upgrade" && deployMode !== "uninstall" && liveQuickCode && (
         <div
           style={{
             marginTop: 2,

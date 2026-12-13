@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
+import { KrSelect } from "./KrSelect";
 import type {
   BuildFlavorInfo,
   CloudFeedbackLookupTicket,
@@ -760,25 +761,26 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 <span style={{ fontSize: 12.5, color: "var(--text-secondary)", flexShrink: 0 }}>
                   {t("app.fbCategoryLabel")}
                 </span>
-                <select
+                <KrSelect
                   className="kr-input"
+                  ariaLabel={t("app.fbCategoryLabel")}
                   style={{ flex: 1 }}
                   value={category}
-                  onChange={(e) => {
-                    const nextCat = e.target.value;
+                  onChange={(nextCat) => {
                     setCategory(nextCat);
                     if (nextCat === "bug" || nextCat === "connection" || nextCat === "performance") {
                       setConsentLogs(true);
                     }
                   }}
-                >
-                  <option value="bug">{t("app.fbCatBug")}</option>
-                  <option value="connection">{t("app.fbCatConnection")}</option>
-                  <option value="performance">{t("app.fbCatPerformance")}</option>
-                  <option value="feature">{t("app.fbCatFeature")}</option>
-                  <option value="account">{t("app.fbCatAccount")}</option>
-                  <option value="other">{t("app.fbCatOther")}</option>
-                </select>
+                  options={[
+                    { value: "bug", label: t("app.fbCatBug") },
+                    { value: "connection", label: t("app.fbCatConnection") },
+                    { value: "performance", label: t("app.fbCatPerformance") },
+                    { value: "feature", label: t("app.fbCatFeature") },
+                    { value: "account", label: t("app.fbCatAccount") },
+                    { value: "other", label: t("app.fbCatOther") },
+                  ]}
+                />
               </div>
 
               <textarea
