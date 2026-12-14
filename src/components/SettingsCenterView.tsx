@@ -4,7 +4,7 @@ import { ChevronDown, Cloud, EyeOff, Network, Route, type LucideIcon } from "luc
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
-import { ArrowLeft, Bell, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -63,11 +63,7 @@ import {
   type VirtualDisplayHostStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
-import {
-  AppUpdateCard,
-  OfficialAnnouncementsPanel,
-  useOfficialAnnouncementsState,
-} from "./UpdateAndAnnouncementCenter";
+import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import {
   AddSelfHostedRelayModal,
@@ -104,7 +100,6 @@ import {
 
 export type SettingsMenuSection =
   | "account"
-  | "announcements"
   | "private_net"
   | "security"
   | "general"
@@ -113,6 +108,7 @@ export type SettingsMenuSection =
 interface SettingsCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
+  announcementsButton: ReactNode;
   initialMenuSection?: SettingsMenuSection;
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
@@ -1223,23 +1219,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
   ]);
 
-  const { unreadCount: unreadAnnouncementCount } = useOfficialAnnouncementsState();
-
   const menuItems: Array<{
     key: SettingsMenuSection;
     label: string;
     badge?: boolean;
-    unreadBadge?: number;
   }> = [
     {
       key: "account",
       label: t("mobile.settingsMenuAccount"),
       badge: Boolean(account?.signed_in && account?.cloud_online),
-    },
-    {
-      key: "announcements",
-      label: t("proHome.menuAnnouncements"),
-      unreadBadge: unreadAnnouncementCount,
     },
     {
       key: "private_net",
@@ -1263,7 +1251,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const navLabels: Record<SettingsMenuSection, string> = {
     account: t("desk.acct"),
-    announcements: t("desk.ann"),
     private_net: t("desk.net"),
     security: t("desk.sec"),
     general: t("desk.gen"),
@@ -1402,9 +1389,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
       { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
         detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
-      { key: "announcements", icon: Bell, title: t("proHome.menuAnnouncements"),
-        detail: unreadAnnouncementCount > 0
-          ? <Badge>{unreadAnnouncementCount}</Badge> : t("me.latestUpdates") },
       { key: "feedback", icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
       { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
         detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
@@ -1413,7 +1397,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     return (
       <section ref={mobileHubRef} className="kr-me-hub kr-scroll ku-mobile-profile">
         <header className="flex items-center justify-between">
-          <h1 className="text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
+          <h1 className="mr-auto text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
+          {props.announcementsButton}
           <Button type="button" size="icon" variant="ghost" className="size-10"
             aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
             onClick={() => {
@@ -1543,7 +1528,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <ArrowLeft />
           </Button>
           <h2 className="min-w-0 flex-1 truncate text-center text-base font-semibold">{activeMobileTitle}</h2>
-          <span aria-hidden="true" className="size-10 shrink-0" />
+          {props.announcementsButton}
         </header>
       ) : (
         <nav className="ku-settings-nav" aria-label={t("mobile.aboutAndSecurity")}>
@@ -1557,15 +1542,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 aria-current={activeMenu === item.key ? "page" : undefined}
                 onClick={() => setActiveMenu(item.key)}>
                 {navLabels[item.key]}
-                {(item.unreadBadge ?? 0) > 0 ?
-                  <Badge variant="destructive">{item.unreadBadge}</Badge> :
-                  item.badge && <span className="size-1.5 rounded-full bg-[var(--online)]" />}
+                {item.badge && <span className="size-1.5 rounded-full bg-[var(--online)]" />}
               </Button>
             ))}
           </div>
-          <Button type="button" variant="ghost" size="icon-sm" className="ml-auto"
-            title={t("app.feedbackShortMini")} aria-label={t("app.feedbackShortMini")}
-            onClick={() => onOpenAboutFeedback?.("feedback")}><MessageSquare /></Button>
+          <div className="ml-auto flex items-center gap-1">
+            {!onCloseSettings && props.announcementsButton}
+            <Button type="button" variant="ghost" size="icon-sm"
+              title={t("app.feedbackShortMini")} aria-label={t("app.feedbackShortMini")}
+              onClick={() => onOpenAboutFeedback?.("feedback")}><MessageSquare /></Button>
+          </div>
         </nav>
       )}
 
@@ -6957,11 +6943,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
             </Card>
             </>
-          )}
-
-          {/* ================= 1B. OFFICIAL ANNOUNCEMENTS CENTER ================= */}
-          {activeMenu === "announcements" && (
-            <OfficialAnnouncementsPanel language={language} t={t} />
           )}
 
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}

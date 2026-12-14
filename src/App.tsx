@@ -122,6 +122,7 @@ import {
   resolveEffectiveAvatar,
   UserAvatar,
 } from "./components/UserAvatar";
+import { AnnouncementsButton, AnnouncementsDialog } from "./components/AnnouncementsDialog";
 import {
   StartupUpdateAndAnnouncementPopups,
   useOfficialAnnouncementsState,
@@ -669,6 +670,12 @@ export default function App() {
   const [resetNewPwdInput, setResetNewPwdInput] = useState("");
   const [resetCooldownSecs, setResetCooldownSecs] = useState(0);
   const [resetBusy, setResetBusy] = useState(false);
+  const [announcementsOpen, setAnnouncementsOpen] = useState(() => {
+    if (windowView.kind !== "settings") return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get("section") === "announcements";
+  });
+  const announcementsTriggerRef = useRef<HTMLButtonElement>(null);
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
   const [aboutInitialTab, setAboutInitialTab] = useState<"about" | "feedback" | "history">("about");
   const [aboutInitialCategory, setAboutInitialCategory] = useState<string | undefined>(undefined);
@@ -1212,7 +1219,7 @@ export default function App() {
     isDedicatedStandaloneWindow || windowView.kind === "vm" || Boolean(standaloneReq);
   const isStandaloneSessionRef = useRef<boolean>(isStandaloneSession);
   isStandaloneSessionRef.current = isStandaloneSession;
-  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState(
+  const announcements = useOfficialAnnouncementsState(
     !isStandaloneSession && (windowView.kind === "main" || windowView.kind === "settings")
   );
 
@@ -2099,6 +2106,10 @@ export default function App() {
   // then returns from Stage/Settings/Transfer to the Device List instead of exiting to launcher!
   const androidBackImplRef = useRef<() => "handled" | "minimize">(() => "minimize");
   androidBackImplRef.current = () => {
+    if (announcementsOpen) {
+      setAnnouncementsOpen(false);
+      return "handled";
+    }
     if (pendingStageConnect) {
       connectSeqRef.current += 1;
       setPendingStageConnect(null);
@@ -2304,6 +2315,8 @@ export default function App() {
               showToast(String(e));
             });
         });
+      } else if (ev.payload === "settings-announcements") {
+        setAnnouncementsOpen(true);
       } else if (ev.payload === "settings-security") {
         setSettingsMenuRequest((prev) => ({
           section: "security",
@@ -12200,9 +12213,14 @@ export default function App() {
   };
 
   const openSettings = (
-    targetMenu?: SettingsMenuSection,
+    targetMenu?: SettingsMenuSection | "announcements",
     opts?: { toggleIfActive?: boolean }
   ) => {
+    // Keep legacy callers on their current page instead of navigating to a removed tab.
+    if (targetMenu === "announcements") {
+      setAnnouncementsOpen(true);
+      return;
+    }
     const validMenu = typeof targetMenu === "string" ? targetMenu : undefined;
     if (validMenu) {
       setSettingsMenuRequest((prev) => ({
@@ -14796,8 +14814,19 @@ export default function App() {
     }
   };
 
+  const announcementsButton = (
+    <AnnouncementsButton
+      triggerRef={announcementsTriggerRef}
+      t={t}
+      mobile={isMobileUi}
+      unread={announcements.unreadCount}
+      onOpen={() => setAnnouncementsOpen(true)}
+    />
+  );
+
   const renderSettingsView = () => (
     <SettingsCenterView
+      announcementsButton={announcementsButton}
       t={t}
       isMobile={isMobileUi}
       initialMenuSection={!isMobileUi ? settingsMenuRequest.section : undefined}
@@ -15927,7 +15956,16 @@ export default function App() {
           />
         )}
 
+      <AnnouncementsDialog
+        open={announcementsOpen && !appLocked}
+        onOpenChange={setAnnouncementsOpen}
+        triggerRef={announcementsTriggerRef}
+        state={announcements}
+        language={language}
+        t={t}
+      />
       <StartupUpdateAndAnnouncementPopups
+        centerOpen={announcementsOpen}
         enabled={
           !isStandaloneSession &&
           windowView.kind === "main" &&
@@ -16982,7 +17020,7 @@ export default function App() {
             setAboutInitialTab("about");
             setAboutModalOpen(true);
           }}
-          onOpenAnnouncements={() => openSettings("announcements")}
+          announcementsButton={announcementsButton}
           onStartControlWithRecording={(hostId, target) => {
             try {
               window.localStorage.setItem("kuku-remote-next-record", String(Date.now()));
@@ -17245,6 +17283,7 @@ export default function App() {
             >
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
             </Button>
+            {announcementsButton}
             {eligibleSecondDisplayHosts.length > 0 && (
               <Button variant="ghost" size="icon"
                 type="button"
@@ -17623,7 +17662,6 @@ export default function App() {
             data-page="settings"
             aria-current={activeSection === "settings" ? "page" : undefined}
             className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
-            style={{ position: "relative" }}
             onClick={() => {
               if (activeSection === "settings") {
                 settingsResetRootRef.current?.();
@@ -17634,27 +17672,6 @@ export default function App() {
           >
             <UserAvatarIcon size={19} />
             <span>{t("mobile.tabMe")}</span>
-            {unreadNoticesCount > 0 && (
-              <span
-                style={{
-                  position: "absolute",
-                  top: 5,
-                  right: "24%",
-                  minWidth: 15,
-                  height: 15,
-                  padding: "0 4px",
-                  borderRadius: 999,
-                  background: "#ef4444",
-                  color: "#ffffff",
-                  fontSize: 9.5,
-                  fontWeight: 800,
-                  lineHeight: "15px",
-                  textAlign: "center",
-                }}
-              >
-                {unreadNoticesCount}
-              </span>
-            )}
           </Button>
         </nav>
       </div>
