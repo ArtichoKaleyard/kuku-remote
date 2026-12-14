@@ -1,3 +1,4 @@
+import { deviceMarker, markerLabels } from "./deviceMarker.ts";
 import type {
   ConnectedHostView,
   DiscoveredPeer,
@@ -152,19 +153,18 @@ function cleanDisplaySuffix(name: string): string {
  */
 export function formatWallPlatformName(
   rawPlatform: string,
-  platformKind: WallPlatformKind
+  platformKind: WallPlatformKind,
+  kind?: RemoteNodeKind,
 ): string {
   if (platformKind === "vm") {
     const p = rawPlatform.toLowerCase();
     if (p.includes("mac") || p.includes("darwin")) return "KuKuVM (macOS)";
     return "KuKuVM";
   }
-  if (platformKind === "macos") return "macOS";
-  if (platformKind === "windows") return "Windows";
-  if (platformKind === "android") return "Android";
-  if (platformKind === "harmony") return "HarmonyOS";
-  if (platformKind === "linux") return "Linux";
-  return rawPlatform || "Device";
+  // The existing action classification has no browser, iOS or unknown kinds.
+  // Do not render its Android fallback as a fact in wall subtitles.
+  const marker = deviceMarker(rawPlatform, kind);
+  return marker === "unknown" ? rawPlatform || "—" : markerLabels[marker];
 }
 
 /**
@@ -712,7 +712,7 @@ export function resolveScreenWallTiles(params: {
       isVm
     );
 
-    const prettyPlatform = formatWallPlatformName(effectivePlatform, platformKind);
+    const prettyPlatform = formatWallPlatformName(effectivePlatform, platformKind, effectiveNodeKind);
 
     let displayTitle: string;
     if (host && target) {
@@ -826,7 +826,7 @@ export function buildWallCandidateDevices(params: {
           tg.capabilities.node_kind,
           isVm
         );
-        const prettyPlatform = formatWallPlatformName(host.host_platform, platformKind);
+        const prettyPlatform = formatWallPlatformName(host.host_platform, platformKind, tg.capabilities.node_kind);
         const label = formatHostTargetTitle(
           host.host_name,
           tg.name,
@@ -901,7 +901,7 @@ export function buildWallCandidateDevices(params: {
           nodeKind === "kuku_vm_instance" ||
           Boolean(tg.capabilities.android?.supports_vm_lifecycle);
         const platformKind = detectWallPlatformKind(node.os_platform, nodeKind, isVm);
-        const prettyPlatform = formatWallPlatformName(node.os_platform, platformKind);
+        const prettyPlatform = formatWallPlatformName(node.os_platform, platformKind, nodeKind);
         const label = formatHostTargetTitle(
           node.display_name,
           tg.name,
@@ -931,7 +931,7 @@ export function buildWallCandidateDevices(params: {
     } else {
       const isVm = node.node_kind === "kuku_vm_instance";
       const platformKind = detectWallPlatformKind(node.os_platform, node.node_kind, isVm);
-      const prettyPlatform = formatWallPlatformName(node.os_platform, platformKind);
+      const prettyPlatform = formatWallPlatformName(node.os_platform, platformKind, node.node_kind);
       candidates.push({
         key: makeWallItemKey(node.device_id, "primary"),
         hostId: node.device_id,
@@ -995,7 +995,7 @@ export function buildWallCandidateDevices(params: {
       persistedHint?.nodeKind ?? null,
       persistedHint?.nodeKind === "kuku_vm_instance"
     );
-    const prettyPlatform = formatWallPlatformName(hintPlatform, platformKind);
+    const prettyPlatform = formatWallPlatformName(hintPlatform, platformKind, persistedHint?.nodeKind);
     candidates.push({
       key: makeWallItemKey(bm.host_id, "primary"),
       hostId: bm.host_id,
