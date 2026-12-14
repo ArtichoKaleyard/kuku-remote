@@ -41,8 +41,10 @@ const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-c
 fn main() {
     emit_native_build_version();
     emit_community_build_flag();
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit"),
+        Ok("ios") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit"),
+        _ => {}
     }
     let attrs = tauri_build::Attributes::new().windows_attributes(
         tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_ADMIN_MANIFEST),
