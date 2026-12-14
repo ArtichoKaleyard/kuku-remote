@@ -2283,19 +2283,7 @@ mod imp {
         Ok(enabled)
     }
 
-    pub fn on_window_focused(window_label: &str) {
-        if cfg!(test) {
-            return;
-        }
-        let ns_win = mac_windows_map()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(window_label.trim()).map(|entry| entry.ns_win))
-            .unwrap_or(0);
-        unsafe {
-            kuku_macos_refresh_window_focus(ns_win);
-        }
-    }
+    pub fn on_window_focused(_window_label: &str) {}
 
     pub fn clear_window_capture(_window_label: &str) {
         if !cfg!(test) {

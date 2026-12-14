@@ -8873,7 +8873,7 @@ unsafe extern "C" {
 
 #[cfg(target_os = "ios")]
 extern "C" fn on_ios_pip_state_changed(active: i32) {
-    if let Some(&app) = IOS_PIP_APP_HANDLE.get() {
+    if let Some(app) = IOS_PIP_APP_HANDLE.get() {
         let flag = active != 0;
         let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
     }
