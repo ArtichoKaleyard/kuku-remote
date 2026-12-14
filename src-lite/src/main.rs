@@ -44,9 +44,21 @@ struct KuKuLiteApp {
     tray_initialized: bool,
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
+    pending_reveal_main: bool,
+    pending_quit: bool,
     allow_quit: bool,
+    initial_refresh_started: bool,
+    applied_dark_mode: Option<bool>,
+    last_tab: Tab,
     last_tick_refresh_ms: u64,
+    last_perm_poll_ms: u64,
     pending_copy_text: Option<String>,
+    scaled_video_cache: video_decoder::ScaledVideoCache,
+}
+
+enum WindowAction {
+    RevealMain,
+    Quit,
 }
 
 impl KuKuLiteApp {
@@ -55,6 +67,8 @@ impl KuKuLiteApp {
         rx: UnboundedReceiver<LiteMsg>,
         instance: SingleInstance,
     ) -> Self {
+        let initial_tab = state.tab;
+        let now_ms = kuku_remote::now_epoch_ms();
         Self {
             state,
             rx,
@@ -63,139 +77,228 @@ impl KuKuLiteApp {
             tray_initialized: false,
             last_tray_listening: None,
             pending_hide_main: false,
+            pending_reveal_main: false,
+            pending_quit: false,
             allow_quit: false,
-            last_tick_refresh_ms: kuku_remote::now_epoch_ms(),
+            initial_refresh_started: false,
+            applied_dark_mode: None,
+            last_tab: initial_tab,
+            last_tick_refresh_ms: now_ms,
+            last_perm_poll_ms: now_ms,
             pending_copy_text: None,
+            scaled_video_cache: video_decoder::ScaledVideoCache::default(),
         }
     }
 
-    fn process_messages(&mut self, app: &mut AppControl<'_>) {
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                LiteMsg::RefreshAll => {
-                    let st = ops::get_agent_host_status_inner(&self.state.backend);
-                    self.state.apply_host_status(st);
-                    self.state.account = ops::get_account_session(&self.state.backend);
-                }
-                LiteMsg::HostStatus(Ok(st)) => self.state.apply_host_status(st),
-                LiteMsg::HostStatus(Err(err)) => self.state.toast(err, true),
-                LiteMsg::AccountUpdated(Ok(acc)) => {
-                    self.state.account = acc;
+    fn process_state_msg(&mut self, msg: LiteMsg) -> Option<WindowAction> {
+        match msg {
+            LiteMsg::RefreshAll => {
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.account = ops::get_account_session(&self.state.backend);
+            }
+            LiteMsg::HostStatus(Ok(st)) => self.state.apply_host_status(st),
+            LiteMsg::HostStatus(Err(err)) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.host",
+                    &format!("host status error: {err}"),
+                );
+                self.state.toast(err, true);
+            }
+            LiteMsg::AccountUpdated(Ok(acc)) => {
+                self.state.account = acc;
+                self.state.qr_challenge = None;
+                self.state.app_sso_challenge = None;
+                self.state.password_input.clear();
+                self.state.refresh_all_async();
+            }
+            LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
+            LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
+            LiteMsg::MeshNodes(Err(err)) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.mesh",
+                    &format!("list_cloud_mesh_nodes failed: {err}"),
+                );
+            }
+            LiteMsg::QrChallenge(Ok(qr)) => {
+                if let Some(sess) = qr.session.clone() {
+                    self.state.account = sess;
                     self.state.qr_challenge = None;
-                    self.state.app_sso_challenge = None;
-                    self.state.password_input.clear();
                     self.state.refresh_all_async();
-                }
-                LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
-                LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
-                LiteMsg::MeshNodes(Err(_)) => {}
-                LiteMsg::QrChallenge(Ok(qr)) => {
-                    if let Some(sess) = qr.session.clone() {
-                        self.state.account = sess;
-                        self.state.qr_challenge = None;
-                        self.state.refresh_all_async();
-                        self.state.toast(
-                            self.state.lang.pick("扫码登录成功", "QR login succeeded"),
-                            false,
-                        );
-                    } else {
-                        self.state.qr_challenge = Some(qr);
-                    }
-                }
-                LiteMsg::QrChallenge(Err(err)) => self.state.toast(err, true),
-                LiteMsg::AppSsoChallenge(Ok(sso)) => {
-                    if let Some(sess) = sso.session.clone() {
-                        self.state.account = sess;
-                        self.state.app_sso_challenge = None;
-                        self.state.refresh_all_async();
-                        self.state.toast(
-                            self.state.lang.pick("SSO 登录成功", "SSO login succeeded"),
-                            false,
-                        );
-                    } else {
-                        self.state.app_sso_challenge = Some(sso);
-                    }
-                }
-                LiteMsg::AppSsoChallenge(Err(err)) => self.state.toast(err, true),
-                LiteMsg::OfficialRelays(Ok(list)) => self.state.official_relays = list,
-                LiteMsg::OfficialRelays(Err(_)) => {}
-                LiteMsg::PrivateCloud(Ok(cfg)) => {
-                    self.state.private_cloud = cfg;
                     self.state.toast(
-                        self.state.lang.pick("私有云配置已更新", "Private cloud updated"),
+                        self.state.lang.pick("扫码登录成功", "QR login succeeded"),
                         false,
                     );
+                } else {
+                    self.state.qr_challenge = Some(qr);
                 }
-                LiteMsg::PrivateCloud(Err(err)) => self.state.toast(err, true),
-                LiteMsg::PrivateCloudPeers(Ok(peers)) => self.state.private_cloud_peers = peers,
-                LiteMsg::PrivateCloudPeers(Err(err)) => self.state.toast(err, true),
-                LiteMsg::ProxyTest(Ok(res)) => self.state.proxy_test_result = Some(res),
-                LiteMsg::ProxyTest(Err(err)) => self.state.toast(err, true),
-                LiteMsg::DesktopPermissions(Ok(p)) => self.state.permissions = Some(p),
-                LiteMsg::DesktopPermissions(Err(err)) => self.state.toast(err, true),
-                LiteMsg::MacosPrelogin(Ok(m)) => self.state.macos_prelogin = Some(m),
-                LiteMsg::MacosPrelogin(Err(err)) => self.state.toast(err, true),
-                LiteMsg::WindowsPrelogin(Ok(w)) => self.state.windows_prelogin = Some(w),
-                LiteMsg::WindowsPrelogin(Err(err)) => self.state.toast(err, true),
-                LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
-                LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
-                LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
-                LiteMsg::UpdateInstallResult(Ok(msg)) => {
-                    self.state.busy_flags.insert("ota_install", false);
-                    self.state.toast(msg, false);
+            }
+            LiteMsg::QrChallenge(Err(err)) => self.state.toast(err, true),
+            LiteMsg::AppSsoChallenge(Ok(sso)) => {
+                if let Some(sess) = sso.session.clone() {
+                    self.state.account = sess;
+                    self.state.app_sso_challenge = None;
+                    self.state.refresh_all_async();
+                    self.state.toast(
+                        self.state.lang.pick("SSO 登录成功", "SSO login succeeded"),
+                        false,
+                    );
+                } else {
+                    self.state.app_sso_challenge = Some(sso);
                 }
-                LiteMsg::UpdateInstallResult(Err(err)) => {
-                    self.state.busy_flags.insert("ota_install", false);
-                    self.state.toast(err, true);
-                }
-                LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
-                LiteMsg::RemoteConnected(res) => {
-                    self.state.busy_flags.insert("remote_connect", false);
-                    match res {
-                        Ok(session) => {
-                            if let Some(prev) = self.state.active_remote.take() {
-                                prev.shutdown();
-                            }
-                            self.state.active_remote = Some(session);
-                            self.state.tab = Tab::Remote;
-                            self.state.toast(
-                                self.state.lang.pick("远程控制已连接", "Remote session connected"),
-                                false,
-                            );
+            }
+            LiteMsg::AppSsoChallenge(Err(err)) => self.state.toast(err, true),
+            LiteMsg::OfficialRelays(Ok(list)) => self.state.official_relays = list,
+            LiteMsg::OfficialRelays(Err(_)) => {}
+            LiteMsg::PrivateCloud(Ok(cfg)) => {
+                self.state.private_cloud = cfg;
+                self.state.toast(
+                    self.state.lang.pick("私有云配置已更新", "Private cloud updated"),
+                    false,
+                );
+            }
+            LiteMsg::PrivateCloud(Err(err)) => self.state.toast(err, true),
+            LiteMsg::PrivateCloudPeers(Ok(peers)) => self.state.private_cloud_peers = peers,
+            LiteMsg::PrivateCloudPeers(Err(err)) => self.state.toast(err, true),
+            LiteMsg::ProxyTest(Ok(res)) => self.state.proxy_test_result = Some(res),
+            LiteMsg::ProxyTest(Err(err)) => self.state.toast(err, true),
+            LiteMsg::DesktopPermissions(Ok(p)) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "lite.perm",
+                    &format!(
+                        "platform={} screen={} input={} elevated={}",
+                        p.platform,
+                        p.screen_capture_granted,
+                        p.input_control_granted,
+                        p.is_elevated
+                    ),
+                );
+                self.state.permissions = Some(p);
+            }
+            LiteMsg::DesktopPermissions(Err(err)) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.perm",
+                    &format!("get_desktop_permissions failed: {err}"),
+                );
+                self.state.toast(err, true);
+            }
+            LiteMsg::MacosPrelogin(Ok(m)) => self.state.macos_prelogin = Some(m),
+            LiteMsg::MacosPrelogin(Err(err)) => self.state.toast(err, true),
+            LiteMsg::WindowsPrelogin(Ok(w)) => self.state.windows_prelogin = Some(w),
+            LiteMsg::WindowsPrelogin(Err(err)) => self.state.toast(err, true),
+            LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
+            LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
+            LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
+            LiteMsg::UpdateInstallResult(Ok(msg)) => {
+                self.state.busy_flags.insert("ota_install", false);
+                self.state.toast(msg, false);
+            }
+            LiteMsg::UpdateInstallResult(Err(err)) => {
+                self.state.busy_flags.insert("ota_install", false);
+                self.state.toast(err, true);
+            }
+            LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
+            LiteMsg::RemoteConnected(res) => {
+                self.state.busy_flags.insert("remote_connect", false);
+                match res {
+                    Ok(session) => {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "lite.remote",
+                            &format!(
+                                "connected host={} platform={} transport={} targets={}",
+                                session.host_id,
+                                session.host_platform,
+                                session.transport_label(),
+                                session.targets.len()
+                            ),
+                        );
+                        if let Some(prev) = self.state.active_remote.take() {
+                            prev.shutdown();
                         }
-                        Err(err) => self.state.toast(err, true),
+                        self.state.active_remote = Some(session);
+                        self.state.remote_needs_focus = true;
+                        self.state.remote_hud_hidden = false;
+                        self.state.remote_hud_hover_revealed = false;
+                        self.state.tab = Tab::Remote;
+                        self.state.toast(
+                            self.state.lang.pick("远程控制已连接", "Remote session connected"),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "lite.remote",
+                            &format!("connect failed: {err}"),
+                        );
+                        self.state.toast(err, true);
                     }
                 }
-                LiteMsg::RemoteDisconnected { host_id, reason } => {
-                    if self
-                        .state
-                        .active_remote
-                        .as_ref()
-                        .is_some_and(|s| s.host_id == host_id)
-                        && let Some(prev) = self.state.active_remote.take()
-                    {
-                        prev.shutdown();
+            }
+            LiteMsg::RemoteDisconnected { host_id, reason } => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "lite.remote",
+                    &format!("disconnected host={host_id} reason={reason}"),
+                );
+                if self
+                    .state
+                    .active_remote
+                    .as_ref()
+                    .is_some_and(|s| s.host_id == host_id)
+                    && let Some(prev) = self.state.active_remote.take()
+                {
+                    prev.shutdown();
+                }
+                self.state.prev_mouse_buttons = 0;
+                self.state.prev_mouse_norm = None;
+                self.state.remote_fullscreen = false;
+                self.state.remote_hud_hidden = false;
+                self.state.remote_hud_hover_revealed = false;
+                self.state.remote_needs_focus = false;
+                self.state.toast(reason, true);
+            }
+            LiteMsg::RemoteClipboardPulled(res) => {
+                if let Some(txt) = ui_remote::sync_clipboard_msg(&mut self.state, res) {
+                    self.pending_copy_text = Some(txt);
+                }
+            }
+            LiteMsg::IncomingApproval(pending) => {
+                let has_pending = pending.is_some();
+                self.state.host_status.pending_approval = pending;
+                if has_pending {
+                    return Some(WindowAction::RevealMain);
+                }
+            }
+            LiteMsg::ShowMainWindow => return Some(WindowAction::RevealMain),
+            LiteMsg::RequestExit(_code) => return Some(WindowAction::Quit),
+        }
+        None
+    }
+
+    fn drain_messages(&mut self, mut app: Option<&mut AppControl<'_>>) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match self.process_state_msg(msg) {
+                Some(WindowAction::RevealMain) => {
+                    if let Some(ref mut a) = app {
+                        reveal_main_window(a, &self.state);
+                    } else {
+                        self.pending_reveal_main = true;
                     }
-                    self.state.prev_mouse_buttons = 0;
-                    self.state.prev_mouse_norm = None;
-                    self.state.remote_fullscreen = false;
-                    self.state.toast(reason, true);
                 }
-                LiteMsg::RemoteClipboardPulled(res) => {
-                    if let Some(txt) = ui_remote::sync_clipboard_msg(&mut self.state, res) {
-                        self.pending_copy_text = Some(txt);
+                Some(WindowAction::Quit) => {
+                    if let Some(ref mut a) = app {
+                        self.shutdown_and_quit(a);
+                    } else {
+                        self.pending_quit = true;
                     }
                 }
-                LiteMsg::IncomingApproval(pending) => {
-                    self.state.host_status.pending_approval = pending;
-                    reveal_main_window(app, &self.state);
-                }
-                LiteMsg::ShowMainWindow => {
-                    reveal_main_window(app, &self.state);
-                }
-                LiteMsg::RequestExit(_code) => {
-                    self.shutdown_and_quit(app);
-                }
+                None => {}
             }
         }
     }
@@ -653,15 +756,35 @@ impl App for KuKuLiteApp {
             self.state.waker = Some(w.clone());
             self.state.ui_port.set_waker(w);
         }
+        if !self.initial_refresh_started {
+            self.initial_refresh_started = true;
+            self.state.refresh_all_async();
+        }
+        self.drain_messages(None);
+        if self.pending_quit {
+            self.pending_quit = false;
+            if let Some(prev) = self.state.active_remote.take() {
+                prev.shutdown();
+            }
+            self.allow_quit = true;
+            self.state.ui_port.mark_quitting();
+            ui.quit();
+            return;
+        }
+        if self.pending_reveal_main {
+            ui.waker().wake();
+        }
         self.state.ui_port.set_window_visibility(true, true);
 
-        let appearance = if self.state.dark_mode {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        };
-        ui.set_appearance(appearance);
-        ui.set_theme(build_kuku_theme(self.state.dark_mode));
+        if self.applied_dark_mode != Some(self.state.dark_mode) {
+            self.applied_dark_mode = Some(self.state.dark_mode);
+            let appearance = if self.state.dark_mode {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            ui.set_appearance(appearance);
+        }
 
         // Emit any queued clipboard / toast actions on the active UI pass
         if let Some(clip) = self.pending_copy_text.take() {
@@ -678,11 +801,25 @@ impl App for KuKuLiteApp {
             }
         }
 
+        if self.state.tab == Tab::Service && self.last_tab != Tab::Service {
+            self.state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                Some(120),
+                Some(self.state.diag_warn_only),
+            ));
+        }
+        self.last_tab = self.state.tab;
+
         // Full-viewport viewer mode when an active remote screen session is running
         if self.state.tab == Tab::Remote && self.state.active_remote.is_some() {
-            ui.column().fill().p(8).gap(6).children(|ui| {
-                ui_remote::render_remote_tab(&mut self.state, ui);
-            });
+            if self.state.remote_fullscreen || self.state.remote_hud_hidden {
+                ui.column().fill().children(|ui| {
+                    ui_remote::render_remote_tab(&mut self.state, ui);
+                });
+            } else {
+                ui.column().fill().p(8).gap(6).children(|ui| {
+                    ui_remote::render_remote_tab(&mut self.state, ui);
+                });
+            }
         } else {
             let border = ui.theme().border;
             ui.row().fill().children(|ui| {
@@ -734,7 +871,14 @@ impl App for KuKuLiteApp {
                 f.height,
                 session.scale_mode,
             );
-            frame.pixels_scaled(dst, f.width, f.height, &f.rgba, rect);
+            let scale = frame.scale().max(0.5);
+            let dst_w_px = (dst.w * scale).round().max(1.0) as u32;
+            let dst_h_px = (dst.h * scale).round().max(1.0) as u32;
+            let rev = session.video_buf.revision();
+            let pixels = self
+                .scaled_video_cache
+                .get_or_scale(rev, &f, dst_w_px, dst_h_px);
+            frame.pixels_scaled(dst, dst_w_px, dst_h_px, pixels, rect);
         }
     }
 
@@ -760,8 +904,13 @@ impl App for KuKuLiteApp {
             self.state.waker = Some(w.clone());
             self.state.ui_port.set_waker(w);
         }
+        if !self.initial_refresh_started {
+            self.initial_refresh_started = true;
+            self.state.refresh_all_async();
+        }
         self.instance.wake_with(app.waker());
-        if app.reopened() || self.instance.activations().count() > 0 {
+        if app.reopened() || self.instance.activations().count() > 0 || self.pending_reveal_main {
+            self.pending_reveal_main = false;
             reveal_main_window(app, &self.state);
         }
         if self.pending_hide_main {
@@ -769,7 +918,12 @@ impl App for KuKuLiteApp {
             self.state.ui_port.set_window_visibility(true, false);
             app.hide_window(Window::MAIN);
         }
-        self.process_messages(app);
+        self.drain_messages(Some(app));
+        if self.pending_quit {
+            self.pending_quit = false;
+            self.shutdown_and_quit(app);
+            return;
+        }
         self.sync_tray(app);
 
         if self.allow_quit || (!self.state.lite_hide_to_tray && app.windows().is_empty()) {
@@ -782,6 +936,27 @@ impl App for KuKuLiteApp {
             self.last_tick_refresh_ms = now;
             let st = ops::get_agent_host_status_inner(&self.state.backend);
             self.state.apply_host_status(st);
+            if self.state.tab == Tab::Service {
+                self.state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                    Some(120),
+                    Some(self.state.diag_warn_only),
+                ));
+            }
+        }
+        if now.saturating_sub(self.last_perm_poll_ms) >= 5_000
+            && matches!(self.state.tab, Tab::Host | Tab::Service)
+        {
+            let needs_perm_poll = self.state.permissions.as_ref().is_none_or(|p| {
+                !p.screen_capture_granted
+                    || !p.input_control_granted
+                    || (cfg!(target_os = "windows") && !p.is_elevated)
+            });
+            if needs_perm_poll {
+                self.last_perm_poll_ms = now;
+                self.state.spawn_backend(async move {
+                    LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
+                });
+            }
         }
     }
 }
@@ -826,11 +1001,17 @@ fn build_kuku_theme(dark: bool) -> Theme {
     }
 }
 
-fn main_window_options() -> Options {
+fn main_window_options(dark_mode: bool) -> Options {
     Options::new("KuKu Remote Lite")
         .size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         .min_size(MIN_WIDTH, MIN_HEIGHT)
         .centered()
+        .themes(build_kuku_theme(false), build_kuku_theme(true))
+        .appearance(if dark_mode {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        })
 }
 
 fn reveal_main_window(app: &mut AppControl<'_>, state: &LiteAppState) {
@@ -838,7 +1019,7 @@ fn reveal_main_window(app: &mut AppControl<'_>, state: &LiteAppState) {
     if app.windows().contains(&Window::MAIN) {
         app.focus_window(Window::MAIN);
     } else {
-        app.open_window(Window::MAIN, main_window_options());
+        app.open_window(Window::MAIN, main_window_options(state.dark_mode));
     }
 }
 
@@ -874,28 +1055,77 @@ fn build_tray_icon() -> Bitmap {
         .unwrap_or_else(|| Bitmap::from_rgba(1, 1, vec![37, 99, 235, 255]).expect("1x1 bitmap"))
 }
 
+fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> Option<SingleInstance> {
+    if is_relaunch {
+        // Give the exiting previous instance (e.g. `request_desktop_permission("admin")` 80ms wait)
+        // time to exit and drop its single-instance pipe/socket before we probe.
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        for attempt in 0..25 {
+            match SingleInstance::acquire("com.kukuvm.remote.lite") {
+                Ok(Acquired::Held(inst)) => return Some(inst),
+                Ok(Acquired::Forwarded) | Err(_) => {
+                    if attempt + 1 < 25 {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                    }
+                }
+            }
+        }
+    }
+    match SingleInstance::acquire("com.kukuvm.remote.lite") {
+        Ok(Acquired::Held(inst)) => Some(inst),
+        Ok(Acquired::Forwarded) => None,
+        Err(err) => {
+            eprintln!("WARN: SingleInstance acquire failed: {err}");
+            None
+        }
+    }
+}
+
 fn main() -> Result<(), cpui::Error> {
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
     }
 
-    let instance = match SingleInstance::acquire("com.kukuvm.remote.lite") {
-        Ok(Acquired::Held(inst)) => inst,
-        Ok(Acquired::Forwarded) => return Ok(()),
-        Err(err) => {
-            eprintln!("WARN: SingleInstance acquire failed: {err}");
-            return Ok(());
-        }
+    let is_relaunch = std::env::args()
+        .any(|a| a == "--relaunch-elevated" || a == "--ota-relaunch" || a == "--handoff");
+    let Some(instance) = acquire_single_instance_with_relaunch_retry(is_relaunch) else {
+        return Ok(());
     };
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+    let disp_ver = kuku_proto::app_display_version();
+    kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+    let _ = kuku_proto::init_in_process_crash_hooks("kuku-remote-lite", &disp_ver, &data_dir);
+
+    kuku_remote_backend::desktop_host::init_process_dpi_awareness();
+    kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
+    #[cfg(target_os = "windows")]
+    kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
 
     let hidden_boot = std::env::args().any(|a| a == "--hidden" || a == "--background");
+    let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
+    let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
+    let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+    let phys_egress_v6 = kuku_remote::discovery::find_primary_physical_egress_v6_if_tun_active();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.env",
+        &format!(
+            "shell=lite lan_ips={:?} tun_active={} phys_egress={:?} phys_egress_v6={:?}",
+            lan_ips, tun_active, phys_egress, phys_egress_v6
+        ),
+    );
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "lite.boot",
+        &format!(
+            "hidden_boot={} relaunch={} data_dir={}",
+            hidden_boot,
+            is_relaunch,
+            data_dir.display()
+        ),
+    );
+
     let rt = Arc::new(
         Runtime::new().unwrap_or_else(|e| panic!("failed to start Tokio runtime: {e}")),
     );
@@ -905,7 +1135,6 @@ fn main() -> Result<(), cpui::Error> {
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();
     let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !hidden_boot));
 
-    let data_dir = kuku_remote_backend::resolve_remote_data_dir();
     let backend = Arc::new(RemoteAppState::with_data_dir(data_dir));
     ui_port.bind_state(Arc::clone(&backend));
     let dyn_ui: Arc<dyn kuku_remote_backend::ui_port::UiPort> = ui_port.clone();
@@ -916,14 +1145,49 @@ fn main() -> Result<(), cpui::Error> {
     ops::apply_effective_cloud_base_url(&backend);
     ops::sync_cloud_mesh_registration_inner(&backend);
 
-    let mut lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
-    lite_state.refresh_all_async();
-
+    let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
+    let options = main_window_options(lite_state.dark_mode);
     let app = KuKuLiteApp::new(lite_state, rx, instance);
-    let options = main_window_options();
     if hidden_boot {
         cpui::run_in_background(options, app)
     } else {
         cpui::run(options, app)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kuku_remote_backend::ops;
+
+    #[test]
+    fn diagnostic_logger_records_and_snapshots_non_empty_logs() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kuku-lite-diag-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        kuku_proto::init_diagnostic_logger("kuku-remote-lite", "0.1.9.001", &tmp_dir);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.test",
+            "lite diagnostic logger test probe",
+        );
+
+        let snap = ops::get_diagnostic_log_snapshot(Some(120), Some(false));
+        assert!(snap.total_lines > 0, "expected diagnostic lines > 0");
+        assert!(
+            snap.log_file_path.ends_with("kuku-diag.log"),
+            "unexpected log_file_path: {}",
+            snap.log_file_path
+        );
+        assert!(
+            snap.log_text.contains("lite diagnostic logger test probe"),
+            "missing recorded test message in log_text: {}",
+            snap.log_text
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

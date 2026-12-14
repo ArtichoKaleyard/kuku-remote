@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Sizing, Ui};
-use kuku_proto::{MeshNodeSummary, NavActionCode};
+use cpui::{Color, IconName, Place, Side, Sizing, Ui};
+use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset};
 use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
 
 use crate::remote_session::{
@@ -459,13 +459,22 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     let pin = (!state.direct_pin_input.trim().is_empty())
                                         .then(|| state.direct_pin_input.clone());
                                     let b = Arc::clone(&backend);
-                                    let waker = state.waker.clone();
+                                    let ui_port = Arc::clone(&state.ui_port);
                                     let tx = state.tx.clone();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "lite.remote",
+                                        &format!(
+                                            "connect_self_hosted_peer start relay={} code={}",
+                                            relay.name,
+                                            code.trim()
+                                        ),
+                                    );
                                     state.busy_flags.insert("remote_connect", true);
                                     state.spawn_backend(async move {
                                         LiteMsg::RemoteConnected(
                                             remote_session::connect_self_hosted_peer(
-                                                relay, code, pin, b, waker, tx,
+                                                relay, code, pin, b, ui_port, tx,
                                             )
                                             .await,
                                         )
@@ -836,215 +845,374 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     });
 }
 
+struct HudBarActions {
+    target_changed: bool,
+    codec_or_fps_changed: bool,
+    quality_changed: bool,
+    disconnect_now: bool,
+    toggle_fullscreen: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hud_bar(
+    state: &mut LiteAppState,
+    session: &mut crate::remote_session::ActiveRemoteSession,
+    ui: &mut Ui<'_>,
+    latest_frame: &Option<crate::video_decoder::SharedVideoFrame>,
+    fps_measured: u32,
+    rtt: u32,
+    out: &mut HudBarActions,
+) {
+    let lang = state.lang;
+    ui.row()
+        .w_fill()
+        .bg_surface()
+        .bordered()
+        .rounded_md()
+        .px(10)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .flex_wrap()
+        .children(|ui| {
+            ui.badge(session.transport_label()).success();
+            ui.text(format!(
+                "{} [{}] · {} ms",
+                session.host_name, session.host_platform, rtt
+            ))
+            .font_semibold()
+            .truncate();
+            if let Some(ref f) = *latest_frame {
+                ui.badge(format!(
+                    "{}x{} · {}fps · {}",
+                    f.width, f.height, fps_measured, f.codec_label
+                ))
+                .primary();
+            } else {
+                ui.badge(lang.pick("等待画面...", "Waiting frame..."))
+                    .warning();
+            }
+            ui.spacer();
+
+            if session.targets.len() > 1 {
+                let target_opts: Vec<(String, String)> = session
+                    .targets
+                    .iter()
+                    .map(|t| (t.id.clone(), t.name.clone()))
+                    .collect();
+                if ui.select(&mut session.selected_target_id, &target_opts).changed() {
+                    out.target_changed = true;
+                }
+            }
+
+            let quality_opts = [
+                (StreamQualityPreset::Original, lang.pick("原画", "Original")),
+                (StreamQualityPreset::Ultra, lang.pick("超清", "Ultra")),
+                (StreamQualityPreset::Balanced, lang.pick("均衡", "Balanced")),
+                (StreamQualityPreset::Smooth, lang.pick("流畅", "Smooth")),
+                (StreamQualityPreset::Auto, lang.pick("自动", "Auto")),
+            ];
+            if ui.select(&mut session.quality_preset, &quality_opts).changed() {
+                out.quality_changed = true;
+            }
+
+            let codec_opts = [
+                (CodecPref::AutoH264, "H.264 / Auto"),
+                (CodecPref::LosslessZlib, "Zlib RGBA"),
+            ];
+            if ui.select(&mut session.codec_pref, &codec_opts).changed() {
+                out.codec_or_fps_changed = true;
+            }
+
+            let fps_opts = [(30u32, "30 FPS"), (60u32, "60 FPS")];
+            if ui.select(&mut session.max_fps, &fps_opts).changed() {
+                out.codec_or_fps_changed = true;
+            }
+
+            if ui
+                .button(match session.scale_mode {
+                    ScaleMode::Fit => lang.pick("适应", "Fit"),
+                    ScaleMode::OneToOne => "1:1",
+                })
+                .outline()
+                .small()
+                .clicked()
+            {
+                session.scale_mode = match session.scale_mode {
+                    ScaleMode::Fit => ScaleMode::OneToOne,
+                    ScaleMode::OneToOne => ScaleMode::Fit,
+                };
+            }
+
+            if ui
+                .button(lang.pick("取剪贴板", "Pull Clip"))
+                .icon(IconName::Clipboard)
+                .outline()
+                .small()
+                .clicked()
+            {
+                let cli = Arc::clone(&session.client);
+                let tid = session.selected_target_id.clone();
+                state.spawn_backend(async move {
+                    LiteMsg::RemoteClipboardPulled(cli.get_clipboard(&tid).await)
+                });
+            }
+
+            if ui
+                .button(lang.pick("推剪贴板", "Push Clip"))
+                .icon(IconName::Upload)
+                .outline()
+                .small()
+                .clicked()
+                && let Some(clip) = ui.clipboard_text()
+            {
+                let cli = Arc::clone(&session.client);
+                let tid = session.selected_target_id.clone();
+                state.rt.spawn(async move {
+                    let _ = cli.set_clipboard(&tid, &clip).await;
+                });
+                state.toast(lang.pick("已推送本机剪贴板", "Clipboard sent"), false);
+            }
+
+            if ui.button("Ctrl+Alt+Del").outline().small().clicked() {
+                let cli = Arc::clone(&session.client);
+                let tid = session.selected_target_id.clone();
+                state.rt.spawn(async move {
+                    let _ = cli.send_key_combo(&tid, "ctrl+alt+del").await;
+                });
+            }
+
+            if ui
+                .button(lang.pick("返回键", "Back"))
+                .outline()
+                .small()
+                .clicked()
+            {
+                let _ = session.client.send_nav_action(NavActionCode::Back);
+            }
+
+            if state.remote_hud_hidden {
+                if ui
+                    .button(lang.pick("固定顶栏", "Pin Bar"))
+                    .icon(IconName::Pin)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    state.remote_hud_hidden = false;
+                    state.remote_hud_hover_revealed = false;
+                }
+            } else if ui
+                .button(lang.pick("隐藏顶栏", "Hide Bar"))
+                .icon(IconName::EyeOff)
+                .outline()
+                .small()
+                .clicked()
+            {
+                state.remote_hud_hidden = true;
+                state.remote_hud_hover_revealed = false;
+                state.toast(
+                    lang.pick(
+                        "已隐藏顶栏：将鼠标移至屏幕顶部边缘可随时呼出",
+                        "Top bar hidden — move mouse to top edge to reveal",
+                    ),
+                    false,
+                );
+            }
+
+            if ui
+                .button(if state.remote_fullscreen {
+                    lang.pick("窗口", "Window")
+                } else {
+                    lang.pick("全屏", "Full")
+                })
+                .icon(if state.remote_fullscreen {
+                    IconName::Shrink
+                } else {
+                    IconName::Expand
+                })
+                .outline()
+                .small()
+                .clicked()
+            {
+                out.toggle_fullscreen = true;
+            }
+
+            if ui
+                .button(lang.pick("断开", "Disconnect"))
+                .icon(IconName::Close)
+                .danger()
+                .small()
+                .clicked()
+            {
+                out.disconnect_now = true;
+            }
+        });
+}
+
 fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let Some(mut session) = state.active_remote.take() else {
         return;
     };
 
-    let mut disconnect_now = false;
     let latest_frame = session.video_buf.latest();
     let video_rev = session.video_buf.revision();
     let fps_measured = session.video_buf.fps();
     let rtt = session.client.live_rtt_ms();
     let decode_err = session.video_buf.last_error();
 
-    let mut target_changed = false;
-    let mut codec_or_fps_changed = false;
+    let mut hud_out = HudBarActions {
+        target_changed: false,
+        codec_or_fps_changed: false,
+        quality_changed: false,
+        disconnect_now: false,
+        toggle_fullscreen: false,
+    };
 
-    ui.column().w_fill().h_fill().gap(6).children(|ui| {
-        // Compact HUD control bar
-        ui.row()
-            .w_fill()
-            .bg_surface()
-            .bordered()
-            .rounded_md()
-            .px(10)
-            .py(6)
-            .gap(8)
-            .items_center()
-            .flex_wrap()
-            .children(|ui| {
-                ui.badge(session.transport_label()).success();
-                ui.text(format!(
-                    "{} [{}] · {} ms",
-                    session.host_name, session.host_platform, rtt
-                ))
-                .font_semibold()
-                .truncate();
-                if let Some(ref f) = latest_frame {
-                    ui.badge(format!(
-                        "{}x{} · {}fps · {}",
-                        f.width, f.height, fps_measured, f.codec_label
-                    ))
-                    .primary();
-                } else {
-                    ui.badge(lang.pick("等待画面...", "Waiting frame..."))
-                        .warning();
-                }
-                ui.spacer();
+    let edge_to_edge = state.remote_fullscreen || state.remote_hud_hidden;
+    ui.column()
+        .w_fill()
+        .h_fill()
+        .gap(if edge_to_edge { 0 } else { 6 })
+        .children(|ui| {
+            if !state.remote_hud_hidden {
+                render_hud_bar(
+                    state,
+                    &mut session,
+                    ui,
+                    &latest_frame,
+                    fps_measured,
+                    rtt,
+                    &mut hud_out,
+                );
+            }
 
-                if session.targets.len() > 1 {
-                    let target_opts: Vec<(String, String)> = session
-                        .targets
-                        .iter()
-                        .map(|t| (t.id.clone(), t.name.clone()))
-                        .collect();
-                    if ui.select(&mut session.selected_target_id, &target_opts).changed() {
-                        target_changed = true;
-                    }
-                }
+            if let Some(ref reject_note) = session.last_input_reject_note {
+                ui.row().w_fill().gap(8).items_center().px(6).children(|ui| {
+                    ui.badge(lang.pick("输入未生效", "Input Rejected")).danger();
+                    ui.text(reject_note).text_sm();
+                });
+            }
+            if let Some(ref err) = decode_err {
+                ui.text(format!("{}: {err}", lang.pick("解码提示", "Decoder note")))
+                    .text_sm()
+                    .muted();
+            }
 
-                let codec_opts = [
-                    (CodecPref::AutoH264, "H.264 / Auto"),
-                    (CodecPref::LosslessZlib, "Zlib RGBA"),
-                ];
-                if ui.select(&mut session.codec_pref, &codec_opts).changed() {
-                    codec_or_fps_changed = true;
-                }
+            // Interactive framebuffer custom area painted directly by App::paint()
+            let area = ui
+                .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
+                .revision(video_rev)
+                .opaque()
+                .focusable()
+                .ime()
+                .keys(ALL_REMOTE_KEYS)
+                .response();
+            let viewport = area.rect();
+            remote_session::handle_remote_input(
+                &mut session,
+                &area,
+                ui,
+                viewport,
+                &mut state.prev_mouse_buttons,
+                &mut state.prev_mouse_norm,
+                &mut state.remote_needs_focus,
+            );
 
-                let fps_opts = [(30u32, "30 FPS"), (60u32, "60 FPS")];
-                if ui.select(&mut session.max_fps, &fps_opts).changed() {
-                    codec_or_fps_changed = true;
-                }
-
-                if ui
-                    .button(match session.scale_mode {
-                        ScaleMode::Fit => lang.pick("适应", "Fit"),
-                        ScaleMode::OneToOne => "1:1",
-                    })
-                    .outline()
-                    .small()
-                    .clicked()
+            if state.remote_hud_hidden {
+                let pointer = ui.input().pointer;
+                if !state.remote_hud_hover_revealed
+                    && state.prev_mouse_buttons == 0
+                    && pointer.is_some_and(|(_, py)| py <= 8.0)
                 {
-                    session.scale_mode = match session.scale_mode {
-                        ScaleMode::Fit => ScaleMode::OneToOne,
-                        ScaleMode::OneToOne => ScaleMode::Fit,
-                    };
-                }
-
-                if ui
-                    .button(lang.pick("取剪贴板", "Pull Clip"))
-                    .icon(IconName::Clipboard)
-                    .outline()
-                    .small()
-                    .clicked()
+                    state.remote_hud_hover_revealed = true;
+                } else if state.remote_hud_hover_revealed
+                    && area.hovered()
+                    && pointer.is_some_and(|(_, py)| py > 76.0)
                 {
-                    let cli = Arc::clone(&session.client);
-                    let tid = session.selected_target_id.clone();
-                    state.spawn_backend(async move {
-                        LiteMsg::RemoteClipboardPulled(cli.get_clipboard(&tid).await)
-                    });
+                    state.remote_hud_hover_revealed = false;
                 }
-
-                if ui
-                    .button(lang.pick("推剪贴板", "Push Clip"))
-                    .icon(IconName::Upload)
-                    .outline()
-                    .small()
-                    .clicked()
-                    && let Some(clip) = ui.clipboard_text()
-                {
-                    let cli = Arc::clone(&session.client);
-                    let tid = session.selected_target_id.clone();
-                    state.rt.spawn(async move {
-                        let _ = cli.set_clipboard(&tid, &clip).await;
-                    });
-                    state.toast(lang.pick("已推送本机剪贴板", "Clipboard sent"), false);
+                if state.remote_hud_hover_revealed {
+                    ui.overlay(Place::Edge(Side::Top))
+                        .w_fill()
+                        .p(6)
+                        .children(|ui| {
+                            render_hud_bar(
+                                state,
+                                &mut session,
+                                ui,
+                                &latest_frame,
+                                fps_measured,
+                                rtt,
+                                &mut hud_out,
+                            );
+                        });
                 }
+            }
 
-                if ui.button("Ctrl+Alt+Del").outline().small().clicked() {
-                    let cli = Arc::clone(&session.client);
-                    let tid = session.selected_target_id.clone();
-                    state.rt.spawn(async move {
-                        let _ = cli.send_key_combo(&tid, "ctrl+alt+del").await;
-                    });
-                }
+            // `cpui` suppresses `CursorMoved` redraws while hovered with no button held; keep a 60 Hz
+            // repaint cadence over the remote screen so cursor hover moves reach static remote hosts.
+            if area.hovered() || state.prev_mouse_buttons != 0 {
+                ui.request_repaint_after(std::time::Duration::from_millis(16));
+            } else {
+                ui.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        });
 
-                if ui
-                    .button(lang.pick("返回键", "Back"))
-                    .outline()
-                    .small()
-                    .clicked()
-                {
-                    let _ = session.client.send_nav_action(NavActionCode::Back);
-                }
-
-                if ui
-                    .button(if state.remote_fullscreen {
-                        lang.pick("窗口", "Window")
-                    } else {
-                        lang.pick("全屏", "Full")
-                    })
-                    .icon(if state.remote_fullscreen {
-                        IconName::Shrink
-                    } else {
-                        IconName::Expand
-                    })
-                    .outline()
-                    .small()
-                    .clicked()
-                {
-                    state.remote_fullscreen = !state.remote_fullscreen;
-                    ui.set_fullscreen(state.remote_fullscreen);
-                }
-
-                if ui
-                    .button(lang.pick("断开", "Disconnect"))
-                    .icon(IconName::Close)
-                    .danger()
-                    .small()
-                    .clicked()
-                {
-                    disconnect_now = true;
-                }
-            });
-
-        if let Some(ref err) = decode_err {
-            ui.text(format!("{}: {err}", lang.pick("解码提示", "Decoder note")))
-                .text_sm()
-                .muted();
+    if hud_out.toggle_fullscreen {
+        state.remote_fullscreen = !state.remote_fullscreen;
+        ui.set_fullscreen(state.remote_fullscreen);
+        if state.remote_fullscreen {
+            state.remote_hud_hidden = true;
+            state.remote_hud_hover_revealed = false;
+            state.toast(
+                lang.pick(
+                    "已进入全屏并隐藏顶栏：将鼠标移至屏幕顶部边缘可呼出工具栏",
+                    "Fullscreen active — move mouse to top edge to reveal toolbar",
+                ),
+                false,
+            );
+        } else {
+            state.remote_hud_hidden = false;
+            state.remote_hud_hover_revealed = false;
         }
+    }
 
-        // Interactive framebuffer custom area painted directly by App::paint()
-        let area = ui
-            .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
-            .revision(video_rev)
-            .opaque()
-            .focusable()
-            .ime()
-            .keys(ALL_REMOTE_KEYS)
-            .response();
-        let viewport = area.rect();
-        remote_session::handle_remote_input(
-            &session,
-            &area,
-            ui,
-            viewport,
-            &mut state.prev_mouse_buttons,
-            &mut state.prev_mouse_norm,
-        );
-    });
-
-    if target_changed || codec_or_fps_changed {
+    if hud_out.target_changed {
+        session
+            .client
+            .ensure_input_target_bound(Some(&session.selected_target_id));
+    }
+    if hud_out.target_changed || hud_out.codec_or_fps_changed || hud_out.quality_changed {
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
         let fps = session.max_fps;
         let codecs = session.codec_pref.codecs();
+        let quality = session.quality_preset;
+        let resubscribe = hud_out.target_changed || hud_out.codec_or_fps_changed;
         state.rt.spawn(async move {
-            let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
+            if resubscribe {
+                let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
+            }
+            let _ = cli
+                .set_stream_quality(&tid, quality, Some(fps), None, None)
+                .await;
             let _ = cli.request_keyframe();
         });
     }
 
-    if disconnect_now {
+    if hud_out.disconnect_now {
         session.shutdown();
         if state.remote_fullscreen {
             state.remote_fullscreen = false;
             ui.set_fullscreen(false);
         }
+        state.remote_hud_hidden = false;
+        state.remote_hud_hover_revealed = false;
         state.prev_mouse_buttons = 0;
         state.prev_mouse_norm = None;
+        state.remote_needs_focus = false;
         state.toast(lang.pick("已断开远程控制", "Disconnected"), false);
     } else {
         state.active_remote = Some(session);

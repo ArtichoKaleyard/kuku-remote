@@ -421,13 +421,33 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .log_text
                         .lines()
                         .rev()
-                        .take(18)
+                        .take(36)
                         .collect::<Vec<_>>()
                         .into_iter()
                         .rev()
                         .collect::<Vec<_>>()
                         .join("\n");
-                    ui.textarea(&mut preview).read_only().mono().w_fill();
+                    if preview.trim().is_empty() {
+                        ui.text(lang.pick(
+                            "暂无符合筛选条件的运行日志。",
+                            "No diagnostic log lines match the current filter yet.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    } else {
+                        ui.textarea(&mut preview)
+                            .multiline(14)
+                            .read_only()
+                            .mono()
+                            .w_fill();
+                    }
+                } else {
+                    ui.text(lang.pick(
+                        "正在加载运行日志...",
+                        "Loading diagnostic logs...",
+                    ))
+                    .text_sm()
+                    .muted();
                 }
             });
         });

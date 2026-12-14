@@ -7233,6 +7233,70 @@ fn is_process_elevated_win32() -> bool {
     })
 }
 
+static WIN_FG_ELEVATED_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_FG_ELEVATED_CACHE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Detects whether the current foreground window belongs to an elevated / higher-IL process
+/// while the host runs non-elevated (`asInvoker`), so Windows UIPI will silently drop `SendInput`.
+fn is_foreground_window_elevated_for_uipi_cached() -> bool {
+    if cfg!(test) || is_process_elevated_win32() || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let now_ms = win_monotonic_ms();
+    let prev_ms = WIN_FG_ELEVATED_CACHE_MS.load(Ordering::Acquire);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 120 {
+        return WIN_FG_ELEVATED_CACHE_VAL.load(Ordering::Acquire);
+    }
+    let elevated = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            false
+        } else {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                false
+            } else {
+                const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+                const TOKEN_QUERY: u32 = 0x0008;
+                const TOKEN_ELEVATION_CLASS: u32 = 20;
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if hproc.is_null() {
+                    // Medium-IL `OpenProcess` is denied for protected/SYSTEM/higher-IL processes.
+                    true
+                } else {
+                    let mut token: *mut c_void = ptr::null_mut();
+                    let res = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token) == 0
+                        || token.is_null()
+                    {
+                        true
+                    } else {
+                        let mut elevation: u32 = 0;
+                        let mut ret_len: u32 = 0;
+                        let ok = GetTokenInformation(
+                            token,
+                            TOKEN_ELEVATION_CLASS,
+                            (&mut elevation as *mut u32) as *mut c_void,
+                            size_of::<u32>() as u32,
+                            &mut ret_len,
+                        );
+                        let _ = CloseHandle(token);
+                        ok != 0 && elevation != 0
+                    };
+                    let _ = CloseHandle(hproc);
+                    res
+                }
+            }
+        }
+    };
+    WIN_FG_ELEVATED_CACHE_VAL.store(elevated, Ordering::Release);
+    WIN_FG_ELEVATED_CACHE_MS.store(now_ms.max(1), Ordering::Release);
+    elevated
+}
+
 static WIN_LAST_DESKTOP_NAME: std::sync::OnceLock<std::sync::Mutex<String>> =
     std::sync::OnceLock::new();
 static IS_SYSTEM_DESKTOP_WORKER: std::sync::atomic::AtomicBool =
@@ -7250,9 +7314,8 @@ pub fn is_process_elevated() -> bool {
 
 pub fn is_secure_desktop_active() -> bool {
     const DESKTOP_READOBJECTS: u32 = 0x0001;
-    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
     let active = unsafe {
-        let h = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP | DESKTOP_READOBJECTS);
+        let h = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if h.is_null() {
             true
         } else {
@@ -10401,6 +10464,24 @@ pub fn dispatch_input(
             state.last_buttons = 0;
             state.held_modifier_mask = 0;
             if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+                static LAST_WIN_SECURE_DESK_DIAG_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = win_monotonic_ms();
+                let prev = LAST_WIN_SECURE_DESK_DIAG_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 5_000
+                    && LAST_WIN_SECURE_DESK_DIAG_MS
+                        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.input",
+                        &format!(
+                            "Secure desktop / OpenInputDesktop blocked direct SendInput (is_elevated={} uac_bridge=false)",
+                            is_process_elevated_win32()
+                        ),
+                    );
+                }
                 crate::win_service::nudge_ensure_uac_service_async();
             }
             return Ok(());
@@ -10410,6 +10491,31 @@ pub fn dispatch_input(
             state.last_buttons = 0;
             state.held_modifier_mask = 0;
         }
+    }
+    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+        && !is_process_elevated_win32()
+        && !matches!(packet, KrpInputPacket::ReleaseAll)
+        && is_foreground_window_elevated_for_uipi_cached()
+    {
+        if crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+            return Ok(());
+        }
+        static LAST_WIN_UIPI_FG_DIAG_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ms = win_monotonic_ms();
+        let prev = LAST_WIN_UIPI_FG_DIAG_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 5_000
+            && LAST_WIN_UIPI_FG_DIAG_MS
+                .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.input",
+                "Foreground window is elevated; Windows UIPI drops non-elevated SendInput (is_elevated=false uac_bridge=false) — click 'Restart as Admin' on Local Host tab",
+            );
+        }
+        crate::win_service::nudge_ensure_uac_service_async();
     }
     let mut send_blocked = false;
     match packet {
@@ -11055,6 +11161,25 @@ pub fn dispatch_input(
     if send_blocked && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
         if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+            static LAST_WIN_INPUT_BLOCK_DIAG_MS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now_ms = win_monotonic_ms();
+            let prev = LAST_WIN_INPUT_BLOCK_DIAG_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 5_000
+                && LAST_WIN_INPUT_BLOCK_DIAG_MS
+                    .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.input",
+                    &format!(
+                        "SendInput blocked by Windows UIPI/secure desktop (is_elevated={} secure_desktop={} uac_bridge=false)",
+                        is_process_elevated_win32(),
+                        is_secure_desktop_active_cached()
+                    ),
+                );
+            }
             crate::win_service::nudge_ensure_uac_service_async();
         }
     }

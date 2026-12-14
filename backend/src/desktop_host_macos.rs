@@ -2831,6 +2831,28 @@ pub fn dispatch_input(
     state: &mut DesktopInputState,
     packet: &KrpInputPacket,
 ) -> Result<(), String> {
+    if !cfg!(test) && unsafe { kuku_macos_is_accessibility_trusted() } == 0 {
+        static LAST_MAC_AX_DIAG_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ms = now_monotonic_ms();
+        let prev = LAST_MAC_AX_DIAG_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 5_000
+            && LAST_MAC_AX_DIAG_MS
+                .compare_exchange(
+                    prev,
+                    now_ms,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.input",
+                "macOS Accessibility permission not granted (AXIsProcessTrusted=false); remote mouse/keyboard events will be ignored by macOS until granted",
+            );
+        }
+    }
     match packet {
         KrpInputPacket::PointerMouse {
             relative,

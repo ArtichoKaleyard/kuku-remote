@@ -135,6 +135,14 @@ impl LiteUiPort {
         }
     }
 
+    pub fn wake(&self) {
+        if let Ok(guard) = self.waker.lock()
+            && let Some(w) = guard.as_ref()
+        {
+            w.wake();
+        }
+    }
+
     pub fn set_window_visibility(&self, open: bool, visible: bool) {
         self.window_open.store(open, Ordering::Relaxed);
         self.window_visible.store(visible, Ordering::Relaxed);
@@ -142,11 +150,7 @@ impl LiteUiPort {
 
     fn send(&self, msg: LiteMsg) {
         let _ = self.tx.send(msg);
-        if let Ok(guard) = self.waker.lock()
-            && let Some(w) = guard.as_ref()
-        {
-            w.wake();
-        }
+        self.wake();
     }
 }
 
@@ -427,6 +431,9 @@ pub struct LiteAppState {
     pub prev_mouse_buttons: u8,
     pub prev_mouse_norm: Option<(i32, i32)>,
     pub remote_fullscreen: bool,
+    pub remote_hud_hidden: bool,
+    pub remote_hud_hover_revealed: bool,
+    pub remote_needs_focus: bool,
 }
 
 impl LiteAppState {
@@ -544,6 +551,9 @@ impl LiteAppState {
             prev_mouse_buttons: 0,
             prev_mouse_norm: None,
             remote_fullscreen: false,
+            remote_hud_hidden: false,
+            remote_hud_hover_revealed: false,
+            remote_needs_focus: false,
         }
     }
 
@@ -563,13 +573,11 @@ impl LiteAppState {
         F: Future<Output = LiteMsg> + Send + 'static,
     {
         let tx = self.tx.clone();
-        let waker = self.waker.clone();
+        let ui_port = Arc::clone(&self.ui_port);
         self.rt.spawn(async move {
             let msg = task.await;
             let _ = tx.send(msg);
-            if let Some(w) = waker {
-                w.wake();
-            }
+            ui_port.wake();
         });
     }
 
@@ -577,15 +585,23 @@ impl LiteAppState {
         if self.is_busy("remote_connect") {
             return;
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.remote",
+            &format!(
+                "connect_mesh_node start target={} name={} os={}",
+                node.device_id, node.display_name, node.os_platform
+            ),
+        );
         let pin = (!self.direct_pin_input.trim().is_empty())
             .then(|| self.direct_pin_input.trim().to_owned());
         let b = Arc::clone(&self.backend);
-        let waker = self.waker.clone();
+        let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
         self.busy_flags.insert("remote_connect", true);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
-                crate::remote_session::connect_mesh_node(node, pin, b, waker, tx).await,
+                crate::remote_session::connect_mesh_node(node, pin, b, ui_port, tx).await,
             )
         });
     }
@@ -594,17 +610,22 @@ impl LiteAppState {
         if self.is_busy("remote_connect") {
             return;
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.remote",
+            &format!("connect_direct_addr start addr={}", addr.trim()),
+        );
         let pin = pin_override.or_else(|| {
             (!self.direct_pin_input.trim().is_empty())
                 .then(|| self.direct_pin_input.trim().to_owned())
         });
         let b = Arc::clone(&self.backend);
-        let waker = self.waker.clone();
+        let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
         self.busy_flags.insert("remote_connect", true);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
-                crate::remote_session::connect_direct(addr, pin, b, waker, tx).await,
+                crate::remote_session::connect_direct(addr, pin, b, ui_port, tx).await,
             )
         });
     }

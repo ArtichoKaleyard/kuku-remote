@@ -14,6 +14,102 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().w_fill().gap(14).children(|ui| {
+        // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI)
+        if let Some(ref perm) = state.permissions {
+            let needs_screen = !perm.screen_capture_granted;
+            let needs_input = !perm.input_control_granted;
+            let needs_admin = cfg!(target_os = "windows") && !perm.is_elevated;
+            if needs_screen || needs_input || needs_admin {
+                ui.card().w_fill().children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.icon(IconName::Warning).size(18).text_color(theme.warning);
+                            ui.heading(lang.pick(
+                                "系统权限或提权未就绪（可能无法点击/操作本机）",
+                                "OS Permissions or Elevation Required",
+                            ));
+                        });
+                        if needs_screen || needs_input {
+                            ui.text(lang.pick(
+                                "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
+                                "KuKu Remote Lite requires separate Screen Recording and Accessibility/Input Control permissions; otherwise remote clicks and keyboard input will be blocked.",
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                        if needs_admin {
+                            ui.text(lang.pick(
+                                "当前以普通用户权限运行（asInvoker），受 Windows UIPI 限制将无法点击任务管理器、UAC 弹窗及管理员窗口。",
+                                "Running without Administrator privileges (asInvoker); Windows UIPI blocks remote clicks on Task Manager, UAC prompts, and elevated windows.",
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                        ui.row().gap(8).flex_wrap().children(|ui| {
+                            if needs_screen
+                                && ui
+                                    .button(lang.pick("请求录屏权限", "Grant Screen"))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission("screen".to_owned(), &b)
+                                            .await,
+                                    )
+                                });
+                            }
+                            if needs_input
+                                && ui
+                                    .button(lang.pick("请求辅助输入权限", "Grant Input"))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission(
+                                            "accessibility".to_owned(),
+                                            &b,
+                                        )
+                                        .await,
+                                    )
+                                });
+                            }
+                            if needs_admin
+                                && ui
+                                    .button(lang.pick("以管理员权限重启", "Restart as Admin"))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission("admin".to_owned(), &b)
+                                            .await,
+                                    )
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("刷新权限状态", "Refresh Status"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
+                                });
+                            }
+                        });
+                    });
+                });
+            }
+        }
+
         // Pending manual incoming control approval alert
         if let Some(pending) = st.pending_approval.clone() {
             ui.card().w_fill().children(|ui| {
