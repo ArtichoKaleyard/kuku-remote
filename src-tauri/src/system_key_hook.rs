@@ -434,7 +434,7 @@ impl WinSystemKeyFilter {
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
         was_swallowed
-            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C)
+            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
             || any_win
             || any_alt
             || (canon_vk == 0x1B && any_ctrl)
@@ -507,7 +507,7 @@ impl WinSystemKeyFilter {
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
 
         let should_swallow = was_swallowed
-            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C)
+            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
             || any_win
             || any_alt
             || (canon_vk == 0x1B && any_ctrl);
@@ -1561,12 +1561,18 @@ impl MacSystemKeyFilter {
                     | 0x5A
                     | 0x60
                     | 0x61
+                    | 0x62
                     | 0x63
+                    | 0x64
+                    | 0x65
                     | 0x67
                     | 0x69..=0x6B
+                    | 0x6D
                     | 0x6F
                     | 0x71
                     | 0x76
+                    | 0x78
+                    | 0x7A
             )
             || any_cmd
             || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
@@ -2453,5 +2459,74 @@ mod tests {
         assert_eq!(macos_nx_media_key_to_dom_code(2), Some("BrightnessUp"));
         f.reset();
         assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn win_and_mac_filters_swallow_all_f1_through_f12_when_focused_only() {
+        let mut wf = WinSystemKeyFilter::new();
+        let win_f_keys: [(u32, &str); 12] = [
+            (0x70, "F1"),
+            (0x71, "F2"),
+            (0x72, "F3"),
+            (0x73, "F4"),
+            (0x74, "F5"),
+            (0x75, "F6"),
+            (0x76, "F7"),
+            (0x77, "F8"),
+            (0x78, "F9"),
+            (0x79, "F10"),
+            (0x7A, "F11"),
+            (0x7B, "F12"),
+        ];
+        for (vk, expected_code) in win_f_keys {
+            assert!(wf.is_system_key_candidate(vk, 0, 0, 0));
+            assert_eq!(wf.process_key(vk, 0, 0, 0, true, false), (false, None));
+            assert_eq!(wf.process_key(vk, 0, 0, 0, false, false), (false, None));
+            assert_eq!(
+                wf.process_key(vk, 0, 0, 0, true, true),
+                (true, Some((expected_code, false, 0)))
+            );
+            assert_eq!(
+                wf.process_key(vk, 0, 0, 0, false, true),
+                (true, Some((expected_code, false, 0)))
+            );
+        }
+        // Normal typing keys must pass through unswallowed
+        assert!(!wf.is_system_key_candidate(0x41, 0x1E, 0, 0));
+        assert_eq!(wf.process_key(0x41, 0x1E, 0, 0, true, true), (false, None));
+        assert_eq!(wf.process_key(0x41, 0x1E, 0, 0, false, true), (false, None));
+        assert!(!wf.has_any_swallowed());
+
+        let mut mf = MacSystemKeyFilter::new();
+        let mac_f_keys: [(u16, &str); 12] = [
+            (0x7A, "F1"),
+            (0x78, "F2"),
+            (0x63, "F3"),
+            (0x76, "F4"),
+            (0x60, "F5"),
+            (0x61, "F6"),
+            (0x62, "F7"),
+            (0x64, "F8"),
+            (0x65, "F9"),
+            (0x6D, "F10"),
+            (0x67, "F11"),
+            (0x6F, "F12"),
+        ];
+        for (kc, expected_code) in mac_f_keys {
+            assert_eq!(mf.process_key(kc, 0, true, false, false), (false, None));
+            assert_eq!(mf.process_key(kc, 0, false, false, false), (false, None));
+            assert_eq!(
+                mf.process_key(kc, 0, true, false, true),
+                (true, Some((expected_code, false, 0)))
+            );
+            assert_eq!(
+                mf.process_key(kc, 0, false, false, true),
+                (true, Some((expected_code, false, 0)))
+            );
+        }
+        // Normal typing key `KeyA` (0x00) must NOT be swallowed
+        assert_eq!(mf.process_key(0x00, 0, true, false, true), (false, None));
+        assert_eq!(mf.process_key(0x00, 0, false, false, true), (false, None));
+        assert!(!mf.has_any_swallowed());
     }
 }

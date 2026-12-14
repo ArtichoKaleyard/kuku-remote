@@ -2,7 +2,7 @@ import { useId, type ReactNode } from "react";
 import {
   ArrowRight, Bell, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, House, Info, LayoutGrid, LogOut, Monitor, MonitorCog,
-  MonitorUp, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, UserRound,
+  MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun, UserRound,
   Wrench, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -105,8 +105,8 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, mac, children }
 export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
   model: DesktopSplitHomeProps; pane: WorkPane; unread: number; showAdd: boolean; showRefresh: boolean;
 }) {
-  const { t, activeSection, onOpenAnnouncements, onOpenFeedback, onOpenSettings, themePrefs,
-    onChangeThemePrefs, onOpenAddModal, onRefreshSync, scanning } = model;
+  const { t, activeSection, onOpenAnnouncements, onOpenFeedback, onOpenSettings, theme,
+    onToggleTheme, themePrefs, onChangeThemePrefs, onOpenAddModal, onRefreshSync, scanning } = model;
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
     assist:t("bento.navRemoteConnect"), wall:t("proHome.toolbarWall"), stage:t("bento.navRemoteConnect"),
@@ -118,6 +118,12 @@ export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
     {showAdd && <Button type="button" variant="outline" size="sm" className="mr-1.5" onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>}
     {showRefresh && <IconAction title={t("proHome.toolbarRefresh")} onClick={onRefreshSync} disabled={scanning}><RefreshCw className={cn(scanning && "animate-spin")} /></IconAction>}
     {(showAdd || showRefresh) && <Separator orientation="vertical" className="mx-2.5 data-vertical:self-center data-[orientation=vertical]:h-4" />}
+    <IconAction
+      title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+      onClick={onToggleTheme}
+    >
+      {theme === "dark" ? <Sun /> : <Moon />}
+    </IconAction>
     <ThemeToolbarPopoverButton t={t} prefs={themePrefs} onChangePrefs={onChangeThemePrefs} />
     <IconAction title={t("proHome.menuAnnouncements")} onClick={() => onOpenAnnouncements ? onOpenAnnouncements() : onOpenSettings("announcements")}>
       <Bell />{unread > 0 && <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-destructive"><span className="sr-only">{unread}</span></span>}

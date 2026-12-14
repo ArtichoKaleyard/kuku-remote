@@ -19,6 +19,7 @@ import {
 } from "react";
 import {
   copyTextSafe,
+  emitHostEvent,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent,
@@ -87,6 +88,14 @@ import {
   type StageShortcutPreferences,
   type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
+import {
+  HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
+  HOST_GUARD_PREFS_EVENT,
+  HOST_GUARD_PREFS_LOCAL_EVENT,
+  readHideGuardPauseHostBtn,
+  writeHideGuardPauseHostBtn,
+  type HostGuardPreferencesPayload,
+} from "../utils/hostGuardPreferences";
 
 export type SettingsMenuSection =
   | "account"
@@ -373,10 +382,57 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [syncPassphraseDraft, setSyncPassphraseDraft] = useState<string>("");
   const [unlockPassphraseDraft, setUnlockPassphraseDraft] = useState<string>("");
   const [unlockBusy, setUnlockBusy] = useState<boolean>(false);
+  const [hideGuardPauseHostBtn, setHideGuardPauseHostBtn] = useState<boolean>(() =>
+    readHideGuardPauseHostBtn()
+  );
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection ? props.initialMenuSection : null
   );
   const edgeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const syncPref = () => {
+      setHideGuardPauseHostBtn(readHideGuardPauseHostBtn());
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY) {
+        syncPref();
+      }
+    };
+    const onLocal = (ev: Event) => {
+      const detail = (ev as CustomEvent<HostGuardPreferencesPayload>).detail;
+      if (typeof detail?.hidePauseHostBtn === "boolean") {
+        setHideGuardPauseHostBtn(detail.hidePauseHostBtn);
+      } else {
+        syncPref();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocal);
+    let unlistenTauri: (() => void) | undefined;
+    void listenHostEvent<HostGuardPreferencesPayload>(HOST_GUARD_PREFS_EVENT, (ev) => {
+      if (typeof ev.payload?.hidePauseHostBtn === "boolean") {
+        setHideGuardPauseHostBtn(ev.payload.hidePauseHostBtn);
+      } else {
+        syncPref();
+      }
+    }).then((fn) => {
+      unlistenTauri = fn;
+    });
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocal);
+      unlistenTauri?.();
+    };
+  }, []);
+
+  const handleToggleHideGuardPauseHostBtn = (nextHide: boolean) => {
+    setHideGuardPauseHostBtn(nextHide);
+    writeHideGuardPauseHostBtn(nextHide);
+    void emitHostEvent<HostGuardPreferencesPayload>(HOST_GUARD_PREFS_EVENT, {
+      hidePauseHostBtn: nextHide,
+    }).catch(() => {});
+  };
 
   useEffect(() => {
     setActiveMenu(initialMenuSection);
@@ -4220,6 +4276,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </div>
 
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardHidePauseHostBtnTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.guardHidePauseHostBtnDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={hideGuardPauseHostBtn}
+                                onCheckedChange={(checked) =>
+                                  handleToggleHideGuardPauseHostBtn(checked)
+                                }
+                              />
+                            </label>
+
                             {isMacDesktop && macPrelogin?.supported && (
                               <div
                                 style={{
@@ -4725,6 +4798,31 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       .then(() => onRefreshAgentStatus());
                                   }
                                 }}
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.guardHidePauseHostBtnTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.guardHidePauseHostBtnDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={hideGuardPauseHostBtn}
+                                onCheckedChange={(checked) =>
+                                  handleToggleHideGuardPauseHostBtn(checked)
+                                }
                               />
                             </label>
 
@@ -5354,6 +5452,130 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   updateStagePrefs({
                                     mobileImeShortcutBarMode: opt.mode,
                                   } as Partial<StageShortcutPreferences>);
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(() => {
+                    const currentImeBarStyle =
+                      stagePrefs.mobileImeShortcutBarStyle ?? "standard";
+                    const imeStyleOptions = [
+                      { mode: "standard" as const, label: t("kuku.imeShortcutBarStyleStandard") },
+                      { mode: "termux" as const, label: t("kuku.imeShortcutBarStyleTermux") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.imeShortcutBarStyleTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.imeShortcutBarStyleDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("kuku.imeShortcutBarStyleTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {imeStyleOptions.map((opt) => {
+                            const active = currentImeBarStyle === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    mobileImeShortcutBarStyle: opt.mode,
+                                  });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(() => {
+                    const currentPcLayout =
+                      stagePrefs.mobilePcKeyboardLayout ?? "classic_2page";
+                    const pcLayoutOptions = [
+                      { mode: "classic_2page" as const, label: t("kuku.pcKbdLayoutClassic") },
+                      { mode: "full_pc" as const, label: t("kuku.pcKbdLayoutFull") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.pcKbdLayoutTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.pcKbdLayoutDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("kuku.pcKbdLayoutTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {pcLayoutOptions.map((opt) => {
+                            const active = currentPcLayout === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    mobilePcKeyboardLayout: opt.mode,
+                                  });
                                 }}
                               >
                                 {opt.label}

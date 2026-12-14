@@ -1684,7 +1684,7 @@ pub use platform::sync_controller_app_nap_keepawake;
 #[cfg(target_os = "windows")]
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
-    capture_monitor_rgba_now, dispatch_input_on_bound_desktop,
+    capture_monitor_rgba_now, capture_rebind_epoch, dispatch_input_on_bound_desktop,
     ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,

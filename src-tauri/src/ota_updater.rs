@@ -2653,6 +2653,48 @@ fn apply_macos_core_patch_in_place(
     Ok(())
 }
 
+/// Validates that a Linux 64-bit little-endian ELF executable header (`\x7fELF`, `ELFCLASS64`,
+/// `ELFDATA2LSB`) matches `expected_arch` (`e_machine = 62` for `x86_64`, `183` for `aarch64`),
+/// preventing cross-architecture CorePatch packages from overwriting the running binary.
+#[cfg(any(target_os = "linux", test))]
+fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), String> {
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+
+    let want_machine = match expected_arch {
+        "x86_64" => EM_X86_64,
+        "aarch64" | "arm64" => EM_AARCH64,
+        other => return Err(format!("不支持的 Linux 目标架构校验: {other}")),
+    };
+    if hdr.len() < 20 {
+        return Err("Linux 核心补丁 ELF 文件头不完整".into());
+    }
+    if &hdr[0..4] != b"\x7fELF" {
+        return Err("Linux 核心补丁不是有效的 ELF 可执行文件".into());
+    }
+    if hdr[4] != ELFCLASS64 {
+        return Err(format!(
+            "Linux 核心补丁不是 64 位 ELF 可执行文件 (EI_CLASS={})",
+            hdr[4]
+        ));
+    }
+    if hdr[5] != ELFDATA2LSB {
+        return Err(format!(
+            "Linux 核心补丁不是小端序 ELF 可执行文件 (EI_DATA={})",
+            hdr[5]
+        ));
+    }
+    let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+    if e_machine != want_machine {
+        return Err(format!(
+            "Linux 更新包 CPU 架构不匹配（当前需要 {expected_arch}，e_machine={e_machine}），已拦截替换"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux_core_patch_in_place(
     app: &tauri::AppHandle,
@@ -2699,13 +2741,17 @@ fn apply_linux_core_patch_in_place(
             return Err("Linux 核心补丁体积异常过小".into());
         }
     }
-    let mut magic = [0u8; 4];
     {
+        let mut hdr = [0u8; 20];
         let mut verify_f =
             fs::File::open(&staging).map_err(|e| format!("校验 Linux 暂存文件失败: {e}"))?;
-        if verify_f.read_exact(&mut magic).is_err() || &magic != b"\x7fELF" {
+        if verify_f.read_exact(&mut hdr).is_err() {
             let _ = fs::remove_file(&staging);
             return Err("Linux 核心补丁 ELF 文件头校验失败".into());
+        }
+        if let Err(err) = verify_elf_header(&hdr, std::env::consts::ARCH) {
+            let _ = fs::remove_file(&staging);
+            return Err(err);
         }
     }
 
@@ -3630,5 +3676,31 @@ mod tests {
         fat_univ[28..32].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
         assert!(verify_macho_header_for_arch(&fat_univ, "x86_64").is_ok());
         assert!(verify_macho_header_for_arch(&fat_univ, "aarch64").is_ok());
+    }
+
+    #[test]
+    fn verify_elf_header_enforces_x64_and_arm64_architecture_safety() {
+        let make_elf_hdr = |class: u8, data: u8, machine: u16| -> [u8; 20] {
+            let mut h = [0u8; 20];
+            h[0..4].copy_from_slice(b"\x7fELF");
+            h[4] = class;
+            h[5] = data;
+            h[18..20].copy_from_slice(&machine.to_le_bytes());
+            h
+        };
+
+        let x64_hdr = make_elf_hdr(2, 1, 62);
+        assert!(verify_elf_header(&x64_hdr, "x86_64").is_ok());
+        assert!(verify_elf_header(&x64_hdr, "aarch64").is_err());
+
+        let arm64_hdr = make_elf_hdr(2, 1, 183);
+        assert!(verify_elf_header(&arm64_hdr, "aarch64").is_ok());
+        assert!(verify_elf_header(&arm64_hdr, "x86_64").is_err());
+
+        // Reject 32-bit, big-endian, non-ELF magic, and truncated headers
+        assert!(verify_elf_header(&make_elf_hdr(1, 1, 62), "x86_64").is_err());
+        assert!(verify_elf_header(&make_elf_hdr(2, 2, 183), "aarch64").is_err());
+        assert!(verify_elf_header(b"MZ\x00\x00\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3e\x00", "x86_64").is_err());
+        assert!(verify_elf_header(b"\x7fELF\x02\x01", "x86_64").is_err());
     }
 }

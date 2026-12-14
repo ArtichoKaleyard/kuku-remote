@@ -462,6 +462,7 @@ static STUN_DNS_CACHE: OnceLock<RwLock<Option<StunDnsCacheValue>>> = OnceLock::n
 static STUN_SINGLEFLIGHT: OnceLock<StunFlightSlot> = OnceLock::new();
 static STUN_FLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SELF_HOSTED_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+static OFFICIAL_RELAY_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
 /// Extracts `host:port` (supporting bracketed IPv6 `[::1]:17690`) from a `ws://` / `wss://`
 /// self-hosted relay URL when an explicit UDP/TCP port is present, so `kuku-relay`'s built-in
@@ -492,6 +493,47 @@ pub fn ws_url_to_stun_host_port(ws_url: &str) -> Option<String> {
     }
 }
 
+/// Converts an official `kuku-relay` `ws://`/`wss://` URL into its UDP STUN `host:port` endpoint.
+/// Uses an explicit non-TLS port when present (e.g. `:17690`), or defaults `:443` / portless `wss://`
+/// proxy URLs to `kuku_proto::RELAY_DEFAULT_NODE_PORT` (`17690/udp`).
+pub fn ws_url_to_official_relay_stun_host_port(ws_url: &str) -> Option<String> {
+    let trimmed = ws_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6_host, rest) = after_bracket.split_once(']')?;
+        let explicit_port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0 && p != 443 && p != 80);
+        let port = explicit_port.unwrap_or(kuku_proto::RELAY_DEFAULT_NODE_PORT);
+        return Some(format!("[{v6_host}]:{port}"));
+    }
+    let (host, explicit_port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) if !h.is_empty() && !h.contains(':') => {
+            let p = p_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0 && n != 443 && n != 80);
+            (h, p)
+        }
+        _ => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    let port = explicit_port.unwrap_or(kuku_proto::RELAY_DEFAULT_NODE_PORT);
+    Some(format!("{host}:{port}"))
+}
+
 /// Registers configured self-hosted `kuku-relay` endpoints as auxiliary RFC 5389 STUN servers.
 pub fn register_self_hosted_stun_ws_urls<'a, I>(urls: I)
 where
@@ -515,6 +557,39 @@ where
 
 pub fn registered_self_hosted_stun_servers() -> Vec<String> {
     SELF_HOSTED_STUN_ENDPOINTS
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Registers low-RTT official `kuku-relay` endpoints as auxiliary RFC 5389 STUN servers.
+pub fn register_official_relay_stun_ws_urls<'a, I>(urls: I)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut next_eps: Vec<String> = Vec::new();
+    for u in urls {
+        if let Some(hp) = ws_url_to_official_relay_stun_host_port(u)
+            && !next_eps.contains(&hp)
+        {
+            next_eps.push(hp);
+            if next_eps.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if next_eps.is_empty() {
+        return;
+    }
+    let lock = OFFICIAL_RELAY_STUN_ENDPOINTS.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = next_eps;
+    }
+}
+
+pub fn registered_official_relay_stun_servers() -> Vec<String> {
+    OFFICIAL_RELAY_STUN_ENDPOINTS
         .get()
         .and_then(|lk| lk.read().ok())
         .map(|g| g.clone())
@@ -629,7 +704,7 @@ pub(crate) async fn resolve_extra_stun_server_addr(ext: &str) -> Option<SocketAd
 }
 
 pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
-    let key: Vec<String> = stun_servers.iter().take(5).cloned().collect();
+    let key: Vec<String> = stun_servers.iter().take(6).cloned().collect();
     if key.is_empty() {
         return Vec::new();
     }
@@ -886,7 +961,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
         // Loopback self-hosted relay (local test / local tunnel): query only the local relay STUN port.
         extra_resolved.into_iter().collect::<Vec<_>>()
     } else {
-        let mut combined_hosts: Vec<String> = Vec::with_capacity(6);
+        let mut combined_hosts: Vec<String> = Vec::with_capacity(8);
         for sh_ep in registered_self_hosted_stun_servers() {
             if !combined_hosts.contains(&sh_ep) {
                 combined_hosts.push(sh_ep);
@@ -896,6 +971,11 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
             for s in &prof.stun_servers {
                 if !combined_hosts.contains(s) {
                     combined_hosts.push(s.clone());
+                }
+            }
+            for rel_ep in registered_official_relay_stun_servers() {
+                if !combined_hosts.contains(&rel_ep) {
+                    combined_hosts.push(rel_ep);
                 }
             }
         }
@@ -910,42 +990,62 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
     if stun_targets.is_empty() {
         return Vec::new();
     }
-    let mut txids: Vec<[u8; 12]> = Vec::with_capacity(stun_targets.len().min(4));
-    for addr in stun_targets.into_iter().take(4) {
+    let mut sent_reqs: Vec<(SocketAddr, [u8; 12], [u8; 20])> =
+        Vec::with_capacity(stun_targets.len().min(6));
+    for addr in stun_targets.into_iter().take(6) {
         let txid: [u8; 12] = rand::random();
         let req = build_stun_binding_request(&txid);
         if sock.send_to(&req, addr).await.is_ok() {
-            txids.push(txid);
+            sent_reqs.push((addr, txid, req));
         }
     }
-    if txids.is_empty() {
+    if sent_reqs.is_empty() {
         return Vec::new();
     }
     let hard_deadline = tokio::time::Instant::now()
-        + timeout.clamp(Duration::from_millis(55), Duration::from_millis(350));
+        + timeout.clamp(Duration::from_millis(55), Duration::from_millis(500));
+    let retransmit_at = tokio::time::Instant::now() + Duration::from_millis(90);
+    let mut retransmitted = false;
     let mut current_deadline = hard_deadline;
-    let mut observed: Vec<(usize, SocketAddr)> = Vec::with_capacity(txids.len());
+    let mut observed: Vec<(usize, SocketAddr)> = Vec::with_capacity(sent_reqs.len());
     let mut buf = [0u8; 256];
     loop {
+        enum StunWaitStep {
+            Timeout,
+            Retransmit,
+            Recv(std::io::Result<(usize, SocketAddr)>),
+        }
         let step = tokio::select! {
-            _ = tokio::time::sleep_until(current_deadline) => None,
-            r = sock.recv_from(&mut buf) => Some(r),
+            _ = tokio::time::sleep_until(current_deadline) => StunWaitStep::Timeout,
+            _ = tokio::time::sleep_until(retransmit_at), if !retransmitted && retransmit_at < current_deadline => StunWaitStep::Retransmit,
+            r = sock.recv_from(&mut buf) => StunWaitStep::Recv(r),
         };
         let (n, _) = match step {
-            None => break,
-            Some(Ok(pair)) => pair,
-            Some(Err(e))
+            StunWaitStep::Timeout => break,
+            StunWaitStep::Retransmit => {
+                retransmitted = true;
+                for (idx, (addr, _, req)) in sent_reqs.iter().enumerate() {
+                    if !observed.iter().any(|(i, _)| *i == idx) {
+                        let _ = sock.send_to(req, *addr).await;
+                    }
+                }
+                continue;
+            }
+            StunWaitStep::Recv(Ok(pair)) => pair,
+            StunWaitStep::Recv(Err(e))
                 if e.kind() == std::io::ErrorKind::ConnectionReset
                     || e.raw_os_error() == Some(10054) =>
             {
                 continue;
             }
-            Some(Err(_)) => break,
+            StunWaitStep::Recv(Err(_)) => break,
         };
-        let matched = txids
+        let matched = sent_reqs
             .iter()
             .enumerate()
-            .find_map(|(idx, txid)| parse_stun_binding_response(&buf[..n], txid).map(|m| (idx, m)));
+            .find_map(|(idx, (_, txid, _))| {
+                parse_stun_binding_response(&buf[..n], txid).map(|m| (idx, m))
+            });
         if let Some((idx, mapped)) = matched
             && !mapped.ip().is_unspecified()
             && (!mapped.ip().is_loopback() || allow_loopback)
@@ -962,7 +1062,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
                 });
             }
             observed.push((idx, mapped));
-            if txids.len() <= 1 || observed.len() >= 2 {
+            if sent_reqs.len() <= 1 || observed.len() >= 2 {
                 break;
             }
             // Wait at most 18ms for a 2nd independent STUN observation to detect 5G Symmetric stride
@@ -1236,6 +1336,40 @@ mod tests {
                 "119.29.29.29:3478".parse::<SocketAddr>().unwrap(),
             ],
             "Fake-IP 198.18.0.0/15, RFC1918, CGNAT, and loopback must never enter STUN_DNS_CACHE"
+        );
+    }
+
+    #[test]
+    fn official_relay_stun_endpoint_derivation_defaults_to_relay_udp_port() {
+        assert_eq!(
+            ws_url_to_official_relay_stun_host_port("wss://relay-hk.kukuvm.com"),
+            Some(format!(
+                "relay-hk.kukuvm.com:{}",
+                kuku_proto::RELAY_DEFAULT_NODE_PORT
+            ))
+        );
+        assert_eq!(
+            ws_url_to_official_relay_stun_host_port("wss://relay.example.com:443/v1/relay/abc"),
+            Some(format!(
+                "relay.example.com:{}",
+                kuku_proto::RELAY_DEFAULT_NODE_PORT
+            ))
+        );
+        assert_eq!(
+            ws_url_to_official_relay_stun_host_port("wss://relay.example.com:17695"),
+            Some("relay.example.com:17695".to_owned())
+        );
+        assert_eq!(
+            ws_url_to_official_relay_stun_host_port("wss://[2001:db8::1]"),
+            Some(format!(
+                "[2001:db8::1]:{}",
+                kuku_proto::RELAY_DEFAULT_NODE_PORT
+            ))
+        );
+        register_official_relay_stun_ws_urls(["wss://relay-hk.kukuvm.com"]);
+        assert!(
+            registered_official_relay_stun_servers()
+                .contains(&format!("relay-hk.kukuvm.com:{}", kuku_proto::RELAY_DEFAULT_NODE_PORT))
         );
     }
 }

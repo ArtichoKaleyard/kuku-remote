@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
-import { isLocalStageInput } from "./stagePanelKeys";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -282,12 +281,13 @@ function formatTabTitle(
   });
 }
 
-// Form controls already have a stage-level focus guard. Let keyup reach it
-// so keys held before focusing the toolbar can still be released.
+// Local toolbar navigation, including both edges of a slider keystroke,
+// belongs to this control rather than the video canvas.
 function containPanelNavigation(event: React.KeyboardEvent) {
-  if (!isLocalStageInput(event.target) && !event.ctrlKey && !event.altKey && !event.metaKey &&
-      !event.nativeEvent.isComposing &&
-      ["Tab", "ArrowLeft", "ArrowRight", "Home", "End", "Enter", " "].includes(event.key)) {
+  if (!event.ctrlKey && !event.altKey && !event.metaKey && !event.nativeEvent.isComposing &&
+      (["Tab", "ArrowLeft", "ArrowRight", "Home", "End", "Enter", " "].includes(event.key) ||
+       (event.target instanceof Element && event.target.matches('[role="slider"]') &&
+        ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key)))) {
     event.stopPropagation();
   }
 }

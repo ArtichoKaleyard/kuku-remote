@@ -1502,20 +1502,28 @@ pub async fn active_host_discover_wan_udp_addrs_with_extra(
         .await
 }
 
-/// Fires staggered outbound NAT pinhole bursts (`0ms, 30ms, 75ms, 150ms, 280ms`) **directly from
-/// the Host's active `HostUdpMux` socket** towards `peer_addrs` (plus `+1/-1/+2` stride neighbors),
-/// opening the router's stateful UDP firewall pinhole straight into `HostUdpMux`!
+/// Fires staggered outbound NAT pinhole bursts (`0ms .. 2200ms`) **directly from the Host's active
+/// `HostUdpMux` socket** towards `udp://` `peer_addrs`, opening the router's stateful UDP firewall
+/// pinhole straight into `HostUdpMux`!
 pub fn active_host_punch_towards(peer_addrs: &[String]) {
-    active_host_punch_towards_with_options(peer_addrs, false);
+    active_host_punch_towards_with_token(peer_addrs, false, 0);
 }
 
 pub fn active_host_punch_towards_with_options(peer_addrs: &[String], allow_loopback: bool) {
+    active_host_punch_towards_with_token(peer_addrs, allow_loopback, 0);
+}
+
+pub fn active_host_punch_towards_with_token(
+    peer_addrs: &[String],
+    allow_loopback: bool,
+    punch_token: u64,
+) {
     let mux = ACTIVE_HOST_UDP_MUX
         .get()
         .and_then(|lk| lk.read().ok())
         .and_then(|g| g.as_ref().and_then(Weak::upgrade));
     if let Some(mux) = mux {
-        mux.punch_towards_peer_addrs_with_options(peer_addrs, allow_loopback);
+        mux.punch_towards_peer_addrs_with_token(peer_addrs, allow_loopback, punch_token);
     }
 }
 
@@ -1916,7 +1924,7 @@ impl HostUdpMux {
                         break;
                     };
                     let _ = live
-                        .discover_live_wan_udp_addrs(true, Duration::from_millis(95))
+                        .discover_live_wan_udp_addrs(true, Duration::from_millis(220))
                         .await;
                 }
             });
@@ -2000,11 +2008,16 @@ impl HostUdpMux {
                         candidate_hosts.push(s);
                     }
                 }
+                for rel in crate::preflight::registered_official_relay_stun_servers() {
+                    if !candidate_hosts.contains(&rel) {
+                        candidate_hosts.push(rel);
+                    }
+                }
             }
             for addr in crate::preflight::resolve_stun_server_addrs(&candidate_hosts)
                 .await
                 .into_iter()
-                .take(4)
+                .take(6)
             {
                 if !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
                     stun_targets.push(addr);
@@ -2104,7 +2117,7 @@ impl HostUdpMux {
     }
 
     pub fn punch_towards_peer_addrs(&self, peer_addrs: &[String]) {
-        self.punch_towards_peer_addrs_with_options(peer_addrs, false);
+        self.punch_towards_peer_addrs_with_token(peer_addrs, false, 0);
     }
 
     pub fn punch_towards_peer_addrs_with_options(
@@ -2112,32 +2125,16 @@ impl HostUdpMux {
         peer_addrs: &[String],
         allow_loopback: bool,
     ) {
-        let mut targets: Vec<SocketAddr> = Vec::new();
-        for raw in peer_addrs.iter().take(12) {
-            let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
-            let Ok(sa) = stripped.parse::<SocketAddr>() else {
-                continue;
-            };
-            if sa.port() == 0 || (sa.ip().is_loopback() && !allow_loopback) {
-                continue;
-            }
-            if !targets.contains(&sa) {
-                targets.push(sa);
-            }
-            // Also probe immediate neighbor ports (`+1, -1, +2`) for sequential-stride Symmetric NAT peers!
-            if let std::net::IpAddr::V4(v4) = sa.ip()
-                && crate::portmap::is_routable_wan_ipv4(v4) {
-                    for delta in [1i32, -1i32, 2i32, 3i32, 4i32] {
-                        let p = i32::from(sa.port()) + delta;
-                        if (1024..=65535).contains(&p) {
-                            let neighbor = SocketAddr::new(std::net::IpAddr::V4(v4), p as u16);
-                            if targets.len() < 24 && !targets.contains(&neighbor) {
-                                targets.push(neighbor);
-                            }
-                        }
-                    }
-                }
-        }
+        self.punch_towards_peer_addrs_with_token(peer_addrs, allow_loopback, 0);
+    }
+
+    pub fn punch_towards_peer_addrs_with_token(
+        &self,
+        peer_addrs: &[String],
+        allow_loopback: bool,
+        punch_token: u64,
+    ) {
+        let targets = collect_host_udp_punch_targets(peer_addrs, allow_loopback);
         if targets.is_empty() {
             return;
         }
@@ -2147,13 +2144,18 @@ impl HostUdpMux {
         let pinned_v4 = Arc::clone(&self.pinned_v4_if);
         let pinned_v6 = Arc::clone(&self.pinned_v6_if);
         tokio::spawn(async move {
+            const PUNCH_SCHEDULE_MS: [u64; 10] = [0, 30, 80, 160, 300, 500, 800, 1200, 1700, 2200];
             let base_nonce = rand::random::<u64>();
-            for (wave, delay_ms) in [0u64, 30, 75, 150, 280].into_iter().enumerate() {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let mut prev_ms = 0u64;
+            for (wave, target_ms) in PUNCH_SCHEDULE_MS.into_iter().enumerate() {
+                let wait_ms = target_ms.saturating_sub(prev_ms);
+                prev_ms = target_ms;
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
-                let pkt = crate::udp_stream::build_hole_punch_probe(
+                let pkt = crate::udp_stream::build_hole_punch_probe_with_token(
                     base_nonce.wrapping_add(wave as u64),
+                    punch_token,
                 );
                 for &dst in &targets {
                     match dst.ip() {
@@ -2530,6 +2532,68 @@ impl HostUdpMux {
             rx,
         ))
     }
+}
+
+pub(crate) fn collect_host_udp_punch_targets(
+    peer_addrs: &[String],
+    allow_loopback: bool,
+) -> Vec<SocketAddr> {
+    let mut primary: Vec<SocketAddr> = Vec::new();
+    for raw in peer_addrs.iter().take(16) {
+        let Some(stripped) = raw.trim().strip_prefix("udp://") else {
+            continue;
+        };
+        let Ok(sa) = stripped.parse::<SocketAddr>() else {
+            continue;
+        };
+        if sa.port() == 0 || (sa.ip().is_loopback() && !allow_loopback) {
+            continue;
+        }
+        if !primary.contains(&sa) {
+            primary.push(sa);
+            if primary.len() >= 12 {
+                break;
+            }
+        }
+    }
+
+    let mut stride_ips: Vec<std::net::Ipv4Addr> = Vec::new();
+    for (idx, &a) in primary.iter().enumerate() {
+        let std::net::IpAddr::V4(v4) = a.ip() else {
+            continue;
+        };
+        if !crate::portmap::is_routable_wan_ipv4(v4) || stride_ips.contains(&v4) {
+            continue;
+        }
+        let has_stride_pair = primary[idx + 1..].iter().any(|&b| {
+            b.ip() == std::net::IpAddr::V4(v4)
+                && matches!(
+                    i32::from(b.port()).abs_diff(i32::from(a.port())),
+                    1..=16
+                )
+        });
+        if has_stride_pair {
+            stride_ips.push(v4);
+        }
+    }
+
+    let mut targets = primary.clone();
+    for sa in primary {
+        if let std::net::IpAddr::V4(v4) = sa.ip()
+            && stride_ips.contains(&v4)
+        {
+            for delta in [1i32, -1i32, 2i32] {
+                let p = i32::from(sa.port()) + delta;
+                if (1024..=65535).contains(&p) {
+                    let neighbor = SocketAddr::new(std::net::IpAddr::V4(v4), p as u16);
+                    if targets.len() < 16 && !targets.contains(&neighbor) {
+                        targets.push(neighbor);
+                    }
+                }
+            }
+        }
+    }
+    targets
 }
 
 pub fn seal_client_probe(cipher: &KrpUdpCipher, ts_ms: u64) -> Result<Vec<u8>, String> {
@@ -3231,5 +3295,33 @@ mod tests {
         let _ = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &hdr, now);
         let tlp_nacks = reasm.poll_tail_loss_nacks(now + Duration::from_millis(30), 28);
         assert!(!tlp_nacks.is_empty(), "40 missing fragments (<= 64) must emit TLP NACKs");
+    }
+
+    #[test]
+    fn host_udp_punch_skips_tcp_addrs_and_only_expands_indicated_stride() {
+        let single_wan = vec![
+            "203.0.113.10:55000".to_owned(),       // plain TCP candidate -> must be ignored
+            "udp://203.0.113.10:40000".to_owned(), // single WAN UDP port -> exact only, no flood spray
+            "udp://192.168.1.20:40001".to_owned(), // LAN UDP -> exact only
+        ];
+        let t1 = collect_host_udp_punch_targets(&single_wan, false);
+        assert_eq!(
+            t1,
+            vec![
+                "203.0.113.10:40000".parse().unwrap(),
+                "192.168.1.20:40001".parse().unwrap(),
+            ]
+        );
+
+        let stride_wan = vec![
+            "203.0.113.10:55000".to_owned(),
+            "udp://203.0.113.10:40000".to_owned(),
+            "udp://203.0.113.10:40002".to_owned(),
+        ];
+        let t2 = collect_host_udp_punch_targets(&stride_wan, false);
+        assert_eq!(t2[0], "203.0.113.10:40000".parse().unwrap());
+        assert_eq!(t2[1], "203.0.113.10:40002".parse().unwrap());
+        assert!(t2.contains(&"203.0.113.10:40001".parse().unwrap()));
+        assert!(!t2.contains(&"203.0.113.10:55000".parse().unwrap()));
     }
 }

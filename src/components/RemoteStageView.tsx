@@ -198,6 +198,7 @@ interface RemoteStageViewProps {
   onToggleStickyModifier?: (bit: number) => void;
   onSetStickyModifiers?: (mask: number) => void;
   onTapVirtualHidKey?: (usage: number, modifiersOverride?: number) => void;
+  onHoldVirtualHidKey?: (usage: number, pressed: boolean, modifiers: number) => void;
   onDirectText?: (text: string) => void;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onRefreshHosts?: () => Promise<void> | void;
@@ -688,6 +689,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onToggleStickyModifier,
     onSetStickyModifiers,
     onTapVirtualHidKey,
+    onHoldVirtualHidKey,
     onDirectText,
     onSelectTarget,
     onStartTarget,
@@ -969,11 +971,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
   const [lagPopupOpen, setLagPopupOpen] = useState(false);
+  const [zeroFrameSlowHint, setZeroFrameSlowHint] = useState(false);
   const firstFrameAtRef = useRef(0);
 
   useEffect(() => {
     firstFrameAtRef.current = hasFirstFrame ? Date.now() : 0;
   }, [hasFirstFrame, activeHost?.host_id, activeTarget?.id]);
+
+  useEffect(() => {
+    const waitingForFirstFrame = Boolean(
+      activeHost?.connected &&
+        activeTarget &&
+        !hasFirstFrame &&
+        activeTarget.status !== "stopped" &&
+        activeTarget.status !== "failed" &&
+        activeTarget.status !== "starting"
+    );
+    if (!waitingForFirstFrame) {
+      setZeroFrameSlowHint(false);
+      return undefined;
+    }
+    setZeroFrameSlowHint(false);
+    const id = window.setTimeout(() => {
+      setZeroFrameSlowHint(true);
+    }, 5000);
+    return () => window.clearTimeout(id);
+  }, [activeHost?.connected, activeHost?.host_id, activeTarget?.id, activeTarget?.status, hasFirstFrame]);
 
   // Auto-collapse mobile top-left HUD into edge reveal tab in `auto` mode (3.5s)
   useEffect(() => {
@@ -4008,7 +4031,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     );
                   })()}
 
-                  {showPreFrameCard && (
+                  {showPreFrameCard && (() => {
+                    const missingPermHint =
+                      activeTarget.capabilities.mcp?.missing_permissions_hint?.trim() || "";
+                    const missingCapturePerm =
+                      Boolean(missingPermHint) ||
+                      activeTarget.capabilities.mcp?.allow_screen_capture === false;
+                    const showZeroFrameDiagHint = Boolean(
+                      activeHost.connected &&
+                        !hasFirstFrame &&
+                        !isStopped &&
+                        !isStarting &&
+                        (zeroFrameSlowHint || missingCapturePerm)
+                    );
+                    return (
                     <div className="kr-stage-placeholder ku-stage-wait">
                       <Card className="ku-stage-status">
                         <div className="flex min-w-0 items-center gap-3">
@@ -4020,7 +4056,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             </div>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 text-sm font-medium" role="status">
+                        <div
+                          className={`flex items-center gap-2 text-sm font-medium ${
+                            streamStale || showZeroFrameDiagHint ? "text-amber-500" : ""
+                          }`}
+                          role="status"
+                        >
                           {!isStopped && <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />}
                           {isStopped
                             ? t("stage.stoppedOverlay")
@@ -4038,6 +4079,25 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <li className="text-foreground"><span className="size-3.5 text-center">•</span>{t("proHome.connStep4")}</li>
                           </ol>
                         )}
+                        {showZeroFrameDiagHint && (
+                          <div
+                            role="status"
+                            className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-center text-xs leading-relaxed text-amber-700 dark:text-amber-200"
+                          >
+                            <div>
+                              {t(
+                                isDesktopTarget
+                                  ? "stage.zeroFrameSlowDesktopHint"
+                                  : "stage.zeroFrameSlowMobileHint"
+                              )}
+                            </div>
+                            {missingPermHint && (
+                              <div className="mt-1 text-[11.5px] opacity-90">
+                                {t("stage.zeroFramePermDetail", { hint: missingPermHint })}
+                              </div>
+                            )}
+                          </div>
+                        )}
                         {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
                           <Button variant="default" size="sm"
                             type="button"
@@ -4048,11 +4108,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           </Button>
                         )}
 
-                        {!isStopped && streamStale && !isHandoffHolding && (
+                        {!isStopped && (streamStale || showZeroFrameDiagHint) && !isHandoffHolding && (
                           <Button variant="default" size="sm"
                             type="button"
                             className="kr-kuku-floating-ctl self-center"
                             onClick={() => {
+                              setZeroFrameSlowHint(false);
                               setStreamStale(false);
                               onReconnect();
                             }}
@@ -4062,7 +4123,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         )}
                       </Card>
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {isHandoffHolding && handoffHold && (
                     <div
@@ -5187,11 +5249,33 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     cssRotated90={cssRotated90}
                     isLandscape={isLandscapeStage}
                     imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
+                    imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}
+                    pcKeyboardLayout={stagePrefs.mobilePcKeyboardLayout}
+                    onChangeImeShortcutBar={(mode, style) => {
+                      saveStageShortcutPreferences({
+                        mobileImeShortcutBarMode: mode,
+                        ...(style !== undefined ? { mobileImeShortcutBarStyle: style } : {}),
+                      });
+                    }}
+                    onChangePcKeyboardLayout={(layout) => {
+                      saveStageShortcutPreferences({
+                        mobilePcKeyboardLayout: layout,
+                      });
+                    }}
                     keyboardInsetPx={keyboardInsetPx}
                     softKeyboardVisible={softKeyboardVisible}
                     stickyModifiers={stickyModifiers}
                     onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
                     onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
+                    onHoldHidKey={(usage, pressed, mods) => {
+                      if (onHoldVirtualHidKey) {
+                        onHoldVirtualHidKey(usage, pressed, mods);
+                      } else if (activeHost && !viewOnlyMode) {
+                        void remoteApi
+                          .sendRemoteHidKey(activeHost.host_id, usage, pressed, mods)
+                          .catch(() => {});
+                      }
+                    }}
                     onDirectText={(txt) => onDirectText?.(txt)}
                     onObstaclePxChange={setKeyboardObstaclePx}
                     onClose={() => {

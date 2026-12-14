@@ -43,6 +43,8 @@ jobs:
       want_core_windows: ${{ steps.meta.outputs.want_core_windows }}
       want_linux: ${{ steps.meta.outputs.want_linux }}
       want_core_linux: ${{ steps.meta.outputs.want_core_linux }}
+      want_linux_arm64: ${{ steps.meta.outputs.want_linux_arm64 }}
+      want_core_linux_arm64: ${{ steps.meta.outputs.want_core_linux_arm64 }}
       want_android_all: ${{ steps.meta.outputs.want_android_all }}
       want_android_full: ${{ steps.meta.outputs.want_android_full }}
       android_flavors: ${{ steps.meta.outputs.android_flavors }}
@@ -91,7 +93,7 @@ jobs:
           print(f"tag={tag}")
           print(f"version={ver}")
           print(f"is_partial={'false' if all_native else 'true'}")
-          print(f"want_ui={has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
+          print(f"want_ui={has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'linux-arm64', 'core-linux-arm64', 'android', 'android-full')}")
           print(f"want_web_remote={has('web-remote')}")
           print(f"want_macos={has('macos')}")
           print(f"want_core_macos={has('macos', 'core', 'core-macos')}")
@@ -104,6 +106,8 @@ jobs:
           print(f"want_core_windows={has('windows', 'core', 'core-windows')}")
           print(f"want_linux={has('linux')}")
           print(f"want_core_linux={has('linux', 'core', 'core-linux')}")
+          print(f"want_linux_arm64={has('linux', 'linux-arm64')}")
+          print(f"want_core_linux_arm64={has('linux', 'linux-arm64', 'core', 'core-linux', 'core-linux-arm64')}")
           print(f"want_android_all={has('android')}")
           print(f"want_android_full={has('android', 'android-full')}")
           print('android_flavors=["full","controller","agent"]' if has('android') == 'true' else 'android_flavors=["full"]')
@@ -537,6 +541,101 @@ jobs:
           name: release-linux-x64
           path: out/*
 
+  build-linux-arm64:
+    name: Linux ARM64 (.deb + .AppImage + CorePatch)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_linux_arm64 == 'true'
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:22.04
+    steps:
+      - name: Bootstrap Ubuntu 22.04 container prerequisites & Tauri dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            xz-utils \
+            gzip \
+            tar \
+            unzip \
+            python3 \
+            pkg-config \
+            build-essential \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxtst-dev \
+            libx11-dev \
+            libxext-dev \
+            libxfixes-dev \
+            patchelf \
+            file \
+            fuse
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Build Linux ARM64 desktop bundles & CorePatch
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+          if [[ "${{ needs.gate-and-ui.outputs.want_linux_arm64 }}" == "true" ]]; then
+            ./node_modules/.bin/tauri build --bundles deb,appimage -c '{"build":{"beforeBuildCommand":""}}'
+            cp target/release/bundle/deb/*.deb out/KuKu-Remote-linux-arm64.deb
+            cp target/release/bundle/appimage/*.AppImage out/KuKu-Remote-linux-aarch64.AppImage
+            chmod 0755 out/KuKu-Remote-linux-aarch64.AppImage
+            gzip -n -6 -c out/KuKu-Remote-linux-aarch64.AppImage > "out/kuku-remote-core-linux-arm64-${VER}.gz"
+          else
+            ./node_modules/.bin/tauri build --bundles appimage -c '{"build":{"beforeBuildCommand":""}}'
+            APPIMG_PATH="$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+            gzip -n -6 -c "$APPIMG_PATH" > "out/kuku-remote-core-linux-arm64-${VER}.gz"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: out/*
+
   build-linux-arm64-agent:
     name: Linux ARM64 Native Static Agent (musl)
     needs: gate-and-ui
@@ -763,6 +862,7 @@ jobs:
       - build-ios-arm64
       - build-windows-x64
       - build-linux-x64
+      - build-linux-arm64
       - build-linux-arm64-agent
       - build-android-flavors
     if: >-
@@ -773,6 +873,7 @@ jobs:
         needs.build-ios-arm64.result == 'success' ||
         needs.build-windows-x64.result == 'success' ||
         needs.build-linux-x64.result == 'success' ||
+        needs.build-linux-arm64.result == 'success' ||
         needs.build-linux-arm64-agent.result == 'success' ||
         needs.build-android-flavors.result == 'success' ||
         (
@@ -782,6 +883,7 @@ jobs:
           needs.build-ios-arm64.result == 'skipped' &&
           needs.build-windows-x64.result == 'skipped' &&
           needs.build-linux-x64.result == 'skipped' &&
+          needs.build-linux-arm64.result == 'skipped' &&
           needs.build-linux-arm64-agent.result == 'skipped' &&
           needs.build-android-flavors.result == 'skipped'
         )

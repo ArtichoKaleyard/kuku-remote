@@ -1,4 +1,3 @@
-import { createStageInputGuard, isLocalStageInput } from "./components/stagePanelKeys";
 import { DecisionDialog } from "./components/DecisionDialog";
 import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -2947,7 +2946,13 @@ export default function App() {
         setRetainedStage({ host: view, target: chosen });
       }
       if (dest === "terminal") {
-        // Switch straight into Remote Terminal without blocking on a redundant host-list IPC round-trip.
+        // Optimistically upsert the newly connected host so `selectedHostObj` is populated immediately
+        // without flashing `terminal.noActiveHost`, then sync the full list asynchronously.
+        setHosts((prev) =>
+          prev.some((h) => h.host_id === view.host_id)
+            ? prev.map((h) => (h.host_id === view.host_id ? view : h))
+            : [...prev, view]
+        );
         void refreshHosts();
       } else {
         await refreshHosts();
@@ -5512,7 +5517,17 @@ export default function App() {
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
-      if (isLocalStageInput(e.target) || e.repeat) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable) ||
+        e.repeat
+      ) {
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (!viewOnlyModeRef.current) {
         lastStageUserInputAtRef.current = performance.now();
@@ -5748,7 +5763,6 @@ export default function App() {
       activeIsDesktop ||
       activeTargetNodeKind === "kuku_vm_instance" ||
       Boolean(activeTargetObjRef.current?.capabilities.input.hid_keyboard);
-    const localKeys = createStageInputGuard();
     const macChordTimers = new Map<string, number>();
 
     const clearMacChordTimer = (code: string) => {
@@ -5802,7 +5816,6 @@ export default function App() {
     };
 
     const releaseAllHeldKeys = (forceRemoteRelease = false) => {
-      localKeys.clear();
       hybridMetaCtrlRef.current.reset();
       for (const tId of macChordTimers.values()) {
         window.clearTimeout(tId);
@@ -5838,7 +5851,16 @@ export default function App() {
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
       const tNow = tFuncRef.current;
-      if (localKeys.down(e)) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable)
+      ) {
+        return;
+      }
 
       // 0. Global Top Bar Lock/Hide Toggle (`Ctrl+Alt+Shift+H`) across all controllers & targets (including View-Only & Android/iOS targets)
       if (
@@ -6235,7 +6257,13 @@ export default function App() {
         return;
       }
 
-      const isEditableTarget = localKeys.up(e);
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      const isEditableTarget =
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable);
 
       const resolvedUp = resolveKeyboardEventHid(e);
       const effUpCode = resolvedUp?.code ?? e.code;
@@ -6429,7 +6457,14 @@ export default function App() {
       capsLock,
       numLock
     ) => {
-      if (isLocalStageInput(document.activeElement)) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTag = activeEl?.tagName?.toLowerCase();
+      const isEditableActive =
+        activeTag === "input" ||
+        activeTag === "textarea" ||
+        activeTag === "select" ||
+        Boolean(activeEl?.isContentEditable);
+      if (isEditableActive) {
         if (!down) {
           // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
           if (!heldHidUsagesRef.current.has(code) && modifierBitForDomCode(code) === 0) {
@@ -7123,6 +7158,17 @@ export default function App() {
     const winAny = window as unknown as {
       __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
     };
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const htmlEl = el as HTMLElement;
+      const tag = htmlEl.tagName?.toLowerCase();
+      return (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(htmlEl.isContentEditable)
+      );
+    };
     const stageVisible =
       windowView.kind === "vm" ||
       hasStandaloneReq ||
@@ -7156,7 +7202,7 @@ export default function App() {
       // WebView2 blur transitions so returning via Alt+Tab / Esc / taskbar never races unhooked;
       // the native hook itself gates interception strictly on foreground HWND ownership.
       const desktopCaptureReady =
-        shouldCaptureNativeHwKeys && !document.hidden && !isLocalStageInput(activeEl);
+        shouldCaptureNativeHwKeys && !document.hidden && !isEditableElement(activeEl);
       const allowDesktopGrab = Boolean(
         (isDesktopOs &&
           desktopCaptureReady &&
@@ -7165,7 +7211,7 @@ export default function App() {
           (isIosOs &&
             effectiveCapture &&
             stageShortcutPrefs.captureSystemShortcuts &&
-            !isLocalStageInput(activeEl))
+            !isEditableElement(activeEl))
       );
       if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
         lastSentSystemKeyGrabRef.current = allowDesktopGrab;
@@ -7665,6 +7711,7 @@ export default function App() {
     let wsConnected = false;
     let wsOpenedAtMs = 0;
     let lastWsBinaryAtMs = 0;
+    let lastWsKeepaliveAtMs = 0;
     let wsLaggingSinceMs = 0;
     let wsHealthySinceMs = 0;
     let wsWedgedRecoveryCount = 0;
@@ -7754,6 +7801,18 @@ export default function App() {
         zeroFrameRelayFailoverHostRef.current === activeHostId ||
         zeroFrameRelayFailoverPromiseRef.current?.hostId === activeHostId
       ) {
+        return false;
+      }
+      const isCloudSignedIn = Boolean(accountLatestRef.current?.signed_in);
+      const activeRelayId = selectedSelfHostedLatestRef.current;
+      const hasActiveSelfHostedRelay =
+        activeRelayId !== OFFICIAL_RELAY_OVERRIDE_ID &&
+        (Boolean(privateCloudLatestRef.current?.enabled) ||
+          selfHostedNodesLatestRef.current.some((node) =>
+            Boolean(node.ws_url?.trim() || node.https_url?.trim())
+          ));
+      if (!isCloudSignedIn && !hasActiveSelfHostedRelay) {
+        zeroFrameRelayFailoverHostRef.current = activeHostId;
         return false;
       }
       zeroFrameRelayFailoverHostRef.current = activeHostId;
@@ -7858,7 +7917,7 @@ export default function App() {
         notifyFrameAlive();
         const glRenderer = getRenderer();
         if (glRenderer) {
-          glRenderer.presentAndRetainVideoFrame(nextVf.frame, true);
+          glRenderer.presentAndRetainVideoFrame(nextVf.frame, true, nextVf.w, nextVf.h);
         } else {
           nextVf.frame.close();
         }
@@ -8383,6 +8442,7 @@ export default function App() {
       wsLaggingSinceMs = 0;
       wsHealthySinceMs = 0;
       wsOpenedAtMs = 0;
+      lastWsKeepaliveAtMs = 0;
       if (wsLaggingCheckTimer !== null) {
         window.clearTimeout(wsLaggingCheckTimer);
         wsLaggingCheckTimer = null;
@@ -8444,7 +8504,7 @@ export default function App() {
         now - wsOpenedAtMs > 2200
       ) {
         closeWedgedFrameSocket(
-          `frame_ws opened ${Math.round(now - wsOpenedAtMs)}ms ago with 0 binary packets (backendSeq=${backendSeq}); keeping IPC poll`
+          `frame_ws opened ${Math.round(now - wsOpenedAtMs)}ms ago with 0 media packets (backendSeq=${backendSeq}, keepalive=${lastWsKeepaliveAtMs > 0 ? "yes" : "no"}); keeping IPC poll`
         );
       }
     };
@@ -8474,6 +8534,7 @@ export default function App() {
         ws = socket;
         wsOpenedAtMs = 0;
         lastWsBinaryAtMs = 0;
+        lastWsKeepaliveAtMs = 0;
         wsLaggingSinceMs = 0;
         wsHealthySinceMs = 0;
 
@@ -8497,9 +8558,8 @@ export default function App() {
           if (ev.data instanceof ArrayBuffer) {
             const nowMsg = performance.now();
             if (ev.data.byteLength <= 1) {
-              // 0-byte / 1-byte keepalive pings refresh liveness without feeding invalid bytes
-              lastWsBinaryAtMs = nowMsg;
-              wsLaggingSinceMs = 0;
+              // 0-byte / 1-byte keepalive pings track socket liveness separately without masking missing media packets
+              lastWsKeepaliveAtMs = nowMsg;
               return;
             }
             lastWsBinaryAtMs = nowMsg;
@@ -11075,6 +11135,17 @@ export default function App() {
     [activeHost]
   );
 
+  const handleHoldVirtualHidKey = useCallback(
+    (usage: number, pressed: boolean, modifiers: number) => {
+      if (!activeHost || viewOnlyModeRef.current) return;
+      lastStageUserInputAtRef.current = performance.now();
+      void remoteApi
+        .sendRemoteHidKey(activeHost.host_id, usage, pressed, modifiers)
+        .catch(() => {});
+    },
+    [activeHost]
+  );
+
   const handleDirectText = useCallback(
     (text: string) => {
       if (!activeHost || !text || viewOnlyModeRef.current) return;
@@ -13403,6 +13474,7 @@ export default function App() {
       onToggleStickyModifier={handleToggleStickyModifier}
       onSetStickyModifiers={handleSetStickyModifiers}
       onTapVirtualHidKey={handleTapVirtualHidKey}
+      onHoldVirtualHidKey={handleHoldVirtualHidKey}
       onDirectText={handleDirectText}
       onSelectTarget={handleSelectStageTarget}
       onRefreshHosts={refreshHosts}

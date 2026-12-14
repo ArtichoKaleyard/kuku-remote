@@ -833,6 +833,8 @@ static WIN_CURSOR_CONFIG_EPOCH: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
 static WIN_FORCE_KEYFRAME_EPOCH: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
+static WIN_CAPTURE_REBIND_EPOCH: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
 static WIN_CAPTURE_RESET_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 static WIN_TOPOLOGY_EPOCH: std::sync::atomic::AtomicU64 =
@@ -1746,6 +1748,7 @@ struct WinDxgiDuplicator {
     origin_y: i32,
     width: u32,
     height: u32,
+    adapter_name: String,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -1754,6 +1757,8 @@ struct WinDxgiDuplicator {
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     staging_w: u32,
     staging_h: u32,
+    last_row_pitch: usize,
+    last_fmt_raw: i32,
     hw_pointer_visible: bool,
     saw_hw_pointer: bool,
     last_want_cursor: bool,
@@ -1762,6 +1767,16 @@ struct WinDxgiDuplicator {
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
 unsafe impl Send for WinDxgiDuplicator {}
+
+impl Drop for WinDxgiDuplicator {
+    fn drop(&mut self) {
+        self.staging = None;
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+}
 
 impl WinDxgiDuplicator {
     fn try_create(
@@ -1887,6 +1902,17 @@ impl WinDxgiDuplicator {
                 Some((device, context, duplication))
             };
 
+            let mut active_adapter_name = ad_desc_opt
+                .as_ref()
+                .map(|d| {
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
+                })
+                .unwrap_or_else(|| "Unknown GPU".into());
             let skip_self_virtual =
                 !allow_software_warp && allow_cross_adapter_idd && is_virtual_adapter;
             let mut dup_triple = if skip_self_virtual {
@@ -1903,6 +1929,7 @@ impl WinDxgiDuplicator {
                         let Ok(cand) = factory.EnumAdapters1(cand_idx) else {
                             break;
                         };
+                        let mut cand_name = String::new();
                         if let Ok(cand_desc) = cand.GetDesc1() {
                             if is_pure_software_warp_adapter_desc(&cand_desc) {
                                 continue;
@@ -1912,6 +1939,14 @@ impl WinDxgiDuplicator {
                             {
                                 continue;
                             }
+                            let end = cand_desc
+                                .Description
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(cand_desc.Description.len());
+                            cand_name = String::from_utf16_lossy(&cand_desc.Description[..end])
+                                .trim()
+                                .to_owned();
                         } else if !allow_software_warp {
                             continue;
                         }
@@ -1919,6 +1954,9 @@ impl WinDxgiDuplicator {
                             && let Some(triple) =
                                 try_dup_with(Some(&cand_base), D3D_DRIVER_TYPE_UNKNOWN)
                         {
+                            if !cand_name.is_empty() {
+                                active_adapter_name = cand_name;
+                            }
                             dup_triple = Some(triple);
                             break;
                         }
@@ -1940,6 +1978,7 @@ impl WinDxgiDuplicator {
                 origin_y: monitor.origin_y,
                 width: monitor.width,
                 height: monitor.height,
+                adapter_name: active_adapter_name,
                 factory,
                 output,
                 device,
@@ -1948,6 +1987,8 @@ impl WinDxgiDuplicator {
                 staging: None,
                 staging_w: 0,
                 staging_h: 0,
+                last_row_pitch: 0,
+                last_fmt_raw: 0,
                 hw_pointer_visible: init_hw_pointer,
                 saw_hw_pointer: false,
                 last_want_cursor: init_want_cursor,
@@ -2203,7 +2244,7 @@ impl WinDxgiDuplicator {
                 return (DxgiCaptureOutcome::Unchanged, DxgiLossReason::None, 0);
             }
 
-            let readback_opt = (|| -> Option<(u32, u32, Vec<u8>, i32)> {
+            let readback_opt = (|| -> Option<(u32, u32, Vec<u8>, i32, usize)> {
                 let res = res_opt.take()?;
                 let src_tex: ID3D11Texture2D = res.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2245,32 +2286,35 @@ impl WinDxgiDuplicator {
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .ok()?;
-                let res_frame = {
+                {
                     let _map_guard = D3d11StagingMapGuard {
                         context: &self.context,
                         texture: staging,
                         subresource: 0,
                     };
+                    let row_pitch = mapped.RowPitch as usize;
                     let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
                     let max_h = compute_win_capture_max_h(w, h, raw_max_h);
                     read_d3d11_mapped_to_rgba(
                         mapped.pData as *const u8,
-                        mapped.RowPitch as usize,
+                        row_pitch,
                         w,
                         h,
                         desc.Format,
                         max_h,
                     )
+                    .map(|(ow, oh, buf)| (ow, oh, buf, desc.Format.0, row_pitch))
                     // `_map_guard` drops HERE -> `Unmap(staging, 0)` strictly precedes `ReleaseFrame()`!
-                };
-                res_frame.map(|(ow, oh, buf)| (ow, oh, buf, desc.Format.0))
+                }
             })();
 
             drop(res_opt);
             drop(release_frame_guard);
 
             match readback_opt {
-                Some((out_w, out_h, mut rgba, fmt_raw)) => {
+                Some((out_w, out_h, mut rgba, fmt_raw, row_pitch)) => {
+                    self.last_row_pitch = row_pitch;
+                    self.last_fmt_raw = fmt_raw;
                     if want_cursor && cursor_showing && !cursor_baked_in_tex {
                         draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
                     }
@@ -2279,8 +2323,8 @@ impl WinDxgiDuplicator {
                         last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI monitor={} src={}x{} out={out_w}x{out_h} fmt={fmt_raw} sw_cursor={cursor_baked_in_tex}",
-                            monitor.id, self.staging_w, self.staging_h
+                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} pitch={row_pitch} fmt={fmt_raw} sw_cursor={cursor_baked_in_tex}",
+                            monitor.id, self.adapter_name, self.staging_w, self.staging_h
                         ),
                     );
                     let tenths =
@@ -2306,6 +2350,8 @@ struct WinDxgiState {
     last_frame_ms: u64,
     last_stall_probe_ms: u64,
     silent_stall_streak: u8,
+    rebind_pending_log: bool,
+    pending_post_stall_seed: bool,
 }
 
 // ========================================================================
@@ -2354,6 +2400,12 @@ impl Drop for WinWgcCapturer {
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+        let _ = self.d3d_winrt_dev.Close();
+        self.staging = None;
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
     }
 }
 
@@ -2572,60 +2624,65 @@ impl WinWgcCapturer {
             self.pool_h = csz.Height;
         }
         let outcome = unsafe {
-            (|| -> Option<(u32, u32, Vec<u8>)> {
-                let surface = frame.Surface().ok()?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
-                let src_tex: ID3D11Texture2D = access.GetInterface().ok()?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                src_tex.GetDesc(&mut desc);
-                let w = desc.Width;
-                let h = desc.Height;
-                if w < 16 || h < 16 {
-                    return None;
-                }
-                if self.staging.is_none() || self.staging_w != w || self.staging_h != h {
-                    let staging_desc = D3D11_TEXTURE2D_DESC {
-                        Width: w,
-                        Height: h,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: desc.Format,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut st_opt: Option<ID3D11Texture2D> = None;
-                    self.device
-                        .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
+            if let Ok(surface) = frame.Surface() {
+                let res = (|| -> Option<(u32, u32, Vec<u8>)> {
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+                    let src_tex: ID3D11Texture2D = access.GetInterface().ok()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    src_tex.GetDesc(&mut desc);
+                    let w = desc.Width;
+                    let h = desc.Height;
+                    if w < 16 || h < 16 {
+                        return None;
+                    }
+                    if self.staging.is_none() || self.staging_w != w || self.staging_h != h {
+                        let staging_desc = D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: desc.Format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_STAGING,
+                            BindFlags: 0,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        let mut st_opt: Option<ID3D11Texture2D> = None;
+                        self.device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
+                            .ok()?;
+                        self.staging = st_opt;
+                        self.staging_w = w;
+                        self.staging_h = h;
+                    }
+                    let staging = self.staging.as_ref()?;
+                    self.context.CopyResource(staging, &src_tex);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.context
+                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                         .ok()?;
-                    self.staging = st_opt;
-                    self.staging_w = w;
-                    self.staging_h = h;
-                }
-                let staging = self.staging.as_ref()?;
-                self.context.CopyResource(staging, &src_tex);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .ok()?;
-                let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                let max_h = compute_win_capture_max_h(w, h, raw_max_h);
-                let res = read_d3d11_mapped_to_rgba(
-                    mapped.pData as *const u8,
-                    mapped.RowPitch as usize,
-                    w,
-                    h,
-                    desc.Format,
-                    max_h,
-                );
-                self.context.Unmap(staging, 0);
+                    let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+                    let max_h = compute_win_capture_max_h(w, h, raw_max_h);
+                    let res = read_d3d11_mapped_to_rgba(
+                        mapped.pData as *const u8,
+                        mapped.RowPitch as usize,
+                        w,
+                        h,
+                        desc.Format,
+                        max_h,
+                    );
+                    self.context.Unmap(staging, 0);
+                    res
+                })();
+                let _ = surface.Close();
                 res
-            })()
+            } else {
+                None
+            }
         };
         let _ = frame.Close();
         match outcome {
@@ -4190,6 +4247,22 @@ pub fn prepare_virtual_display_driver(
     Ok(virtual_display_host_status())
 }
 
+const fn should_keep_auto_virtual_display_active(
+    has_live_physical: bool,
+    had_prev_primary_physical: bool,
+    headless_enabled: bool,
+    has_remote_controller: bool,
+) -> bool {
+    if has_live_physical {
+        return false;
+    }
+    if had_prev_primary_physical {
+        has_remote_controller
+    } else {
+        headless_enabled
+    }
+}
+
 pub fn restore_auto_virtual_display_if_active() {
     if cfg!(test) || !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -4238,13 +4311,18 @@ pub fn restore_auto_virtual_display_if_active() {
         }
     }
 
-    // Keep the virtual display alive on a truly headless host (0 real physical monitors)
-    // whenever headless auto-virtual-display is enabled, so DWM stays active across disconnects
-    // and unattended reconnections instead of dropping back to 0 active outputs.
-    if !has_live_physical
-        && (super::is_headless_virtual_display_enabled()
-            || (prev_primary_opt.is_some() && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)))
-    {
+    // Keep the virtual display alive ONLY when:
+    // 1. The host is truly headless (`prev_primary_opt.is_none()`) with headless mode enabled, OR
+    // 2. A physical monitor existed (`prev_primary_opt.is_some()`) and a remote controller is
+    //    still connected (`WIN_HAS_REMOTE_CONTROLLER`), so screen-off streaming stays active.
+    // Once all controllers disconnect on a host that had a physical monitor, tear down the
+    // temporary virtual display cleanly so DWM does not keep compositing an unused MttVDD head.
+    if should_keep_auto_virtual_display_active(
+        has_live_physical,
+        prev_primary_opt.is_some(),
+        super::is_headless_virtual_display_enabled(),
+        WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire),
+    ) {
         return;
     }
 
@@ -8080,6 +8158,8 @@ impl WinThreadLocalCaptureEngine {
         self.dxgi.last_frame_ms = 0;
         self.dxgi.last_stall_probe_ms = 0;
         self.dxgi.silent_stall_streak = 0;
+        self.dxgi.rebind_pending_log = false;
+        self.dxgi.pending_post_stall_seed = false;
         self.wgc.capturer = None;
         self.wgc.last_init_fail = None;
         self.wgc.stalled_monitor = None;
@@ -8174,10 +8254,28 @@ impl WinThreadLocalCaptureEngine {
         );
         match loss {
             DxgiLossReason::None => {
-                if matches!(outcome, DxgiCaptureOutcome::Frame(..)) {
+                if let DxgiCaptureOutcome::Frame(fw, fh, _) = outcome {
                     self.dxgi.last_frame_ms = win_monotonic_ms();
                     self.dxgi.silent_stall_streak = 0;
                     self.gdi.has_hash = false;
+                    if self.dxgi.rebind_pending_log {
+                        self.dxgi.rebind_pending_log = false;
+                        if let Some(ref d) = self.dxgi.duplicator {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "video.capture",
+                                &format!(
+                                    "windows DXGI rebind complete monitor={} adapter=\"{}\" src={}x{} out={fw}x{fh} pitch={} fmt={}",
+                                    monitor.id,
+                                    d.adapter_name,
+                                    d.staging_w,
+                                    d.staging_h,
+                                    d.last_row_pitch,
+                                    d.last_fmt_raw
+                                ),
+                            );
+                        }
+                    }
                 }
                 let blocked = had_emitted && matches!(outcome, DxgiCaptureOutcome::Unchanged);
                 (outcome, DxgiLossReason::None, tenths, blocked)
@@ -8258,6 +8356,7 @@ impl WinThreadLocalCaptureEngine {
                     self.dxgi.prefer_wgc_monitor_id = None;
                     self.dxgi.loss_streak = 0;
                 }
+                WIN_CAPTURE_REBIND_EPOCH.fetch_add(1, Ordering::AcqRel);
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "video.capture",
@@ -8334,10 +8433,13 @@ impl WinThreadLocalCaptureEngine {
             {
                 let mut gr: RECT = zeroed();
                 if GetWindowRect(ghwnd, &mut gr) != 0 {
-                    let x0 = (gr.left.saturating_sub(2) - monitor.origin_x).clamp(0, w);
-                    let y0 = (gr.top.saturating_sub(2) - monitor.origin_y).clamp(0, h);
-                    let x1 = (gr.right.saturating_add(2) - monitor.origin_x).clamp(0, w);
-                    let y1 = (gr.bottom.saturating_add(2) - monitor.origin_y).clamp(0, h);
+                    // Mask `GetWindowRect ± 28px` to cover DWM drop-shadow alpha fringes around
+                    // `.shadow(true)` `host-guard-banner` so shadow pixels over wallpaper never
+                    // create a false GDI-vs-DXGI silent-stall diff.
+                    let x0 = (gr.left.saturating_sub(28) - monitor.origin_x).clamp(0, w);
+                    let y0 = (gr.top.saturating_sub(28) - monitor.origin_y).clamp(0, h);
+                    let x1 = (gr.right.saturating_add(28) - monitor.origin_x).clamp(0, w);
+                    let y1 = (gr.bottom.saturating_add(28) - monitor.origin_y).clamp(0, h);
                     if x1 > x0 && y1 > y0 {
                         let raw_mut =
                             std::slice::from_raw_parts_mut(self.gdi.bits as *mut u8, total);
@@ -8500,6 +8602,7 @@ impl WinThreadLocalCaptureEngine {
         };
         if desktop_switched {
             self.release_all();
+            WIN_CAPTURE_REBIND_EPOCH.fetch_add(1, Ordering::AcqRel);
             self.post_desktop_switch_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
             if let Some(mc) = WIN_MONITOR_CACHE.get()
@@ -8509,7 +8612,9 @@ impl WinThreadLocalCaptureEngine {
             }
         }
 
-        let force_seed = !has_live_frame || returned_from_secure || desktop_switched;
+        let post_stall_seed = std::mem::replace(&mut self.dxgi.pending_post_stall_seed, false);
+        let force_seed =
+            !has_live_frame || returned_from_secure || desktop_switched || post_stall_seed;
 
         // Deterministic <5ms static-screen seed: whenever `slot.latest` is empty (initial connect,
         // reconnect after `stop_capture()`, or return from UAC/Lock-Screen) and DXGI/WGC has not
@@ -8562,10 +8667,17 @@ impl WinThreadLocalCaptureEngine {
                     // monitor sleep, Modern Standby, or GPU driver power state transition where
                     // `AcquireNextFrame` returns `DXGI_ERROR_WAIT_TIMEOUT` indefinitely even while
                     // the desktop is actively changing):
-                    // - Fast probe (`>=360ms` without DXGI frame, throttled to `220ms`) during user input.
-                    // - Background liveness probe (`>=2000ms` without DXGI frame, throttled to `1500ms`).
+                    // - In local-cursor mode (`!want_cursor && !cursor_baked`, `sw_cursor=false`),
+                    //   passive `buttons == 0` mouse movement mutates 0 DWM desktop pixels, so use
+                    //   `WIN_LAST_VISUAL_INPUT_AT_MS` (matching `WinWgcCapturer`) to avoid false
+                    //   360ms/590ms teardown probes during passive cursor hovering!
                     let now_ms = win_monotonic_ms();
-                    let last_input = WIN_LAST_INPUT_AT_MS.load(Ordering::Relaxed);
+                    let cursor_baked = LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Relaxed);
+                    let last_input = if want_cursor || cursor_baked {
+                        WIN_LAST_INPUT_AT_MS.load(Ordering::Relaxed)
+                    } else {
+                        WIN_LAST_VISUAL_INPUT_AT_MS.load(Ordering::Relaxed)
+                    };
                     let input_recent = last_input > 0 && now_ms.saturating_sub(last_input) <= 900;
                     let since_dxgi_frame = now_ms.saturating_sub(self.dxgi.last_frame_ms);
                     let since_probe = now_ms.saturating_sub(self.dxgi.last_stall_probe_ms);
@@ -8573,55 +8685,78 @@ impl WinThreadLocalCaptureEngine {
                         && since_dxgi_frame >= 360
                         && since_probe >= 220)
                         || (since_dxgi_frame >= 15_000 && since_probe >= 15_000);
-                        if should_probe_gdi {
-                            self.dxgi.last_stall_probe_ms = now_ms;
-                            if let Some((out_w, out_h, rgba, tenths)) =
-                                self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
-                            {
-                                self.dxgi.duplicator = None;
-                                self.dxgi.last_init_fail = None;
-                                if self.dxgi.loss_monitor_id == monitor.id {
-                                    self.dxgi.silent_stall_streak =
-                                        self.dxgi.silent_stall_streak.saturating_add(1);
-                                } else {
-                                    self.dxgi.loss_monitor_id = monitor.id.clone();
-                                    self.dxgi.silent_stall_streak = 1;
-                                }
-                                if !allow_cross_first && self.dxgi.silent_stall_streak >= 2 {
-                                    self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
-                                }
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Warn,
-                                    "video.capture",
-                                    &format!(
-                                        "windows DXGI silent stall on {} (idle={}ms streak={}); recovered via GDI diff + rebind",
-                                        monitor.id, since_dxgi_frame, self.dxgi.silent_stall_streak
+                    if should_probe_gdi {
+                        self.dxgi.last_stall_probe_ms = now_ms;
+                        kuku_proto::record_diag_verbose(
+                            "video.capture",
+                            &format!(
+                                "probing GDI diff for DXGI liveness on {} (idle={}ms input_recent={input_recent} want_cursor={want_cursor} sw_cursor={cursor_baked})",
+                                monitor.id, since_dxgi_frame
+                            ),
+                        );
+                        if let Some((out_w, out_h, rgba, tenths)) =
+                            self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
+                        {
+                            let (pre_w, pre_h, pre_pitch, pre_fmt, pre_adapter) =
+                                match self.dxgi.duplicator.as_ref() {
+                                    Some(d) => (
+                                        d.staging_w,
+                                        d.staging_h,
+                                        d.last_row_pitch,
+                                        d.last_fmt_raw,
+                                        d.adapter_name.clone(),
                                     ),
-                                );
-                                if HOST_GUARD_EXCLUDED.load(Ordering::Acquire) {
-                                    // Never stream the GDI probe frame with a zeroed/black `host-guard-banner`
-                                    // cutout; immediately trigger a fresh DXGI/WGC hardware capture instead!
-                                    return_pooled_rgba_vec(rgba);
-                                    if let Ok(mut ready) = wake_pair.0.lock() {
-                                        *ready = true;
-                                    }
-                                    return WinStepResult::Unchanged {
-                                        blocked_in_dxgi: true,
-                                    };
+                                    None => (0, 0, 0, 0, String::from("none")),
+                                };
+                            let gdi_stride = (monitor.width.clamp(320, 7680) as usize) * 4;
+                            let guard_excl = HOST_GUARD_EXCLUDED.load(Ordering::Acquire);
+                            self.dxgi.duplicator = None;
+                            self.dxgi.last_init_fail = None;
+                            self.dxgi.rebind_pending_log = true;
+                            WIN_CAPTURE_REBIND_EPOCH.fetch_add(1, Ordering::AcqRel);
+                            if self.dxgi.loss_monitor_id == monitor.id {
+                                self.dxgi.silent_stall_streak =
+                                    self.dxgi.silent_stall_streak.saturating_add(1);
+                            } else {
+                                self.dxgi.loss_monitor_id = monitor.id.clone();
+                                self.dxgi.silent_stall_streak = 1;
+                            }
+                            if !allow_cross_first && self.dxgi.silent_stall_streak >= 2 {
+                                self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
+                            }
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.capture",
+                                &format!(
+                                    "windows DXGI silent stall on {} (idle={}ms streak={} pre_dxgi={pre_w}x{pre_h} pitch={pre_pitch} fmt={pre_fmt} adapter=\"{pre_adapter}\" gdi_out={out_w}x{out_h} gdi_stride={gdi_stride} guard_excl={guard_excl}); recovered via GDI diff + rebind",
+                                    monitor.id, since_dxgi_frame, self.dxgi.silent_stall_streak
+                                ),
+                            );
+                            if guard_excl {
+                                // Never stream the GDI probe frame with a zeroed/black `host-guard-banner`
+                                // cutout; immediately force-seed a fresh DXGI/WGC hardware capture instead!
+                                self.dxgi.pending_post_stall_seed = true;
+                                return_pooled_rgba_vec(rgba);
+                                if let Ok(mut ready) = wake_pair.0.lock() {
+                                    *ready = true;
                                 }
-                                record_win_frame_for_screen_off_detector(
-                                    monitor.is_virtual,
-                                    &rgba,
-                                    false,
-                                );
-                                return WinStepResult::Frame {
-                                    width: out_w,
-                                    height: out_h,
-                                    rgba,
-                                    capture_tenths_ms: tenths,
+                                return WinStepResult::Unchanged {
+                                    blocked_in_dxgi: true,
                                 };
                             }
+                            record_win_frame_for_screen_off_detector(
+                                monitor.is_virtual,
+                                &rgba,
+                                false,
+                            );
+                            return WinStepResult::Frame {
+                                width: out_w,
+                                height: out_h,
+                                rgba,
+                                capture_tenths_ms: tenths,
+                            };
                         }
+                    }
                     return WinStepResult::Unchanged { blocked_in_dxgi };
                 }
             }
@@ -8764,6 +8899,8 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             last_frame_ms: 0,
             last_stall_probe_ms: 0,
             silent_stall_streak: 0,
+            rebind_pending_log: false,
+            pending_post_stall_seed: false,
         },
         wgc: WinWgcState {
             capturer: None,
@@ -9543,6 +9680,9 @@ pub fn set_max_height(max_h: u32) {
         }
         request_h264_keyframe();
     }
+}
+pub fn capture_rebind_epoch() -> u32 {
+    WIN_CAPTURE_REBIND_EPOCH.load(Ordering::Acquire)
 }
 pub fn set_capture_fps(fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(fps.clamp(8, 144), Ordering::Relaxed);
@@ -14594,5 +14734,22 @@ mod win_unit_tests {
             },
             0
         ));
+    }
+
+    #[test]
+    fn auto_virtual_display_tears_down_on_disconnect_when_physical_monitor_existed() {
+        // Truly headless host (no previous physical monitor): stays alive when headless mode is ON
+        assert!(should_keep_auto_virtual_display_active(false, false, true, false));
+        assert!(!should_keep_auto_virtual_display_active(false, false, false, false));
+
+        // Host with a sleeping/DPMS-off physical monitor (`prev_primary_opt.is_some()`):
+        // stays alive while a controller is connected, but MUST tear down once all controllers
+        // disconnect even when `headless_enabled` defaults to `true`.
+        assert!(should_keep_auto_virtual_display_active(false, true, true, true));
+        assert!(!should_keep_auto_virtual_display_active(false, true, true, false));
+
+        // Physical monitor came back online: always tear down temporary auto-VDD
+        assert!(!should_keep_auto_virtual_display_active(true, true, true, true));
+        assert!(!should_keep_auto_virtual_display_active(true, false, true, true));
     }
 }

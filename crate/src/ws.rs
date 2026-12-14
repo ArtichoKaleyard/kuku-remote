@@ -1606,7 +1606,7 @@ async fn client_ws_connect_with_caps_inner(
             })?;
             let udp_s = crate::udp_stream::connect_udp_reliable_stream(
                 peer_sock,
-                Duration::from_millis(1200),
+                Duration::from_millis(2200),
             )
             .await?;
             WsStream::Udp(udp_s)

@@ -23,6 +23,11 @@
   --shadow-lg: 0 12px 36px rgb(0 0 0 / .12);
   --ku-font: "Inter Variable", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
 }
+:root[data-theme="dark"] {
+  --bg-modal-backdrop: rgb(0 0 0 / .62);
+  --shadow-sm: 0 1px 3px rgb(0 0 0 / .38);
+  --shadow-lg: 0 16px 44px rgb(0 0 0 / .56);
+}
 :root[data-palette]:not([data-palette="obsidian-mono"]) {
   --primary: var(--nav-pill-active-bg);
   --primary-foreground: var(--nav-pill-active-text);
@@ -64,6 +69,9 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-nav-action[aria-current="page"] {
   background: color-mix(in srgb,var(--sidebar) 92%,var(--sidebar-foreground));
   font-weight: 600;
+}
+:root[data-theme="dark"] .ku-nav-action[aria-current="page"] {
+  background: color-mix(in srgb, var(--sidebar-accent) 88%, var(--sidebar-foreground));
 }
 .ku-topbar { border-bottom: 1px solid var(--border); padding: 0 24px 0 30px; gap: 4px; }
 .ku-topbar h1 { font-size: 15px; line-height: 1.4; font-weight: 600; }
@@ -128,6 +136,10 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   min-height: 298px; padding: 28px; background-color: var(--sidebar);
   background-image: radial-gradient(color-mix(in srgb,var(--foreground) 10%,transparent) .8px, transparent .95px);
   background-size: 15px 15px; background-position: center;
+}
+:root[data-theme="dark"] .ku-screen {
+  background-color: color-mix(in srgb, var(--background) 78%, var(--card));
+  background-image: radial-gradient(color-mix(in srgb, var(--foreground) 14%, transparent) .8px, transparent .95px);
 }
 .ku-screen img { position: absolute; inset: 5%; object-fit: contain; width: 90%; height: 90%; }
 .ku-picture { width: min(94%, 360px); max-height: 225px; }
@@ -308,7 +320,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-stage-toolbar .kr-pro-transport-chip { background:var(--muted); border-color:var(--border); color:var(--foreground); font-weight:500; }
 .ku-stage-toolbar .kr-pro-control-btn, .ku-stage-toolbar .kr-pro-control-btn.active { background:var(--primary); border-color:transparent; color:var(--primary-foreground); height:28px; padding-inline:9px; }
 .ku-stage-toolbar .kr-pro-control-btn:hover { opacity:.85; }
-:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:0 10px 28px rgb(0 0 0 / .12); overflow:auto; }
+:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:var(--shadow-lg); overflow:auto; }
 .ku-stage-toolbar .ku-stage-panel { width:min(408px,calc(100vw - 28px)); overflow:hidden; padding:14px; gap:14px; }
 .ku-stage-panel > [role=tablist] { flex-shrink:0; }
 .ku-stage-panel > [role=tablist] > [role=tab] { font-size:12px; padding-inline:7px; }
@@ -362,7 +374,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-classic .kr-pro-tool-btn:hover:not(:disabled), .ku-classic .kr-pro-tool-btn.selected { background:var(--muted); border-color:transparent; color:var(--foreground); }
 .ku-classic .kr-pro-section-head { font-weight:600; flex-wrap:wrap; gap:8px; }
 .ku-classic .kr-pro-display-card { color:var(--foreground); height:auto; text-align:left; white-space:normal; overflow-wrap:anywhere; min-width:0; align-items:center; gap:12px; border-color:var(--border); padding:16px; }
-.ku-classic .kr-pro-dropdown { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); box-shadow:0 8px 22px rgb(0 0 0 / .10); }
+.ku-classic .kr-pro-dropdown { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); box-shadow:var(--shadow-lg); }
 .ku-classic .kr-pro-dropdown-item { justify-content:flex-start; }
 
 
@@ -398,7 +410,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-guard-copy { flex:1 1 205px; }
 .ku-guard-copy > div { flex:1; }
 .ku-guard-icon { flex:none; width:18px; height:18px; color:var(--destructive); }
-.ku-guard-consent .ku-guard-icon { color:light-dark(#a16207,#facc15); }
+.ku-guard-consent .ku-guard-icon { color:#a16207; }
+:root[data-theme="dark"] .ku-guard-consent .ku-guard-icon { color:#facc15; }
 .ku-guard-meta { color:var(--muted-foreground); font-size:12px; margin-top:3px; flex-wrap:wrap; gap:5px; }
 .ku-guard-active .ku-guard-meta { font-size:11px; flex-wrap:nowrap; }
 .ku-guard :is([role=timer],[data-slot=badge]) { flex-shrink:0; white-space:nowrap; }
@@ -435,7 +448,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 [data-slot=dialog-overlay]:has(+.ku-decision) { z-index:94; }
 .ku-decision { z-index:95; display:flex; flex-direction:column; max-height:calc(100dvh - 32px);
   padding:0; gap:0; overflow:hidden; overflow-wrap:anywhere; }
-.ku-decision-body { position:relative; display:grid; grid-template-columns:minmax(0,1fr); padding:22px; gap:14px; overflow-y:auto; min-height:0; }
+.ku-decision-body { display:grid; grid-template-columns:minmax(0,1fr); padding:22px; gap:14px; overflow-y:auto; min-height:0; }
 .ku-decision-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; padding:16px 22px;
   border-top:1px solid var(--border); overflow:auto; max-height:50dvh; flex-shrink:0; }
 .ku-decision-actions button { min-height:34px; height:auto; white-space:normal; line-height:1.4;
@@ -452,6 +465,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-display-choice [data-slot=toggle-group] { max-width:100%; }
 .ku-display-choice button { min-height:34px; height:auto; white-space:normal; flex-shrink:1; }
 .ku-decision [data-state=on] { color:var(--primary-foreground); background:var(--primary); }
+.ku-decision-body:has(>button.absolute) { position:relative; }
 
 
 @media (max-width:520px),(max-height:680px) {
@@ -528,8 +542,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   background:var(--muted-foreground); border-radius:50%; margin-inline-end:5px; }
 .ku-mobile-dashboard .kr-status-pill.online::before { background:var(--online,#16a34a); }
 .ku-mobile-dashboard .ku-row-more { min-width:40px; height:40px; padding:0; color:var(--muted-foreground); }
-.ku-mobile-dashboard > .kr-phone-grid:not(:empty) ~ .ku-device-no-results,
-.ku-mobile-dashboard > .kr-host-group ~ .ku-device-no-results { display:none; }
+.ku-mobile-dashboard:has(.kr-swipe-row,.kr-host-group) .ku-device-no-results { display:none; }
 @media(max-width:355px) {
   .ku-mobile-header .ku-mobile-action, .ku-mobile-header .kr-mobile-avatar-btn { width:36px; }
   .ku-mobile-device-bar [data-host-privacy] { font-size:11px; }
@@ -554,7 +567,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 
 .ku-me-subbar.kr-me-subbar { background:var(--background); border-bottom:1px solid var(--border); }
 
-.kr-is-mobile .ku-transfer .kr-fm-pane[data-device-picker] { height:auto; max-height:50dvh; min-height:190px; }
+.kr-is-mobile .ku-transfer .kr-fm-pane:has(.ku-transfer-dest) { height:auto; max-height:50dvh; min-height:190px; }
 .kr-is-mobile .ku-transfer-dest { padding:16px; gap:12px; }
 .kr-is-mobile .ku-transfer-choices { text-align:left; width:100%; }
 .kr-is-mobile .ku-transfer-choices > h3 { font-size:17px; }
@@ -894,40 +907,3 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-pref-choice[data-slot=button][aria-pressed=false] { color:var(--muted-foreground); }
 .ku-pref-choice[data-slot=button][aria-pressed=true] { color:var(--foreground); background:var(--background);
   border-color:var(--input); font-weight:600; box-shadow:var(--shadow-xs); }
-
-/* Pair foreground and tint explicitly. Without color-mix Tailwind falls
-   back to the full foreground color for bg-destructive/10 as well. */
-:root[data-theme="light"] {
-  --destructive: #b91c1c;
-  --ku-danger-surface: #fef2f2;
-  --ku-danger-hover: #fee2e2;
-}
-:root[data-theme="dark"] {
-  --destructive: #ff8989;
-  --ku-danger-surface: #391f21;
-  --ku-danger-hover: #492729;
-}
-:root[data-theme] .bg-destructive\/10 { background-color: var(--ku-danger-surface); }
-:root[data-theme] .hover\:bg-destructive\/10:hover,
-:root[data-theme] .hover\:bg-destructive\/20:hover,
-:root[data-theme] [data-slot=dropdown-menu-item][data-variant=destructive]:focus {
-  background-color: var(--ku-danger-hover);
-}
-button[data-variant=destructive]:disabled { opacity: .72; }
-
-/* Browsers before individual transforms still need centered dialogs and
-   a moving switch thumb. Use the same Tailwind offsets as the native form. */
-@supports not (translate: 1px) {
-  .-translate-x-1\/2, .-translate-y-1\/2, [data-slot=switch-thumb] {
-    transform: translate(var(--tw-translate-x, 0px), var(--tw-translate-y, 0px));
-  }
-  @media (max-width: 600px) {
-    .ku-device-sheet[data-slot=dialog-content] { transform: translateX(-50%); }
-  }
-}
-@supports not (color: color-mix(in srgb, black, white)) {
-  :root[data-theme] { --bg-subtle: var(--muted); }
-  .bg-amber-500\/10 { background-color: rgba(245, 158, 11, .1); }
-  .ku-nav-action[aria-current="page"] { background: var(--sidebar-accent); }
-  .ku-transfer .kr-fm-row { border-bottom: 1px solid var(--border); }
-}

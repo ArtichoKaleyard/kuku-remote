@@ -16,6 +16,10 @@ import {
 export type { SmartClipboardWindowMinutes };
 export type MobileImeShortcutBarMode = "always" | "landscape_auto" | "never";
 
+export type MobileImeShortcutBarStyle = "standard" | "termux";
+
+export type MobilePcKeyboardLayout = "classic_2page" | "full_pc";
+
 export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
 
 export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
@@ -61,6 +65,10 @@ export interface StageShortcutPreferences {
   trackpadGesturePassthrough: boolean;
   /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
   mobileImeShortcutBarMode: MobileImeShortcutBarMode;
+  /** Visual layout style of the mobile IME auxiliary shortcut bar (`"standard"` single-row vs `"termux"` 2-row extra-keys bar). */
+  mobileImeShortcutBarStyle: MobileImeShortcutBarStyle;
+  /** Virtual PC keyboard layout in the mobile keyboard dock (`"classic_2page"` vs single-screen `"full_pc"` ANSI layout). */
+  mobilePcKeyboardLayout: MobilePcKeyboardLayout;
   /** Default screen orientation behavior when entering a remote control session on a mobile device. */
   mobileDefaultOrientation: MobileStageOrientationMode;
   /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
@@ -102,6 +110,8 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   macWinKeymapMode: "smart_hybrid",
   trackpadGesturePassthrough: true,
   mobileImeShortcutBarMode: "landscape_auto",
+  mobileImeShortcutBarStyle: "standard",
+  mobilePcKeyboardLayout: "classic_2page",
   mobileDefaultOrientation: "auto_landscape",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
@@ -140,6 +150,26 @@ export function normalizeImeShortcutBarMode(
   fallback: MobileImeShortcutBarMode
 ): MobileImeShortcutBarMode {
   if (val === "always" || val === "landscape_auto" || val === "never") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobileImeShortcutBarStyle(
+  val: unknown,
+  fallback: MobileImeShortcutBarStyle = DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarStyle
+): MobileImeShortcutBarStyle {
+  if (val === "standard" || val === "termux") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobilePcKeyboardLayout(
+  val: unknown,
+  fallback: MobilePcKeyboardLayout = DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
+): MobilePcKeyboardLayout {
+  if (val === "classic_2page" || val === "full_pc") {
     return val;
   }
   return fallback;
@@ -410,6 +440,14 @@ function normalizeStageShortcutPreferences(
       parsed.mobileImeShortcutBarMode,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarMode
     ),
+    mobileImeShortcutBarStyle: normalizeMobileImeShortcutBarStyle(
+      parsed.mobileImeShortcutBarStyle,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileImeShortcutBarStyle
+    ),
+    mobilePcKeyboardLayout: normalizeMobilePcKeyboardLayout(
+      parsed.mobilePcKeyboardLayout,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
+    ),
     mobileDefaultOrientation: normalizeMobileStageOrientationMode(
       parsed.mobileDefaultOrientation,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
@@ -504,6 +542,20 @@ export function saveStageShortcutPreferences(
             current.mobileImeShortcutBarMode
           )
         : current.mobileImeShortcutBarMode,
+    mobileImeShortcutBarStyle:
+      patch.mobileImeShortcutBarStyle !== undefined
+        ? normalizeMobileImeShortcutBarStyle(
+            patch.mobileImeShortcutBarStyle,
+            current.mobileImeShortcutBarStyle
+          )
+        : current.mobileImeShortcutBarStyle,
+    mobilePcKeyboardLayout:
+      patch.mobilePcKeyboardLayout !== undefined
+        ? normalizeMobilePcKeyboardLayout(
+            patch.mobilePcKeyboardLayout,
+            current.mobilePcKeyboardLayout
+          )
+        : current.mobilePcKeyboardLayout,
     mobileDefaultOrientation:
       patch.mobileDefaultOrientation !== undefined
         ? normalizeMobileStageOrientationMode(

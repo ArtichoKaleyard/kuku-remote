@@ -29,6 +29,8 @@ import {
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  normalizeMobileImeShortcutBarStyle,
+  normalizeMobilePcKeyboardLayout,
   resolveInitialStageDisplayPrefs,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
@@ -313,5 +315,40 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     // Corrupt stored value safely falls back to "smart_hybrid"
     store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ macWinKeymapMode: "bogus" }));
     assert.equal(loadStageShortcutPreferences().macWinKeymapMode, "smart_hybrid");
+  });
+
+  void it("preserves classic_2page & standard defaults for mobile keyboard/IME bar and persists toggles", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.mobilePcKeyboardLayout, "classic_2page");
+    assert.equal(defaults.mobileImeShortcutBarStyle, "standard");
+
+    assert.equal(normalizeMobilePcKeyboardLayout("full_pc"), "full_pc");
+    assert.equal(normalizeMobilePcKeyboardLayout("invalid"), "classic_2page");
+    assert.equal(normalizeMobileImeShortcutBarStyle("termux"), "termux");
+    assert.equal(normalizeMobileImeShortcutBarStyle("invalid"), "standard");
+
+    const updated = saveStageShortcutPreferences({
+      mobilePcKeyboardLayout: "full_pc",
+      mobileImeShortcutBarStyle: "termux",
+    });
+    assert.equal(updated.mobilePcKeyboardLayout, "full_pc");
+    assert.equal(updated.mobileImeShortcutBarStyle, "termux");
+
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.mobilePcKeyboardLayout, "full_pc");
+    assert.equal(reloaded.mobileImeShortcutBarStyle, "termux");
+
+    // Corrupt stored values fall back safely to preserved defaults
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({
+        mobilePcKeyboardLayout: "unknown_layout",
+        mobileImeShortcutBarStyle: 123,
+      })
+    );
+    const fallback = loadStageShortcutPreferences();
+    assert.equal(fallback.mobilePcKeyboardLayout, "classic_2page");
+    assert.equal(fallback.mobileImeShortcutBarStyle, "standard");
   });
 });

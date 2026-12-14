@@ -935,9 +935,14 @@ export class CrispFrameRenderer {
    * preview if active), then IMMEDIATELY closes `frame` so bounded hardware decoder output pools
    * (`Android AImageReader maxImages=3`, `Windows D3D11VA`, `VideoToolbox`) are never starved.
    */
-  public presentAndRetainVideoFrame(frame: VideoFrame, sharpen = true) {
+  public presentAndRetainVideoFrame(
+    frame: VideoFrame,
+    sharpen = true,
+    visibleW?: number,
+    visibleH?: number
+  ) {
     try {
-      this.renderVideoFrame(frame, sharpen);
+      this.renderVideoFrame(frame, sharpen, visibleW, visibleH);
     } finally {
       try {
         frame.close();
@@ -951,10 +956,26 @@ export class CrispFrameRenderer {
    * Zero-copy GPU texture upload for a hardware-decoded WebCodecs `VideoFrame`.
    * Caller retains ownership unless invoked via `presentAndRetainVideoFrame`.
    */
-  public renderVideoFrame(frame: VideoFrame, sharpen = true) {
-    const w = frame.displayWidth || frame.codedWidth;
-    const h = frame.displayHeight || frame.codedHeight;
-    if (w <= 0 || h <= 0) return;
+  public renderVideoFrame(
+    frame: VideoFrame,
+    sharpen = true,
+    visibleW?: number,
+    visibleH?: number
+  ) {
+    const rawW = frame.displayWidth || frame.codedWidth;
+    const rawH = frame.displayHeight || frame.codedHeight;
+    if (rawW <= 0 || rawH <= 0) return;
+    const cropW =
+      visibleW && visibleW > 0 && visibleW < rawW && rawW - visibleW <= 32
+        ? visibleW
+        : rawW;
+    const cropH =
+      visibleH && visibleH > 0 && visibleH < rawH && rawH - visibleH <= 32
+        ? visibleH
+        : rawH;
+    const needsMacroblockCrop = cropW < rawW || cropH < rawH;
+    const w = cropW;
+    const h = cropH;
 
     // Blit ~14fps live minimap BEFORE `VideoFrame.close()` so it works even with `preserveDrawingBuffer: false`!
     this.blitMinimapFromSource(frame as unknown as CanvasImageSource, w, h);
@@ -995,7 +1016,21 @@ export class CrispFrameRenderer {
         if (!isPix) {
           this.ctx2d.imageSmoothingQuality = "high";
         }
-        this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
+        if (needsMacroblockCrop) {
+          this.ctx2d.drawImage(
+            frame as unknown as CanvasImageSource,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            targetW,
+            targetH
+          );
+        } else {
+          this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, targetW, targetH);
+        }
       }
       if (!this.isAndroid && !this.isIos) {
         const now = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -1017,7 +1052,11 @@ export class CrispFrameRenderer {
           const offCtx = this.ensureOffscreen2dSurface(w, h);
           if (offCtx) {
             try {
-              offCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+              if (needsMacroblockCrop) {
+                offCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h, 0, 0, w, h);
+              } else {
+                offCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+              }
               this.offscreen2dHasFrame = true;
               this.offscreen2dDirtyFromMain = false;
               this.lastOffscreen2dBlitAt = now;
@@ -1041,7 +1080,7 @@ export class CrispFrameRenderer {
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     let uploadSource: TexImageSource = frame as unknown as TexImageSource;
-    if (this.webglVideoFrameUnsupported) {
+    if (this.webglVideoFrameUnsupported || needsMacroblockCrop) {
       if (!this.offscreen2dCanvas) {
         this.offscreen2dCanvas = document.createElement("canvas");
         this.offscreen2dCtx = this.offscreen2dCanvas.getContext("2d", { alpha: false });
@@ -1051,7 +1090,21 @@ export class CrispFrameRenderer {
         this.offscreen2dCanvas.height = h;
       }
       if (this.offscreen2dCtx) {
-        this.offscreen2dCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+        if (needsMacroblockCrop) {
+          this.offscreen2dCtx.drawImage(
+            frame as unknown as CanvasImageSource,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h
+          );
+        } else {
+          this.offscreen2dCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+        }
         uploadSource = this.offscreen2dCanvas;
       }
     }

@@ -1324,9 +1324,7 @@ impl LatestRemoteFrameStore {
             last_seq
         };
         if eff_last_seq == 0 {
-            hq.iter()
-                .rposition(|(f, _)| f.keyframe)
-                .is_some_and(|idx| Self::is_slice_contiguous(&hq, idx))
+            hq.iter().any(|(f, _)| f.keyframe)
         } else {
             let expected = eff_last_seq.wrapping_add(1);
             hq.iter()
@@ -1396,10 +1394,7 @@ impl LatestRemoteFrameStore {
                     && self.check_pli_rate_limit(0);
                 return (None, 0, needs_kf);
             }
-            let valid_kf_idx = hq
-                .iter()
-                .rposition(|(f, _)| f.keyframe)
-                .filter(|&idx| Self::is_slice_contiguous(&hq, idx));
+            let valid_kf_idx = hq.iter().rposition(|(f, _)| f.keyframe);
             let Some(idx) = valid_kf_idx else {
                 // Never feed an orphan P-frame or gapped GOP to a fresh WebCodecs VideoDecoder!
                 let should_pli = self.check_pli_rate_limit(0);
@@ -2202,6 +2197,7 @@ pub struct KrpRemoteClient {
     last_udp_video_rx_ms: AtomicU64,
     last_udp_video_frag_rx_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
+    tcp_video_frames_rx: AtomicU64,
     latest_qos_telemetry: RwLock<QosPipelineTelemetry>,
     rx_arrival_stats: Mutex<ClientRxArrivalStats>,
     high_tx: mpsc::UnboundedSender<OutboundItem>,
@@ -2231,6 +2227,16 @@ fn should_demote_udp_on_post_activation_drought(
         && now_ms.saturating_sub(last_v_ms) >= 2_500
         && last_frag_ms > last_v_ms
         && last_frag_ms >= act_ms.max(sub_ms)
+}
+
+#[inline]
+fn is_udp_video_demoted_at(demoted_until_ms: u64, now_ms: u64) -> bool {
+    now_ms < demoted_until_ms
+}
+
+#[inline]
+fn should_skip_udp_rebind(demoted_until_ms: u64, now_ms: u64) -> bool {
+    demoted_until_ms == u64::MAX || now_ms < demoted_until_ms
 }
 
 impl KrpRemoteClient {
@@ -3393,6 +3399,7 @@ impl KrpRemoteClient {
             last_udp_video_rx_ms: AtomicU64::new(0),
             last_udp_video_frag_rx_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
+            tcp_video_frames_rx: AtomicU64::new(0),
             latest_qos_telemetry: RwLock::new(QosPipelineTelemetry::default()),
             rx_arrival_stats: Mutex::new(ClientRxArrivalStats::default()),
             high_tx: high_tx.clone(),
@@ -3492,11 +3499,17 @@ impl KrpRemoteClient {
                                     cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_bh.clear_all_stores_reasm_inflight();
                                     let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    let tcp_frames_rx =
+                                        cli_bh.tcp_video_frames_rx.load(Ordering::Relaxed);
+                                    let host_ver =
+                                        cli_bh.host_app_version.as_deref().unwrap_or("unknown");
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round})"
+                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
+                                            cli_bh.host_platform,
+                                            cli_bh.via_relay,
                                         ),
                                     );
                                 }
@@ -3565,7 +3578,12 @@ impl KrpRemoteClient {
                     // virtual NIC / OS routing table so SD-WAN/VPN routes also achieve KRP-UDP P2P!
                     if udp_used_physical_bind && !cli_probe.udp_active.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_millis(220)).await;
-                        if cli_probe.is_connected() && !cli_probe.udp_active.load(Ordering::Relaxed)
+                        let cur_ms = session_started_at.elapsed().as_millis().max(1) as u64;
+                        let demoted_until =
+                            cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                        if cli_probe.is_connected()
+                            && !cli_probe.udp_active.load(Ordering::Relaxed)
+                            && !should_skip_udp_rebind(demoted_until, cur_ms)
                             && let Some((fb_sock, _)) =
                                 bind_connected_client_udp_socket_with_mode(ep_probe.peer_addr, false)
                                 && let Ok(mut g) = ep_probe.sock.write() {
@@ -3626,11 +3644,13 @@ impl KrpRemoteClient {
                             } else {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
                                 // Silently retry rebinding onto fresh physical/virtual NIC routes every ~6.4s
-                                // when KRP-UDP has not yet activated — and DO NOT spam Client->Host probes every
-                                // 1.6s when Host->Client UDP is blackholed (lets legacy 5s Host `peer_addr` expire!).
+                                // when KRP-UDP has not yet activated — and DO NOT rebind or spam probes
+                                // while UDP video is demoted (or permanently once `round >= 2`).
+                                let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
+                                let demoted_until =
+                                    cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed);
                                 if unactivated_ticks.is_multiple_of(4)
-                                    && cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed)
-                                        < u64::MAX
+                                    && !should_skip_udp_rebind(demoted_until, now_ms)
                                 {
                                     let prefer_phys = !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
                                     let _ = cli_probe.rebind_udp_fast_path_with_mode(prefer_phys);
@@ -3747,6 +3767,13 @@ impl KrpRemoteClient {
                         crate::udp_fast::UDP_PKT_VIDEO_FRAG
                         | crate::udp_fast::UDP_PKT_VIDEO_RTX
                         | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
+                            if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
+                                if reasm.has_inflight() {
+                                    reasm.reset();
+                                    cli_udp.frames.set_reasm_oldest_inflight_seq(0);
+                                }
+                                return;
+                            }
                             let cur_epoch = cli_udp.frames.stream_epoch();
                             if cur_epoch != *observed_reasm_epoch {
                                 *observed_reasm_epoch = cur_epoch;
@@ -3813,6 +3840,14 @@ impl KrpRemoteClient {
                             }
                         }
                         _ = tlp_tick.tick(), if reasm.has_inflight() => {
+                            let cur_mono_ms = session_started_at.elapsed().as_millis().max(1) as u64;
+                            let demoted_until =
+                                cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                            if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
+                                reasm.reset();
+                                cli_udp.frames.set_reasm_oldest_inflight_seq(0);
+                                continue;
+                            }
                             let rtt = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
                             let tlp_nacks = reasm.poll_tail_loss_nacks(Instant::now(), rtt);
                             cli_udp
@@ -4000,6 +4035,9 @@ impl KrpRemoteClient {
                                     if inner_op == crate::e2ee::E2EE_INNER_BINARY
                                         && plain.first() == Some(&OP_VIDEO_FRAME)
                                     {
+                                        cli_media
+                                            .tcp_video_frames_rx
+                                            .fetch_add(1, Ordering::Relaxed);
                                         ingest_inbound_video_packet(&cli_media, &plain);
                                     }
                                 }
@@ -4173,6 +4211,9 @@ impl KrpRemoteClient {
                             } else if bin.first() == Some(&OP_AUDIO_FRAME) {
                                 ingest_inbound_audio_packet(&client_reader, &bin);
                             } else if bin.first() == Some(&OP_VIDEO_FRAME) {
+                                client_reader
+                                    .tcp_video_frames_rx
+                                    .fetch_add(1, Ordering::Relaxed);
                                 ingest_inbound_video_packet(&client_reader, &bin);
                             }
                         }
@@ -4792,9 +4833,9 @@ impl KrpRemoteClient {
     }
 
     pub fn rebind_udp_fast_path_with_mode(&self, prefer_physical_nic: bool) -> bool {
-        if !self.is_connected()
-            || self.udp_video_demoted_until_ms.load(Ordering::Relaxed) == u64::MAX
-        {
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+        let demoted_until = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+        if !self.is_connected() || should_skip_udp_rebind(demoted_until, now_ms) {
             return false;
         }
         let Some(ref ep) = self.udp_fast_tx else {
@@ -5031,13 +5072,16 @@ impl KrpRemoteClient {
     /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
     /// emits a fresh IDR/keyframe immediately (zero RPC latency).
     pub fn request_keyframe(&self) -> Result<(), String> {
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         let act_ms = self.udp_activated_at_ms.load(Ordering::Relaxed);
         let sub_ms = self.last_stream_sub_ms.load(Ordering::Relaxed);
+        let baseline_ms = act_ms.max(sub_ms);
         let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
         let demoted_ms = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
         let flags = if (self.udp_active.load(Ordering::Relaxed)
             && act_ms > 0
-            && last_v_ms < act_ms.max(sub_ms))
+            && last_v_ms < baseline_ms
+            && now_ms.saturating_sub(baseline_ms) >= 250)
             || demoted_ms > 0
         {
             VIDEO_ACK_FLAG_UDP_LOSS_HINT
@@ -9874,5 +9918,52 @@ mod tests {
         assert_eq!(info.max_streams, 32);
         assert!(info.rule_id.is_none());
         assert!(info.last_error_code.is_none());
+    }
+
+    #[test]
+    fn initial_idr_delivered_even_when_trailing_pframe_has_gap() {
+        let store = LatestRemoteFrameStore::default();
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 10,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x11]),
+        });
+        // Trailing P-frame `seq = 12` skips `seq = 11` (in-flight on another lane/UDP).
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 12,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
+        });
+
+        assert!(
+            store.has_ready_h264_after(0),
+            "initial viewer must see ready IDR even if trailing P-frame has a gap"
+        );
+        let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(0);
+        assert!(!needs_kf);
+        assert!(!pkt.is_empty());
+        assert_eq!(next_seq, 10);
+    }
+
+    #[test]
+    fn udp_demotion_helpers_guard_rebind_and_drop() {
+        assert!(!is_udp_video_demoted_at(0, 1_000));
+        assert!(!should_skip_udp_rebind(0, 1_000));
+
+        assert!(is_udp_video_demoted_at(21_000, 1_000));
+        assert!(should_skip_udp_rebind(21_000, 1_000));
+        assert!(!is_udp_video_demoted_at(21_000, 21_000));
+        assert!(!should_skip_udp_rebind(21_000, 21_000));
+
+        assert!(is_udp_video_demoted_at(u64::MAX, 9_999_999));
+        assert!(should_skip_udp_rebind(u64::MAX, 9_999_999));
     }
 }

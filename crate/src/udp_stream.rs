@@ -69,15 +69,33 @@ pub fn is_udp_stream_packet_kind(kind: u8) -> bool {
     )
 }
 
-/// Builds a 20-byte `UDP_PKT_HOLE_PUNCH` datagram (`[b'K', b'U', 0x15, 0, nonce(8B), pad(8B)]`)
+/// Builds a 20-byte `UDP_PKT_HOLE_PUNCH` datagram (`[b'K', b'U', 0x15, 0, nonce(8B), token(8B)]`)
 /// sent from `HostUdpMux` or controller punch sockets to open stateful NAT firewall pinholes.
 pub fn build_hole_punch_probe(nonce: u64) -> [u8; 20] {
+    build_hole_punch_probe_with_token(nonce, 0)
+}
+
+/// Builds a 20-byte session-authenticated `UDP_PKT_HOLE_PUNCH` datagram with an 8-byte
+/// `punch_token` in bytes `[12..20]` (`0` for legacy unauthenticated probes).
+pub fn build_hole_punch_probe_with_token(nonce: u64, punch_token: u64) -> [u8; 20] {
     let mut pkt = [0u8; 20];
     pkt[0..2].copy_from_slice(&KRP_UDP_MAGIC);
     pkt[2] = UDP_PKT_HOLE_PUNCH;
     pkt[3] = 0;
     pkt[4..12].copy_from_slice(&nonce.to_le_bytes());
+    pkt[12..20].copy_from_slice(&punch_token.to_le_bytes());
     pkt
+}
+
+/// Extracts the 8-byte `punch_token` (`[12..20]`) from a `UDP_PKT_HOLE_PUNCH` (`0x15`) datagram.
+#[inline]
+pub fn parse_hole_punch_probe_token(pkt: &[u8]) -> Option<u64> {
+    if pkt.len() >= FIN_WIRE_LEN && pkt[0..2] == KRP_UDP_MAGIC && pkt[2] == UDP_PKT_HOLE_PUNCH {
+        let raw: [u8; 8] = pkt[12..20].try_into().ok()?;
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    }
 }
 
 /// Ephemeral pool of pre-punched controller UDP sockets keyed by peer `SocketAddr` (`TTL = 12s`).
@@ -85,34 +103,49 @@ pub fn build_hole_punch_probe(nonce: u64) -> [u8; 20] {
 /// and then `KrpRemoteClient::connect("udp://host_pub_ip:host_pub_port")` dials, it claims that
 /// exact `ctrl_punch_sock` so Port-Restricted / Symmetric NAT pinholes match 100% of the 4-tuple!
 #[allow(clippy::type_complexity)]
-static PUNCHED_CLIENT_SOCKETS: OnceLock<Mutex<Vec<(SocketAddr, Arc<UdpSocket>, Instant)>>> =
-    OnceLock::new();
+static PUNCHED_CLIENT_SOCKETS: OnceLock<
+    Mutex<Vec<(SocketAddr, Arc<UdpSocket>, Option<u64>, Instant)>>,
+> = OnceLock::new();
 
 pub fn stash_punched_client_socket(peer: SocketAddr, sock: Arc<UdpSocket>) {
+    stash_punched_client_socket_with_token(peer, sock, None);
+}
+
+pub fn stash_punched_client_socket_with_token(
+    peer: SocketAddr,
+    sock: Arc<UdpSocket>,
+    punch_token: Option<u64>,
+) {
     let pool = PUNCHED_CLIENT_SOCKETS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut g) = pool.lock() {
-        g.retain(|(p, _, ts)| *p != peer && ts.elapsed() < Duration::from_secs(12));
+        g.retain(|(p, _, _, ts)| *p != peer && ts.elapsed() < Duration::from_secs(12));
         if g.len() >= 32 {
             g.remove(0);
         }
-        g.push((peer, sock, Instant::now()));
+        g.push((peer, sock, punch_token, Instant::now()));
     }
 }
 
 pub fn take_punched_client_socket(peer: SocketAddr) -> Option<Arc<UdpSocket>> {
+    take_punched_client_socket_with_token(peer).map(|(sock, _)| sock)
+}
+
+pub fn take_punched_client_socket_with_token(
+    peer: SocketAddr,
+) -> Option<(Arc<UdpSocket>, Option<u64>)> {
     let pool = PUNCHED_CLIENT_SOCKETS.get()?;
     let mut g = pool.lock().ok()?;
-    g.retain(|(_, _, ts)| ts.elapsed() < Duration::from_secs(12));
+    g.retain(|(_, _, _, ts)| ts.elapsed() < Duration::from_secs(12));
     let pos = g
         .iter()
-        .position(|(p, _, _)| *p == peer)
-        .or_else(|| g.iter().position(|(p, _, _)| p.ip() == peer.ip()))?;
-    let taken = g.remove(pos).1;
+        .position(|(p, _, _, _)| *p == peer)
+        .or_else(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))?;
+    let (_, taken, tok, _) = g.remove(pos);
     // Never hand the same underlying kernel UDP socket to two concurrent stream dialers
     // (e.g. primary STUN port + stride prediction), preventing a secondary task from overwriting
     // `UdpSocket::connect(peer_addr)` on the primary task's live socket.
-    g.retain(|(_, s, _)| !Arc::ptr_eq(s, &taken));
-    Some(taken)
+    g.retain(|(_, s, _, _)| !Arc::ptr_eq(s, &taken));
+    Some((taken, tok))
 }
 
 /// Shared UDP socket demultiplexer for a `udp://` client session: routes `0x10..=0x14` stream
@@ -982,12 +1015,13 @@ pub async fn connect_udp_reliable_stream(
     peer_addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<UdpReliableStream> {
-    let (sock, used_punched_sock) = if let Some(punched) = take_punched_client_socket(peer_addr) {
-        // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
-        // never drops incoming `UDP_PKT_HOLE_PUNCH` / `SYN-ACK` packets from port-stride `prflx`
-        // NAT ports and `send_to` can probe `+1/-1/+2` neighbor ports from the exact punched port!
-        (punched, true)
-    } else {
+    let (sock, used_punched_sock, expected_punch_token) =
+        if let Some((punched, punch_tok)) = take_punched_client_socket_with_token(peer_addr) {
+            // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
+            // never drops incoming `UDP_PKT_HOLE_PUNCH` / `SYN-ACK` packets from port-stride `prflx`
+            // NAT ports and `send_to` can probe `+1/-1/+2` neighbor ports from the exact punched port!
+            (punched, true, punch_tok)
+        } else {
         let domain = if peer_addr.is_ipv6() {
             socket2::Domain::IPV6
         } else {
@@ -1045,7 +1079,7 @@ pub async fn connect_udp_reliable_stream(
         crate::udp_fast::tune_udp_socket_buffers(&std_udp);
         std_udp.set_nonblocking(true)?;
         let tok_udp = UdpSocket::from_std(std_udp)?;
-        (Arc::new(tok_udp), false)
+        (Arc::new(tok_udp), false, None)
     };
 
     let mut conn_id = rand::random::<u64>();
@@ -1073,7 +1107,10 @@ pub async fn connect_udp_reliable_stream(
         // Probe immediate port-stride neighbors (`+1, -1, +2`) from the exact same punched socket
         // until a live `prflx` responder port latches!
         if allow_stride_probes && !prflx_latched && cookie.is_none() {
-            let punch_probe = build_hole_punch_probe(conn_id);
+            let punch_probe = build_hole_punch_probe_with_token(
+                conn_id,
+                expected_punch_token.unwrap_or(0),
+            );
             for delta in [1i32, -1i32, 2i32] {
                 let cand_port = i32::from(peer_addr.port()) + delta;
                 if (1024..=65535).contains(&cand_port) {
@@ -1101,13 +1138,35 @@ pub async fn connect_udp_reliable_stream(
                 }
                 _ => break,
             };
-            if src.ip() != peer_addr.ip() || src.port() == 0 {
+            if src.port() == 0 || src.ip().is_unspecified() || src.ip().is_multicast() {
+                continue;
+            }
+            if let Some(pkt_tok) = parse_hole_punch_probe_token(&buf[..n]) {
+                let tok_ok = match (pkt_tok, expected_punch_token) {
+                    (tok, Some(exp)) if tok != 0 => tok == exp,
+                    (0, _) => src.ip() == peer_addr.ip(),
+                    _ => false,
+                };
+                if tok_ok && (!prflx_latched || latched_peer != src) {
+                    if latched_peer != src {
+                        cookie = None;
+                    }
+                    latched_peer = src;
+                    prflx_latched = true;
+                    let syn_now = encode_syn_packet(conn_id, cookie.as_ref());
+                    let _ = sock.send_to(&syn_now, latched_peer).await;
+                }
+                continue;
+            }
+            let ip_matches =
+                src.ip() == peer_addr.ip() || (prflx_latched && src.ip() == latched_peer.ip());
+            if !ip_matches {
                 continue;
             }
             let is_krp_magic = n >= FIN_WIRE_LEN && buf[0..2] == KRP_UDP_MAGIC;
-            if !is_krp_magic || buf[2] == UDP_PKT_HOLE_PUNCH {
-                // Peer-reflexive (`prflx`) port discovery: incoming Host hole-punch probe reveals
-                // the Host NAT's true external source port; latch and fire `SYN` directly to it!
+            if !is_krp_magic {
+                // Peer-reflexive (`prflx`) port discovery: incoming packet from expected peer IP
+                // reveals the Host NAT's true external source port; latch and fire `SYN` directly to it!
                 if !prflx_latched || latched_peer != src {
                     if latched_peer != src {
                         cookie = None;
@@ -1471,6 +1530,49 @@ mod tests {
         drop(c_stream_b);
         drop(h_stream_b);
         rx_task_b.abort();
+
+        // Part C: Authenticated `punch_token` latches `prflx` across distinct IPs (CGNAT / multi-IP
+        // Symmetric NAT) while rejecting mismatched tokens!
+        let expected_c: SocketAddr = "198.51.100.77:41000".parse().unwrap();
+        let host_sock_c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let actual_c = host_sock_c.local_addr().unwrap();
+        let (acceptor_c, mut accept_rx_c) = HostUdpStreamAcceptor::new();
+        let acc_c = Arc::clone(&acceptor_c);
+        let h_sock_c = Arc::clone(&host_sock_c);
+        let rx_task_c = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = h_sock_c.recv_from(&mut buf).await {
+                acc_c.handle_datagram(&buf[..n], peer, &h_sock_c);
+            }
+        });
+
+        let punch_tok_c = 0xDEAD_BEEF_9001_CAFEu64;
+        let client_punch_c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr_c = client_punch_c.local_addr().unwrap();
+        stash_punched_client_socket_with_token(
+            expected_c,
+            Arc::clone(&client_punch_c),
+            Some(punch_tok_c),
+        );
+
+        let wrong_sock_c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let h_punch_c = Arc::clone(&host_sock_c);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let bad_pkt = build_hole_punch_probe_with_token(1, 0x1111_2222_3333_4444);
+            let _ = wrong_sock_c.send_to(&bad_pkt, client_addr_c).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let good_pkt = build_hole_punch_probe_with_token(2, punch_tok_c);
+            let _ = h_punch_c.send_to(&good_pkt, client_addr_c).await;
+        });
+
+        let c_stream_c = connect_udp_reliable_stream(expected_c, Duration::from_secs(2))
+            .await
+            .expect("authenticated punch_token must latch cross-IP prflx");
+        assert_eq!(c_stream_c.peer_addr, actual_c);
+        let (_h_stream_c, accepted_peer_c) = accept_rx_c.recv().await.expect("accept token stream");
+        assert_eq!(accepted_peer_c, client_addr_c);
+        rx_task_c.abort();
     }
 
     #[test]

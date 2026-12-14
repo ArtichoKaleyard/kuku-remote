@@ -3,7 +3,12 @@ import { panelNavigation } from "./stagePanelKeys";
 import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
-import type { MobileImeShortcutBarMode } from "../utils/stageViewportPreferences";
+import {
+  saveStageShortcutPreferences,
+  type MobileImeShortcutBarMode,
+  type MobileImeShortcutBarStyle,
+  type MobilePcKeyboardLayout,
+} from "../utils/stageViewportPreferences";
 
 interface MobileKeyboardDockProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -11,6 +16,13 @@ interface MobileKeyboardDockProps {
   isMacTarget: boolean;
   cssRotated90?: boolean | 0 | 90 | -90;
   imeShortcutBarMode?: MobileImeShortcutBarMode;
+  imeShortcutBarStyle?: MobileImeShortcutBarStyle;
+  pcKeyboardLayout?: MobilePcKeyboardLayout;
+  onChangeImeShortcutBar?: (
+    mode: MobileImeShortcutBarMode,
+    style?: MobileImeShortcutBarStyle
+  ) => void;
+  onChangePcKeyboardLayout?: (layout: MobilePcKeyboardLayout) => void;
   isLandscape?: boolean;
   keyboardInsetPx: number;
   softKeyboardVisible?: boolean;
@@ -24,11 +36,15 @@ interface MobileKeyboardDockProps {
 }
 
 interface PcKeyDef {
+  id?: string;
   top?: string;
   main: string;
   usage: number;
   span?: number;
+  flex?: number;
   repeatable?: boolean;
+  modBit?: number;
+  action?: "combo" | "fn";
 }
 
 const MOD_BIT_CTRL = 0x01;
@@ -120,6 +136,73 @@ const ARROW_KEYS_CLUSTER: PcKeyDef[] = [
   { main: "▼", usage: 0x51, repeatable: true },
   { main: "▲", usage: 0x52, repeatable: true },
   { main: "▶", usage: 0x4f, repeatable: true },
+];
+
+const TERMUX_ROW1_KEYS: PcKeyDef[] = [
+  { main: "Esc", usage: 0x29 },
+  { main: "/", usage: 0x38 },
+  { main: "-", usage: 0x2d },
+  { main: "Home", usage: 0x4a },
+  { main: "▲", usage: 0x52, repeatable: true },
+  { main: "End", usage: 0x4d },
+  { main: "PgUp", usage: 0x4b, repeatable: true },
+  { main: "Del", usage: 0x4c, repeatable: true },
+];
+
+const FULL_PC_UTILITY_ROW: PcKeyDef[] = [
+  { id: "combo", main: "Combo", usage: 0, action: "combo", flex: 1.3 },
+  { id: "esc", main: "Esc", usage: 0x29, flex: 1 },
+  { id: "fn-toggle", main: "F1-12", usage: 0, action: "fn", flex: 1.2 },
+  { id: "prtsc", main: "PrtSc", usage: 0x46, flex: 1 },
+  { id: "ins", main: "Ins", usage: 0x49, flex: 1 },
+  { id: "del", main: "Del", usage: 0x4c, repeatable: true, flex: 1 },
+  { id: "home", main: "Home", usage: 0x4a, flex: 1 },
+  { id: "end", main: "End", usage: 0x4d, flex: 1 },
+  { id: "pgup", main: "PgUp", usage: 0x4b, repeatable: true, flex: 1 },
+  { id: "pgdn", main: "PgDn", usage: 0x4e, repeatable: true, flex: 1 },
+];
+
+const FULL_PC_ROW1: PcKeyDef[] = [
+  { top: "~", main: "`", usage: 0x35, flex: 1 },
+  { top: "!", main: "1", usage: 0x1e, flex: 1 },
+  { top: "@", main: "2", usage: 0x1f, flex: 1 },
+  { top: "#", main: "3", usage: 0x20, flex: 1 },
+  { top: "$", main: "4", usage: 0x21, flex: 1 },
+  { top: "%", main: "5", usage: 0x22, flex: 1 },
+  { top: "^", main: "6", usage: 0x23, flex: 1 },
+  { top: "&", main: "7", usage: 0x24, flex: 1 },
+  { top: "*", main: "8", usage: 0x25, flex: 1 },
+  { top: "(", main: "9", usage: 0x26, flex: 1 },
+  { top: ")", main: "0", usage: 0x27, flex: 1 },
+  { top: "_", main: "-", usage: 0x2d, flex: 1 },
+  { top: "+", main: "=", usage: 0x2e, flex: 1 },
+  { main: "⌫", usage: 0x2a, repeatable: true, flex: 1.6 },
+];
+
+const FULL_PC_ROW2: PcKeyDef[] = [
+  { main: "Tab", usage: 0x2b, repeatable: true, flex: 1.45 },
+  ...PAGE1_ROW3.map((k) => ({ ...k, flex: 1 })),
+  { top: "{", main: "[", usage: 0x2f, flex: 1 },
+  { top: "}", main: "]", usage: 0x30, flex: 1 },
+  { top: "|", main: "\\", usage: 0x31, flex: 1.15 },
+];
+
+const FULL_PC_ROW3: PcKeyDef[] = [
+  { main: "Caps", usage: 0x39, flex: 1.7 },
+  ...PAGE1_ROW4.slice(0, 9).map((k) => ({ ...k, flex: 1 })),
+  { top: ":", main: ";", usage: 0x33, flex: 1 },
+  { top: '"', main: "'", usage: 0x34, flex: 1 },
+  { main: "Enter", usage: 0x28, flex: 1.9 },
+];
+
+const FULL_PC_ROW4: PcKeyDef[] = [
+  { id: "lshift", main: "Shift", usage: 0xe1, modBit: MOD_BIT_SHIFT, flex: 1.8 },
+  ...PAGE1_ROW5.slice(0, 7).map((k) => ({ ...k, flex: 1 })),
+  { top: "<", main: ",", usage: 0x36, flex: 1 },
+  { top: ">", main: ".", usage: 0x37, flex: 1 },
+  { top: "?", main: "/", usage: 0x38, flex: 1 },
+  { main: "▲", usage: 0x52, repeatable: true, flex: 1.05 },
+  { id: "rshift", main: "Shift", usage: 0xe1, modBit: MOD_BIT_SHIFT, flex: 1.75 },
 ];
 
 const PAGE2_ROWS: Array<Array<PcKeyDef | null>> = [
@@ -302,6 +385,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     isMacTarget,
     cssRotated90 = false,
     imeShortcutBarMode = "landscape_auto",
+    imeShortcutBarStyle = "standard",
+    pcKeyboardLayout = "classic_2page",
+    onChangeImeShortcutBar,
+    onChangePcKeyboardLayout,
     isLandscape = false,
     keyboardInsetPx,
     softKeyboardVisible = false,
@@ -321,6 +408,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const [pcPage, setPcPage] = useState<0 | 1>(0);
   const [comboMode, setComboMode] = useState(false);
   const [imeFnExpanded, setImeFnExpanded] = useState(false);
+  const [fullPcFnExpanded, setFullPcFnExpanded] = useState(false);
   const [heldModMask, setHeldModMask] = useState(0);
   const [measuredVvInsetPx, setMeasuredVvInsetPx] = useState(0);
   const [isWideTabletDeck, setIsWideTabletDeck] = useState(false);
@@ -457,6 +545,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       releaseAllHeldModifiers();
       setComboMode(false);
       setImeFnExpanded(false);
+      setFullPcFnExpanded(false);
       setMeasuredVvInsetPx(0);
       composingRef.current = false;
       pendingCompositionDataRef.current = "";
@@ -571,10 +660,13 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     open,
     tab,
     showInlineImeShortcuts,
+    imeShortcutBarStyle,
+    pcKeyboardLayout,
     effectiveLandscape,
     effectiveKeyboardInsetPx,
     pcPage,
     imeFnExpanded,
+    fullPcFnExpanded,
     isWideTabletDeck,
     cssRotated90,
     onObstaclePxChange,
@@ -781,8 +873,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   });
 
   const renderPcKey = (key: PcKeyDef, extraStyle?: React.CSSProperties) => (
-    <Button variant="ghost" size="sm"
-      key={`${key.main}-${key.usage}`}
+    <Button
+      variant="ghost"
+      size="sm"
+      key={key.id ?? `${key.main}-${key.usage}`}
       type="button"
       className="kr-kuku-pckey"
       style={extraStyle}
@@ -793,8 +887,136 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     </Button>
   );
 
+  const commitImeShortcutBar = (
+    nextMode: MobileImeShortcutBarMode,
+    nextStyle?: MobileImeShortcutBarStyle
+  ) => {
+    if (onChangeImeShortcutBar) {
+      onChangeImeShortcutBar(nextMode, nextStyle);
+    } else {
+      saveStageShortcutPreferences({
+        mobileImeShortcutBarMode: nextMode,
+        ...(nextStyle !== undefined ? { mobileImeShortcutBarStyle: nextStyle } : {}),
+      });
+    }
+  };
+
+  const commitPcKeyboardLayout = (nextLayout: MobilePcKeyboardLayout) => {
+    if (onChangePcKeyboardLayout) {
+      onChangePcKeyboardLayout(nextLayout);
+    } else {
+      saveStageShortcutPreferences({ mobilePcKeyboardLayout: nextLayout });
+    }
+  };
+
+  const handleCycleImeShortcutBar = () => {
+    triggerHapticSafe("light");
+    if (!showInlineImeShortcuts) {
+      commitImeShortcutBar("always", "standard");
+    } else if (imeShortcutBarStyle === "standard") {
+      commitImeShortcutBar("always", "termux");
+    } else {
+      commitImeShortcutBar("never");
+    }
+  };
+
+  const imeQuickCycleLabel = !showInlineImeShortcuts
+    ? t("kuku.imeQuickCycleOff")
+    : imeShortcutBarStyle === "termux"
+    ? t("kuku.imeQuickCycleTermux")
+    : t("kuku.imeQuickCycleStandard");
+
   const imeActive = Boolean(softKeyboardVisible || effectiveKeyboardInsetPx > 0);
   const activeVisualModMask = (comboMode ? stickyModifiers : stickyModifiers) | heldModMask;
+
+  const fullPcRow5: PcKeyDef[] = [
+    { id: "lctrl", main: "Ctrl", usage: 0xe0, modBit: MOD_BIT_CTRL, flex: 1.25 },
+    { id: "lmeta", main: isMacTarget ? "⌘" : "Win", usage: 0xe3, modBit: MOD_BIT_META, flex: 1.15 },
+    { id: "lalt", main: isMacTarget ? "Opt" : "Alt", usage: 0xe2, modBit: MOD_BIT_ALT, flex: 1.15 },
+    { id: "space", main: "Space", usage: 0x2c, repeatable: true, flex: 4.75 },
+    { id: "ralt", main: isMacTarget ? "Opt" : "Alt", usage: 0xe2, modBit: MOD_BIT_ALT, flex: 1.15 },
+    { id: "rfn", main: "Fn", usage: 0, action: "fn", flex: 1.05 },
+    { id: "left", main: "◀", usage: 0x50, repeatable: true, flex: 1.03 },
+    { id: "down", main: "▼", usage: 0x51, repeatable: true, flex: 1.03 },
+    { id: "right", main: "▶", usage: 0x4f, repeatable: true, flex: 1.04 },
+  ];
+
+  const renderFullPcKey = (key: PcKeyDef) => {
+    const keyStyle: React.CSSProperties = {
+      flex: `${key.flex ?? 1} 1 0`,
+      minWidth: 0,
+    };
+    if (key.action === "combo") {
+      return (
+        <Button
+          variant="ghost"
+          size="sm"
+          key={key.id ?? key.main}
+          type="button"
+          aria-pressed={comboMode}
+          className={`kr-kuku-pckey kr-kuku-fullpc-fn ${comboMode ? "active" : ""}`}
+          style={keyStyle}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            triggerHapticSafe("light");
+            const next = !comboMode;
+            setComboMode(next);
+            if (!next && stickyModifiers !== heldModMaskRef.current) {
+              onSetModifiers(heldModMaskRef.current);
+            }
+          }}
+        >
+          <span className="kr-kuku-pckey-main">
+            {comboMode ? `✓ ${t("kuku.comboMode")}` : t("kuku.comboMode")}
+          </span>
+        </Button>
+      );
+    }
+    if (key.action === "fn") {
+      return (
+        <Button
+          variant="ghost"
+          size="sm"
+          key={key.id ?? key.main}
+          type="button"
+          aria-expanded={fullPcFnExpanded}
+          className={`kr-kuku-pckey kr-kuku-fullpc-fn ${fullPcFnExpanded ? "active" : ""}`}
+          style={keyStyle}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            triggerHapticSafe("light");
+            setFullPcFnExpanded((prev) => !prev);
+          }}
+        >
+          <span className="kr-kuku-pckey-main">{key.main}</span>
+        </Button>
+      );
+    }
+    if (key.modBit !== undefined) {
+      const modBit = key.modBit;
+      const isActive = (activeVisualModMask & modBit) !== 0;
+      return (
+        <Button
+          variant="ghost"
+          size="sm"
+          key={key.id ?? `${key.main}-${key.usage}`}
+          type="button"
+          aria-pressed={isActive}
+          className={`kr-kuku-pckey kr-kuku-fullpc-mod ${isActive ? "active" : ""}`}
+          style={keyStyle}
+          onPointerDown={(e) => handlePcModifierPointerDown(e, modBit, key.usage)}
+          onPointerUp={(e) => handlePcModifierPointerUp(e, modBit, key.usage)}
+          onPointerCancel={() => handlePcModifierPointerCancel(modBit, key.usage)}
+          onLostPointerCapture={() => handlePcModifierPointerCancel(modBit, key.usage)}
+        >
+          <span className="kr-kuku-pckey-main">{key.main}</span>
+        </Button>
+      );
+    }
+    return renderPcKey(key, keyStyle);
+  };
 
   const quickBarBtnBaseStyle: React.CSSProperties = {
     height: 30,
@@ -1005,8 +1227,11 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               className="kr-kuku-kbd-tabs"
               role="group"
               aria-label={t("stage.mobileKeyboard")}
+              style={!showInlineImeShortcuts ? { gap: 14 } : undefined}
             >
-              <Button variant="ghost" size="sm"
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 aria-pressed={tab === "ime"}
                 className={`kr-kuku-kbd-tab ${tab === "ime" ? "active" : ""}`}
@@ -1022,7 +1247,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 {t("kuku.imeTab")}
               </Button>
               {!showInlineImeShortcuts && (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   aria-pressed={tab === "shortcuts"}
                   className={`kr-kuku-kbd-tab ${tab === "shortcuts" ? "active" : ""}`}
@@ -1036,7 +1263,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   {t("kuku.shortcutsTab")}
                 </Button>
               )}
-              <Button variant="ghost" size="sm"
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 aria-pressed={tab === "pc"}
                 className={`kr-kuku-kbd-tab ${tab === "pc" ? "active" : ""}`}
@@ -1050,20 +1279,72 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 {t("kuku.pcKbdTab")}
               </Button>
             </div>
-            <Button variant="ghost" size="sm"
-              type="button"
-              aria-label={t("desk.remoteCloseKeyboard")}
-              className="kr-kuku-kbd-close"
-              style={isUltraCompactImeHeader ? { width: 22, height: 22, fontSize: 11 } : undefined}
-              onClick={() => {
-                stopKeyRepeat();
-                releaseAllHeldModifiers();
-                imeRef.current?.blur();
-                onClose();
-              }}
-            >
-              <X />
-            </Button>
+            <div className="kr-kuku-kbd-header-actions">
+              {tab === "pc" ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  aria-pressed={pcKeyboardLayout === "full_pc"}
+                  className={`kr-kuku-kbd-mode-pill ${
+                    pcKeyboardLayout === "full_pc" ? "active" : ""
+                  }`}
+                  style={isUltraCompactImeHeader ? { height: 22, fontSize: 10.5 } : undefined}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
+                  onClick={() => {
+                    triggerHapticSafe("light");
+                    stopKeyRepeat();
+                    commitPcKeyboardLayout(
+                      pcKeyboardLayout === "full_pc" ? "classic_2page" : "full_pc"
+                    );
+                  }}
+                >
+                  <span>⇄</span>
+                  <span>
+                    {pcKeyboardLayout === "full_pc"
+                      ? t("kuku.pcKbdLayoutFull")
+                      : t("kuku.pcKbdLayoutClassic")}
+                  </span>
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  aria-pressed={showInlineImeShortcuts}
+                  className={`kr-kuku-kbd-mode-pill ${
+                    showInlineImeShortcuts && imeShortcutBarStyle === "termux" ? "active" : ""
+                  }`}
+                  style={isUltraCompactImeHeader ? { height: 22, fontSize: 10.5 } : undefined}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    if (tab === "ime") e.preventDefault();
+                  }}
+                  onClick={handleCycleImeShortcutBar}
+                >
+                  <span>{imeQuickCycleLabel}</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                aria-label={t("desk.remoteCloseKeyboard")}
+                className="kr-kuku-kbd-close"
+                style={isUltraCompactImeHeader ? { width: 22, height: 22, fontSize: 11 } : undefined}
+                onClick={() => {
+                  stopKeyRepeat();
+                  releaseAllHeldModifiers();
+                  imeRef.current?.blur();
+                  onClose();
+                }}
+              >
+                <X />
+              </Button>
+            </div>
           </div>
         );
       })()}
@@ -1079,16 +1360,26 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   aria-label={t("desk.remoteFnKeys")}
                   style={{
                     display: "grid",
-                    gridTemplateColumns: isWideTabletDeck
-                      ? "repeat(15, minmax(0, 1fr))"
-                      : "repeat(5, minmax(0, 1fr))",
+                    gridTemplateColumns:
+                      imeShortcutBarStyle === "termux"
+                        ? isWideTabletDeck || effectiveLandscape
+                          ? "repeat(13, minmax(0, 1fr))"
+                          : "repeat(7, minmax(0, 1fr))"
+                        : isWideTabletDeck
+                        ? "repeat(15, minmax(0, 1fr))"
+                        : "repeat(5, minmax(0, 1fr))",
                     gap: 4,
                     padding: "5px 6px 2px",
                   }}
-                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
                 >
                   {FUNCTION_KEYS_F1_F12.map((fnKey) => (
-                    <Button variant="ghost" size="sm"
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       key={fnKey.usage}
                       type="button"
                       style={quickBarBtnBaseStyle}
@@ -1097,113 +1388,253 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                       {fnKey.main}
                     </Button>
                   ))}
-                  <Button variant="ghost" size="sm"
-                    type="button"
-                    style={quickBarBtnBaseStyle}
-                    {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
-                  >
-                    Del
-                  </Button>
-                  <Button variant="ghost" size="sm"
-                    type="button"
-                    style={quickBarBtnBaseStyle}
-                    {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
-                  >
-                    Home
-                  </Button>
-                  <Button variant="ghost" size="sm"
-                    type="button"
-                    style={quickBarBtnBaseStyle}
-                    {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
-                  >
-                    End
-                  </Button>
+                  {imeShortcutBarStyle === "termux" ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      style={quickBarBtnBaseStyle}
+                      {...bindRepeatablePointerHandlers({ main: "Ins", usage: 0x49 })}
+                    >
+                      Ins
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        style={quickBarBtnBaseStyle}
+                        {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
+                      >
+                        Del
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        style={quickBarBtnBaseStyle}
+                        {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
+                      >
+                        Home
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        style={quickBarBtnBaseStyle}
+                        {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
+                      >
+                        End
+                      </Button>
+                    </>
+                  )}
                 </div>
               )}
 
-              <div
-                role="toolbar"
-                aria-label={t("desk.remoteQuickKeys")}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
-                  gap: 4,
-                  padding: "5px 6px",
-                }}
-                onPointerDown={(e) => {
-                  // Keep hidden `<textarea>` focused so tapping quick keys never collapses iOS soft keyboard!
-                  e.stopPropagation();
-                }}
-              >
-                <Button variant="ghost" size="sm"
-                  type="button"
-                  style={quickBarBtnBaseStyle}
-                  {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
+              {imeShortcutBarStyle === "termux" ? (
+                <div
+                  role="toolbar"
+                  aria-label="Termux Extra Keys"
+                  className="kr-kuku-termux-bar"
+                  onPointerDown={(e) => {
+                    // Keep hidden `<textarea>` focused so tapping extra keys never collapses native IME!
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
                 >
-                  Esc
-                </Button>
-                <Button variant="ghost" size="sm"
-                  type="button"
-                  style={quickBarBtnBaseStyle}
-                  {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
-                >
-                  Tab
-                </Button>
-
-                {[
-                  { bit: MOD_BIT_CTRL, label: "Ctrl" },
-                  { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
-                  { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
-                  { bit: MOD_BIT_SHIFT, label: "Shift" },
-                ].map((mod) => {
-                  const active = (activeVisualModMask & mod.bit) !== 0;
-                  return (
-                    <Button variant="ghost" size="sm"
-                      key={mod.bit}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(8, minmax(0, 1fr))",
+                      gap: 4,
+                    }}
+                  >
+                    {TERMUX_ROW1_KEYS.map((key) => (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        key={key.main}
+                        type="button"
+                        style={quickBarBtnBaseStyle}
+                        {...bindRepeatablePointerHandlers(key)}
+                      >
+                        {key.main}
+                      </Button>
+                    ))}
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(10, minmax(0, 1fr))",
+                      gap: 4,
+                    }}
+                  >
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
-                      aria-pressed={active}
-                      style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                      style={quickBarBtnBaseStyle}
+                      {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
+                    >
+                      Tab
+                    </Button>
+                    {[
+                      { bit: MOD_BIT_CTRL, label: "Ctrl" },
+                      { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
+                      { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
+                      { bit: MOD_BIT_SHIFT, label: "Shift" },
+                    ].map((mod) => {
+                      const active = (activeVisualModMask & mod.bit) !== 0;
+                      return (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          key={mod.bit}
+                          type="button"
+                          aria-pressed={active}
+                          style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.preventDefault();
+                            toggleImeQuickModifier(mod.bit);
+                          }}
+                        >
+                          {mod.label}
+                        </Button>
+                      );
+                    })}
+                    {[
+                      ARROW_KEYS_CLUSTER[0],
+                      ARROW_KEYS_CLUSTER[1],
+                      ARROW_KEYS_CLUSTER[3],
+                      { main: "PgDn", usage: 0x4e, repeatable: true },
+                    ].map((nav) => (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        key={nav.usage}
+                        type="button"
+                        style={quickBarBtnBaseStyle}
+                        {...bindRepeatablePointerHandlers(nav)}
+                      >
+                        {nav.main}
+                      </Button>
+                    ))}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      aria-expanded={imeFnExpanded}
+                      style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         e.preventDefault();
-                        toggleImeQuickModifier(mod.bit);
+                        triggerHapticSafe("light");
+                        setImeFnExpanded((prev) => !prev);
                       }}
                     >
-                      {mod.label}
+                      Fn
                     </Button>
-                  );
-                })}
-
-                {ARROW_KEYS_CLUSTER.map((arrow) => (
-                  <Button variant="ghost" size="sm"
-                    key={arrow.usage}
-                    type="button"
-                    style={quickBarBtnBaseStyle}
-                    {...bindRepeatablePointerHandlers(arrow)}
-                  >
-                    {arrow.main}
-                  </Button>
-                ))}
-
-                <Button variant="ghost" size="sm"
-                  type="button"
-                  aria-expanded={imeFnExpanded}
-                  style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  role="toolbar"
+                  aria-label={t("desk.remoteQuickKeys")}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
+                    gap: 4,
+                    padding: "5px 6px",
+                  }}
                   onPointerDown={(e) => {
+                    // Keep hidden `<textarea>` focused so tapping quick keys never collapses iOS soft keyboard!
                     e.stopPropagation();
-                    e.preventDefault();
-                    triggerHapticSafe("light");
-                    setImeFnExpanded((prev) => !prev);
                   }}
                 >
-                  Fn
-                </Button>
-              </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
+                  >
+                    Esc
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    style={quickBarBtnBaseStyle}
+                    {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
+                  >
+                    Tab
+                  </Button>
+
+                  {[
+                    { bit: MOD_BIT_CTRL, label: "Ctrl" },
+                    { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
+                    { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
+                    { bit: MOD_BIT_SHIFT, label: "Shift" },
+                  ].map((mod) => {
+                    const active = (activeVisualModMask & mod.bit) !== 0;
+                    return (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        key={mod.bit}
+                        type="button"
+                        aria-pressed={active}
+                        style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          toggleImeQuickModifier(mod.bit);
+                        }}
+                      >
+                        {mod.label}
+                      </Button>
+                    );
+                  })}
+
+                  {ARROW_KEYS_CLUSTER.map((arrow) => (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      key={arrow.usage}
+                      type="button"
+                      style={quickBarBtnBaseStyle}
+                      {...bindRepeatablePointerHandlers(arrow)}
+                    >
+                      {arrow.main}
+                    </Button>
+                  ))}
+
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    aria-expanded={imeFnExpanded}
+                    style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      triggerHapticSafe("light");
+                      setImeFnExpanded((prev) => !prev);
+                    }}
+                  >
+                    Fn
+                  </Button>
+                </div>
+              )}
             </>
           )}
 
           {!imeActive && (
-            <Button variant="ghost" size="sm"
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               className="kr-kuku-ime-reopen"
               onClick={focusHiddenIme}
@@ -1271,7 +1702,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               ].map((mod) => {
                 const active = (activeVisualModMask & mod.bit) !== 0;
                 return (
-                  <Button variant="ghost" size="sm"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     key={mod.bit}
                     type="button"
                     aria-pressed={active}
@@ -1292,7 +1725,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 { main: "Del", usage: 0x4c, repeatable: true },
                 { main: "⌫", usage: 0x2a, repeatable: true },
               ].map((key) => (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={key.usage}
                   type="button"
                   style={scBtnStyle}
@@ -1312,7 +1747,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {commonCombos.map((combo) => (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={combo.label}
                   type="button"
                   style={scBtnStyle}
@@ -1327,7 +1764,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   {combo.label}
                 </Button>
               ))}
-              <Button variant="ghost" size="sm"
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 style={scBtnStyle}
                 {...bindRepeatablePointerHandlers({ main: "Enter", usage: 0x28 })}
@@ -1345,7 +1784,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {navKeys.map((nav) => (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={nav.usage}
                   type="button"
                   style={scBtnStyle}
@@ -1368,7 +1809,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {FUNCTION_KEYS_F1_F12.map((fnKey) => (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={fnKey.usage}
                   type="button"
                   style={{
@@ -1386,8 +1829,32 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         );
       })()}
 
-      {/* Mode 2: Translucent Desktop PC Keyboard (Full Single-View on iPad >= 700px, 2-Page Swipable on Phone) */}
-      {tab === "pc" && (
+      {/* Mode 2: Translucent Desktop PC Keyboard (Full ANSI PC Layout OR Classic 2-Page Swipable) */}
+      {tab === "pc" && pcKeyboardLayout === "full_pc" && (
+        <div className="kr-kuku-pc-deck kr-kuku-fullpc-deck">
+          <div className="kr-kuku-fullpc-scroll">
+            <div className="kr-kuku-fullpc-grid">
+              <div className="kr-kuku-fullpc-row kr-kuku-fullpc-util-row">
+                {FULL_PC_UTILITY_ROW.map((key) => renderFullPcKey(key))}
+              </div>
+              {fullPcFnExpanded && (
+                <div className="kr-kuku-fullpc-row kr-kuku-fullpc-fn-strip">
+                  {FUNCTION_KEYS_F1_F12.map((fnKey) =>
+                    renderPcKey(fnKey, { flex: "1 1 0", minWidth: 0 })
+                  )}
+                </div>
+              )}
+              <div className="kr-kuku-fullpc-row">{FULL_PC_ROW1.map(renderFullPcKey)}</div>
+              <div className="kr-kuku-fullpc-row">{FULL_PC_ROW2.map(renderFullPcKey)}</div>
+              <div className="kr-kuku-fullpc-row">{FULL_PC_ROW3.map(renderFullPcKey)}</div>
+              <div className="kr-kuku-fullpc-row">{FULL_PC_ROW4.map(renderFullPcKey)}</div>
+              <div className="kr-kuku-fullpc-row">{fullPcRow5.map(renderFullPcKey)}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "pc" && pcKeyboardLayout !== "full_pc" && (
         <div
           className="kr-kuku-pc-deck"
           onTouchStart={(e) => {
@@ -1416,7 +1883,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         >
           {/* Top Modifier Bar: Combo Mode + Esc/Tab (on wide) + Control / Shift / Option / Cmd */}
           <div className="kr-kuku-mod-row">
-            <Button variant="ghost" size="sm"
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               aria-pressed={comboMode}
               className={`kr-kuku-combo-toggle ${comboMode ? "checked" : ""}`}
@@ -1434,7 +1903,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
             {isWideTabletDeck && (
               <>
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   className="kr-kuku-mod-btn"
                   style={{ flex: "0 0 52px" }}
@@ -1442,7 +1913,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 >
                   Esc
                 </Button>
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   className="kr-kuku-mod-btn"
                   style={{ flex: "0 0 52px" }}
@@ -1461,7 +1934,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             ].map((mod) => {
               const isActive = (activeVisualModMask & mod.bit) !== 0;
               return (
-                <Button variant="ghost" size="sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={mod.bit}
                   type="button"
                   aria-pressed={isActive}
@@ -1530,7 +2005,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
           {/* Name each page so function keys are discoverable without swiping. */}
           <div {...panelNavigation} className="kr-kuku-page-dots">
-            <Button variant="ghost" size="sm"
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               aria-label={t("desk.remoteLetterKeys")}
               aria-pressed={pcPage === 0}
@@ -1539,8 +2016,12 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 stopKeyRepeat();
                 setPcPage(0);
               }}
-            >ABC</Button>
-            <Button variant="ghost" size="sm"
+            >
+              ABC
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               aria-label={t("desk.remoteNavigationKeys")}
               aria-pressed={pcPage === 1}
@@ -1549,7 +2030,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 stopKeyRepeat();
                 setPcPage(1);
               }}
-            >F1–F12 · ↑↓</Button>
+            >
+              F1–F12 · ↑↓
+            </Button>
           </div>
         </div>
       )}

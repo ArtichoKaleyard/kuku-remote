@@ -53,7 +53,6 @@ export default defineConfig(async () => ({
   build: {
     target: ["es2020", "safari14", "chrome87"],
     cssTarget: ["safari14", "chrome87"],
-    cssMinify: "lightningcss",
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -65,7 +64,20 @@ export default defineConfig(async () => ({
           }
           // A shared control may be used by both a dialog and the workspace.
           // Avoid assigning UI primitives to the first feature that imports them.
-          if (id.includes("/src/components/ui/") || id.includes("/src/lib/utils")) {
+          if (
+            id.includes("/src/components/ui/") ||
+            id.includes("/src/lib/utils") ||
+            id.includes("/src/components/stagePanelKeys") ||
+            id.includes("/src/components/DecisionDialog") ||
+            id.includes("/src/components/KrSelect") ||
+            id.includes("/src/components/Icons") ||
+            id.includes("/src/components/WirelessSecondDisplayModal") ||
+            id.includes("node_modules/lucide-react/") ||
+            id.includes("node_modules/radix-ui/") ||
+            id.includes("node_modules/@radix-ui/") ||
+            id.includes("node_modules/class-variance-authority/") ||
+            id.includes("node_modules/cn/")
+          ) {
             return "ui-primitives";
           }
           if (id.includes("/src/i18n/")) {
@@ -93,7 +105,7 @@ export default defineConfig(async () => ({
           ) {
             return "remote-mobile-hud";
           }
-          if (id.includes("/src/utils/")) {
+          if (id.includes("/src/utils/") || id.includes("/src/api/")) {
             return "remote-utils";
           }
         },

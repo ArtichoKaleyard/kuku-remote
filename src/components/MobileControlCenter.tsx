@@ -2118,6 +2118,118 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 );
               })()}
 
+              {(() => {
+                const currentImeBarStyle =
+                  stagePrefs.mobileImeShortcutBarStyle ?? "standard";
+                const imeStyleOptions = [
+                  { mode: "standard" as const, label: t("kuku.imeShortcutBarStyleStandard") },
+                  { mode: "termux" as const, label: t("kuku.imeShortcutBarStyleTermux") },
+                ];
+                return (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>
+                        {t("kuku.imeShortcutBarStyleTitle")}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--muted-foreground)",
+                          marginTop: 2,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {t("kuku.imeShortcutBarStyleDesc")}
+                      </div>
+                    </div>
+                    <div className="kr-kuku-segmented">
+                      {imeStyleOptions.map((opt) => {
+                        const active = currentImeBarStyle === opt.mode;
+                        return (
+                          <Button variant="ghost" size="sm"
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={active}
+                            className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                            style={{ height: 34, fontSize: 12 }}
+                            onClick={() => {
+                              const next = saveStageShortcutPreferences({
+                                mobileImeShortcutBarStyle: opt.mode,
+                              });
+                              setStagePrefs(next);
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                            )}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {(() => {
+                const currentPcLayout =
+                  stagePrefs.mobilePcKeyboardLayout ?? "classic_2page";
+                const pcLayoutOptions = [
+                  { mode: "classic_2page" as const, label: t("kuku.pcKbdLayoutClassic") },
+                  { mode: "full_pc" as const, label: t("kuku.pcKbdLayoutFull") },
+                ];
+                return (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>
+                        {t("kuku.pcKbdLayoutTitle")}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--muted-foreground)",
+                          marginTop: 2,
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {t("kuku.pcKbdLayoutDesc")}
+                      </div>
+                    </div>
+                    <div className="kr-kuku-segmented">
+                      {pcLayoutOptions.map((opt) => {
+                        const active = currentPcLayout === opt.mode;
+                        return (
+                          <Button variant="ghost" size="sm"
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={active}
+                            className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                            style={{ height: 34, fontSize: 12 }}
+                            onClick={() => {
+                              const next = saveStageShortcutPreferences({
+                                mobilePcKeyboardLayout: opt.mode,
+                              });
+                              setStagePrefs(next);
+                            }}
+                          >
+                            <span>{opt.label}</span>
+                            {active && (
+                              <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                            )}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {isDesktopTarget && (
                 <>
                   <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>

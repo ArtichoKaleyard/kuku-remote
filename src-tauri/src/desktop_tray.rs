@@ -71,6 +71,22 @@ fn invalidate_tray_menu_cache() {
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
+#[cfg(not(mobile))]
+pub(crate) const HOST_GUARD_COLLAPSED_EVENT: &str = "host-guard-collapsed-changed";
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn resolve_host_guard_layout(
+    has_pending_approval: bool,
+    requested_collapsed: bool,
+) -> (bool, f64, f64) {
+    if has_pending_approval {
+        (false, 476.0, 96.0)
+    } else if requested_collapsed {
+        (true, 172.0, 36.0)
+    } else {
+        (false, 476.0, 58.0)
+    }
+}
 
 pub fn is_quitting() -> bool {
     ALLOW_APP_EXIT.load(Ordering::SeqCst)
@@ -509,16 +525,13 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 &guard_banner_mode,
             );
             if should_show_guard {
-                if has_pending_approval {
-                    GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                if has_pending_approval && GUARD_COLLAPSED.swap(false, Ordering::SeqCst) {
+                    let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                 }
-                let (target_w, target_h) = if has_pending_approval {
-                    (476.0, 96.0)
-                } else if GUARD_COLLAPSED.load(Ordering::SeqCst) {
-                    (172.0, 36.0)
-                } else {
-                    (476.0, 58.0)
-                };
+                let (effective_collapsed, target_w, target_h) = resolve_host_guard_layout(
+                    has_pending_approval,
+                    GUARD_COLLAPSED.load(Ordering::SeqCst),
+                );
                 let cur_work_hash = current_primary_work_hash(&app_clone);
                 let session_just_started = !WAS_GUARD_VISIBLE.swap(true, Ordering::SeqCst);
                 let pending_changed =
@@ -544,6 +557,9 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                             let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
                         }
+                        if session_just_started || pending_changed {
+                            let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
+                        }
                     }
                 } else if !GUARD_SPAWNING.swap(true, Ordering::SeqCst) {
                     // CRITICAL: Never call `WebviewWindowBuilder::build()` synchronously on the
@@ -566,6 +582,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
                             }
+                            let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
                             return;
                         }
                         let built = crate::apply_windows_webview2_browser_args(
@@ -618,18 +635,17 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             if !live_show {
                                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
+                                GUARD_COLLAPSED.store(false, Ordering::SeqCst);
                                 #[cfg(target_os = "windows")]
                                 crate::desktop_host::platform::register_host_guard_hwnd(0);
                                 let _ = win.hide();
+                                let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                                 return;
                             }
-                            let (live_w, live_h) = if live_pending {
-                                (476.0, 96.0)
-                            } else if GUARD_COLLAPSED.load(Ordering::SeqCst) {
-                                (172.0, 36.0)
-                            } else {
-                                (476.0, 58.0)
-                            };
+                            let (live_collapsed, live_w, live_h) = resolve_host_guard_layout(
+                                live_pending,
+                                GUARD_COLLAPSED.load(Ordering::SeqCst),
+                            );
                             let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                                 live_w, live_h,
                             )));
@@ -642,17 +658,21 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
                             }
+                            let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, live_collapsed);
                         }
                     });
                 }
             } else {
-                WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
+                let was_visible = WAS_GUARD_VISIBLE.swap(false, Ordering::SeqCst);
                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
-                GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                let was_collapsed = GUARD_COLLAPSED.swap(false, Ordering::SeqCst);
                 #[cfg(target_os = "windows")]
                 crate::desktop_host::platform::register_host_guard_hwnd(0);
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
                     let _ = win.hide();
+                }
+                if was_visible || was_collapsed {
+                    let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                 }
             }
         });
@@ -861,6 +881,11 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
+            if !WAS_GUARD_VISIBLE.load(Ordering::SeqCst) {
+                GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
+                return;
+            }
             let has_pending = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
@@ -875,17 +900,12 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                     }
                 })
                 .unwrap_or(false);
-            let effective_collapsed = if has_pending { false } else { collapsed };
+            let (effective_collapsed, next_w, next_h) =
+                resolve_host_guard_layout(has_pending, collapsed);
             GUARD_COLLAPSED.store(effective_collapsed, Ordering::SeqCst);
+            let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
             let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
                 return;
-            };
-            let (next_w, next_h) = if has_pending {
-                (476.0, 96.0)
-            } else if effective_collapsed {
-                (172.0, 36.0)
-            } else {
-                (476.0, 58.0)
             };
             let monitor = win
                 .current_monitor()
@@ -947,7 +967,7 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_show_host_guard_banner;
+    use super::{resolve_host_guard_layout, should_show_host_guard_banner};
 
     #[test]
     fn guard_banner_visibility_respects_lan_silent_and_pending_approval() {
@@ -968,5 +988,13 @@ mod tests {
         // Explicit `"always_show"` & `"always_silent"` overrides.
         assert!(should_show_host_guard_banner(false, 1, true, "always_show"));
         assert!(!should_show_host_guard_banner(false, 1, false, "always_silent"));
+    }
+
+    #[test]
+    fn guard_banner_layout_resolves_expanded_collapsed_and_pending_dimensions() {
+        assert_eq!(resolve_host_guard_layout(false, false), (false, 476.0, 58.0));
+        assert_eq!(resolve_host_guard_layout(false, true), (true, 172.0, 36.0));
+        assert_eq!(resolve_host_guard_layout(true, false), (false, 476.0, 96.0));
+        assert_eq!(resolve_host_guard_layout(true, true), (false, 476.0, 96.0));
     }
 }

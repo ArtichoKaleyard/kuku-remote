@@ -166,6 +166,9 @@ pub fn is_trusted_local_origin(origin_hdr: Option<&str>) -> bool {
     lower == "tauri://localhost"
         || lower == "http://tauri.localhost"
         || lower == "https://tauri.localhost"
+        || lower == "kukuota://localhost"
+        || lower == "http://kukuota.localhost"
+        || lower == "https://kukuota.localhost"
         || lower == "resource://rawfile"
         || lower.starts_with("resource://rawfile/")
         || lower == "app://kuku.localhost"
@@ -473,6 +476,7 @@ async fn handle_ws_client(
         if cur_stream_epoch != observed_stream_epoch {
             observed_stream_epoch = cur_stream_epoch;
             last_seq = 0;
+            last_kf_req = std::time::Instant::now();
         }
 
         if active_frames.has_h264_frames() {
@@ -529,6 +533,12 @@ async fn handle_ws_client(
                 }
                 last_ws_keepalive_at = std::time::Instant::now();
                 last_seq = pkt_seq;
+            } else if last_seq == 0
+                && client.is_slot_subscribed(slot)
+                && last_kf_req.elapsed() >= Duration::from_millis(400)
+            {
+                let _ = client.request_keyframe();
+                last_kf_req = std::time::Instant::now();
             }
         }
 
@@ -867,6 +877,9 @@ mod tests {
         ));
         assert!(is_trusted_local_origin(None));
         assert!(is_trusted_local_origin(Some("tauri://localhost")));
+        assert!(is_trusted_local_origin(Some("kukuota://localhost")));
+        assert!(is_trusted_local_origin(Some("http://kukuota.localhost")));
+        assert!(is_trusted_local_origin(Some("https://kukuota.localhost")));
         assert!(is_trusted_local_origin(Some("resource://rawfile")));
         assert!(is_trusted_local_origin(Some("app://kuku.localhost")));
         assert!(is_trusted_local_origin(Some("http://localhost:1420")));
@@ -1152,13 +1165,28 @@ mod tests {
         }
 
         let mut ws1_video_frames = 0usize;
+        let ws1_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while ws1_video_frames < 10 {
-            let (op, payload) = tokio::time::timeout(
-                Duration::from_secs(2),
+            let (op, payload) = tokio::time::timeout_at(
+                ws1_deadline,
                 read_server_ws_frame(&mut ws1),
             )
             .await
-            .expect("ws1 read timeout")
+            .unwrap_or_else(|e| {
+                let ring_seqs: Vec<(u32, bool)> = host
+                    .ring
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(s, k, _)| (*s, *k))
+                    .collect();
+                panic!(
+                    "ws1 deadline exceeded: ws1_video_frames={ws1_video_frames} last_delivered={} latest_seq={:?} epoch={} ring={ring_seqs:?} err={e:?}",
+                    client.frames.last_delivered_h264_seq(),
+                    client.frames.latest_seq(),
+                    client.frames.stream_epoch(),
+                );
+            })
             .expect("ws1 read frame");
             if op == 0x2
                 && payload.len() > 20
@@ -1199,13 +1227,28 @@ mod tests {
 
         let mut ws2_seqs = Vec::new();
         let mut first_video_payload = Vec::new();
+        let ws2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while ws2_seqs.len() < 6 {
-            let (op, payload) = tokio::time::timeout(
-                Duration::from_secs(3),
+            let (op, payload) = tokio::time::timeout_at(
+                ws2_deadline,
                 read_server_ws_frame(&mut ws2),
             )
             .await
-            .expect("ws2 read timeout")
+            .unwrap_or_else(|e| {
+                let ring_seqs: Vec<(u32, bool)> = host
+                    .ring
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(s, k, _)| (*s, *k))
+                    .collect();
+                panic!(
+                    "ws2 deadline exceeded: ws2_seqs={ws2_seqs:?} last_delivered={} latest_seq={:?} epoch={} ring={ring_seqs:?} err={e:?}",
+                    client.frames.last_delivered_h264_seq(),
+                    client.frames.latest_seq(),
+                    client.frames.stream_epoch(),
+                );
+            })
             .expect("ws2 read frame");
             if op == 0x2
                 && payload.len() > 20

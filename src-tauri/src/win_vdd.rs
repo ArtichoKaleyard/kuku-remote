@@ -141,13 +141,15 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-/// Selects the best real hardware GPU description (`DXGI_ADAPTER_DESC1::Description`) for
-/// `MttVDD`'s `<gpu><friendlyname>` binding so dual-GPU laptops bind to the primary high-VRAM
-/// GPU instead of an unpredictable `default` or WARP/virtual adapter.
-/// Each candidate tuple is `(vendor_id, device_id, dedicated_video_memory_bytes, flags, description)`.
+/// Selects the active primary DWM output's hardware GPU adapter (when output topology is
+/// available) or falls back to `"default"` on ambiguous multi-GPU topologies so `MttVDD` avoids
+/// pinning a mismatched discrete GPU that triggers cross-adapter DWM copies and `dwm.exe` memory
+/// growth.
+/// Each candidate tuple is
+/// `(vendor_id, device_id, dedicated_video_memory_bytes, flags, has_primary_dwm_output, has_attached_output, description)`.
 #[cfg(any(target_os = "windows", test))]
-pub fn select_preferred_gpu_friendly_name_from_candidates(
-    candidates: &[(u32, u32, u64, u32, String)],
+pub fn select_preferred_gpu_for_dwm_candidates(
+    candidates: &[(u32, u32, u64, u32, bool, bool, String)],
 ) -> String {
     const SOFTWARE_ADAPTER_FLAG: u32 = 2;
     const VIRTUAL_PATTERNS: &[&str] = &[
@@ -168,8 +170,8 @@ pub fn select_preferred_gpu_friendly_name_from_candidates(
         "dummy",
     ];
 
-    let mut best: Option<(u8, u64, &str)> = None;
-    for (vendor_id, device_id, vram, flags, desc) in candidates {
+    let mut hw_adapters: Vec<(bool, bool, &str)> = Vec::new();
+    for (vendor_id, device_id, _vram, flags, is_primary, is_attached, desc) in candidates {
         let trimmed = desc.trim();
         if trimmed.is_empty() {
             continue;
@@ -185,25 +187,45 @@ pub fn select_preferred_gpu_friendly_name_from_candidates(
         if VIRTUAL_PATTERNS.iter().any(|pat| low.contains(pat)) {
             continue;
         }
-        // Prefer discrete hardware GPU vendors (NVIDIA/AMD/Intel/Qualcomm) with highest VRAM.
-        let vendor_tier: u8 = match *vendor_id {
-            0x10DE | 0x1002 => 3, // NVIDIA / AMD
-            0x8086 | 0x5143 | 0x4D4F_4351 => 2, // Intel / Qualcomm
-            _ => 1,
-        };
-        let replace = match best {
-            None => true,
-            Some((best_tier, best_vram, _)) => {
-                *vram > best_vram || (*vram == best_vram && vendor_tier > best_tier)
-            }
-        };
-        if replace {
-            best = Some((vendor_tier, *vram, trimmed));
-        }
+        hw_adapters.push((*is_primary, *is_attached, trimmed));
     }
 
-    best.map(|(_, _, name)| name.to_owned())
-        .unwrap_or_else(|| "default".to_owned())
+    if let Some((_, _, primary_name)) = hw_adapters.iter().find(|(is_primary, _, _)| *is_primary) {
+        return (*primary_name).to_owned();
+    }
+    let attached: Vec<&str> = hw_adapters
+        .iter()
+        .filter(|(_, is_attached, _)| *is_attached)
+        .map(|(_, _, name)| *name)
+        .collect();
+    if attached.len() == 1 {
+        return attached[0].to_owned();
+    }
+    if hw_adapters.len() == 1 && attached.is_empty() {
+        return hw_adapters[0].2.to_owned();
+    }
+    "default".to_owned()
+}
+
+/// Legacy 5-tuple helper preserved for callers/tests without DXGI output topology; delegates to
+/// [`select_preferred_gpu_for_dwm_candidates`] so multi-GPU hosts default to `"default"` instead of
+/// blindly pinning a discrete GPU across adapters.
+#[cfg(any(target_os = "windows", test))]
+pub fn select_preferred_gpu_friendly_name_from_candidates(
+    candidates: &[(u32, u32, u64, u32, String)],
+) -> String {
+    let expanded: Vec<(u32, u32, u64, u32, bool, bool, String)> = candidates
+        .iter()
+        .map(|(v, d, mem, f, desc)| (*v, *d, *mem, *f, false, false, desc.clone()))
+        .collect();
+    select_preferred_gpu_for_dwm_candidates(&expanded)
+}
+
+/// Returns `true` when Windows supports `IddCx >= 1.4` D3D12 SwapChain (`MttVDD 26.12.3` default)
+/// on Windows 10 2004+ / Windows 11 (`build >= 19041`, or unknown `0`).
+#[cfg(any(target_os = "windows", test))]
+pub const fn should_enable_d3d12_swapchain_for_build(os_build: u32) -> bool {
+    os_build == 0 || os_build >= 19_041
 }
 
 /// Returns `true` when requesting `desired_count == 0` on a KuKu-managed `MttVDD` installation,
@@ -222,14 +244,29 @@ pub fn effective_vdd_xml_monitor_count(desired_count: u32) -> u32 {
 }
 
 /// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
-/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D11-compatible SwapChain
-/// (`<D3D12SwapChain>false</D3D12SwapChain>`), explicit hardware GPU binding, and any extra custom
-/// `(w, h, hz)` mode requested by the remote tablet / desktop controller.
+/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D12 SwapChain on Windows 10
+/// 2004+ / Windows 11 (`<D3D12SwapChain>true</D3D12SwapChain>` matching `MttVDD 26.12.3` default),
+/// primary DWM GPU binding (`default` when ambiguous), and any extra custom `(w, h, hz)` mode
+/// requested by the remote tablet / desktop controller.
 #[cfg(any(target_os = "windows", test))]
 pub fn render_vdd_settings_xml(
     count: u32,
     custom_modes: &[(u32, u32, u32)],
     gpu_friendly_name: Option<&str>,
+) -> String {
+    #[cfg(target_os = "windows")]
+    let d3d12_swapchain = should_enable_d3d12_swapchain_for_build(imp::detect_windows_os_build());
+    #[cfg(not(target_os = "windows"))]
+    let d3d12_swapchain = true;
+    render_vdd_settings_xml_with_swapchain(count, custom_modes, gpu_friendly_name, d3d12_swapchain)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn render_vdd_settings_xml_with_swapchain(
+    count: u32,
+    custom_modes: &[(u32, u32, u32)],
+    gpu_friendly_name: Option<&str>,
+    d3d12_swapchain: bool,
 ) -> String {
     let clamped_count = effective_vdd_xml_monitor_count(count);
     let gpu_name = gpu_friendly_name
@@ -312,7 +349,7 @@ pub fn render_vdd_settings_xml(
         <EdidCeaOverride>false</EdidCeaOverride>\n\
     </edid>\n\
     <iddcx>\n\
-        <D3D12SwapChain>false</D3D12SwapChain>\n\
+        <D3D12SwapChain>{d3d12_swapchain}</D3D12SwapChain>\n\
         <VirtualI2c>false</VirtualI2c>\n\
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
     </iddcx>\n\
@@ -1208,7 +1245,7 @@ mod imp {
 
     pub fn detect_preferred_windows_gpu_friendly_name() -> String {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        let mut candidates: Vec<(u32, u32, u64, u32, String)> = Vec::new();
+        let mut candidates: Vec<(u32, u32, u64, u32, bool, bool, String)> = Vec::new();
         unsafe {
             if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
                 for idx in 0..16u32 {
@@ -1222,18 +1259,36 @@ mod imp {
                             .position(|&c| c == 0)
                             .unwrap_or(desc.Description.len());
                         let name = String::from_utf16_lossy(&desc.Description[..end]);
+                        let mut has_primary_dwm_output = false;
+                        let mut has_attached_output = false;
+                        let mut out_idx = 0u32;
+                        while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                            out_idx += 1;
+                            if let Ok(odesc) = output.GetDesc()
+                                && odesc.AttachedToDesktop.as_bool()
+                            {
+                                has_attached_output = true;
+                                if odesc.DesktopCoordinates.left == 0
+                                    && odesc.DesktopCoordinates.top == 0
+                                {
+                                    has_primary_dwm_output = true;
+                                }
+                            }
+                        }
                         candidates.push((
                             desc.VendorId,
                             desc.DeviceId,
                             desc.DedicatedVideoMemory as u64,
                             desc.Flags,
+                            has_primary_dwm_output,
+                            has_attached_output,
                             name,
                         ));
                     }
                 }
             }
         }
-        select_preferred_gpu_friendly_name_from_candidates(&candidates)
+        select_preferred_gpu_for_dwm_candidates(&candidates)
     }
 
     pub fn detect_windows_os_build() -> u32 {
@@ -2022,6 +2077,25 @@ mod imp {
         } else {
             // Fast path: `MttVDD` named pipe is already live!
             if is_mtt_vdd_pipe_reachable() {
+                if !elevated
+                    && let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
+                        "",
+                        width,
+                        height,
+                        refresh_rate,
+                        desired_count,
+                    )
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "ensure_vdd fast_path_pipe uac_bridge_ok elapsed_ms={} desired_count={desired_count}",
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                    return Ok(());
+                }
                 let xml_changed = if elevated {
                     sync_mtt_vdd_settings_on_disk(
                         desired_count,
@@ -2029,14 +2103,7 @@ mod imp {
                         false,
                     )
                 } else {
-                    crate::win_service::uac_bridge_provision_vdd(
-                        "",
-                        width,
-                        height,
-                        refresh_rate,
-                        desired_count,
-                    )
-                    .is_some_and(|r| r.is_ok())
+                    false
                 };
                 let reload_ok = if xml_changed {
                     send_mtt_vdd_pipe_command("RELOAD_DRIVER")
@@ -2575,10 +2642,23 @@ mod tests {
         );
         assert!(xml.contains("<count>1</count>"));
         assert!(xml.contains("<friendlyname>NVIDIA GeForce RTX 4070 &amp; Ti</friendlyname>"));
-        assert!(xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
+        assert!(xml.contains("<D3D12SwapChain>true</D3D12SwapChain>"));
         assert!(xml.contains("<width>2360</width>"));
         assert!(xml.contains("<height>1640</height>"));
         assert!(xml.contains("<refresh_rate>120</refresh_rate>"));
+
+        assert!(!should_enable_d3d12_swapchain_for_build(17_763));
+        assert!(should_enable_d3d12_swapchain_for_build(19_041));
+        assert!(should_enable_d3d12_swapchain_for_build(22_631));
+        assert!(should_enable_d3d12_swapchain_for_build(0));
+        let legacy_xml = render_vdd_settings_xml_with_swapchain(
+            1,
+            &[],
+            None,
+            should_enable_d3d12_swapchain_for_build(17_763),
+        );
+        assert!(legacy_xml.contains("<friendlyname>default</friendlyname>"));
+        assert!(legacy_xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
 
         // Duplicate mode injection should be a no-op (`None`)
         assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2360, 1640, 120).is_none());
@@ -2590,8 +2670,8 @@ mod tests {
     }
 
     #[test]
-    fn select_preferred_gpu_prefers_discrete_hw_and_skips_warp_and_virtual_adapters() {
-        // Dual-GPU laptop: Intel iGPU + NVIDIA dGPU + WARP + MttVDD
+    fn select_preferred_gpu_prefers_primary_dwm_or_default_and_skips_warp_and_virtual() {
+        // Dual-GPU laptop without output topology: returns "default" instead of blindly pinning dGPU
         let dual = vec![
             (0x8086, 0x46A6, 128 * 1024 * 1024, 0, "Intel(R) Iris(R) Xe Graphics".into()),
             (0x10DE, 0x2782, 12 * 1024 * 1024 * 1024, 0, "NVIDIA GeForce RTX 4070 Ti".into()),
@@ -2600,6 +2680,27 @@ mod tests {
         ];
         assert_eq!(
             select_preferred_gpu_friendly_name_from_candidates(&dual),
+            "default"
+        );
+
+        // Dual-GPU laptop where Intel iGPU owns the active primary DWM output: binds to Intel iGPU
+        let dual_igpu_primary = vec![
+            (0x8086, 0x46A6, 128 * 1024 * 1024, 0, true, true, "Intel(R) Iris(R) Xe Graphics".into()),
+            (0x10DE, 0x2782, 12 * 1024 * 1024 * 1024, 0, false, false, "NVIDIA GeForce RTX 4070 Ti".into()),
+            (0x1414, 0x008C, 0, 2, false, false, "Microsoft Basic Render Driver".into()),
+        ];
+        assert_eq!(
+            select_preferred_gpu_for_dwm_candidates(&dual_igpu_primary),
+            "Intel(R) Iris(R) Xe Graphics"
+        );
+
+        // Single physical GPU: binds directly to that GPU
+        let single = vec![
+            (0x10DE, 0x2782, 12 * 1024 * 1024 * 1024, 0, "NVIDIA GeForce RTX 4070 Ti".into()),
+            (0x1414, 0x008C, 0, 2, "Microsoft Basic Render Driver".into()),
+        ];
+        assert_eq!(
+            select_preferred_gpu_friendly_name_from_candidates(&single),
             "NVIDIA GeForce RTX 4070 Ti"
         );
 

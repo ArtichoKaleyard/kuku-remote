@@ -41,13 +41,13 @@ Usage:
   curl -fsSL https://remote.kukuvm.com/install.sh | sudo bash -s -- [OPTIONS]
 
 Modes:
-  (default)        Auto-detect: installs Desktop GUI (.deb on Debian/Ubuntu,
+  (default)        Auto-detect: installs Desktop GUI (.deb on Debian/Ubuntu/Kylin/Deepin,
                    .AppImage on Fedora/Arch/RHEL) + CLI when a desktop environment
-                   is detected on x86_64; otherwise installs Headless Server Agent
-                   (static binary + systemd service) + CLI.
+                   is detected (and glibc >= 2.35 + webkit2gtk-4.1 on aarch64);
+                   otherwise installs Headless Server Agent (static binary + systemd) + CLI.
   --desktop        Install Linux Desktop GUI client (auto-picks .deb or .AppImage) + CLI
-  --deb            Install Debian / Ubuntu (.deb) package + CLI (x86_64)
-  --appimage       Install Universal (.AppImage) desktop bundle to /opt/kuku-remote + CLI (x86_64)
+  --deb            Install Debian / Ubuntu / Kylin / Deepin (.deb) package + CLI (x86_64 / aarch64)
+  --appimage       Install Universal (.AppImage) desktop bundle to /opt/kuku-remote + CLI (x86_64 / aarch64)
   --agent, --server
                    Install Headless Zero-SSH Server Agent (kuku-remote-agent, x86_64/aarch64) + CLI
   --cli            Install only the standalone `kuku` CLI (`kuku remote` & `kuku mcp stdio`)
@@ -191,6 +191,56 @@ is_debian_like() {
   command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1
 }
 
+has_glibc_ge_235() {
+  local raw=""
+  if command -v getconf >/dev/null 2>&1; then
+    raw="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+  fi
+  if [[ -z "$raw" ]] && command -v ldd >/dev/null 2>&1; then
+    raw="$(ldd --version 2>&1 | head -n 1 || true)"
+  fi
+  if printf '%s' "$raw" | grep -qi 'musl'; then
+    return 1
+  fi
+  local ver major minor
+  ver="$(printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+' | tail -n 1 || true)"
+  [[ -n "$ver" ]] || return 1
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  (( 10#$major > 2 || (10#$major == 2 && 10#$minor >= 35) ))
+}
+
+has_webkit2gtk_41() {
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libwebkit2gtk-4\.1\.so'; then
+    return 0
+  fi
+  if ls /usr/lib/libwebkit2gtk-4.1.so* /usr/lib64/libwebkit2gtk-4.1.so* /usr/lib/*-linux-gnu/libwebkit2gtk-4.1.so* >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+can_install_webkit2gtk_41_via_apt() {
+  is_debian_like && command -v apt-cache >/dev/null 2>&1 && apt-cache show libwebkit2gtk-4.1-0 >/dev/null 2>&1
+}
+
+arm64_gui_supported() {
+  local target_fmt="${1:-auto}"
+  if ! has_glibc_ge_235; then
+    return 1
+  fi
+  if has_webkit2gtk_41; then
+    return 0
+  fi
+  if [[ ( "$target_fmt" == "deb" || "$target_fmt" == "auto" ) && "$USER_MODE" -eq 0 ]] && can_install_webkit2gtk_41_via_apt; then
+    return 0
+  fi
+  return 1
+}
+
 fetch_url_to_file() {
   local url="$1" dest="$2"
   if command -v curl >/dev/null 2>&1; then
@@ -260,36 +310,63 @@ if [[ "$MODE" == "uninstall" ]]; then
   run_uninstall
 fi
 
-# Resolve effective mode when MODE == "auto" or "desktop"
+# Resolve effective mode when MODE == "auto", "desktop", "deb", or "appimage"
 if [[ "$MODE" == "auto" ]]; then
-  if [[ "$ARCH" == "x86_64" ]] && has_desktop_environment; then
-    if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
-      MODE="deb"
+  if has_desktop_environment; then
+    if [[ "$ARCH" == "x86_64" ]]; then
+      if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
+        MODE="deb"
+      else
+        MODE="appimage"
+      fi
+    elif [[ "$ARCH" == "aarch64" ]] && arm64_gui_supported "auto"; then
+      if [[ "$USER_MODE" -eq 0 ]] && is_debian_like && { has_webkit2gtk_41 || can_install_webkit2gtk_41_via_apt; }; then
+        MODE="deb"
+      elif has_webkit2gtk_41; then
+        MODE="appimage"
+      else
+        log_warn "ARM64 Desktop GUI requires libwebkit2gtk-4.1 on this host; falling back to static musl kuku-remote-agent-linux-aarch64."
+        MODE="agent"
+      fi
     else
-      MODE="appimage"
+      if [[ "$ARCH" == "aarch64" ]]; then
+        log_warn "ARM64 Desktop GUI requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+      fi
+      MODE="agent"
     fi
   else
     MODE="agent"
   fi
 elif [[ "$MODE" == "desktop" ]]; then
-  if [[ "$ARCH" != "x86_64" ]]; then
-    log_warn "Linux GUI desktop package is currently x86_64-only (detected ${ARCH}); switching to Headless Agent + CLI (--agent)."
-    MODE="agent"
-  elif [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
-    MODE="deb"
-  else
-    MODE="appimage"
+  if [[ "$ARCH" == "x86_64" ]]; then
+    if [[ "$USER_MODE" -eq 0 ]] && is_debian_like; then
+      MODE="deb"
+    else
+      MODE="appimage"
+    fi
+  elif [[ "$ARCH" == "aarch64" ]]; then
+    if [[ "$USER_MODE" -eq 0 ]] && is_debian_like && arm64_gui_supported "deb"; then
+      MODE="deb"
+    elif arm64_gui_supported "appimage"; then
+      MODE="appimage"
+    else
+      log_warn "Linux ARM64 Desktop GUI requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+      MODE="agent"
+    fi
   fi
-fi
-
-if [[ ( "$MODE" == "deb" || "$MODE" == "appimage" ) && "$ARCH" != "x86_64" ]]; then
-  log_err "Mode '--${MODE}' requires x86_64 Linux (detected ${ARCH}). Use '--agent' for ARM64 headless server/CLI support."
-  exit 1
 fi
 
 if [[ "$MODE" == "deb" && "$USER_MODE" -eq 1 ]]; then
   log_warn "'--deb' requires root dpkg access; switching to rootless '--appimage' under ${OPT_DIR}."
   MODE="appimage"
+fi
+
+if [[ "$MODE" == "deb" && "$ARCH" == "aarch64" ]] && ! arm64_gui_supported "deb"; then
+  log_warn "Linux ARM64 Desktop GUI (.deb) requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+  MODE="agent"
+elif [[ "$MODE" == "appimage" && "$ARCH" == "aarch64" ]] && ! arm64_gui_supported "appimage"; then
+  log_warn "Linux ARM64 Desktop GUI (.AppImage) requires glibc >= 2.35 and libwebkit2gtk-4.1; falling back to static musl kuku-remote-agent-linux-aarch64."
+  MODE="agent"
 fi
 
 CACHE_TS="$(date +%s)"
@@ -312,16 +389,17 @@ for item in rels:
         continue
     plat = str(item.get("platform") or "").strip().lower()
     ver = str(item.get("version") or "").strip()
-    if plat in ("linux-x64", "linux-deb", "linux-agent") and ver:
+    if plat in ("linux-x64", "linux-deb", "linux-arm64", "linux-arm64-deb", "linux-agent") and ver:
         by_plat.setdefault(plat, ver)
-for preferred in ("linux-x64", "linux-deb", "linux-agent"):
+prefs = ("linux-arm64", "linux-arm64-deb", "linux-x64", "linux-deb", "linux-agent") if """'"$ARCH"'" == "aarch64" else ("linux-x64", "linux-deb", "linux-agent")
+for preferred in prefs:
     if preferred in by_plat:
         print(by_plat[preferred])
         break
 ' 2>/dev/null || true)"
     fi
     if [[ -z "$RESOLVED_VER" ]]; then
-      RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | tr -d '\r\n' | tr '{' '\n' | grep -E '"platform"[[:space:]]*:[[:space:]]*"linux-(x64|deb|agent)"' | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 || true)"
+      RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | tr -d '\r\n' | tr '{' '\n' | grep -E '"platform"[[:space:]]*:[[:space:]]*"linux-(x64|deb|arm64|arm64-deb|agent)"' | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 || true)"
     fi
   fi
 else
@@ -411,44 +489,55 @@ install_binary_file() {
 if [[ "$MODE" == "deb" ]]; then
   DEB_FILE="KuKu-Remote-linux-${DEB_ARCH}.deb"
   DEB_TMP="${TMP_WORK}/${DEB_FILE}"
+  REQ_DEB=1
+  [[ "$ARCH" == "aarch64" ]] && REQ_DEB=0
   log_info "Downloading Debian/Ubuntu desktop package (${DEB_FILE})..."
-  download_verified_artifact "$DEB_FILE" "$DEB_TMP" 1
-  log_info "Installing ${DEB_FILE} via apt/dpkg..."
-  DEB_OK=0
-  if $SUDO apt-get install -y "$DEB_TMP"; then
-    DEB_OK=1
+  if ! download_verified_artifact "$DEB_FILE" "$DEB_TMP" "$REQ_DEB"; then
+    log_warn "ARM64 .deb package (${DEB_FILE}) is not published for ${RESOLVED_VER:-latest}; falling back to static musl kuku-remote-agent-linux-aarch64 + systemd service."
+    MODE="agent"
   else
-    $SUDO apt-get update -qq || true
-    if $SUDO dpkg -i "$DEB_TMP" && $SUDO apt-get install -f -y; then
+    log_info "Installing ${DEB_FILE} via apt/dpkg..."
+    DEB_OK=0
+    if $SUDO apt-get install -y "$DEB_TMP"; then
       DEB_OK=1
-    elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-app >/dev/null 2>&1; then
-      DEB_OK=1
+    else
+      $SUDO apt-get update -qq || true
+      if $SUDO dpkg -i "$DEB_TMP" && $SUDO apt-get install -f -y; then
+        DEB_OK=1
+      elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-app >/dev/null 2>&1; then
+        DEB_OK=1
+      fi
+    fi
+    if [[ "$DEB_OK" -eq 1 ]] && command -v kuku-remote-app >/dev/null 2>&1 && kuku-remote-app --version >/dev/null 2>&1; then
+      log_ok "Installed KuKu Remote Desktop (.deb)."
+    else
+      log_warn "Desktop GUI (.deb) lacks compatible GTK/WebKit/GLIBC libraries on this host; rolling back partial dpkg entry and continuing with static musl kuku-remote-agent + systemd service."
+      $SUDO dpkg --purge kuku-remote-app >/dev/null 2>&1 || true
+      $SUDO apt-get install -f -y >/dev/null 2>&1 || true
+      MODE="agent"
     fi
   fi
-  if [[ "$DEB_OK" -eq 1 ]] && command -v kuku-remote-app >/dev/null 2>&1 && kuku-remote-app --version >/dev/null 2>&1; then
-    log_ok "Installed KuKu Remote Desktop (.deb)."
-  else
-    log_warn "Desktop GUI (.deb) lacks compatible GTK/WebKit/GLIBC libraries on this host; rolling back partial dpkg entry and continuing with static musl kuku-remote-agent + systemd service."
-    $SUDO dpkg --purge kuku-remote-app >/dev/null 2>&1 || true
-    $SUDO apt-get install -f -y >/dev/null 2>&1 || true
-    MODE="agent"
-  fi
 elif [[ "$MODE" == "appimage" ]]; then
-  APPIMG_FILE="KuKu-Remote-linux-x86_64.AppImage"
+  APPIMG_FILE="KuKu-Remote-linux-${ARCH}.AppImage"
   APPIMG_TMP="${TMP_WORK}/${APPIMG_FILE}"
+  REQ_APPIMG=1
+  [[ "$ARCH" == "aarch64" ]] && REQ_APPIMG=0
   log_info "Downloading Universal Linux AppImage (${APPIMG_FILE})..."
-  download_verified_artifact "$APPIMG_FILE" "$APPIMG_TMP" 1
-  install_binary_file "$APPIMG_TMP" "${OPT_DIR}/KuKu-Remote.AppImage"
+  if ! download_verified_artifact "$APPIMG_FILE" "$APPIMG_TMP" "$REQ_APPIMG"; then
+    log_warn "ARM64 AppImage (${APPIMG_FILE}) is not published for ${RESOLVED_VER:-latest}; falling back to static musl kuku-remote-agent-linux-aarch64 + systemd service."
+    MODE="agent"
+  else
+    install_binary_file "$APPIMG_TMP" "${OPT_DIR}/KuKu-Remote.AppImage"
 
-  WRAPPER_TMP="${TMP_WORK}/kuku-remote-wrapper"
-  cat > "$WRAPPER_TMP" <<EOF
+    WRAPPER_TMP="${TMP_WORK}/kuku-remote-wrapper"
+    cat > "$WRAPPER_TMP" <<EOF
 #!/usr/bin/env bash
 exec "${OPT_DIR}/KuKu-Remote.AppImage" "\$@"
 EOF
-  install_binary_file "$WRAPPER_TMP" "${BIN_DIR}/kuku-remote"
+    install_binary_file "$WRAPPER_TMP" "${BIN_DIR}/kuku-remote"
 
-  DESKTOP_TMP="${TMP_WORK}/kuku-remote.desktop"
-  cat > "$DESKTOP_TMP" <<EOF
+    DESKTOP_TMP="${TMP_WORK}/kuku-remote.desktop"
+    cat > "$DESKTOP_TMP" <<EOF
 [Desktop Entry]
 Name=KuKu Remote
 Name[zh_CN]=KuKu 远程
@@ -459,14 +548,15 @@ Type=Application
 Categories=Network;RemoteAccess;Utility;
 StartupWMClass=kuku-remote-app
 EOF
-  if [[ "$USER_MODE" -eq 1 ]]; then
-    mkdir -p "$DESKTOP_DIR"
-    install -m 0644 "$DESKTOP_TMP" "${DESKTOP_DIR}/kuku-remote.desktop"
-  else
-    $SUDO mkdir -p "$DESKTOP_DIR"
-    $SUDO install -m 0644 "$DESKTOP_TMP" "${DESKTOP_DIR}/kuku-remote.desktop"
+    if [[ "$USER_MODE" -eq 1 ]]; then
+      mkdir -p "$DESKTOP_DIR"
+      install -m 0644 "$DESKTOP_TMP" "${DESKTOP_DIR}/kuku-remote.desktop"
+    else
+      $SUDO mkdir -p "$DESKTOP_DIR"
+      $SUDO install -m 0644 "$DESKTOP_TMP" "${DESKTOP_DIR}/kuku-remote.desktop"
+    fi
+    log_ok "Installed KuKu Remote AppImage to ${OPT_DIR}/KuKu-Remote.AppImage (${BIN_DIR}/kuku-remote)."
   fi
-  log_ok "Installed KuKu Remote AppImage to ${OPT_DIR}/KuKu-Remote.AppImage (${BIN_DIR}/kuku-remote)."
 fi
 
 # 2. Headless Zero-SSH Agent (`kuku-remote-agent`) Installation

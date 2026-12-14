@@ -204,7 +204,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const primaryBoxRef = useRef<HTMLDivElement | null>(null);
   const primaryInputRef = useRef<HTMLTextAreaElement | null>(null);
   const splitInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const bootInitializedRef = useRef<string>("");
+  const busyOpeningRef = useRef<boolean>(false);
+  const tRef = useRef(t);
+  tRef.current = t;
   const prevHostConnectedRef = useRef<boolean>(host.connected);
   const reattachingRef = useRef<boolean>(false);
   const lastPasteAtRef = useRef<number>(0);
@@ -314,7 +316,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const handleOpenNewSession = useCallback(
     async (shellOverride?: string, intoSplit = false, silentError = false): Promise<boolean> => {
-      if (busyOpening) return false;
+      if (busyOpeningRef.current) return false;
+      busyOpeningRef.current = true;
       setBusyOpening(true);
       try {
         const { cols, rows } = computeGridDimensions(intoSplit || Boolean(splitTermId));
@@ -344,11 +347,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         }
         return false;
       } finally {
+        busyOpeningRef.current = false;
         setBusyOpening(false);
       }
     },
     [
-      busyOpening,
       computeGridDimensions,
       host.host_id,
       hydrateAttachedSession,
@@ -403,47 +406,55 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     ]
   );
 
-  const connectOrAttachSessions = useCallback(async () => {
-    const MAX_TRIES = 3;
-    setLifecycleStage("connection");
-    let lastErr: unknown = null;
-    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
-      setConnectAttempt({ cur: attempt, max: MAX_TRIES });
-      try {
-        const existing = await remoteApi.listRemoteTerminals(host.host_id, target.id);
-        setSessions(existing);
-        const prefer = existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
-        const ok = prefer
-          ? await handleAttachExisting(prefer.term_id, false, true)
-          : await handleOpenNewSession(undefined, false, true);
-        if (ok) {
-          setHintErrorMsg("");
-          setLifecycleStage("ready");
-          return;
-        }
-      } catch (err) {
-        lastErr = err;
-        if (String(err).includes("HOST_SCREEN_LOCKED")) {
-          setLifecycleStage("unlock");
-          return;
-        }
-        if (attempt < MAX_TRIES) {
-          await new Promise((r) => window.setTimeout(r, 320 * attempt));
+  const connectOrAttachSessions = useCallback(
+    async (isCancelled?: () => boolean) => {
+      const MAX_TRIES = 3;
+      if (isCancelled?.()) return;
+      setLifecycleStage("connection");
+      let lastErr: unknown = null;
+      for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+        if (isCancelled?.()) return;
+        setConnectAttempt({ cur: attempt, max: MAX_TRIES });
+        try {
+          const existing = await remoteApi.listRemoteTerminals(host.host_id, target.id);
+          if (isCancelled?.()) return;
+          setSessions(existing);
+          const prefer = existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
+          const ok = prefer
+            ? await handleAttachExisting(prefer.term_id, false, true)
+            : await handleOpenNewSession(undefined, false, true);
+          if (isCancelled?.()) return;
+          if (ok) {
+            setHintErrorMsg("");
+            setLifecycleStage("ready");
+            return;
+          }
+        } catch (err) {
+          if (isCancelled?.()) return;
+          lastErr = err;
+          if (String(err).includes("HOST_SCREEN_LOCKED")) {
+            setLifecycleStage("unlock");
+            return;
+          }
+          if (attempt < MAX_TRIES) {
+            await new Promise((r) => window.setTimeout(r, 320 * attempt));
+          }
         }
       }
-    }
-    setHintErrorMsg(
-      lastErr ? localizeRemoteError(lastErr, t) : t("terminal.openFailed")
-    );
-    setLifecycleStage("hint");
-  }, [handleAttachExisting, handleOpenNewSession, host.host_id, t, target.id]);
+      if (isCancelled?.()) return;
+      setHintErrorMsg(
+        lastErr ? localizeRemoteError(lastErr, tRef.current) : tRef.current("terminal.openFailed")
+      );
+      setLifecycleStage("hint");
+    },
+    [handleAttachExisting, handleOpenNewSession, host.host_id, target.id]
+  );
+
+  const connectOrAttachSessionsRef = useRef(connectOrAttachSessions);
+  connectOrAttachSessionsRef.current = connectOrAttachSessions;
 
   // 5-Stage Lifecycle Orchestration: Stage 1 (system) -> Stage 2 (unlock) -> Stage 3 (connection) -> ready / hint
   useEffect(() => {
-    const bootKey = `${host.host_id}::${target.id}::${bootNonce}`;
-    if (bootInitializedRef.current === bootKey) return;
-    bootInitializedRef.current = bootKey;
-
     let cancelled = false;
     void (async () => {
       setLifecycleStage("system");
@@ -467,13 +478,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         if (env) {
           setEnvInfo(env);
           if (!env.user_logged_in) {
-            setHintErrorMsg(t("terminal.errHostUserNotLoggedIn"));
+            setHintErrorMsg(tRef.current("terminal.errHostUserNotLoggedIn"));
             setLifecycleStage("hint");
             return;
           }
           if (!env.ready) {
             setHintErrorMsg(
-              env.hint ? localizeRemoteError(env.hint, t) : t("terminal.errTerminalDisabled")
+              env.hint
+                ? localizeRemoteError(env.hint, tRef.current)
+                : tRef.current("terminal.errTerminalDisabled")
             );
             setLifecycleStage("hint");
             return;
@@ -483,10 +496,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             return;
           }
         }
-        await connectOrAttachSessions();
+        await connectOrAttachSessionsRef.current(() => cancelled);
       } catch (err) {
         if (!cancelled) {
-          setHintErrorMsg(localizeRemoteError(err, t));
+          setHintErrorMsg(localizeRemoteError(err, tRef.current));
           setLifecycleStage("hint");
         }
       }
@@ -495,7 +508,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [bootNonce, connectOrAttachSessions, host.host_id, t, target.id]);
+  }, [bootNonce, host.host_id, target.id]);
 
   // Stage 4 (`resume`): Automatic silent session re-hydration across network reconnects
   useEffect(() => {

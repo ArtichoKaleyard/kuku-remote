@@ -775,30 +775,7 @@ impl LocalAgentHostBackend {
 
     pub fn current_mcp_capabilities(&self) -> McpTargetCapabilities {
         let (screen_ok, input_ok) = self.permission_grants();
-        let missing_hint = match self.os_platform.as_str() {
-            "macos" if !screen_ok || !input_ok => Some(
-                "macOS System Settings -> Privacy & Security: grant Screen Recording and Accessibility for GUI screen/input control (Remote Terminal & File Transfer remain available)".into(),
-            ),
-            "linux" if !screen_ok || !input_ok => {
-                let mut missing = Vec::new();
-                if !screen_ok {
-                    missing.push("screen capture inactive (install libX11 or grim)");
-                }
-                if !input_ok {
-                    missing.push(
-                        "GUI input unavailable (grant /dev/uinput via `sudo usermod -aG input $USER` and re-login, or install libxtst6 / ydotool)",
-                    );
-                }
-                Some(format!(
-                    "Linux desktop: {} (Remote Terminal & File Transfer remain available)",
-                    missing.join("; ")
-                ))
-            }
-            _ if !screen_ok || !input_ok => {
-                Some("OS screen capture or input permission not granted".into())
-            }
-            _ => None,
-        };
+        let missing_hint = build_missing_permissions_hint(&self.os_platform, screen_ok, input_ok);
         McpTargetCapabilities {
             mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
             allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
@@ -3921,6 +3898,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 0
             };
         }
+        caps.mcp = Some(self.current_mcp_capabilities());
         vec![RemoteTargetSummary {
             id: "primary".into(),
             name: self.current_host_name(),
@@ -4687,6 +4665,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
+                if !desktop_host::permission_status().screen_capture_granted {
+                    return None;
+                }
                 if self.prefer_h264.load(Ordering::Relaxed) && desktop_host::latest_h264_seq() > 0 {
                     // Zero-copy SCStream -> VideoToolbox H.264 is active; avoid falling back to RGBA path.
                     return None;
@@ -4699,7 +4680,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .unwrap_or(true)
                     || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
                 if need_start
-                    && desktop_host::permission_status().screen_capture_granted
                     && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
                     && let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
@@ -4739,6 +4719,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
+                if !desktop_host::permission_status().screen_capture_granted {
+                    return None;
+                }
                 let need_start = self
                     .desktop_active_display
                     .read()
@@ -4747,7 +4730,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .unwrap_or(true)
                     || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
                 if need_start
-                    && desktop_host::permission_status().screen_capture_granted
                     && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
                     && let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
@@ -4850,6 +4832,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
+            if !desktop_host::permission_status().screen_capture_granted {
+                return None;
+            }
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
@@ -4860,7 +4845,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .map(|g| g.as_deref() != Some(mon.id.as_str()))
                 .unwrap_or(true);
             if need_start
-                && desktop_host::permission_status().screen_capture_granted
                 && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
                 && let Ok(mut g) = self.desktop_active_display.write() {
                     *g = Some(mon.id.clone());
@@ -4981,11 +4965,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn has_native_h264_ring(&self, target_id: &str) -> bool {
         #[cfg(target_os = "macos")]
         {
-            if target_id == desktop_host::ALL_MONITORS_TARGET_ID {
-                self.is_desktop_host() && desktop_host::latest_h264_seq() > 0
-            } else {
-                self.is_desktop_host()
-            }
+            should_report_macos_native_h264_ring_ready(
+                self.is_desktop_host(),
+                desktop_host::permission_status().screen_capture_granted,
+                target_id == desktop_host::ALL_MONITORS_TARGET_ID,
+                desktop_host::latest_h264_seq(),
+            )
         }
         #[cfg(target_os = "ios")]
         {
@@ -5204,6 +5189,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         let _ = target_id;
         None
+    }
+
+    fn capture_rebind_epoch(&self, _target_id: &str) -> u32 {
+        #[cfg(target_os = "windows")]
+        if self.is_desktop_host() {
+            return desktop_host::capture_rebind_epoch();
+        }
+        0
     }
 
     fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
@@ -8133,6 +8126,78 @@ fn resolve_host_file_path_with_env(
     Ok((fs_path, display, parent))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const fn should_report_macos_native_h264_ring_ready(
+    is_desktop_host: bool,
+    screen_capture_granted: bool,
+    is_all_monitors: bool,
+    latest_h264_seq: u32,
+) -> bool {
+    if !is_desktop_host || !screen_capture_granted {
+        return false;
+    }
+    if is_all_monitors {
+        latest_h264_seq > 0
+    } else {
+        true
+    }
+}
+
+fn build_missing_permissions_hint(
+    os_platform: &str,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    match os_platform {
+        "macos" => match (!screen_ok, !input_ok) {
+            (true, true) => Some(
+                "macOS System Settings -> Privacy & Security: grant Screen Recording and Accessibility for GUI screen/input control (Remote Terminal & File Transfer remain available)".into(),
+            ),
+            (true, false) => Some(
+                "macOS System Settings -> Privacy & Security: grant Screen Recording permission to capture and stream the display (Remote Terminal & File Transfer remain available)".into(),
+            ),
+            (false, true) => Some(
+                "macOS System Settings -> Privacy & Security: grant Accessibility permission for remote mouse/keyboard control (Remote Terminal & File Transfer remain available)".into(),
+            ),
+            (false, false) => None,
+        },
+        "linux" if !screen_ok || !input_ok => {
+            let mut missing = Vec::new();
+            if !screen_ok {
+                missing.push("screen capture inactive (install libX11 or grim)");
+            }
+            if !input_ok {
+                missing.push(
+                    "GUI input unavailable (grant /dev/uinput via `sudo usermod -aG input $USER` and re-login, or install libxtst6 / ydotool)",
+                );
+            }
+            Some(format!(
+                "Linux desktop: {} (Remote Terminal & File Transfer remain available)",
+                missing.join("; ")
+            ))
+        }
+        "android" => match (!screen_ok, !input_ok) {
+            (true, true) => Some(
+                "Android: grant Screen Capture (MediaProjection) and Accessibility service on the controlled device".into(),
+            ),
+            (true, false) => Some(
+                "Android: grant Screen Capture (MediaProjection) permission and unlock the screen on the controlled device".into(),
+            ),
+            (false, true) => Some(
+                "Android: enable Accessibility permission for remote touch/input control on the controlled device".into(),
+            ),
+            (false, false) => None,
+        },
+        "ios" if !screen_ok => Some(
+            "iOS Control Center -> Screen Recording: start KuKu Remote broadcast to stream screen frames".into(),
+        ),
+        _ if !screen_ok || !input_ok => {
+            Some("OS screen capture or input permission not granted".into())
+        }
+        _ => None,
+    }
+}
+
 /// Ensures all required OS permissions are granted before enabling local controlled host mode.
 pub fn validate_host_permissions(
     os_platform: &str,
@@ -9864,5 +9929,58 @@ mod tests {
 
         backend.on_controller_disconnected("sess-2");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_capture_permission_gate_controls_h264_ring_readiness_and_target_summary_hints() {
+        assert!(!should_report_macos_native_h264_ring_ready(true, false, false, 10));
+        assert!(!should_report_macos_native_h264_ring_ready(true, false, true, 10));
+        assert!(!should_report_macos_native_h264_ring_ready(false, true, false, 10));
+        assert!(should_report_macos_native_h264_ring_ready(true, true, false, 0));
+        assert!(!should_report_macos_native_h264_ring_ready(true, true, true, 0));
+        assert!(should_report_macos_native_h264_ring_ready(true, true, true, 1));
+
+        assert!(
+            build_missing_permissions_hint("macos", false, true)
+                .unwrap()
+                .contains("Screen Recording")
+        );
+        assert!(
+            build_missing_permissions_hint("macos", true, false)
+                .unwrap()
+                .contains("Accessibility")
+        );
+        assert!(build_missing_permissions_hint("macos", true, true).is_none());
+        assert!(
+            build_missing_permissions_hint("android", false, true)
+                .unwrap()
+                .contains("MediaProjection")
+        );
+        assert!(build_missing_permissions_hint("ios", false, true).is_some());
+
+        let staging = temp_staging_dir("perm-hints");
+        let backend = LocalAgentHostBackend::new(
+            "macos-perm-test".into(),
+            "Mac Perm Test".into(),
+            "macos".into(),
+            staging.clone(),
+            Some("owner-perm".into()),
+        );
+        let (screen_ok, input_ok) = backend.permission_grants();
+        let targets = backend.list_targets();
+        let mcp = targets[0]
+            .capabilities
+            .mcp
+            .as_ref()
+            .expect("target summary must expose mcp permission status");
+        assert_eq!(
+            mcp.missing_permissions_hint,
+            build_missing_permissions_hint("macos", screen_ok, input_ok)
+        );
+        if !screen_ok {
+            assert!(!mcp.allow_screen_capture);
+            assert!(!backend.has_native_h264_ring(&targets[0].id));
+        }
+        let _ = fs::remove_dir_all(&staging);
     }
 }

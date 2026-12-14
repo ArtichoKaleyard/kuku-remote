@@ -1,8 +1,20 @@
 import { ChevronDown, ChevronUp, MonitorDot, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
+import {
+  HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS,
+  resolveGuardCollapseFromViewport,
+  resolveGuardCollapseOnStatusUpdate,
+} from "../utils/hostGuardCollapseState";
+import {
+  HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
+  HOST_GUARD_PREFS_EVENT,
+  HOST_GUARD_PREFS_LOCAL_EVENT,
+  readHideGuardPauseHostBtn,
+  type HostGuardPreferencesPayload,
+} from "../utils/hostGuardPreferences";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type {
   ActiveControllerSessionView,
@@ -125,9 +137,64 @@ function collectActivePendingApprovals(
 export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const [status, setStatus] = useState<AgentHostStatusView | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [consentCollapsed, setConsentCollapsed] = useState(false);
+  const [hidePauseHostBtn, setHidePauseHostBtn] = useState<boolean>(() =>
+    readHideGuardPauseHostBtn()
+  );
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [uiTheme, setUiTheme] = useState<"light" | "dark">(() => resolveCurrentTheme());
+
+  const collapsedRef = useRef(false);
+  const activeSessionIdsRef = useRef<string[]>([]);
+  const collapsePendingUntilRef = useRef<number>(0);
+  const lastPendingReqIdRef = useRef<string | null>(null);
+
+  const applyStatus = useCallback((next: AgentHostStatusView | null) => {
+    setStatus(next);
+    const nextPending = collectActivePendingApprovals(
+      next?.pending_approval,
+      next?.pending_approvals,
+      Date.now()
+    );
+    const nextPendingId = nextPending[0]?.request_id ?? null;
+    if (!nextPendingId || nextPendingId !== lastPendingReqIdRef.current) {
+      setConsentCollapsed(false);
+    }
+    lastPendingReqIdRef.current = nextPendingId;
+
+    const nextIds = (next?.active_controllers ?? []).map((c) => c.session_id);
+    const res = resolveGuardCollapseOnStatusUpdate({
+      collapsed: collapsedRef.current,
+      prevSessionIds: activeSessionIdsRef.current,
+      nextSessionIds: nextIds,
+      hasPendingApproval: nextPending.length > 0,
+    });
+    activeSessionIdsRef.current = res.nextSessionIds;
+    if (res.nextCollapsed !== collapsedRef.current) {
+      collapsedRef.current = res.nextCollapsed;
+      collapsePendingUntilRef.current = 0;
+      setCollapsed(res.nextCollapsed);
+      if (res.shouldSyncExpandToHost) {
+        void remoteApi.setHostGuardCollapsed(false).catch(() => {});
+      }
+    }
+  }, []);
+
+  const syncCollapseWithViewport = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const res = resolveGuardCollapseFromViewport({
+      collapsed: collapsedRef.current,
+      viewportWidth: window.innerWidth,
+      nowMs: Date.now(),
+      collapsePendingUntilMs: collapsePendingUntilRef.current,
+    });
+    collapsePendingUntilRef.current = res.nextCollapsePendingUntilMs;
+    if (res.nextCollapsed !== collapsedRef.current) {
+      collapsedRef.current = res.nextCollapsed;
+      setCollapsed(res.nextCollapsed);
+    }
+  }, []);
 
   useEffect(() => {
     const syncTheme = () => {
@@ -146,13 +213,27 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       if (!ev.key || ev.key === "kuku-remote-theme") {
         syncTheme();
       }
+      if (!ev.key || ev.key === HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY) {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
+    };
+    const onLocalPrefs = (ev: Event) => {
+      const detail = (ev as CustomEvent<HostGuardPreferencesPayload>).detail;
+      if (typeof detail?.hidePauseHostBtn === "boolean") {
+        setHidePauseHostBtn(detail.hidePauseHostBtn);
+      } else {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
     };
     window.addEventListener("storage", onStorage);
+    window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
+    window.addEventListener("resize", syncCollapseWithViewport);
 
     const pull = () => {
       if (typeof document !== "undefined" && document.hidden) return;
       syncTheme();
-      void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
+      setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
     };
     pull();
     const clockTick = window.setInterval(() => {
@@ -167,6 +248,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     const onVis = () => {
       if (!document.hidden) {
         setNowMs(Date.now());
+        syncCollapseWithViewport();
         pull();
       }
     };
@@ -174,34 +256,64 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
     let unlistenGuard: (() => void) | undefined;
     let unlistenApproval: (() => void) | undefined;
+    let unlistenCollapsed: (() => void) | undefined;
+    let unlistenPrefs: (() => void) | undefined;
     void listen("agent-host-guard-updated", () => {
       setNowMs(Date.now());
       syncTheme();
-      void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
+      void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
     }).then((fn) => {
       unlistenGuard = fn;
     });
     void listen("incoming-control-approval", () => {
       setNowMs(Date.now());
       syncTheme();
+      collapsedRef.current = false;
+      collapsePendingUntilRef.current = 0;
       setCollapsed(false);
+      setConsentCollapsed(false);
       void remoteApi.setHostGuardCollapsed(false).catch(() => {});
-      void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
+      void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
     }).then((fn) => {
       unlistenApproval = fn;
+    });
+    void listen<boolean>("host-guard-collapsed-changed", (ev) => {
+      const next = Boolean(ev.payload);
+      collapsedRef.current = next;
+      collapsePendingUntilRef.current = 0;
+      setCollapsed(next);
+    }).then((fn) => {
+      unlistenCollapsed = fn;
+    });
+    void listen<HostGuardPreferencesPayload>(HOST_GUARD_PREFS_EVENT, (ev) => {
+      if (typeof ev.payload?.hidePauseHostBtn === "boolean") {
+        setHidePauseHostBtn(ev.payload.hidePauseHostBtn);
+      } else {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
+    }).then((fn) => {
+      unlistenPrefs = fn;
     });
 
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
+      window.removeEventListener("resize", syncCollapseWithViewport);
       document.removeEventListener("visibilitychange", onVis);
       window.clearInterval(clockTick);
       window.clearInterval(fallbackPoll);
       unlistenGuard?.();
       unlistenApproval?.();
+      unlistenCollapsed?.();
+      unlistenPrefs?.();
     };
-  }, []);
+  }, [applyStatus, syncCollapseWithViewport]);
 
   const toggleCollapsed = (next: boolean) => {
+    collapsedRef.current = next;
+    collapsePendingUntilRef.current = next
+      ? Date.now() + HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS
+      : 0;
     setCollapsed(next);
     void remoteApi.setHostGuardCollapsed(next).catch(() => {});
   };
@@ -253,7 +365,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     setResolvingId(reqId);
     void remoteApi
       .resolveManualApproval(reqId, approved, approved)
-      .then((next) => setStatus(next))
+      .then((next) => applyStatus(next))
       .catch(() => {})
       .finally(() => setResolvingId(null));
   };
@@ -287,8 +399,9 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         controllers={controllers}
         streams={status?.active_port_mapping_streams ?? 0}
         nowMs={nowMs}
-        collapsed={collapsed}
-        onToggle={pendingReq ? setCollapsed : toggleCollapsed}
+        collapsed={pendingReq ? consentCollapsed : collapsed}
+        onToggle={pendingReq ? setConsentCollapsed : toggleCollapsed}
+        hidePauseHostBtn={hidePauseHostBtn}
         onResolve={handleResolveApproval}
         onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
@@ -325,6 +438,42 @@ export function InAppHostGuardStrip({
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsed, setCollapsed] = useState(false);
+  const [hidePauseHostBtn, setHidePauseHostBtn] = useState<boolean>(() =>
+    readHideGuardPauseHostBtn()
+  );
+
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY) {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
+    };
+    const onLocalPrefs = (ev: Event) => {
+      const detail = (ev as CustomEvent<HostGuardPreferencesPayload>).detail;
+      if (typeof detail?.hidePauseHostBtn === "boolean") {
+        setHidePauseHostBtn(detail.hidePauseHostBtn);
+      } else {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
+    let unlistenPrefs: (() => void) | undefined;
+    void listen<HostGuardPreferencesPayload>(HOST_GUARD_PREFS_EVENT, (ev) => {
+      if (typeof ev.payload?.hidePauseHostBtn === "boolean") {
+        setHidePauseHostBtn(ev.payload.hidePauseHostBtn);
+      } else {
+        setHidePauseHostBtn(readHideGuardPauseHostBtn());
+      }
+    }).then((fn) => {
+      unlistenPrefs = fn;
+    });
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
+      unlistenPrefs?.();
+    };
+  }, []);
 
   const activeList = collectActivePendingApprovals(pendingApproval, pendingApprovals, nowMs);
   const activePending = activeList[0] ?? null;
@@ -346,6 +495,12 @@ export function InAppHostGuardStrip({
     pendingApprovals?.length,
   ]);
 
+  useEffect(() => {
+    if (controllers.length === 0 && !activePending) {
+      setCollapsed(false);
+    }
+  }, [controllers.length, activePending]);
+
   const primary = controllers[0];
   if (!primary && !activePending) return null;
 
@@ -360,6 +515,7 @@ export function InAppHostGuardStrip({
         nowMs={nowMs}
         collapsed={collapsed}
         onToggle={setCollapsed}
+        hidePauseHostBtn={hidePauseHostBtn}
         onResolve={(requestId, approved) => onResolveApproval?.(requestId, approved, approved)}
         onDisconnect={onDisconnectActive}
         onStop={onStopHosting}
@@ -372,7 +528,7 @@ export function InAppHostGuardStrip({
 // expiry, dragging and consent remain owned by the original two callers.
 function GuardContent({
   t, pending, queued, controllers, streams, nowMs, collapsed, onToggle,
-  onResolve, onDisconnect, onStop, busy = false, standalone = false,
+  onResolve, onDisconnect, onStop, busy = false, standalone = false, hidePauseHostBtn = false,
 }: {
   t: TranslateFn;
   pending: PendingControlApprovalView | null;
@@ -387,6 +543,7 @@ function GuardContent({
   onStop: () => void;
   busy?: boolean;
   standalone?: boolean;
+  hidePauseHostBtn?: boolean;
 }) {
   const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
   const toggle = (
@@ -474,9 +631,11 @@ function GuardContent({
         <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
           {t("kuku.guardDisconnectBtn")}
         </Button>
-        <Button type="button" variant="outline" size={size} onClick={onStop}>
-          {t("kuku.guardPauseHostBtn")}
-        </Button>
+        {!hidePauseHostBtn && (
+          <Button type="button" variant="outline" size={size} onClick={onStop}>
+            {t("kuku.guardPauseHostBtn")}
+          </Button>
+        )}
         {toggle}
       </div>
     </div>

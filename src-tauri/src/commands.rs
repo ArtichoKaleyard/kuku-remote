@@ -10047,6 +10047,14 @@ pub(crate) const fn macos_update_platform_slot_for_arch(arch: &str) -> &'static 
     "darwin-arm64"
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_update_platform_slot_for_arch(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "linux-arm64",
+        _ => "linux-x64",
+    }
+}
+
 pub(crate) fn current_update_platform_slot() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -10058,7 +10066,7 @@ pub(crate) fn current_update_platform_slot() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
-        "linux-x64"
+        linux_update_platform_slot_for_arch(std::env::consts::ARCH)
     }
     #[cfg(target_os = "ios")]
     {
@@ -12705,6 +12713,8 @@ mod tests {
     fn macos_update_platform_slot_distinguishes_intel_x64_and_apple_silicon_arm64() {
         assert_eq!(macos_update_platform_slot_for_arch("x86_64"), "darwin-x64");
         assert_eq!(macos_update_platform_slot_for_arch("aarch64"), "darwin-arm64");
+        assert_eq!(linux_update_platform_slot_for_arch("x86_64"), "linux-x64");
+        assert_eq!(linux_update_platform_slot_for_arch("aarch64"), "linux-arm64");
     }
 
     #[test]
