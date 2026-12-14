@@ -189,7 +189,11 @@ def audit_elf(
 
     for lib, vers in verneed_by_lib.items():
         if verbose:
-            print(f"VERNEED    : {lib} -> {', '.join(sorted(vers, key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', s)]))}")
+            sorted_vers = sorted(
+                vers,
+                key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)],
+            )
+            print(f"VERNEED    : {lib} -> {', '.join(sorted_vers)}")
         for v in vers:
             m = VERSION_RE.match(v)
             if not m:
