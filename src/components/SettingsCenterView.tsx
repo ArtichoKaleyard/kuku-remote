@@ -113,6 +113,7 @@ export type SettingsMenuSection =
 interface SettingsCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
+  macOverlay?: boolean;
   initialMenuSection?: SettingsMenuSection;
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
@@ -1414,7 +1415,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
     return (
       <section ref={mobileHubRef} className="kr-me-hub kr-scroll ku-mobile-profile">
-        <header className="flex items-center justify-between">
+        <header className="flex items-center justify-between" data-tauri-drag-region={props.macOverlay || undefined}>
           <h1 className="text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
           <Button type="button" size="icon" variant="ghost" className="size-10"
             aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
@@ -1536,7 +1537,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     >
       {/* Section navigation on desktop / Native Level-2 Sticky Sub-Header on Mobile */}
       {isMobile ? (
-        <header className="kr-me-subbar ku-me-subbar">
+        <header className="kr-me-subbar ku-me-subbar" data-tauri-drag-region={props.macOverlay || undefined}>
           <Button ref={mobileBackRef} type="button" variant="ghost" size="icon" className="size-10 shrink-0"
             aria-label={t("mobile.tabMe")} onClick={() => {
               triggerHapticSafe("light");

@@ -13262,6 +13262,9 @@ export default function App() {
   };
 
   const isMobileUi = isMobileClient() || isNarrowViewport;
+  // Only the native main window uses the macOS overlay configured in tauri.macos.conf.json.
+  // Safari and iPadOS can also report a Macintosh user agent, but have no controls here.
+  const macOverlay = windowView.kind === "main" && isTauriRuntime() && isLocalMacClient();
 
   const eligibleSecondDisplayHosts = useMemo(
     () => buildEligibleSecondDisplayHosts(hosts, cloudNodes, selfDeviceId),
@@ -14806,6 +14809,7 @@ export default function App() {
   const renderSettingsView = () => (
     <SettingsCenterView
       t={t}
+      macOverlay={macOverlay}
       isMobile={isMobileUi}
       initialMenuSection={settingsMenuRequest.section}
       initialMenuSeq={settingsMenuRequest.seq}
@@ -16971,7 +16975,8 @@ export default function App() {
     }
 
     return (
-      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+      <div className="kr-shell" data-mac-overlay={macOverlay || undefined}
+        style={{ display: "flex", flexDirection: "column" }}>
         <DesktopSplitHome
           t={t}
           language={language}
@@ -17221,6 +17226,7 @@ export default function App() {
 
   return (
     <div
+      data-mac-overlay={macOverlay || undefined}
       className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}${
         isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""
       }`}
@@ -17229,7 +17235,7 @@ export default function App() {
       <div className="kr-main-col">
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
         {activeSection !== "settings" && (
-        <header className="kr-mobile-header ku-mobile-header">
+        <header className="kr-mobile-header ku-mobile-header" data-tauri-drag-region={macOverlay || undefined}>
           <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
             <span aria-label={t("app.brand")} role="img"><KuKuBotLogo size={24} /></span>
             <span style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)", whiteSpace: "nowrap" }}>

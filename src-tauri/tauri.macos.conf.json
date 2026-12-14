@@ -11,6 +11,8 @@
         "minHeight": 540,
         "resizable": true,
         "titleBarStyle": "Overlay",
+        "decorations": true,
+        "trafficLightPosition": { "x": 12, "y": 46 },
         "hiddenTitle": true
       }
     ]

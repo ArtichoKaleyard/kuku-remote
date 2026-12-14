@@ -62,8 +62,22 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-rail-scroll { flex: 1; min-height: 0; }
 .ku-brand, .ku-topbar { flex: none; height: 60px; display: flex; align-items: center; }
 .ku-brand { padding: 0 21px; font-size: 17px; font-weight: 650; letter-spacing: -.035em; gap: 8px; }
-.ku-brand.ku-mac { padding-left: 80px; }
 .ku-brand svg { flex: none; }
+
+/* Tao/Wry add trafficLightPosition.y to the native button height (14 + 46 = 60pt).
+   Keep the buttons native. Reserve their width plus a gap, even when resizing into
+   the compact shell. Non-interactive artwork should hit the Tauri drag region. */
+.kr-shell[data-mac-overlay] { --ku-mac-leading: 90px; }
+[data-mac-overlay] .ku-workspace { grid-template-columns: clamp(220px, 18vw, 252px) minmax(0, 1fr); }
+[data-mac-overlay] .ku-brand {
+  padding: 0 8px 0 var(--ku-mac-leading); gap: 6px; font-size: 15px; line-height: 20px;
+  font-weight: 600; letter-spacing: -.025em; -webkit-user-select: none; user-select: none;
+}
+[data-mac-overlay] .ku-brand svg { width: 24px; height: 24px; pointer-events: none; }
+[data-mac-overlay] .ku-brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1240px) {
+  [data-mac-overlay] .ku-brand { font-size: 14px; }
+}
 .ku-nav-action {
   width: 100%; justify-content: flex-start; gap: 12px; padding: 0 12px;
   border-radius: var(--radius); height: 38px; color: var(--muted-foreground);
@@ -114,7 +128,6 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 @media (max-width: 1100px) {
   .ku-workspace { grid-template-columns: 202px minmax(0,1fr); }
   .ku-topbar { padding: 0 16px 0 22px; }
-  .ku-brand.ku-mac { padding: 0 4px 0 74px; font-size: 15px; }
 }
 @media (max-height: 710px) {
   .ku-first { padding-block: 24px; }
@@ -677,6 +690,18 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-mobile-profile.kr-me-hub > * { width:100%; max-width:640px; margin-inline:auto; }
 
 .ku-me-subbar.kr-me-subbar { background:var(--background); border-bottom:1px solid var(--border); }
+[data-mac-overlay] .ku-mobile-header,
+[data-mac-overlay] .ku-me-subbar.kr-me-subbar { padding-left:var(--ku-mac-leading); min-height:60px; }
+/* Leave the sticky title and focus ring clear when tabbing back up the list. */
+[data-mac-overlay] .ku-mobile-profile.kr-me-hub { padding-top:0; scroll-padding-top:64px; }
+[data-mac-overlay] .ku-mobile-profile > header {
+  position:sticky; top:0; z-index:1; background:var(--background); max-width:none;
+  min-height:60px; padding-left:calc(var(--ku-mac-leading) - 14px);
+}
+[data-mac-overlay] .ku-mobile-header > div:first-child,
+[data-mac-overlay] .ku-mobile-profile > header h1,
+[data-mac-overlay] .ku-me-subbar > h2,
+[data-mac-overlay] .ku-me-subbar > span[aria-hidden="true"] { pointer-events:none; }
 
 .kr-is-mobile .ku-transfer .kr-fm-pane:has(.ku-transfer-dest) { height:auto; max-height:50dvh; min-height:190px; }
 .kr-is-mobile .ku-transfer-dest { padding:16px; gap:12px; }

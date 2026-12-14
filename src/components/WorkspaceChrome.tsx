@@ -22,9 +22,9 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 type T = DesktopSplitHomeProps["t"];
 export type WorkPane = "device" | "manager" | "assist" | "toolbox";
 
-export function WorkspaceRail({ model, pane, setPane, userTitle, mac, children }: {
+export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
   model: DesktopSplitHomeProps; pane: WorkPane; setPane: (next: WorkPane) => void;
-  userTitle: string; mac: boolean; children: ReactNode;
+  userTitle: string; children: ReactNode;
 }) {
   const { t, activeSection, onChangeSection, account, privateCloud, localAvatar,
     onOpenSettings, onOpenAvatarPicker, onSignOut, onOpenAuthModal, onOpenFeedback } = model;
@@ -50,7 +50,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, mac, children }
     {signedIn ? <ChevronsUpDown className="text-muted-foreground" /> : <ChevronRight className="text-muted-foreground" />}
   </>;
   return <aside className="ku-rail">
-    <div className={cn("ku-brand", mac && "ku-mac")} data-tauri-drag-region>
+    <div className="ku-brand" data-tauri-drag-region>
       <KukuLogo size={29} />
       <span data-tauri-drag-region>{t("app.brand")}</span>
     </div>

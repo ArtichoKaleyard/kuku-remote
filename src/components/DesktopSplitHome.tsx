@@ -276,9 +276,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     selectedOfficialNodeId = null,
   } = props;
 
-  const isMacClient =
-    typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
-
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
     deviceId: string;
@@ -718,7 +715,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           if (f) void handlePickedApkFile(f);
         }}
       />
-      <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle} mac={isMacClient}>
+      <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
         {!(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
