@@ -1,3 +1,6 @@
+import { ChevronDown, ChevronUp, MonitorDot, ShieldAlert } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
@@ -130,7 +133,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     const syncTheme = () => {
       const next = resolveCurrentTheme();
       setUiTheme(next);
-      const bg = next === "dark" ? "#181a24" : "#ffffff";
+      const bg = next === "dark" ? "#0a0a0a" : "#ffffff";
       document.documentElement.setAttribute("data-theme", next);
       document.documentElement.style.background = bg;
       document.body.style.background = bg;
@@ -255,16 +258,6 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       .finally(() => setResolvingId(null));
   };
 
-  const isDark = uiTheme === "dark";
-  const surfaceBg = isDark ? "#181a24" : "#ffffff";
-  const borderCol = isDark ? "#2d3144" : "#dfe3ee";
-  const textStrong = isDark ? "#f4f5fa" : "#151826";
-  const textSecondary = isDark ? "#9aa1b8" : "#646a82";
-  const accentText = isDark ? "var(--accent-text, #93c5fd)" : "var(--accent-text, #1d4ed8)";
-  const subtleBtnBg = isDark ? "#232738" : "#f3f4f9";
-  const subtleBtnBorder = isDark ? "#353a52" : "#dcdfec";
-  const subtleBtnText = isDark ? "#e2e6f3" : "#30354a";
-
   const controllers = status?.active_controllers ?? [];
   const primary = controllers[0];
   const pendingApprovals = collectActivePendingApprovals(
@@ -275,606 +268,32 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const pendingReq = pendingApprovals[0] ?? null;
   const extraPendingCount = Math.max(0, pendingApprovals.length - 1);
 
-  if (!primary && !pendingReq) {
-    return <div style={{ width: "100vw", height: "100vh", background: surfaceBg }} />;
-  }
-
-  // Incoming Manual Consent Pill inside top-right Host Guard (both Expanded & Collapsed Pill modes!)
-  if (pendingReq) {
-    const secLeft = Math.max(1, Math.ceil((pendingReq.expires_at_ms - nowMs) / 1000));
-    const busy = resolvingId === pendingReq.request_id;
-    const toggleConsentPill = (nextCollapsed: boolean) => {
-      setCollapsed(nextCollapsed);
-    };
-
-    if (collapsed) {
-      return (
-        <div
-          onPointerDown={handleDragPointerDown}
-          onPointerMove={handleDragPointerMove}
-          onPointerUp={handleDragPointerUp}
-          onPointerCancel={handleDragPointerUp}
-          style={{
-            width: "100vw",
-            height: "100vh",
-            boxSizing: "border-box",
-            background: surfaceBg,
-            border: "1px solid rgba(245, 158, 11, 0.55)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "0 6px 0 0",
-            gap: 6,
-            userSelect: "none",
-            cursor: "grab",
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              height: "100%",
-              gap: 6,
-              minWidth: 0,
-              flex: 1,
-            }}
-          >
-            <span
-              aria-hidden="true"
-              style={{
-                width: 4,
-                height: "100%",
-                background: "linear-gradient(180deg, #f59e0b 0%, var(--accent, #2563eb) 100%)",
-                flexShrink: 0,
-              }}
-            />
-            <span
-              style={{
-                fontSize: 11.5,
-                fontWeight: 700,
-                color: textStrong,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-              title={`${pendingReq.client_name} (${pendingReq.client_platform})`}
-            >
-              {pendingReq.client_name}
-            </span>
-            <span
-              style={{
-                fontSize: 10,
-                fontWeight: 600,
-                padding: "1px 5px",
-                borderRadius: 4,
-                background: subtleBtnBg,
-                color: textSecondary,
-                flexShrink: 0,
-              }}
-            >
-              {pendingReq.client_platform}
-            </span>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                color: "#f59e0b",
-                fontVariantNumeric: "tabular-nums",
-                flexShrink: 0,
-              }}
-            >
-              {secLeft}s
-            </span>
-            {extraPendingCount > 0 && (
-              <span
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  color: accentText,
-                  flexShrink: 0,
-                }}
-              >
-                {t("kuku.guardConsentQueueMore", { count: extraPendingCount })}
-              </span>
-            )}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => handleResolveApproval(pendingReq.request_id, true)}
-              style={{
-                border: "none",
-                borderRadius: 5,
-                background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
-                color: "#ffffff",
-                fontSize: 11,
-                fontWeight: 700,
-                height: 24,
-                padding: "0 8px",
-                cursor: busy ? "default" : "pointer",
-              }}
-            >
-              {t("kuku.guardApproveShort")}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => handleResolveApproval(pendingReq.request_id, false)}
-              style={{
-                border: "1px solid rgba(220, 38, 38, 0.35)",
-                borderRadius: 5,
-                background: isDark ? "rgba(220, 38, 38, 0.22)" : "#fef2f2",
-                color: isDark ? "#fca5a5" : "#dc2626",
-                fontSize: 11,
-                fontWeight: 600,
-                height: 24,
-                padding: "0 8px",
-                cursor: busy ? "default" : "pointer",
-              }}
-            >
-              {t("kuku.guardRejectShort")}
-            </button>
-            <button
-              type="button"
-              title={t("kuku.guardExpandBtn")}
-              onClick={() => toggleConsentPill(false)}
-              style={{
-                border: `1px solid ${subtleBtnBorder}`,
-                borderRadius: 5,
-                background: subtleBtnBg,
-                color: subtleBtnText,
-                fontSize: 10.5,
-                fontWeight: 600,
-                height: 24,
-                padding: "0 6px",
-                cursor: "pointer",
-              }}
-            >
-              {t("kuku.guardExpandBtn")}
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div
-        onPointerDown={handleDragPointerDown}
-        onPointerMove={handleDragPointerMove}
-        onPointerUp={handleDragPointerUp}
-        onPointerCancel={handleDragPointerUp}
-        style={{
-          width: "100vw",
-          height: "100vh",
-          boxSizing: "border-box",
-          background: surfaceBg,
-          border: "1px solid rgba(99, 102, 241, 0.52)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "0 8px 0 0",
-          gap: 8,
-          userSelect: "none",
-          cursor: "grab",
-          overflow: "hidden",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            height: "100%",
-            gap: 9,
-            minWidth: 0,
-            flex: 1,
-          }}
-        >
-          <span
-            aria-hidden="true"
-            style={{
-              width: 4,
-              height: "100%",
-              background: "linear-gradient(180deg, #f59e0b 0%, var(--accent, #2563eb) 100%)",
-              flexShrink: 0,
-            }}
-          />
-          <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1, gap: 2 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 5,
-                fontSize: 12,
-                fontWeight: 700,
-                color: textStrong,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                {t("kuku.guardConsentTitle", {
-                  name: pendingReq.client_name,
-                  os: pendingReq.client_platform,
-                })}
-              </span>
-              {extraPendingCount > 0 && (
-                <span
-                  style={{
-                    fontSize: 10,
-                    fontWeight: 700,
-                    padding: "1px 5px",
-                    borderRadius: 999,
-                    background: "rgba(245, 158, 11, 0.18)",
-                    color: "#f59e0b",
-                    flexShrink: 0,
-                  }}
-                >
-                  {t("kuku.guardConsentQueueMore", { count: extraPendingCount })}
-                </span>
-              )}
-            </div>
-            <div
-              style={{
-                fontSize: 11,
-                color: accentText,
-                fontVariantNumeric: "tabular-nums",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {t("kuku.guardConsentCountdown", { sec: secLeft })}
-            </div>
-          </div>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => handleResolveApproval(pendingReq.request_id, true)}
-            style={{
-              border: "none",
-              borderRadius: 6,
-              background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
-              color: "#ffffff",
-              fontSize: 11.5,
-              fontWeight: 700,
-              height: 26,
-              padding: "0 11px",
-              cursor: busy ? "default" : "pointer",
-            }}
-          >
-            {t("kuku.guardApproveBtn")}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => handleResolveApproval(pendingReq.request_id, false)}
-            style={{
-              border: "1px solid rgba(220, 38, 38, 0.35)",
-              borderRadius: 6,
-              background: isDark ? "rgba(220, 38, 38, 0.22)" : "#fef2f2",
-              color: isDark ? "#fca5a5" : "#dc2626",
-              fontSize: 11.5,
-              fontWeight: 600,
-              height: 26,
-              padding: "0 10px",
-              cursor: busy ? "default" : "pointer",
-            }}
-          >
-            {t("kuku.guardRejectBtn")}
-          </button>
-          <button
-            type="button"
-            title={t("kuku.guardCollapseBtn")}
-            onClick={() => toggleConsentPill(true)}
-            style={{
-              border: "none",
-              borderRadius: 5,
-              background: "transparent",
-              color: textSecondary,
-              fontSize: 13,
-              width: 20,
-              height: 26,
-              padding: 0,
-              cursor: "pointer",
-            }}
-          >
-            –
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
-  const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
-  const primaryTransport = resolveIncomingControllerTransport(t, primary);
-
-  if (collapsed) {
-    return (
-      <div
-        onPointerDown={handleDragPointerDown}
-        onPointerMove={handleDragPointerMove}
-        onPointerUp={handleDragPointerUp}
-        onPointerCancel={handleDragPointerUp}
-        style={{
-          width: "100vw",
-          height: "100vh",
-          boxSizing: "border-box",
-          background: surfaceBg,
-          border: `1px solid ${borderCol}`,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "0 8px 0 0",
-          userSelect: "none",
-          cursor: "grab",
-          overflow: "hidden",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", height: "100%", gap: 8 }}>
-          <span
-            aria-hidden="true"
-            style={{
-              width: 4,
-              height: "100%",
-              background: "var(--accent-btn-grad, #2563eb)",
-              flexShrink: 0,
-            }}
-          />
-          <span
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              background: "var(--accent, #2563eb)",
-              boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
-              flexShrink: 0,
-            }}
-          />
-          <span
-            style={{
-              color: textStrong,
-              fontSize: 12,
-              fontWeight: 600,
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            {elapsed}
-          </span>
-          <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
-            {primaryTransport.label}
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => toggleCollapsed(false)}
-          style={{
-            border: `1px solid ${subtleBtnBorder}`,
-            borderRadius: 5,
-            background: subtleBtnBg,
-            color: subtleBtnText,
-            fontSize: 11,
-            fontWeight: 600,
-            height: 24,
-            padding: "0 9px",
-            cursor: "pointer",
-          }}
-        >
-          {t("kuku.guardExpandBtn")}
-        </button>
-      </div>
-    );
-  }
+  if (!primary && !pendingReq) return <div className="size-full bg-background" />;
 
   return (
     <div
+      className="ku-guard-window"
+      data-theme={uiTheme}
       onPointerDown={handleDragPointerDown}
       onPointerMove={handleDragPointerMove}
       onPointerUp={handleDragPointerUp}
       onPointerCancel={handleDragPointerUp}
-      style={{
-        width: "100vw",
-        height: "100vh",
-        boxSizing: "border-box",
-        background: surfaceBg,
-        border: `1px solid ${borderCol}`,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        padding: "0 8px 0 0",
-        gap: 10,
-        userSelect: "none",
-        cursor: "grab",
-        overflow: "hidden",
-      }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          height: "100%",
-          gap: 10,
-          minWidth: 0,
-          flex: 1,
-        }}
-      >
-        <span
-          aria-hidden="true"
-          style={{
-            width: 4,
-            height: "100%",
-            background: "var(--accent-btn-grad, #2563eb)",
-            flexShrink: 0,
-          }}
-        />
-        <span
-          aria-hidden="true"
-          style={{
-            width: 24,
-            height: 24,
-            borderRadius: 6,
-            background: isDark
-              ? "var(--accent-soft, rgba(37, 99, 235, 0.18))"
-              : "rgba(99, 102, 241, 0.10)",
-            color: accentText,
-            display: "inline-flex",
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-          }}
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.1"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <rect x="2" y="3" width="20" height="14" rx="2" />
-            <line x1="8" y1="21" x2="16" y2="21" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-          </svg>
-        </span>
-        <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1, gap: 1 }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12,
-              fontWeight: 600,
-              color: textStrong,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-              {controllers.length > 1
-                ? t("kuku.guardTitleMulti", {
-                    count: controllers.length,
-                    name: primary.client_name,
-                  })
-                : t("kuku.guardTitleSingle", { name: primary.client_name })}
-            </span>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 500,
-                fontVariantNumeric: "tabular-nums",
-                color: textSecondary,
-                flexShrink: 0,
-              }}
-            >
-              {elapsed}
-            </span>
-            <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
-              {primaryTransport.label}
-            </span>
-            {(status?.active_port_mapping_streams ?? 0) > 0 && (
-              <span
-                style={{
-                  fontSize: 10,
-                  fontWeight: 600,
-                  padding: "1px 6px",
-                  borderRadius: 999,
-                  background: isDark ? "rgba(34, 197, 94, 0.16)" : "rgba(22, 163, 74, 0.12)",
-                  border: isDark
-                    ? "1px solid rgba(34, 197, 94, 0.38)"
-                    : "1px solid rgba(22, 163, 74, 0.3)",
-                  color: isDark ? "#4ade80" : "#15803d",
-                  flexShrink: 0,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {t("portMapping.guardActivePill", {
-                  count: status!.active_port_mapping_streams!,
-                })}
-              </span>
-            )}
-          </div>
-          <div
-            style={{
-              fontSize: 11,
-              color: accentText,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {actText}
-          </div>
-        </div>
-      </div>
-
-      <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-        <button
-          type="button"
-          onClick={() => {
-            void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect");
-          }}
-          style={{
-            border: "1px solid rgba(220, 38, 38, 0.25)",
-            borderRadius: 6,
-            background: isDark ? "rgba(220, 38, 38, 0.88)" : "#ef4444",
-            color: "#ffffff",
-            fontSize: 11.5,
-            fontWeight: 600,
-            height: 26,
-            padding: "0 10px",
-            cursor: "pointer",
-          }}
-        >
-          {t("kuku.guardDisconnectBtn")}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            void remoteApi.stopAllAgentSessions("desktop_guard_pause_host");
-          }}
-          style={{
-            border: `1px solid ${subtleBtnBorder}`,
-            borderRadius: 6,
-            background: subtleBtnBg,
-            color: subtleBtnText,
-            fontSize: 11,
-            fontWeight: 600,
-            height: 26,
-            padding: "0 9px",
-            cursor: "pointer",
-          }}
-        >
-          {t("kuku.guardPauseHostBtn")}
-        </button>
-        <button
-          type="button"
-          title={t("kuku.guardCollapseBtn")}
-          onClick={() => toggleCollapsed(true)}
-          style={{
-            border: "none",
-            borderRadius: 5,
-            background: "transparent",
-            color: textSecondary,
-            fontSize: 13,
-            width: 22,
-            height: 26,
-            padding: 0,
-            cursor: "pointer",
-          }}
-        >
-          –
-        </button>
-      </div>
+      <GuardContent
+        t={t}
+        pending={pendingReq}
+        queued={extraPendingCount}
+        busy={Boolean(pendingReq && resolvingId === pendingReq.request_id)}
+        controllers={controllers}
+        streams={status?.active_port_mapping_streams ?? 0}
+        nowMs={nowMs}
+        collapsed={collapsed}
+        onToggle={pendingReq ? setCollapsed : toggleCollapsed}
+        onResolve={handleResolveApproval}
+        onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
+        onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
+        standalone
+      />
     </div>
   );
 }
@@ -930,358 +349,135 @@ export function InAppHostGuardStrip({
   const primary = controllers[0];
   if (!primary && !activePending) return null;
 
-  const containerStyle: React.CSSProperties = floatingTopRight
-    ? {
-        position: "fixed",
-        top: 14,
-        right: 16,
-        zIndex: 88,
-        maxWidth: collapsed ? "min(380px, calc(100vw - 28px))" : "min(440px, calc(100vw - 32px))",
-        padding: collapsed ? "6px 9px" : "9px 12px",
-        borderRadius: collapsed ? 999 : 10,
-        background: "var(--bg-elevated)",
-        border: activePending
-          ? "1px solid rgba(245, 158, 11, 0.5)"
-          : "1px solid var(--accent-border)",
-        borderLeft: collapsed
-          ? undefined
-          : activePending
-          ? "3.5px solid #f59e0b"
-          : "3.5px solid var(--accent, #2563eb)",
-        boxShadow: "var(--shadow-lg)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: collapsed ? 7 : 10,
-        flexWrap: collapsed ? "nowrap" : "wrap",
-      }
-    : {
-        margin: "8px 14px 0",
-        padding: collapsed ? "6px 10px" : "8px 12px",
-        borderRadius: collapsed ? 999 : 8,
-        background: "var(--accent-soft, rgba(37, 99, 235, 0.08))",
-        border: activePending
-          ? "1px solid rgba(245, 158, 11, 0.45)"
-          : "1px solid var(--accent-border, rgba(37, 99, 235, 0.28))",
-        borderLeft: collapsed
-          ? undefined
-          : activePending
-          ? "3px solid #f59e0b"
-          : "3px solid var(--accent, #2563eb)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: collapsed ? 7 : 10,
-        flexWrap: collapsed ? "nowrap" : "wrap",
-      };
+  return (
+    <div className={floatingTopRight ? "ku-guard-floating" : "ku-guard-inline"}>
+      <GuardContent
+        t={t}
+        pending={activePending}
+        queued={extraPendingCount}
+        controllers={controllers}
+        streams={activePortMappingStreams}
+        nowMs={nowMs}
+        collapsed={collapsed}
+        onToggle={setCollapsed}
+        onResolve={(requestId, approved) => onResolveApproval?.(requestId, approved, approved)}
+        onDisconnect={onDisconnectActive}
+        onStop={onStopHosting}
+      />
+    </div>
+  );
+}
 
-  if (activePending) {
-    const secLeft = Math.max(1, Math.ceil((activePending.expires_at_ms - nowMs) / 1000));
-    if (collapsed) {
-      return (
-        <div style={containerStyle}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-            <span
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: 999,
-                background: "#f59e0b",
-                boxShadow: "0 0 0 2px rgba(245, 158, 11, 0.25)",
-                flexShrink: 0,
-              }}
-            />
-            <span
-              style={{
-                fontSize: 12,
-                fontWeight: 700,
-                color: "var(--text-strong)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-              title={`${activePending.client_name} (${activePending.client_platform})`}
-            >
-              {activePending.client_name}
-            </span>
-            <span
-              style={{
-                fontSize: 10.5,
-                fontWeight: 600,
-                padding: "1px 5px",
-                borderRadius: 999,
-                background: "var(--bg-subbox)",
-                color: "var(--text-secondary)",
-                flexShrink: 0,
-              }}
-            >
-              {activePending.client_platform}
-            </span>
-            <span
-              style={{
-                fontSize: 11.5,
-                fontWeight: 700,
-                color: "#f59e0b",
-                fontVariantNumeric: "tabular-nums",
-                flexShrink: 0,
-              }}
-            >
-              {secLeft}s
-            </span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, borderRadius: 999 }}
-              onClick={() => onResolveApproval?.(activePending.request_id, true, true)}
-            >
-              {t("kuku.guardApproveShort")}
-            </button>
-            <button
-              type="button"
-              className="kr-btn danger"
-              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, borderRadius: 999 }}
-              onClick={() => onResolveApproval?.(activePending.request_id, false, false)}
-            >
-              {t("kuku.guardRejectShort")}
-            </button>
-            <button
-              type="button"
-              className="kr-btn"
-              title={t("kuku.guardExpandBtn")}
-              style={{ height: 24, minHeight: 24, padding: "0 7px", fontSize: 10.5, borderRadius: 999 }}
-              onClick={() => setCollapsed(false)}
-            >
-              {t("kuku.guardExpandBtn")}
-            </button>
-          </div>
-        </div>
-      );
-    }
+// The native window and in-app banners share visuals only. Window sizing,
+// expiry, dragging and consent remain owned by the original two callers.
+function GuardContent({
+  t, pending, queued, controllers, streams, nowMs, collapsed, onToggle,
+  onResolve, onDisconnect, onStop, busy = false, standalone = false,
+}: {
+  t: TranslateFn;
+  pending: PendingControlApprovalView | null;
+  queued: number;
+  controllers: ActiveControllerSessionView[];
+  streams: number;
+  nowMs: number;
+  collapsed: boolean;
+  onToggle: (collapsed: boolean) => void;
+  onResolve: (requestId: string, approved: boolean) => void;
+  onDisconnect: () => void;
+  onStop: () => void;
+  busy?: boolean;
+  standalone?: boolean;
+}) {
+  const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
+  const toggle = (
+    <Button type="button" variant="ghost" size="icon-xs" title={toggleLabel}
+      aria-label={toggleLabel} aria-expanded={!collapsed} onClick={() => onToggle(!collapsed)}>
+      {collapsed ? <ChevronDown /> : <ChevronUp />}
+    </Button>
+  );
+  const size = standalone ? "xs" : "sm";
 
+  if (pending) {
+    const sec = Math.max(1, Math.ceil((pending.expires_at_ms - nowMs) / 1000));
+    const request = t("kuku.guardConsentTitle", { name: pending.client_name, os: pending.client_platform });
     return (
-      <div style={containerStyle}>
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flex: 1 }}>
-          <span
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: 999,
-              background: "#f59e0b",
-              boxShadow: "0 0 0 2px rgba(245, 158, 11, 0.25)",
-              flexShrink: 0,
-            }}
-          />
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12.5,
-                fontWeight: 700,
-                color: "var(--text-strong)",
-              }}
-            >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {t("kuku.guardConsentTitle", {
-                  name: activePending.client_name,
-                  os: activePending.client_platform,
-                })}
+      <div className="ku-guard ku-guard-consent" data-compact={collapsed}>
+        <div className="ku-guard-copy">
+          <ShieldAlert className="ku-guard-icon" aria-hidden="true" />
+          <div className="min-w-0">
+            <strong className="block truncate" title={request} role="alert">
+              {collapsed ? pending.client_name : request}
+            </strong>
+            <div className="ku-guard-meta">
+              {collapsed && <Badge variant="secondary" className="ku-guard-platform">{pending.client_platform}</Badge>}
+              <span className="tabular-nums" role="timer">
+                {collapsed ? sec + "s" : t("kuku.guardConsentCountdown", { sec })}
               </span>
-              {extraPendingCount > 0 && (
-                <span
-                  style={{
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    padding: "1px 6px",
-                    borderRadius: 999,
-                    background: "rgba(245, 158, 11, 0.16)",
-                    color: "#f59e0b",
-                    flexShrink: 0,
-                  }}
-                >
-                  {t("kuku.guardConsentQueueMore", { count: extraPendingCount })}
-                </span>
-              )}
-            </div>
-            <div
-              style={{
-                fontSize: 11.5,
-                color: "var(--accent-text)",
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {t("kuku.guardConsentCountdown", { sec: secLeft })}
+              {queued > 0 && <Badge variant="secondary">{t("kuku.guardConsentQueueMore", { count: queued })}</Badge>}
             </div>
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ height: 28, minHeight: 28, padding: "0 11px", fontSize: 11.5 }}
-            onClick={() => onResolveApproval?.(activePending.request_id, true, true)}
-          >
-            {t("kuku.guardApproveBtn")}
-          </button>
-          <button
-            type="button"
-            className="kr-btn danger"
-            style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-            onClick={() => onResolveApproval?.(activePending.request_id, false, false)}
-          >
-            {t("kuku.guardRejectBtn")}
-          </button>
-          <button
-            type="button"
-            className="kr-btn"
-            title={t("kuku.guardCollapseBtn")}
-            style={{ height: 28, minHeight: 28, width: 26, padding: 0, fontSize: 13 }}
-            onClick={() => setCollapsed(true)}
-          >
-            –
-          </button>
+        <div className="ku-guard-actions">
+          <Button type="button" size={size} disabled={busy} onClick={() => onResolve(pending.request_id, true)}>
+            {t(collapsed ? "kuku.guardApproveShort" : "kuku.guardApproveBtn")}
+          </Button>
+          <Button type="button" variant="outline" size={size} disabled={busy} onClick={() => onResolve(pending.request_id, false)}>
+            {t(collapsed ? "kuku.guardRejectShort" : "kuku.guardRejectBtn")}
+          </Button>
+          {toggle}
         </div>
       </div>
     );
   }
 
+  const primary = controllers[0];
   if (!primary) return null;
-
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
-  const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
-  const primaryTransport = resolveIncomingControllerTransport(t, primary);
+  const activity = stripLeadingEmoji(formatControllerActivityText(t, primary));
+  const transport = resolveIncomingControllerTransport(t, primary);
+  const title = controllers.length > 1
+    ? t("kuku.guardTitleMulti", { count: controllers.length, name: primary.client_name })
+    : t("kuku.guardTitleSingle", { name: primary.client_name });
+  const timer = <span role="timer" className="tabular-nums">{elapsed}</span>;
+  const path = <Badge variant="secondary" className="ku-guard-path" title={transport.label}>{transport.label}</Badge>;
 
   if (collapsed) {
     return (
-      <div style={containerStyle}>
-        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-          <span
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              background: "var(--accent, #2563eb)",
-              boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
-              flexShrink: 0,
-            }}
-          />
-          <span
-            style={{
-              fontSize: 12,
-              fontWeight: 600,
-              color: "var(--text-strong)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              maxWidth: 140,
-            }}
-          >
-            {primary.client_name}
-          </span>
-          <span
-            style={{
-              fontSize: 11.5,
-              fontWeight: 600,
-              color: "var(--text-secondary)",
-              fontVariantNumeric: "tabular-nums",
-              flexShrink: 0,
-            }}
-          >
-            {elapsed}
-          </span>
-          <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
-            {primaryTransport.label}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{ height: 24, minHeight: 24, padding: "0 9px", fontSize: 11, borderRadius: 999 }}
-          onClick={() => setCollapsed(false)}
-        >
-          {t("kuku.guardExpandBtn")}
-        </button>
+      <div className="ku-guard ku-guard-mini" aria-label={title}>
+        <span className="ku-guard-dot" aria-hidden="true" />
+        {timer}
+        {path}
+        {toggle}
       </div>
     );
   }
 
   return (
-    <div style={containerStyle}>
-      <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flex: 1 }}>
-        <span
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: 999,
-            background: "var(--accent, #2563eb)",
-            boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
-            flexShrink: 0,
-          }}
-        />
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-strong)" }}>
-            {controllers.length > 1
-              ? t("kuku.guardTitleMulti", {
-                  count: controllers.length,
-                  name: primary.client_name,
-                })
-              : t("kuku.guardTitleSingle", { name: primary.client_name })}{" "}
-            <span style={{ fontWeight: 500, color: "var(--text-muted)", fontSize: 11.5 }}>
-              ({primary.client_platform} · {elapsed})
-            </span>{" "}
-            <span className={`kr-pro-transport-chip ${primaryTransport.tone}`}>
-              {primaryTransport.label}
-            </span>
-            {activePortMappingStreams > 0 && (
-              <span
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 600,
-                  padding: "1px 6px",
-                  borderRadius: 999,
-                  background: "var(--online-soft, rgba(34, 197, 94, 0.14))",
-                  border: "1px solid var(--online-border, rgba(34, 197, 94, 0.35))",
-                  color: "var(--online-text, #16a34a)",
-                  whiteSpace: "nowrap",
-                  marginLeft: 5,
-                }}
-              >
-                {t("portMapping.guardActivePill", { count: activePortMappingStreams })}
-              </span>
-            )}
+    <div className="ku-guard ku-guard-active">
+      <div className="ku-guard-copy">
+        <MonitorDot className="ku-guard-icon" aria-hidden="true" />
+        <div className="min-w-0">
+          <div className="flex min-w-0 items-center gap-2">
+            <strong className="truncate" title={title} role="status">{title}</strong>
+            {!standalone && <span className="truncate">{primary.client_platform}</span>}
+            {!standalone && timer}
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--accent-text)" }}>{actText}</div>
+          <div className="ku-guard-meta">
+            {standalone && timer}
+            {path}
+            {streams > 0 && <Badge variant="outline">{t("portMapping.guardActivePill", { count: streams })}</Badge>}
+            <span className="truncate" title={activity}>{activity}</span>
+          </div>
         </div>
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        <button
-          type="button"
-          className="kr-btn danger"
-          style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-          onClick={onDisconnectActive}
-        >
+      <div className="ku-guard-actions">
+        <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
           {t("kuku.guardDisconnectBtn")}
-        </button>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-          onClick={onStopHosting}
-        >
+        </Button>
+        <Button type="button" variant="outline" size={size} onClick={onStop}>
           {t("kuku.guardPauseHostBtn")}
-        </button>
-        <button
-          type="button"
-          className="kr-btn"
-          title={t("kuku.guardCollapseBtn")}
-          style={{ height: 28, minHeight: 28, width: 26, padding: 0, fontSize: 13 }}
-          onClick={() => setCollapsed(true)}
-        >
-          –
-        </button>
+        </Button>
+        {toggle}
       </div>
     </div>
   );

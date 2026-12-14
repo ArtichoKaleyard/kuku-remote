@@ -1,3 +1,9 @@
+import { DecisionDialog } from "./DecisionDialog";
+import { Bell, RefreshCw, Download, ExternalLink } from "lucide-react";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { useCallback, useEffect, useState } from "react";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import type {
@@ -323,14 +329,14 @@ function UpdateReleaseNotesAndProgress({
                 updateInfo.update_mode !== "ui_hot" &&
                 updateInfo.update_mode !== "core_silent" &&
                 (progress?.stage === "error" || (installing && dlBytes === 0)) && (
-                  <button
+                  <Button variant="outline" size="sm"
                     type="button"
                     className="kr-btn"
                     style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
                     onClick={() => void remoteApi.openExternalUrl(updateInfo.download_url)}
                   >
                     {t("proHome.updBrowserDownloadBtn")}
-                  </button>
+                  </Button>
                 )}
             </span>
           </div>
@@ -459,22 +465,22 @@ function UiHotReadyReloadBanner({
         </span>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        <button
+        <Button variant="outline" size="sm"
           type="button"
           className="kr-btn"
           style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
           onClick={onLater}
         >
           {t("proHome.updReloadLaterBtn")}
-        </button>
-        <button
+        </Button>
+        <Button variant="default" size="sm"
           type="button"
           className="kr-btn primary"
           style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
           onClick={onReloadNow}
         >
           {t("proHome.updReloadNowBtn")}
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -584,71 +590,32 @@ export function StartupUpdateAndAnnouncementPopups({
 
   if (showUpdateModal && updatePrompt) {
     return (
-      <div
-        className="kr-modal-backdrop"
-        style={{ zIndex: 120 }}
-        onClick={() => {
-          if (!installingUpdate) setDismissedUpdateVer(updatePrompt.latest_version);
-        }}
-      >
-        <div
-          className="kr-card kr-modal"
-          style={{ width: "min(450px, 92vw)", display: "flex", flexDirection: "column", gap: 12 }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-            <strong style={{ fontSize: 16, color: "var(--text-strong)" }}>
-              {t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
-            </strong>
-            <button
-              type="button"
-              className="kr-modal-close-btn"
-              aria-label="Close"
-              disabled={installingUpdate}
-              onClick={() => setDismissedUpdateVer(updatePrompt.latest_version)}
-            >
-              ✕
-            </button>
-          </div>
-          <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-            {updatePrompt.update_mode === "ui_hot"
+      <DecisionDialog
+        title={t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
+        description={updatePrompt.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updatePrompt.update_mode === "core_silent"
                 ? t("proHome.updCoreSilentDesc")
                 : t("proHome.updAvailableDesc")}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-            {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
-            {updatePrompt.file_size_bytes > 0
-              ? updatePrompt.file_size_bytes < 1024 * 1024
-                ? ` · ${Math.max(1, Math.round(updatePrompt.file_size_bytes / 1024))} KB`
-                : ` · ${(updatePrompt.file_size_bytes / (1024 * 1024)).toFixed(1)} MB`
-              : ""}
-          </div>
-
-          <UpdateReleaseNotesAndProgress
-            updateInfo={updatePrompt}
-            changelog={resolvedChangelog}
-            progress={progress}
-            installing={installingUpdate}
-            isZh={isZh}
-            t={t}
-          />
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-            <button
+        icon={Download}
+        closeLabel={t("common.close")}
+        onCancel={() => setDismissedUpdateVer(updatePrompt.latest_version)}
+        busy={installingUpdate}
+        actions={
+          <>
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline"
+              data-initial-focus
               onClick={() => {
                 setInstallingUpdate(false);
                 setDismissedUpdateVer(updatePrompt.latest_version);
               }}
             >
               {t("proHome.updLaterBtn")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kr-btn primary"
               disabled={installingUpdate}
               onClick={() => {
                 setProgress(null);
@@ -714,10 +681,28 @@ export function StartupUpdateAndAnnouncementPopups({
                   : updatePrompt.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
                     : t("proHome.updInstallNowBtn")}
-            </button>
-          </div>
+            </Button>
+          </>
+        }
+      >
+        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+          {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
+          {updatePrompt.file_size_bytes > 0
+            ? updatePrompt.file_size_bytes < 1024 * 1024
+              ? ` · ${Math.max(1, Math.round(updatePrompt.file_size_bytes / 1024))} KB`
+              : ` · ${(updatePrompt.file_size_bytes / (1024 * 1024)).toFixed(1)} MB`
+            : ""}
         </div>
-      </div>
+
+        <UpdateReleaseNotesAndProgress
+          updateInfo={updatePrompt}
+          changelog={resolvedChangelog}
+          progress={progress}
+          installing={installingUpdate}
+          isZh={isZh}
+          t={t}
+        />
+      </DecisionDialog>
     );
   }
 
@@ -728,160 +713,47 @@ export function StartupUpdateAndAnnouncementPopups({
       ? popupItem.body_text_zh || popupItem.summary_zh
       : popupItem.body_text_en || popupItem.body_text_zh || popupItem.summary_en;
 
-    // Image Poster Mode: solid framed card + unmistakable close button so transparent PNGs never blend into the desktop!
-    if (popupItem.kind === "image_poster" && popupItem.poster_image_url) {
-      return (
-        <div
-          className="kr-modal-backdrop"
-          style={{ zIndex: 118 }}
-          onClick={() => dismissPopupUnread(popupItem.id)}
-        >
-          <div
-            className="kr-card kr-modal"
-            style={{
-              maxWidth: "min(460px, 90vw)",
-              maxHeight: "86vh",
-              padding: 14,
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {title}
-              </div>
-              <button
-                type="button"
-                className="kr-modal-close-btn"
-                aria-label="Close"
-                onClick={() => dismissPopupUnread(popupItem.id)}
-              >
-                ✕
-              </button>
-            </div>
-            <img
-              src={popupItem.poster_image_url}
-              alt={title}
-              onClick={() => {
-                if (webUrl) {
-                  void remoteApi.openExternalUrl(webUrl);
-                }
-                dismissPopupUnread(popupItem.id);
-              }}
-              style={{
-                display: "block",
-                maxWidth: "100%",
-                maxHeight: "68vh",
-                borderRadius: 12,
-                objectFit: "contain",
-                background: "var(--bg-elevated)",
-                cursor: webUrl ? "pointer" : "default",
-              }}
-            />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => dismissPopupUnread(popupItem.id)}
-              >
-                {t("proHome.annPopupCloseLater")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn primary"
-                onClick={() => confirmPopupRead(popupItem.id)}
-              >
-                {t("proHome.annPopupGotIt")}
-              </button>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    // Plain Text Popup Mode
+    const poster = popupItem.kind === "image_poster" && popupItem.poster_image_url;
+    const dismiss = () => dismissPopupUnread(popupItem.id);
     return (
-      <div
-        className="kr-modal-backdrop"
-        style={{ zIndex: 118 }}
-        onClick={() => dismissPopupUnread(popupItem.id)}
+      <DecisionDialog
+        title={title}
+        description={popupItem.published_date}
+        icon={Bell}
+        closeLabel={t("common.close")}
+        onCancel={dismiss}
+        actions={
+          <>
+            <Button type="button" variant="outline" data-initial-focus onClick={dismiss}>
+              {t("proHome.annPopupCloseLater")}
+            </Button>
+            <Button type="button" onClick={() => confirmPopupRead(popupItem.id)}>
+              {t("proHome.annPopupGotIt")}
+            </Button>
+          </>
+        }
       >
-        <div
-          className="kr-card kr-modal"
-          style={{ width: "min(450px, 92vw)", display: "flex", flexDirection: "column", gap: 14 }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 16.5, fontWeight: 700, color: "var(--text-strong)", lineHeight: 1.35 }}>
-                {title}
-              </div>
-              {popupItem.published_date && (
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
-                  {popupItem.published_date}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              className="kr-modal-close-btn"
-              aria-label="Close"
-              onClick={() => dismissPopupUnread(popupItem.id)}
-            >
-              ✕
-            </button>
-          </div>
-
-          <div
-            style={{
-              fontSize: 13.5,
-              color: "var(--text-primary)",
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-subtle)",
-              borderRadius: 11,
-              padding: "12px 14px",
-              lineHeight: 1.7,
-              whiteSpace: "pre-wrap",
-              maxHeight: "52vh",
-              overflowY: "auto",
-            }}
-          >
-            {bodyText}
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {webUrl ? (
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => void remoteApi.openExternalUrl(webUrl)}
-              >
-                {t("proHome.annOpenWebBtn")}
-              </button>
-            ) : (
-              <span />
+        {poster ? (
+          <Button type="button" variant="outline" className="h-auto w-full overflow-hidden p-0"
+            aria-label={webUrl ? t("proHome.annOpenWebBtn") : t("common.close")}
+            onClick={() => {
+              if (webUrl) void remoteApi.openExternalUrl(webUrl);
+              dismiss();
+            }}>
+            <img className="max-h-[60dvh] w-full object-contain" src={poster} alt={title} />
+          </Button>
+        ) : (
+          <>
+            <div className="whitespace-pre-wrap break-words text-sm leading-6">{bodyText}</div>
+            {webUrl && (
+              <Button type="button" variant="link" size="sm" className="h-auto max-w-full justify-self-start whitespace-normal p-0"
+                onClick={() => void remoteApi.openExternalUrl(webUrl)}>
+                <ExternalLink aria-hidden="true" />{t("proHome.annOpenWebBtn")}
+              </Button>
             )}
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => dismissPopupUnread(popupItem.id)}
-              >
-                {t("proHome.annPopupCloseLater")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn primary"
-                onClick={() => confirmPopupRead(popupItem.id)}
-              >
-                {t("proHome.annPopupGotIt")}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
+          </>
+        )}
+      </DecisionDialog>
     );
   }
 
@@ -929,7 +801,7 @@ export function AppUpdateCard({
   }, []);
 
   return (
-    <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+    <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <div>
           <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("proHome.updCardTitle")}</div>
@@ -942,14 +814,14 @@ export function AppUpdateCard({
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={checking || installing}
             onClick={() => void handleCheck(false)}
           >
             {checking ? t("proHome.updCheckingBtn") : t("proHome.updCheckBtn")}
-          </button>
+          </Button>
           {pendingUiHotVersion && (
         <UiHotReadyReloadBanner
           version={pendingUiHotVersion}
@@ -959,9 +831,9 @@ export function AppUpdateCard({
         />
       )}
       {updateInfo?.has_update && (
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               disabled={installing}
               onClick={() => {
                 setProgress(null);
@@ -1024,7 +896,7 @@ export function AppUpdateCard({
                   : updateInfo.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
                     : t("proHome.updInstallNowBtn")}
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -1055,7 +927,7 @@ export function AppUpdateCard({
           />
         </>
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -1071,41 +943,30 @@ export function OfficialAnnouncementsPanel({
     useOfficialAnnouncementsState();
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div className="kr-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontSize: 15, fontWeight: 700 }}>{t("proHome.annCenterTitle")}</span>
-          {unreadCount > 0 && (
-            <span
-              style={{
-                padding: "1px 8px",
-                borderRadius: 999,
-                background: "#ef4444",
-                color: "#ffffff",
-                fontSize: 11.5,
-                fontWeight: 700,
-              }}
-            >
-              {unreadCount}
-            </span>
-          )}
+    <section className="grid gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="flex items-center gap-2 text-base font-semibold">
+          {t("proHome.annCenterTitle")}
+          {unreadCount > 0 && <Badge variant="destructive">{unreadCount}</Badge>}
+        </h2>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" size="icon-sm" disabled={loading}
+            aria-label={t("desk.refreshAnn")} title={t("desk.refreshAnn")} onClick={() => void refresh()}>
+            <RefreshCw className={loading ? "animate-spin" : undefined} />
+          </Button>
+          {unreadCount > 0 && <Button type="button" size="sm" onClick={markAllRead}>
+            {t("proHome.annMarkAllRead")}
+          </Button>}
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" className="kr-btn" disabled={loading} onClick={() => void refresh()}>
-            ↻
-          </button>
-          {unreadCount > 0 && (
-            <button type="button" className="kr-btn primary" onClick={markAllRead}>
-              {t("proHome.annMarkAllRead")}
-            </button>
-          )}
-        </div>
-      </div>
+      </header>
 
       {items.length === 0 ? (
-        <div className="kr-card" style={{ textAlign: "center", padding: 28, color: "var(--text-muted)", fontSize: 13 }}>
-          {t("proHome.annCenterEmpty")}
-        </div>
+        <Empty className="min-h-[44vh]" role="status">
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><Bell /></EmptyMedia>
+            <EmptyTitle className="text-base">{loading ? t("desk.loadingAnn") : t("proHome.annCenterEmpty")}</EmptyTitle>
+          </EmptyHeader>
+        </Empty>
       ) : (
         items.map((item) => {
           const isRead = readIds.has(item.id);
@@ -1116,9 +977,9 @@ export function OfficialAnnouncementsPanel({
           const webUrl = (item.target_url || item.canonical_web_url || "").trim();
 
           return (
-            <div
+            <Card
               key={item.id}
-              className="kr-card"
+              className="overflow-visible p-5 shadow-none"
               style={{
                 display: "flex",
                 flexDirection: "column",
@@ -1179,32 +1040,32 @@ export function OfficialAnnouncementsPanel({
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 {webUrl ? (
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ height: 28, minHeight: 28, fontSize: 12 }}
                     onClick={() => void remoteApi.openExternalUrl(webUrl)}
                   >
                     {t("proHome.annOpenWebBtn")}
-                  </button>
+                  </Button>
                 ) : (
                   <span />
                 )}
 
-                <button
-                  type="button"
-                  className={`kr-btn ${isRead ? "" : "primary"}`}
+                <Button
+                  type="button" size="sm"
+                  variant={isRead ? "outline" : "default"}
                   style={{ height: 28, minHeight: 28, fontSize: 12 }}
                   disabled={isRead}
                   onClick={() => markRead(item.id)}
                 >
                   {isRead ? `✓ ${t("proHome.annMarkedRead")}` : t("proHome.annMarkRead")}
-                </button>
+                </Button>
               </div>
-            </div>
+            </Card>
           );
         })
       )}
-    </div>
+    </section>
   );
 }

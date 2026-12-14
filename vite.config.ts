@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -45,11 +47,13 @@ function kukuUiEntryManifestPlugin(): Plugin {
 
 export default defineConfig(async () => ({
   base: "./",
-  plugins: [react(), kukuUiEntryManifestPlugin()],
+  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  plugins: [react(), tailwindcss(), kukuUiEntryManifestPlugin()],
   clearScreen: false,
   build: {
     target: ["es2020", "safari14", "chrome87"],
     cssTarget: ["safari14", "chrome87"],
+    cssMinify: "lightningcss",
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -58,6 +62,11 @@ export default defineConfig(async () => ({
           }
           if (id.includes("node_modules/@tauri-apps/")) {
             return "vendor-tauri";
+          }
+          // A shared control may be used by both a dialog and the workspace.
+          // Avoid assigning UI primitives to the first feature that imports them.
+          if (id.includes("/src/components/ui/") || id.includes("/src/lib/utils")) {
+            return "ui-primitives";
           }
           if (id.includes("/src/i18n/")) {
             return "i18n-catalog";

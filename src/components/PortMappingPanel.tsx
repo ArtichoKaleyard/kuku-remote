@@ -1,3 +1,7 @@
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { copyTextSafe, remoteApi } from "../api/remote";
 import { useI18n } from "../i18n";
@@ -704,14 +708,14 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
       >
         <div className="kr-pm-failure-popover-head">
           <strong>{t("portMapping.failurePopoverTitle")}</strong>
-          <button
+          <Button variant="ghost" size="sm"
             type="button"
             className="kr-pm-inline-close"
             aria-label={t("common.close")}
             onClick={() => setFailurePopoverRuleId(null)}
           >
             ✕
-          </button>
+          </Button>
         </div>
         <div className="kr-pm-failure-code">
           {t("portMapping.failureCodeLabel", { code: item.failure.code || "ERR" })}
@@ -724,40 +728,40 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
         )}
         <div className="kr-pm-failure-actions">
           {canSwitchPort && (
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               disabled={Boolean(busyRuleIds[item.rule.rule_id])}
               onClick={() => {
                 void handleSwitchFreePortAndRetry(item);
               }}
             >
               {t("portMapping.failureCtaSwitchFreePort")}
-            </button>
+            </Button>
           )}
           {canUpgrade && (
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               onClick={() => {
                 onTriggerRemoteUpgrade?.(item.rule.device_id);
                 setFailurePopoverRuleId(null);
               }}
             >
               {t("portMapping.failureCtaUpgradeHost")}
-            </button>
+            </Button>
           )}
           {canRetest && (
-            <button
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               disabled={Boolean(testingRuleIds[item.rule.rule_id])}
               onClick={() => {
                 void handleTestSingleRule(item);
               }}
             >
               {t("portMapping.failureCtaRetest")}
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -790,14 +794,14 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
             <div className="kr-pm-modal-title">{t("portMapping.panelTitle")}</div>
             <div className="kr-pm-modal-subtitle">{t("portMapping.panelSubtitle")}</div>
           </div>
-          <button
+          <Button variant="ghost" size="sm"
             type="button"
             className="kr-modal-close-btn"
             aria-label={t("common.close")}
             onClick={onClose}
           >
             ✕
-          </button>
+          </Button>
         </div>
 
         {/* Device selector & Toolbar */}
@@ -806,46 +810,45 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
             <label className="kr-pm-sr-only" htmlFor="kr-pm-device-select">
               {t("portMapping.deviceLabel")}
             </label>
-            <select
-              id="kr-pm-device-select"
-              className="kr-input kr-pm-device-select"
+            <Select
               value={activeDeviceId}
               disabled={devices.length === 0}
-              onChange={(e) => onSelectDevice(e.target.value)}
+              onValueChange={onSelectDevice}
             >
-              {devices.length === 0 ? (
-                <option value="">{t("portMapping.noDevicesOption")}</option>
-              ) : (
-                devices.map((dev) => {
+              <SelectTrigger id="kr-pm-device-select" className="w-full">
+                <SelectValue placeholder={t("portMapping.noDevicesOption")} />
+              </SelectTrigger>
+              <SelectContent className="z-[104]">
+                {devices.map((dev) => {
                   const stateText = dev.connected
                     ? t("portMapping.deviceConnected")
                     : dev.online
                     ? t("portMapping.deviceOnline")
                     : t("portMapping.deviceOffline");
                   return (
-                    <option key={dev.id} value={dev.id}>
+                    <SelectItem key={dev.id} value={dev.id}>
                       {dev.name} ({stateText})
-                    </option>
+                    </SelectItem>
                   );
-                })
-              )}
-            </select>
+                })}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="kr-pm-toolbar-actions">
-            <button
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               disabled={!canProbeSelectedDevice || testingAll || deviceRules.length === 0}
               onClick={() => {
                 void handleTestAllTcpRules();
               }}
             >
               {testingAll ? t("portMapping.testingAllBtn") : t("portMapping.testAllBtn")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               disabled={isWebRuntime || !selectedDevice}
               onClick={() => {
                 setJsonImportError(null);
@@ -853,13 +856,13 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
               }}
             >
               {t("portMapping.importExportBtn")}
-            </button>
-            <button type="button" className="kr-btn" onClick={onRefresh}>
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
               {t("portMapping.refreshBtn")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               disabled={isWebRuntime || !selectedDevice}
               onClick={() => {
                 setEditingRule(null);
@@ -869,7 +872,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
               }}
             >
               {t("portMapping.addRuleBtn")}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -886,28 +889,28 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
           <div className="kr-pm-banner kr-pm-banner-warn" role="status">
             <span>{t("portMapping.bannerUnsupportedHost")}</span>
             {onTriggerRemoteUpgrade && (
-              <button
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 onClick={() => onTriggerRemoteUpgrade(selectedDevice.id)}
               >
                 {t("portMapping.upgradeHostBtn")}
-              </button>
+              </Button>
             )}
           </div>
         ) : selectedDevice && !selectedDevice.connected ? (
           <div className="kr-pm-banner kr-pm-banner-info" role="status">
             <span>{t("portMapping.bannerDisconnected")}</span>
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               disabled={connectingDevice || !selectedDevice.online}
               onClick={() => onConnectTunnelOnly(selectedDevice.id)}
             >
               {connectingDevice
                 ? t("portMapping.connectingTunnelBtn")
                 : t("portMapping.connectTunnelOnlyBtn")}
-            </button>
+            </Button>
           </div>
         ) : selectedDevice?.connected ? (
           <div className="kr-pm-banner kr-pm-banner-ok" role="status">
@@ -988,13 +991,11 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                     <tr key={rule.rule_id} className="kr-pm-row">
                       <td className="kr-pm-cell kr-pm-cell-toggle" data-label={t("portMapping.colEnabled")}>
                         <label className="kr-pm-toggle-label">
-                          <input
-                            type="checkbox"
-                            className="kr-pm-toggle-input"
+                          <Switch
                             checked={rule.enabled}
                             disabled={isWebRuntime || isBusy}
                             aria-label={rule.name}
-                            onChange={() => {
+                            onCheckedChange={() => {
                               void handleToggleRule(item);
                             }}
                           />
@@ -1023,7 +1024,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                       <td className="kr-pm-cell kr-pm-cell-local" data-label={t("portMapping.colLocal")}>
                         <div className="kr-pm-addr-cell">
                           <code className="kr-pm-mono">{listenAddr}</code>
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-pm-mini-btn"
                             title={
@@ -1042,9 +1043,9 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             }}
                           >
                             {t("portMapping.copyAddrBtn")}
-                          </button>
+                          </Button>
                           {isHttpOpenableRule(rule) && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-pm-mini-btn"
                               onClick={() => {
@@ -1052,7 +1053,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                               }}
                             >
                               {t("portMapping.openBrowserBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       </td>
@@ -1068,7 +1069,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             </span>
                           )}
                           {item.failure && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-pm-why-btn"
                               onClick={(e) => {
@@ -1079,7 +1080,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                               }}
                             >
                               {t("portMapping.failureBtnLabel")}
-                            </button>
+                            </Button>
                           )}
                           {failurePopoverRuleId === rule.rule_id && renderFailurePopover(item)}
                         </div>
@@ -1108,7 +1109,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
 
                       <td className="kr-pm-cell kr-pm-cell-actions" data-label={t("portMapping.colActions")}>
                         <div className="kr-pm-row-actions">
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-pm-mini-btn"
                             disabled={isWebRuntime || isBusy || idx === 0}
@@ -1119,8 +1120,8 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             }}
                           >
                             ↑
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-pm-mini-btn"
                             disabled={
@@ -1133,9 +1134,9 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             }}
                           >
                             ↓
-                          </button>
+                          </Button>
                           {rule.mode === "tcp" && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-pm-mini-btn"
                               disabled={!canProbeSelectedDevice || isTesting}
@@ -1146,9 +1147,9 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                               {isTesting
                                 ? t("portMapping.actionTesting")
                                 : t("portMapping.actionTest")}
-                            </button>
+                            </Button>
                           )}
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-pm-mini-btn"
                             disabled={isWebRuntime || isBusy}
@@ -1160,8 +1161,8 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             }}
                           >
                             {t("portMapping.actionEdit")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-pm-mini-btn"
                             disabled={isWebRuntime || isBusy}
@@ -1173,15 +1174,15 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                             }}
                           >
                             {t("portMapping.actionDuplicate")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="destructive" size="sm"
                             type="button"
                             className="kr-pm-mini-btn is-danger"
                             disabled={isWebRuntime || isBusy}
                             onClick={() => setPendingDeleteRule(item)}
                           >
                             {t("portMapping.actionDelete")}
-                          </button>
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -1194,7 +1195,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
 
         {/* Collapsible Footer: MCP / CLI Ephemeral Tunnels */}
         <div className="kr-pm-ephemeral-footer">
-          <button
+          <Button variant="ghost" size="sm"
             type="button"
             className="kr-pm-ephemeral-toggle"
             onClick={() => setEphemeralExpanded((prev) => !prev)}
@@ -1203,7 +1204,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
             <span>
               {t("portMapping.ephemeralTitle", { count: deviceEphemeralTunnels.length })}
             </span>
-          </button>
+          </Button>
 
           {ephemeralExpanded && (
             <div className="kr-pm-ephemeral-list">
@@ -1228,16 +1229,16 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                         {formatBytesHuman(tun.bytes_rx)}
                       </span>
                     </div>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn danger"
+                      variant="outline" size="sm" className="text-destructive hover:text-destructive"
                       disabled={isWebRuntime || Boolean(closingTunnelIds[tun.tunnel_id])}
                       onClick={() => {
                         void handleCloseEphemeral(tun);
                       }}
                     >
                       {t("portMapping.ephemeralCloseBtn")}
-                    </button>
+                    </Button>
                   </div>
                 ))
               )}
@@ -1297,24 +1298,24 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
               })}
             </div>
             <div className="kr-pm-modal-footer" style={{ marginTop: 16 }}>
-              <button
+              <Button
                 type="button"
-                className="kr-btn"
+                variant="outline" size="sm"
                 disabled={deletingRule}
                 onClick={() => setPendingDeleteRule(null)}
               >
                 {t("common.cancel")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="kr-btn danger"
+                variant="outline" size="sm" className="text-destructive hover:text-destructive"
                 disabled={deletingRule}
                 onClick={() => {
                   void handleConfirmDelete();
                 }}
               >
                 {t("portMapping.deleteConfirmBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -1338,7 +1339,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
           >
             <div className="kr-pm-modal-header">
               <div className="kr-pm-modal-title">{t("portMapping.jsonModalTitle")}</div>
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-modal-close-btn"
                 aria-label={t("common.close")}
@@ -1346,7 +1347,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                 onClick={() => setJsonModalOpen(false)}
               >
                 ✕
-              </button>
+              </Button>
             </div>
 
             <div className="kr-pm-field">
@@ -1355,9 +1356,9 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                   {t("portMapping.jsonExportSection", { count: deviceRules.length })}
                 </span>
                 <div className="kr-pm-row-actions">
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     onClick={() => {
                       void copyTextSafe(exportedJsonText).then((ok) => {
                         if (ok) onShowToast(t("portMapping.jsonCopiedToast"));
@@ -1365,13 +1366,13 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                     }}
                   >
                     {t("portMapping.jsonCopyBtn")}
-                  </button>
-                  <button type="button" className="kr-btn" onClick={handleDownloadJson}>
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" onClick={handleDownloadJson}>
                     {t("portMapping.jsonDownloadBtn")}
-                  </button>
+                  </Button>
                 </div>
               </div>
-              <textarea
+              <Textarea
                 className="kr-input kr-pm-json-textarea"
                 readOnly
                 rows={5}
@@ -1382,14 +1383,14 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
             <div className="kr-pm-field">
               <div className="kr-pm-json-head">
                 <span className="kr-pm-label">{t("portMapping.jsonImportSection")}</span>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   disabled={importingJson}
                   onClick={() => jsonFileInputRef.current?.click()}
                 >
                   {t("portMapping.jsonUploadFileBtn")}
-                </button>
+                </Button>
                 <input
                   ref={jsonFileInputRef}
                   type="file"
@@ -1406,7 +1407,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                   }}
                 />
               </div>
-              <textarea
+              <Textarea
                 className="kr-input kr-pm-json-textarea"
                 rows={6}
                 value={jsonImportText}
@@ -1421,17 +1422,17 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
             </div>
 
             <div className="kr-pm-modal-footer">
-              <button
+              <Button
                 type="button"
-                className="kr-btn"
+                variant="outline" size="sm"
                 disabled={importingJson}
                 onClick={() => setJsonModalOpen(false)}
               >
                 {t("common.cancel")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 disabled={importingJson}
                 onClick={() => {
                   void handleImportJson();
@@ -1440,7 +1441,7 @@ export function PortMappingPanel(props: PortMappingPanelProps) {
                 {importingJson
                   ? t("portMapping.jsonImportingBtn")
                   : t("portMapping.jsonImportBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         </div>

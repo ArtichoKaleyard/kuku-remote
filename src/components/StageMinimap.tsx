@@ -1,3 +1,6 @@
+import { X } from "lucide-react";
+import { panelNavigation } from "./stagePanelKeys";
+import { Button } from "@/components/ui/button";
 import { useRef, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { capturePointerSafe } from "../api/remote";
 import {
@@ -71,35 +74,36 @@ export function StageMinimap({
 
   return (
     <div
-      className="kr-kuku-floating-ctl"
+      className="kr-kuku-floating-ctl ku-stage-overview"
+      {...panelNavigation}
       onPointerDown={(e) => e.stopPropagation()}
       style={{
         position: "absolute",
         right: 16,
         bottom: 16,
-        width: cardWidth,
+        width: cardWidth + 2,
         zIndex: 26,
         borderRadius: 10,
         overflow: "hidden",
-        background: "rgba(12, 15, 24, 0.95)",
-        border: "1px solid rgba(255, 255, 255, 0.2)",
-        boxShadow: "0 12px 32px rgba(0, 0, 0, 0.58)",
+        background: "var(--card)",
+        border: "1px solid var(--border)",
+        boxShadow: "var(--shadow-lg)",
         userSelect: "none",
         pointerEvents: "auto",
       }}
     >
       <div
         style={{
-          height: 20,
+          height: 26,
           padding: "0 6px 0 8px",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          background: "rgba(255, 255, 255, 0.05)",
-          borderBottom: "1px solid rgba(255, 255, 255, 0.1)",
-          fontSize: 10,
+          background: "var(--card)",
+          borderBottom: "1px solid var(--border)",
+          fontSize: 11,
           fontWeight: 600,
-          color: "rgba(228, 228, 231, 0.9)",
+          color: "var(--foreground)",
           fontVariantNumeric: "tabular-nums",
         }}
       >
@@ -107,7 +111,7 @@ export function StageMinimap({
           {t("stage.minimapHeader", { scale: `${scalePercent}%` })}
         </span>
         {onCloseMinimap && (
-          <button
+          <Button variant="ghost" size="icon-xs"
             type="button"
             title={t("stage.minimapHideTitle")}
             aria-label={t("stage.minimapHideTitle")}
@@ -118,7 +122,7 @@ export function StageMinimap({
             style={{
               border: "none",
               background: "transparent",
-              color: "rgba(228, 228, 231, 0.72)",
+              color: "var(--muted-foreground)",
               fontSize: 11,
               lineHeight: 1,
               padding: "1px 3px",
@@ -126,8 +130,8 @@ export function StageMinimap({
               borderRadius: 4,
             }}
           >
-            ×
-          </button>
+            <X />
+          </Button>
         )}
       </div>
 
@@ -147,7 +151,7 @@ export function StageMinimap({
           margin: "0 auto",
           cursor: "crosshair",
           touchAction: "none",
-          background: "#05070d",
+          background: "#0a0a0a",
           overflow: "hidden",
         }}
       >
@@ -170,7 +174,7 @@ export function StageMinimap({
             height: `${vpBox.heightPct}%`,
             border: "1.6px solid #ffffff",
             borderRadius: 2.5,
-            background: "rgba(99, 102, 241, 0.16)",
+            background: "rgb(255 255 255 / .14)",
             boxShadow: "0 0 0 999px rgba(0, 0, 0, 0.42), 0 0 8px rgba(255, 255, 255, 0.35)",
             pointerEvents: "none",
           }}

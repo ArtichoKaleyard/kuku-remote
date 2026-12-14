@@ -3,7 +3,17 @@ import type { DragEvent as ReactDragEvent, RefObject } from "react";
 import { remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
-import { KrSelect } from "./KrSelect";
+import type { ReactNode } from "react";
+import { ArrowLeft, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, CirclePlus, Ellipsis,
+  File as FileIcon, Folder, FolderOpen, FolderPlus, House, Laptop, Monitor, Pencil, RefreshCw, Search, Trash2, Upload, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -150,6 +160,7 @@ interface FileBrowserPaneProps {
   errorPermissionDenied?: boolean;
   disabled?: boolean;
   disabledHint?: string;
+  devicePicker?: ReactNode;
   canBack: boolean;
   selectedPaths: Set<string>;
   transferDisabled: boolean;
@@ -186,6 +197,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     errorPermissionDenied = false,
     disabled,
     disabledHint,
+    devicePicker,
     canBack,
     selectedPaths,
     transferDisabled,
@@ -311,6 +323,8 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     <div
       ref={paneDomRef}
       className="kr-fm-pane"
+      data-device-picker={disabled && devicePicker ? "" : undefined}
+      data-side={side}
       style={{ position: "relative" }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -359,266 +373,89 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           </div>
         </div>
       )}
+      {disabled && devicePicker ? devicePicker : <>
       <div className="kr-fm-pane-head">
-        {/* Title & Primary Transfer Action */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <span
-              style={{
-                width: 26,
-                height: 26,
-                borderRadius: 7,
-                background: side === "local" ? "var(--accent-soft)" : "var(--bg-elevated)",
-                color: side === "local" ? "var(--accent-text)" : "var(--text-primary)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: 13,
-                fontWeight: 700,
-                flexShrink: 0,
-              }}
-            >
-              {side === "local" ? "💻" : "📱"}
-            </span>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {title}
-              </div>
-              {subtitle && (
-                <div style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {subtitle}
-                </div>
-              )}
-            </div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {side === "local" ? <Laptop className="size-[18px] shrink-0" /> : <Monitor className="size-[18px] shrink-0" />}
+            <h3 title={subtitle || title} className="truncate text-sm font-semibold">{title}</h3>
           </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {side === "local" && onQuickUploadClick && (
-              <button
-                type="button"
-                className="kr-fm-icon-btn"
-                onClick={onQuickUploadClick}
-                title={t("drawer.fmUploadPickerBtn")}
-              >
-                {t("drawer.fmUploadPickerBtn")}
-              </button>
-            )}
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ height: 28, padding: "0 11px", fontSize: 12 }}
-              disabled={transferDisabled}
-              onClick={onTransferSelected}
-            >
+          <div className="flex shrink-0 items-center gap-1">
+            <Button type="button" size="sm" disabled={transferDisabled}
+              variant={transferDisabled ? "secondary" : "default"} onClick={onTransferSelected}>
               {transferLabel}
-            </button>
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" size="icon-sm" variant="ghost" aria-label={t("desk.folderMenu")}><Ellipsis /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {side === "local" && onQuickUploadClick && <DropdownMenuItem onSelect={onQuickUploadClick}>
+                  <Upload />{t("drawer.fmUploadPickerBtn")}
+                </DropdownMenuItem>}
+                <DropdownMenuItem disabled={disabled} onSelect={onHome}><House />{t("drawer.fmHomeBtn")}</DropdownMenuItem>
+                <DropdownMenuItem disabled={disabled} onSelect={onQuickDir}><FolderOpen />{quickLabel}</DropdownMenuItem>
+                <DropdownMenuItem disabled={disabled || atDrivesRoot} onSelect={() => {
+                  setConfirmingDelete(false); setCreatingFolder(v => !v);
+                }}><FolderPlus />{t("drawer.fmNewFolderBtn")}</DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" disabled={disabled || selectedCount === 0} onSelect={() => {
+                  setCreatingFolder(false); setConfirmingDelete(v => !v);
+                }}><Trash2 />{t("drawer.fmDeleteBtn")}</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </div>
-
-        {/* Navigation & Folder Actions */}
-        <div className="kr-fm-toolbar">
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || !canBack}
-            onClick={onBack}
-            title={t("drawer.fmBackBtn")}
-          >
-            ‹
-          </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || !listing?.parent_path}
-            onClick={onUp}
-            title={t("drawer.fmUpBtn")}
-          >
-            ↑
-          </button>
+        <div className="flex items-center gap-0.5">
+          <Button type="button" size="icon-sm" variant="ghost" disabled={disabled || !canBack}
+            onClick={onBack} title={t("drawer.fmBackBtn")} aria-label={t("drawer.fmBackBtn")}><ArrowLeft /></Button>
+          <Button type="button" size="icon-sm" variant="ghost" disabled={disabled || !listing?.parent_path}
+            onClick={onUp} title={t("drawer.fmUpBtn")} aria-label={t("drawer.fmUpBtn")}><ArrowUp /></Button>
           {editingPath ? (
-            <form
-              style={{ flex: 1, minWidth: 110, display: "flex", gap: 4 }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                setEditingPath(false);
-                if (!disabled && pathDraft.trim()) onNavigate(pathDraft.trim());
-              }}
-            >
-              <input
-                className="kr-input"
-                style={{ height: 28, fontSize: 12, padding: "0 8px", borderRadius: 7, flex: 1 }}
-                value={pathDraft}
-                disabled={disabled}
-                autoFocus
-                onChange={(e) => setPathDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    setPathDraft(listing?.current_path ?? "");
-                    setEditingPath(false);
-                  }
-                }}
-                onBlur={() => setEditingPath(false)}
-              />
+            <form className="min-w-0 flex-1" onSubmit={event => {
+              event.preventDefault();
+              setEditingPath(false);
+              if (!disabled && pathDraft.trim()) onNavigate(pathDraft.trim());
+            }}>
+              <Input className="h-8" aria-label={t("desk.navPath")} value={pathDraft} disabled={disabled} autoFocus
+                onChange={e => setPathDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Escape") { setPathDraft(listing?.current_path ?? ""); setEditingPath(false); }
+                }} onBlur={() => setEditingPath(false)} />
             </form>
           ) : (
-            <div
-              style={{
-                flex: 1,
-                minWidth: 110,
-                height: 28,
-                padding: "0 6px",
-                borderRadius: 7,
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-subbox)",
-                display: "flex",
-                alignItems: "center",
-                gap: 2,
-                overflowX: "auto",
-                scrollbarWidth: "none",
-              }}
-              onDoubleClick={() => {
-                if (!disabled) setEditingPath(true);
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 2,
-                  flex: 1,
-                  minWidth: 0,
-                  overflowX: "auto",
-                  scrollbarWidth: "none",
-                }}
-              >
-                {breadcrumbs.map((crumb, idx) => {
-                  const isLast = idx === breadcrumbs.length - 1;
-                  return (
-                    <span
-                      key={`${crumb.targetPath}-${idx}`}
-                      style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
-                    >
-                      {idx > 0 && (
-                        <span style={{ fontSize: 10.5, color: "var(--text-muted)", opacity: 0.65 }}>
-                          /
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => onNavigate(crumb.targetPath)}
-                        style={{
-                          border: "none",
-                          background: isLast ? "var(--accent-soft)" : "transparent",
-                          color: isLast ? "var(--accent-text)" : "var(--text-secondary)",
-                          fontWeight: isLast ? 600 : 500,
-                          fontSize: 11.5,
-                          padding: "2px 5px",
-                          borderRadius: 5,
-                          cursor: disabled ? "default" : "pointer",
-                          maxWidth: 140,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                        title={crumb.targetPath}
-                      >
-                        {crumb.label}
-                      </button>
-                    </span>
-                  );
-                })}
+            <div className="flex min-w-0 flex-1 items-center rounded-md border pl-1"
+              onDoubleClick={() => { if (!disabled) setEditingPath(true); }}>
+              <div className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none]">
+                {breadcrumbs.map((crumb, idx) => <span key={crumb.targetPath + idx} className="inline-flex shrink-0 items-center">
+                  {idx > 0 && <ChevronRight className="size-3 text-muted-foreground" />}
+                  <Button type="button" variant="ghost" size="xs" disabled={disabled} title={crumb.targetPath}
+                    onClick={() => onNavigate(crumb.targetPath)} className="max-w-36 px-1">
+                    <span className="truncate">{crumb.label}</span>
+                  </Button>
+                </span>)}
               </div>
-              <button
-                type="button"
-                disabled={disabled}
-                title={t("drawer.fmEditPathTitle")}
-                aria-label={t("drawer.fmEditPathTitle")}
-                onClick={() => setEditingPath(true)}
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--text-muted)",
-                  fontSize: 11,
-                  padding: "2px 4px",
-                  borderRadius: 4,
-                  cursor: disabled ? "default" : "pointer",
-                  flexShrink: 0,
-                }}
-              >
-                ✎
-              </button>
+              <Button type="button" variant="ghost" size="icon-sm" className="size-7 text-muted-foreground"
+                disabled={disabled} title={t("drawer.fmEditPathTitle")} aria-label={t("drawer.fmEditPathTitle")}
+                onClick={() => setEditingPath(true)}><Pencil className="size-3.5" /></Button>
             </div>
           )}
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled}
-            onClick={onHome}
-            title={t("drawer.fmHomeBtn")}
-          >
-            ⌂
-          </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled}
-            onClick={onQuickDir}
-          >
-            {quickLabel}
-          </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || atDrivesRoot}
-            onClick={() => {
-              setConfirmingDelete(false);
-              setCreatingFolder((v) => !v);
-            }}
-            title={t("drawer.fmNewFolderBtn")}
-          >
-            +📁
-          </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || selectedCount === 0}
-            onClick={() => {
-              setCreatingFolder(false);
-              setConfirmingDelete((v) => !v);
-            }}
-            title={t("drawer.fmDeleteBtn")}
-          >
-            🗑
-          </button>
-          <button
-            type="button"
-            className="kr-fm-icon-btn"
-            disabled={disabled || loading}
-            onClick={onRefresh}
-            title={t("drawer.fmRefreshBtn")}
-          >
-            ↻
-          </button>
+          <Button type="button" variant="ghost" size="icon-sm" disabled={disabled || loading} onClick={onRefresh}
+            title={t("drawer.fmRefreshBtn")} aria-label={t("drawer.fmRefreshBtn")}>
+            <RefreshCw className={loading ? "animate-spin" : ""} />
+          </Button>
         </div>
-
-        {/* Filter Bar + Selected Count */}
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <input
-            className="kr-input"
-            style={{ height: 26, fontSize: 11.5, padding: "0 8px", borderRadius: 7, flex: 1 }}
-            value={filterText}
-            disabled={disabled}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder={t("drawer.fmFilterPlaceholder")}
-          />
-          {selectedCount > 0 && (
-            <span style={{ fontSize: 11, color: "var(--accent-text)", fontWeight: 600, whiteSpace: "nowrap" }}>
-              {t("drawer.fmSelectedCount", { count: selectedCount })}
-            </span>
-          )}
+        <div className="flex items-center gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" className="h-8 pl-8 text-[13px]" value={filterText} disabled={disabled}
+              onChange={e => setFilterText(e.target.value)} aria-label={t("drawer.fmFilterPlaceholder")}
+              placeholder={t("drawer.fmFilterPlaceholder")} />
+          </div>
+          {selectedCount > 0 && <span className="shrink-0 text-xs text-muted-foreground" role="status">
+            {t("drawer.fmSelectedCount", { count: selectedCount })}
+          </span>}
         </div>
-
         {/* Inline New Folder Bar (WebView-safe replacement for window.prompt) */}
         {creatingFolder && (
           <form
@@ -633,70 +470,25 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               });
             }}
           >
-            <input
-              className="kr-input"
-              style={{ height: 28, fontSize: 12, padding: "0 8px", flex: 1 }}
-              value={newFolderName}
-              onChange={(e) => setNewFolderName(e.target.value)}
-              placeholder={t("drawer.fmNewFolderPrompt")}
-              autoFocus
-            />
-            <button type="submit" className="kr-btn primary" style={{ height: 28, fontSize: 12 }}>
-              ✓
-            </button>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ height: 28, fontSize: 12 }}
-              onClick={() => setCreatingFolder(false)}
-            >
-              ✕
-            </button>
+            <Input className="h-8 min-w-0 flex-1" value={newFolderName} autoFocus
+              onChange={e => setNewFolderName(e.target.value)} aria-label={t("drawer.fmNewFolderPrompt")}
+              placeholder={t("drawer.fmNewFolderPrompt")} />
+            <Button type="submit" size="icon-sm" aria-label={t("desk.newFolder")}><Check /></Button>
+            <Button type="button" variant="outline" size="icon-sm" aria-label={t("bento.cancelBtn")}
+              onClick={() => setCreatingFolder(false)}><X /></Button>
           </form>
         )}
-
-        {/* Inline Delete Confirmation Bar */}
         {confirmingDelete && selectedCount > 0 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "6px 8px",
-              borderRadius: 8,
-              background: "var(--danger-soft)",
-              border: "1px solid var(--danger-border)",
-              fontSize: 11.5,
-            }}
-          >
-            <span style={{ color: "var(--danger-text)" }}>
-              {t("drawer.fmDeleteConfirm", { count: selectedCount })}
-            </span>
-            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-              <button
-                type="button"
-                className="kr-btn danger"
-                style={{ height: 24, fontSize: 11, padding: "0 8px" }}
-                onClick={() => {
-                  void onDeleteSelected().then(() => setConfirmingDelete(false));
-                }}
-              >
-                {t("drawer.fmDeleteBtn")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 24, fontSize: 11, padding: "0 8px" }}
-                onClick={() => setConfirmingDelete(false)}
-              >
-                ✕
-              </button>
-            </div>
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border p-2 text-xs" role="alert">
+            <span className="min-w-0 flex-1">{t("drawer.fmDeleteConfirm", { count: selectedCount })}</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => setConfirmingDelete(false)}>{t("bento.cancelBtn")}</Button>
+            <Button type="button" size="sm" variant="destructive"
+              onClick={() => void onDeleteSelected().then(() => setConfirmingDelete(false))}>
+              {t("drawer.fmDeleteBtn")}
+            </Button>
           </div>
         )}
       </div>
-
       {/* Column Headers */}
       <div className="kr-fm-table-head">
         <span>{t("drawer.fmColName")}</span>
@@ -735,9 +527,9 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             <span>{error}</span>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               {(listing?.parent_path || canBack) && (
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  size="sm" variant="outline"
                   style={{ height: 28, fontSize: 12, padding: "0 12px" }}
                   onClick={() => {
                     if (listing?.parent_path) {
@@ -748,16 +540,16 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                   }}
                 >
                   ↑ {t("drawer.fmUpBtn")}
-                </button>
+                </Button>
               )}
-              <button
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 style={{ height: 28, fontSize: 12, padding: "0 12px" }}
                 onClick={onRefresh}
               >
                 ↻ {t("drawer.fmRetryBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         ) : filteredEntries.length === 0 ? (
@@ -776,14 +568,14 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
             {filterText.trim() && (listing?.entries.length ?? 0) > 0 ? (
               <>
                 <span>{t("drawer.fmFilterEmpty", { query: filterText.trim() })}</span>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  size="sm" variant="outline"
                   style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
                   onClick={() => setFilterText("")}
                 >
                   {t("drawer.fmClearFilterBtn")}
-                </button>
+                </Button>
               </>
             ) : (
               <>
@@ -802,6 +594,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 key={entry.path}
                 className={`kr-fm-row ${isSel ? "selected" : ""}`}
                 draggable={!disabled && !atDrivesRoot}
+                tabIndex={entry.is_dir ? 0 : undefined}
+                onKeyDown={event => {
+                  if (event.target === event.currentTarget && event.key === "Enter" && entry.is_dir) onNavigate(entry.path);
+                }}
                 onDragStart={(e) => {
                   if (disabled || atDrivesRoot) return;
                   const dragPaths = isSel
@@ -822,17 +618,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 }}
               >
                 <div className="kr-fm-name">
-                  <input
-                    type="checkbox"
-                    checked={isSel}
-                    onChange={() => {}}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSelect(entry, true);
-                    }}
-                    style={{ margin: 0, cursor: "pointer", flexShrink: 0 }}
-                  />
-                  <span style={{ flexShrink: 0 }}>{entry.is_dir ? "📁" : "📄"}</span>
+                  <Checkbox aria-label={t("desk.selectFile",{file:entry.name})} checked={isSel}
+                    onClick={event => event.stopPropagation()} onCheckedChange={() => onToggleSelect(entry, true)} />
+                  {entry.is_dir ? <Folder className="size-4 shrink-0 fill-muted text-muted-foreground" />
+                    : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }} title={entry.name}>
                     {entry.name}
                   </span>
@@ -846,6 +635,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           })
         )}
       </div>
+      </>}
     </div>
   );
 }
@@ -1342,8 +1132,192 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       ? "/sdcard/Download/KukuShare"
       : "/";
 
+  const runningCount = jobs.filter(job => job.status === "running").length;
+  const devicePicker = (
+    <div className="ku-transfer-dest">
+      <header className="flex items-center gap-2 text-sm font-semibold">
+        <Monitor className="size-[18px]" />{t("desk.remoteDevice")}
+      </header>
+      <div className="ku-transfer-choices">
+        <h3 className="text-base font-semibold">{unconnectedOnlineNodes.length
+          ? t("desk.targetPrompt") : connectedTargetEntries.length ? t("desk.targetFiles") : t("desk.noReceive")}</h3>
+        {!isTargetLive && <p className="mt-1.5 mb-5 text-[13px] text-muted-foreground">
+          {activeTarget ? t("drawer.fmSelectTargetHint") : t("desk.connectToTransfer")}
+        </p>}
+        {unconnectedOnlineNodes.flatMap(node => node.targets.map(target =>
+          <Button type="button" key={node.device_id + ":" + target.id} variant="outline"
+            className="mb-2 h-auto w-full justify-start gap-3 p-3 text-left"
+            onClick={() => onConnectCloudHostForTransfer(node, target.id)}>
+            <Monitor className="text-muted-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{node.display_name}</span>
+              <span className="block truncate text-xs font-normal text-muted-foreground">{target.name}</span>
+            </span>
+            <ChevronRight className="text-muted-foreground" />
+          </Button>
+        ))}
+        {connectedTargetEntries.length === 0 && <Button type="button"
+          variant={unconnectedOnlineNodes.length ? "link" : "default"} onClick={onGoDevices}>
+          {t("desk.goToDevices")}
+        </Button>}
+      </div>
+    </div>
+  );
+
+  // On a phone, put destination selection before local browsing until a peer
+  // is connected. Key both panes so their state follows them when they move.
+  const renderFilePanes = () => {
+    const local = (
+      <FileBrowserPane
+        key="local"
+        t={t}
+        side="local"
+        title={t("drawer.fmLocalTitle")}
+        subtitle={localListing?.current_path}
+        listing={localListing}
+        loading={localLoading}
+        error={localError}
+        errorPermissionDenied={localPermDenied}
+        canBack={localHistory.length > 0}
+        selectedPaths={localSelected}
+        transferDisabled={
+          !isTargetLive ||
+          !remoteListing ||
+          isVirtualDrivesRoot(remoteListing.current_path) ||
+          selectedLocalFileCount === 0
+        }
+        transferLabel={t("drawer.fmSendToRemoteBtn")}
+        quickLabel={t("drawer.fmDownloadsBtn")}
+        onBack={() => {
+          const prev = localHistory[localHistory.length - 1];
+          if (!prev) return;
+          setLocalHistory((h) => h.slice(0, -1));
+          void loadLocalDir(prev, false);
+        }}
+        onUp={() => {
+          if (localListing?.parent_path) void loadLocalDir(localListing.parent_path, true);
+        }}
+        onHome={() => void loadLocalDir("@home", true)}
+        onQuickDir={() => void loadLocalDir("@downloads", true)}
+        onRefresh={() => void loadLocalDir(localListing?.current_path ?? null, false)}
+        onNavigate={(p) => void loadLocalDir(p, true)}
+        onToggleSelect={(entry, multi) => toggleSelection(setLocalSelected, entry, multi)}
+        onCreateDir={async (name) => {
+          if (!localListing) return;
+          try {
+            await remoteApi.createLocalDir(joinChildPath(localListing.current_path, name));
+            await loadLocalDir(localListing.current_path, false);
+          } catch (err) {
+            onShowToast(localizeRemoteError(err, t));
+          }
+        }}
+        onDeleteSelected={async () => {
+          if (!localListing) return;
+          for (const p of Array.from(localSelected)) {
+            try {
+              await remoteApi.deleteLocalFile(p);
+            } catch (err) {
+              onShowToast(localizeRemoteError(err, t));
+            }
+          }
+          await loadLocalDir(localListing.current_path, false);
+        }}
+        onTransferSelected={() => void handleSendSelectedToRemote()}
+        onQuickUploadClick={
+          isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
+        }
+        onDropPeerPaths={
+          isTargetLive
+            ? (remotePaths) => void downloadRemotePathsToLocalCurrentDir(remotePaths)
+            : undefined
+        }
+      />
+    );
+    const remote = (
+      <FileBrowserPane
+        key="remote"
+        t={t}
+        side="remote"
+        paneDomRef={remotePaneDomRef}
+        nativeExternalDragOver={nativeExternalDragOverRemote}
+        title={
+          activeTarget
+            ? `${t("drawer.fmRemoteTitle")} · ${activeTarget.name}`
+            : t("drawer.fmRemoteTitle")
+        }
+        subtitle={activeHost ? activeHost.host_name : undefined}
+        listing={remoteListing}
+        loading={remoteLoading}
+        error={remoteError}
+        errorPermissionDenied={remotePermDenied}
+        disabled={!isTargetLive}
+        disabledHint={t("drawer.fmSelectTargetHint")}
+        devicePicker={devicePicker}
+        canBack={remoteHistory.length > 0}
+        selectedPaths={remoteSelected}
+        transferDisabled={
+          !isTargetLive ||
+          !localListing ||
+          isVirtualDrivesRoot(localListing.current_path) ||
+          selectedRemoteFileCount === 0
+        }
+        transferLabel={t("drawer.fmReceiveFromRemoteBtn")}
+        quickLabel={t("drawer.fmShareDirBtn")}
+        dropDestFallback={remoteQuickPath}
+        onBack={() => {
+          const prev = remoteHistory[remoteHistory.length - 1];
+          if (!prev) return;
+          setRemoteHistory((h) => h.slice(0, -1));
+          void loadRemoteDir(prev, false);
+        }}
+        onUp={() => {
+          if (remoteListing?.parent_path) void loadRemoteDir(remoteListing.parent_path, true);
+        }}
+        onHome={() => void loadRemoteDir(null, true)}
+        onQuickDir={() => void loadRemoteDir(remoteQuickPath, true)}
+        onRefresh={() => void loadRemoteDir(remoteListing?.current_path ?? null, false)}
+        onNavigate={(p) => void loadRemoteDir(p, true)}
+        onToggleSelect={(entry, multi) => toggleSelection(setRemoteSelected, entry, multi)}
+        onCreateDir={async (name) => {
+          if (!activeHost || !activeTarget || !remoteListing) return;
+          try {
+            await remoteApi.createRemoteDir(
+              activeHost.host_id,
+              activeTarget.id,
+              joinChildPath(remoteListing.current_path, name)
+            );
+            await loadRemoteDir(remoteListing.current_path, false);
+          } catch (err) {
+            onShowToast(localizeRemoteError(err, t));
+          }
+        }}
+        onDeleteSelected={async () => {
+          if (!activeHost || !activeTarget || !remoteListing) return;
+          for (const p of Array.from(remoteSelected)) {
+            try {
+              await remoteApi.deleteRemoteFile(activeHost.host_id, activeTarget.id, p);
+            } catch (err) {
+              onShowToast(localizeRemoteError(err, t));
+            }
+          }
+          await loadRemoteDir(remoteListing.current_path, false);
+        }}
+        onTransferSelected={() => void handleReceiveSelectedFromRemote()}
+        onDropUploadFiles={
+          isTargetLive ? (files) => void handleDropUploadBatch(files) : undefined
+        }
+        onDropPeerPaths={
+          isTargetLive
+            ? (localPaths) => void uploadLocalPathsToRemoteCurrentDir(localPaths)
+            : undefined
+        }
+      />
+    );
+    return mode === "files-only" && !isTargetLive ? [remote, local] : [local, remote];
+  };
+
   return (
-    <div className="kr-transfer-scroll kr-scroll">
+    <div className="kr-transfer-scroll kr-scroll ku-transfer">
       {/* Hidden pickers (keep 1x1 in-viewport rect for iPad WKFileUploadPanel popover anchor) */}
       <input
         ref={quickUploadInputRef}
@@ -1386,276 +1360,78 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         }}
       />
 
-      {/* Connected Device / VM Picker + Sub-Tab Switch */}
-      <div
-        className="kr-card"
-        style={{ display: "flex", flexDirection: "column", gap: 10, padding: "10px 13px" }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 240 }}>
-            <span style={{ fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap" }}>
-              {t("drawer.targetDeviceLabel")}
-            </span>
-            {connectedTargetEntries.length > 0 ? (
-              <>
-                <KrSelect
-                  className="kr-input"
-                  ariaLabel={t("drawer.targetDeviceLabel")}
-                  style={{ height: 32, flex: 1, maxWidth: 380 }}
-                  value={selectedPairValue}
-                  onChange={(v) => {
-                    const idx = v.indexOf("::");
-                    if (idx > 0) {
-                      onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
-                    }
-                  }}
-                  options={connectedTargetEntries.map(({ host, target }) => {
-                    const chip = resolveHostTransportSummary(t, host, { compact: true });
-                    return {
-                      value: `${host.host_id}::${target.id}`,
-                      label: `[${chip.shortLabel}] ${host.host_name} · ${target.name}`,
-                    };
+      <Tabs value={effectiveSubTab} onValueChange={value => {
+        if (value === "files" || value === "tools") setSubTab(value);
+      }} className="min-w-0 gap-4">
+        <div className="flex flex-wrap items-center justify-end gap-3 empty:hidden">
+          {mode === "all" && <TabsList className="mr-auto" aria-label={t("proHome.toolbarTransfer")}>
+            <TabsTrigger value="files">{t("desk.transferFiles")}</TabsTrigger>
+            <TabsTrigger value="tools">{t("desk.transferTools")}</TabsTrigger>
+          </TabsList>}
+          {connectedTargetEntries.length > 0 && (
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Select value={selectedPairValue} onValueChange={v => {
+                const idx = v.indexOf("::");
+                if (idx > 0) onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
+              }}>
+                <SelectTrigger aria-label={t("drawer.targetDeviceLabel")} className="max-w-72">
+                  <SelectValue placeholder={t("desk.targetPrompt")} />
+                </SelectTrigger>
+                <SelectContent>
+                  {connectedTargetEntries.map(({host,target}) => {
+                    const chip = resolveHostTransportSummary(t, host, {compact:true});
+                    const pair = host.host_id + "::" + target.id;
+                    return <SelectItem key={pair} value={pair}>[{chip.shortLabel}] {host.host_name} · {target.name}</SelectItem>;
                   })}
-                />
-                {activeHost && (() => {
-                  const chip = resolveHostTransportSummary(t, activeHost, {
-                    compact: false,
-                    includeRtt: true,
-                  });
-                  return (
-                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                      {chip.label}
-                    </span>
-                  );
-                })()}
-              </>
-            ) : (
-              <button className="kr-btn" style={{ height: 30 }} onClick={onGoDevices}>
-                {t("mobile.toolsGoDevicesBtn")}
-              </button>
-            )}
-          </div>
-
-          {mode === "all" && (
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                type="button"
-                className={`kr-btn ${effectiveSubTab === "files" ? "primary" : ""}`}
-                style={{ height: 30 }}
-                onClick={() => setSubTab("files")}
-              >
-                {t("drawer.fmTabFiles")}
-              </button>
-              <button
-                type="button"
-                className={`kr-btn ${effectiveSubTab === "tools" ? "primary" : ""}`}
-                style={{ height: 30 }}
-                onClick={() => setSubTab("tools")}
-              >
-                {t("drawer.fmTabTools")}
-              </button>
+                </SelectContent>
+              </Select>
+              {activeHost && <span className="text-xs text-muted-foreground">
+                {resolveHostTransportSummary(t,activeHost,{compact:false,includeRtt:true}).label}
+              </span>}
             </div>
           )}
+          {effectiveSubTab === "tools" && !connectedTargetEntries.length &&
+            <Button type="button" size="sm" variant="ghost" onClick={onGoDevices}>{t("desk.goToDevices")}</Button>}
+          {unconnectedOnlineNodes.length > 0 && (isTargetLive || effectiveSubTab === "tools") && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" variant={isTargetLive ? "outline" : "default"}><CirclePlus />{isTargetLive ? t("desk.connectOther") : t("desk.targetButton")}</Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-[min(18rem,calc(100dvw-24px))]">
+                {unconnectedOnlineNodes.flatMap(n => n.targets.map(tg =>
+                  <DropdownMenuItem className="min-h-10" key={n.device_id + ":" + tg.id} onSelect={() => onConnectCloudHostForTransfer(n, tg.id)}>
+                    <Monitor /><span className="min-w-0 [overflow-wrap:anywhere]">{n.display_name} · {tg.name}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
-
-        {connectedTargetEntries.length === 0 && (
-          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            {t("mobile.toolsNeedHostBanner")}
-          </div>
-        )}
-
-        {unconnectedOnlineNodes.length > 0 && (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("drawer.connectOnlineHint")}</span>
-            {unconnectedOnlineNodes.flatMap((n) =>
-              n.targets.map((tg) => (
-                <button
-                  key={`${n.device_id}:${tg.id}`}
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 26, minHeight: 26, fontSize: 11.5 }}
-                  onClick={() => onConnectCloudHostForTransfer(n, tg.id)}
-                >
-                  {n.display_name} · {tg.name}
-                </button>
-              ))
-            )}
-          </div>
-        )}
-      </div>
-
+        <TabsContent key={effectiveSubTab} value={effectiveSubTab} className="min-w-0">
       {/* Dual-Pane Bidirectional File Browser + Queue */}
       {effectiveSubTab === "files" && (
         <div className="kr-fm-shell">
-          <FileBrowserPane
-            t={t}
-            side="local"
-            title={t("drawer.fmLocalTitle")}
-            subtitle={localListing?.current_path}
-            listing={localListing}
-            loading={localLoading}
-            error={localError}
-            errorPermissionDenied={localPermDenied}
-            canBack={localHistory.length > 0}
-            selectedPaths={localSelected}
-            transferDisabled={
-              !isTargetLive ||
-              !remoteListing ||
-              isVirtualDrivesRoot(remoteListing.current_path) ||
-              selectedLocalFileCount === 0
-            }
-            transferLabel={t("drawer.fmSendToRemoteBtn")}
-            quickLabel={t("drawer.fmDownloadsBtn")}
-            onBack={() => {
-              const prev = localHistory[localHistory.length - 1];
-              if (!prev) return;
-              setLocalHistory((h) => h.slice(0, -1));
-              void loadLocalDir(prev, false);
-            }}
-            onUp={() => {
-              if (localListing?.parent_path) void loadLocalDir(localListing.parent_path, true);
-            }}
-            onHome={() => void loadLocalDir("@home", true)}
-            onQuickDir={() => void loadLocalDir("@downloads", true)}
-            onRefresh={() => void loadLocalDir(localListing?.current_path ?? null, false)}
-            onNavigate={(p) => void loadLocalDir(p, true)}
-            onToggleSelect={(entry, multi) => toggleSelection(setLocalSelected, entry, multi)}
-            onCreateDir={async (name) => {
-              if (!localListing) return;
-              try {
-                await remoteApi.createLocalDir(joinChildPath(localListing.current_path, name));
-                await loadLocalDir(localListing.current_path, false);
-              } catch (err) {
-                onShowToast(localizeRemoteError(err, t));
-              }
-            }}
-            onDeleteSelected={async () => {
-              if (!localListing) return;
-              for (const p of Array.from(localSelected)) {
-                try {
-                  await remoteApi.deleteLocalFile(p);
-                } catch (err) {
-                  onShowToast(localizeRemoteError(err, t));
-                }
-              }
-              await loadLocalDir(localListing.current_path, false);
-            }}
-            onTransferSelected={() => void handleSendSelectedToRemote()}
-            onQuickUploadClick={
-              isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
-            }
-            onDropPeerPaths={
-              isTargetLive
-                ? (remotePaths) => void downloadRemotePathsToLocalCurrentDir(remotePaths)
-                : undefined
-            }
-          />
+          {renderFilePanes()}
 
-          <FileBrowserPane
-            t={t}
-            side="remote"
-            paneDomRef={remotePaneDomRef}
-            nativeExternalDragOver={nativeExternalDragOverRemote}
-            title={
-              activeTarget
-                ? `${t("drawer.fmRemoteTitle")} · ${activeTarget.name}`
-                : t("drawer.fmRemoteTitle")
-            }
-            subtitle={activeHost ? activeHost.host_name : undefined}
-            listing={remoteListing}
-            loading={remoteLoading}
-            error={remoteError}
-            errorPermissionDenied={remotePermDenied}
-            disabled={!isTargetLive}
-            disabledHint={t("drawer.fmSelectTargetHint")}
-            canBack={remoteHistory.length > 0}
-            selectedPaths={remoteSelected}
-            transferDisabled={
-              !isTargetLive ||
-              !localListing ||
-              isVirtualDrivesRoot(localListing.current_path) ||
-              selectedRemoteFileCount === 0
-            }
-            transferLabel={t("drawer.fmReceiveFromRemoteBtn")}
-            quickLabel={t("drawer.fmShareDirBtn")}
-            dropDestFallback={remoteQuickPath}
-            onBack={() => {
-              const prev = remoteHistory[remoteHistory.length - 1];
-              if (!prev) return;
-              setRemoteHistory((h) => h.slice(0, -1));
-              void loadRemoteDir(prev, false);
-            }}
-            onUp={() => {
-              if (remoteListing?.parent_path) void loadRemoteDir(remoteListing.parent_path, true);
-            }}
-            onHome={() => void loadRemoteDir(null, true)}
-            onQuickDir={() => void loadRemoteDir(remoteQuickPath, true)}
-            onRefresh={() => void loadRemoteDir(remoteListing?.current_path ?? null, false)}
-            onNavigate={(p) => void loadRemoteDir(p, true)}
-            onToggleSelect={(entry, multi) => toggleSelection(setRemoteSelected, entry, multi)}
-            onCreateDir={async (name) => {
-              if (!activeHost || !activeTarget || !remoteListing) return;
-              try {
-                await remoteApi.createRemoteDir(
-                  activeHost.host_id,
-                  activeTarget.id,
-                  joinChildPath(remoteListing.current_path, name)
-                );
-                await loadRemoteDir(remoteListing.current_path, false);
-              } catch (err) {
-                onShowToast(localizeRemoteError(err, t));
-              }
-            }}
-            onDeleteSelected={async () => {
-              if (!activeHost || !activeTarget || !remoteListing) return;
-              for (const p of Array.from(remoteSelected)) {
-                try {
-                  await remoteApi.deleteRemoteFile(activeHost.host_id, activeTarget.id, p);
-                } catch (err) {
-                  onShowToast(localizeRemoteError(err, t));
-                }
-              }
-              await loadRemoteDir(remoteListing.current_path, false);
-            }}
-            onTransferSelected={() => void handleReceiveSelectedFromRemote()}
-            onDropUploadFiles={
-              isTargetLive ? (files) => void handleDropUploadBatch(files) : undefined
-            }
-            onDropPeerPaths={
-              isTargetLive
-                ? (localPaths) => void uploadLocalPathsToRemoteCurrentDir(localPaths)
-                : undefined
-            }
-          />
-
-          {/* Right Transfer Queue Column */}
-          <div className="kr-fm-pane kr-fm-queue-pane">
-            <div className="kr-fm-pane-head" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ fontSize: 13, fontWeight: 700 }}>{t("drawer.fmQueueTitle")}</span>
+          <Collapsible className="ku-queue" defaultOpen={jobs.length > 0}>
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" className="group h-11 w-full justify-start gap-2.5 px-3.5">
+                <ArrowUpDown />{t("drawer.fmQueueTitle")}
+                <span className="text-muted-foreground tabular-nums" aria-live="polite">
+                  {runningCount ? t("desk.jobsActive", { count: runningCount }) : jobs.length}
+                </span>
+                <ChevronDown className="ml-auto group-data-[state=open]:rotate-180" />
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="max-h-56 overflow-y-auto border-t p-3">
               {jobs.length > 0 && (
-                <button
-                  type="button"
-                  className="kr-fm-icon-btn"
-                  style={{ height: 24, fontSize: 11 }}
-                  onClick={() => setJobs((prev) => prev.filter((j) => j.status === "running"))}
-                >
+                <Button type="button" variant="outline" size="sm" className="mb-2"
+                  onClick={() => setJobs(prev => prev.filter(j => j.status === "running"))}>
                   {t("drawer.fmQueueClearBtn")}
-                </button>
+                </Button>
               )}
-            </div>
-            <div className="kr-fm-list" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
               {jobs.length === 0 ? (
-                <div style={{ margin: "auto", textAlign: "center", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  ⇄<br />{t("drawer.fmQueueEmpty")}
-                </div>
+                <p className="p-2 text-center text-sm text-muted-foreground">{t("drawer.fmQueueEmpty")}</p>
               ) : (
                 jobs.map((job) => (
                   <div
@@ -1715,39 +1491,27 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                   </div>
                 ))
               )}
-            </div>
-          </div>
+            </CollapsibleContent>
+          </Collapsible>
         </div>
       )}
 
       {/* Secondary Tools Tab: Remote Apps first (for instant mobile Apps tab), APK Installer, Keymap Presets */}
       {effectiveSubTab === "tools" && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
-            gap: 14,
-            alignItems: "start",
-          }}
-        >
+        <div className="ku-transfer-apps">
           {/* Remote Applications & Shortcuts (Primary card in mobile 应用 tab) */}
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApps")}</span>
-              <button
-                className="kr-btn primary"
-                disabled={!activeHost || !activeTarget || loadingApps}
-                onClick={onLoadApps}
-              >
+          <Card className="ku-app-list gap-4 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold">{t("drawer.tabApps")}</h3>
+              <Button variant="outline" size="sm" disabled={!activeHost || !activeTarget || loadingApps} onClick={onLoadApps}>
+                <RefreshCw className={loadingApps ? "animate-spin" : ""} />
                 {loadingApps ? t("drawer.loadingApps") : t("drawer.loadAppsBtn")}
-              </button>
+              </Button>
             </div>
             {apps.length === 0 && !loadingApps && (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
-                {activeTarget?.capabilities.desktop
-                  ? t("mobile.appsDesktopTargetHint")
-                  : t("mobile.appsEmptyHint")}
-              </div>
+              <p className="text-[13px] text-muted-foreground">
+                {activeTarget?.capabilities.desktop ? t("mobile.appsDesktopTargetHint") : t("desk.appsHint")}
+              </p>
             )}
             {apps.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1775,25 +1539,25 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="kr-btn primary" onClick={() => onLaunchApp(app)}>
+                      <Button size="sm" onClick={() => onLaunchApp(app)}>
                         {t("drawer.launchAppBtn")}
-                      </button>
-                      <button className="kr-btn kr-hide-mobile" onClick={() => onPinShortcut(app)}>
+                      </Button>
+                      <Button size="sm" variant="outline" className="kr-hide-mobile" onClick={() => onPinShortcut(app)}>
                         {t("drawer.pinDesktopBtn")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onDownloadWebClip(app)}>
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => onDownloadWebClip(app)}>
                         {t("drawer.downloadWebClip")}
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </Card>
 
           {/* APK / APKS Installer */}
-          <div
-            className="kr-card"
+          <Card
+            className="ku-app-install p-5"
             style={{
               display: "flex",
               flexDirection: "column",
@@ -1817,10 +1581,14 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               if (f) onPickApkFile(f);
             }}
           >
-            <div style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApk")}</div>
-            <div style={{ fontSize: 12, color: apkDragOver ? "var(--accent-text)" : "var(--text-secondary)", lineHeight: 1.5 }}>
-              {apkDragOver ? t("drawer.apkDropActiveHint") : t("drawer.dropHint")}
-            </div>
+            <h3 className="font-semibold">{t("drawer.tabApk")}</h3>
+            <Button type="button" variant="outline" className="my-1 flex h-auto w-full flex-col gap-2 border-dashed bg-muted/30 px-4 py-7 text-center whitespace-normal shadow-none"
+              onClick={() => apkFileInputRef.current?.click()}>
+              <Upload className="mb-1 size-6 text-muted-foreground" />
+              {apkDragOver ? t("drawer.apkDropActiveHint") : t("desk.appsDrop")}
+              <span className="text-[13px] font-normal text-muted-foreground">{t("desk.appsExplain")}</span>
+              <span className="mt-2 rounded-md border bg-background px-3 py-1.5 text-[13px]">{t("drawer.chooseApkBtn")}</span>
+            </Button>
             <input
               ref={apkFileInputRef}
               type="file"
@@ -1843,29 +1611,24 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               }}
             />
             <div style={{ display: "flex", gap: 6 }}>
-              <input
-                className="kr-input"
+              <Input
+                aria-label={t("drawer.apkPathPlaceholder")}
                 style={{ flex: 1, minWidth: 0 }}
                 value={apkPathInput}
                 onChange={(e) => setApkPathInput(e.target.value)}
                 placeholder={t("drawer.apkPathPlaceholder")}
               />
-              <button type="button" className="kr-btn" onClick={() => apkFileInputRef.current?.click()}>
-                {t("drawer.chooseApkBtn")}
-              </button>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button className="kr-btn" style={{ flex: 1 }} onClick={onInspectApk}>
+            <div className="mt-1 flex items-center justify-end gap-2">
+              <Button variant="outline" onClick={onInspectApk}>
                 {t("drawer.inspectApkBtn")}
-              </button>
-              <button
-                className="kr-btn primary"
-                style={{ flex: 1 }}
+              </Button>
+              <Button
                 disabled={!activeHost || !activeTarget || !apkPathInput.trim() || installingApk}
                 onClick={onInstallApk}
               >
                 {installingApk ? t("drawer.installingApk") : t("drawer.installApkBtn")}
-              </button>
+              </Button>
             </div>
             {apkPreview && (
               <div
@@ -1896,18 +1659,19 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                 </div>
               </div>
             )}
-          </div>
+          </Card>
 
           {/* Keymap Presets */}
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <Card className="p-5" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.presetsTitle")}</span>
               {activeKeymap && (
-                <button className="kr-btn" onClick={onDisableKeymap}>
+                <Button size="sm" variant="outline" onClick={onDisableKeymap}>
                   {t("drawer.disableKeymapBtn")}
-                </button>
+                </Button>
               )}
             </div>
+            {!presets.length && <p className="text-sm text-muted-foreground">{t("desk.emptyKeymap")}</p>}
             {presets.map((p) => {
               const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
               return (
@@ -1918,15 +1682,17 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                   <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                     {t("drawer.presetRow", { name: p.name, count: p.binding_count })}
                   </span>
-                  <button className={`kr-btn ${isOn ? "active" : ""}`} onClick={() => onTogglePreset(p)}>
+                  <Button size="sm" variant={isOn ? "secondary" : "outline"} aria-pressed={isOn} onClick={() => onTogglePreset(p)}>
                     {isOn ? t("drawer.activeKeymapBtn") : t("drawer.activateKeymapBtn")}
-                  </button>
+                  </Button>
                 </div>
               );
             })}
-          </div>
+          </Card>
         </div>
       )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

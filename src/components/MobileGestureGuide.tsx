@@ -1,3 +1,7 @@
+import { panelNavigation } from "./stagePanelKeys";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Hand, Keyboard, Maximize2, MousePointer2, Mouse, PictureInPicture2, SlidersHorizontal, X } from "lucide-react";
 import { useState } from "react";
 import { capturePointerSafe } from "../api/remote";
 
@@ -24,157 +28,88 @@ export function MobileGestureGuide({ t, open, onClose }: MobileGestureGuideProps
     }
   };
 
+  const pages = [
+    {
+      title: t("kuku.guideS1Title"),
+      items: [
+        [MousePointer2, t("kuku.guideS1A"), t("kuku.guideS1ADesc")],
+        [Maximize2, t("kuku.guideS1B"), t("kuku.guideS1BDesc")],
+        [Mouse, t("kuku.guideS1C"), t("kuku.guideS1CDesc")],
+      ],
+    },
+    {
+      title: t("kuku.guideS2Title"),
+      items: [
+        [Hand, t("kuku.guideS2A"), t("kuku.guideS2ADesc")],
+        [Keyboard, t("kuku.guideS2B"), t("kuku.guideS2BDesc")],
+      ],
+    },
+    {
+      title: t("kuku.guideS3Title"),
+      items: [
+        [SlidersHorizontal, t("kuku.guideS3A"), t("kuku.guideS3ADesc")],
+        [PictureInPicture2, t("kuku.guideS3B"), t("kuku.guideS3BDesc")],
+      ],
+    },
+  ] as const;
+
   return (
-    <div
-      className="kr-kuku-guide-backdrop kr-kuku-floating-ctl"
-      onClick={nextOrDone}
-    >
-      <div
-        className="kr-kuku-guide-card"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span className="kr-kuku-guide-step-badge">
+    <div className="kr-kuku-guide-backdrop kr-kuku-floating-ctl" onClick={nextOrDone}>
+      <Card {...panelNavigation} className="kr-kuku-guide-card ku-gesture-guide"
+        role="dialog" aria-labelledby="ku-guide-title"
+        onClick={(e) => e.stopPropagation()}>
+        <header className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
             {t("kuku.guideBadge", { step: step + 1 })}
           </span>
-          <button
-            type="button"
-            className="kr-kuku-kbd-close"
+          <Button type="button" size="icon" variant="ghost" className="kr-kuku-kbd-close"
+            aria-label={t("common.close")}
             onClick={() => {
               setStep(0);
               onClose();
-            }}
-          >
-            ✕
-          </button>
-        </div>
-
-        {step === 0 && (
-          <>
-            <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>
-              {t("kuku.guideS1Title")}
-            </div>
-            <div className="kr-kuku-guide-grid">
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">👆</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS1A")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS1ADesc")}
-                  </div>
-                </div>
+            }}>
+            <X />
+          </Button>
+        </header>
+        <h2 id="ku-guide-title" aria-live="polite" className="text-lg font-semibold tracking-tight">
+          {pages[step].title}
+        </h2>
+        <ul className="grid list-none gap-4 p-0">
+          {pages[step].items.map(([Icon, label, detail]) => (
+            <li key={label} className="flex items-start gap-3">
+              <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted">
+                <Icon aria-hidden="true" size={18} />
+              </span>
+              <div>
+                <h3 className="text-sm font-medium">{label}</h3>
+                <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">{detail}</p>
               </div>
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">🤏</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS1B")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS1BDesc")}
-                  </div>
-                </div>
-              </div>
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">✌️</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS1C")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS1CDesc")}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        {step === 1 && (
-          <>
-            <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>
-              {t("kuku.guideS2Title")}
-            </div>
-            <div className="kr-kuku-guide-grid">
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">🖱</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS2A")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS2ADesc")}
-                  </div>
-                </div>
-              </div>
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">⌨️</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS2B")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS2BDesc")}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        {step === 2 && (
-          <>
-            <div style={{ fontSize: 16, fontWeight: 700, color: "#fff" }}>
-              {t("kuku.guideS3Title")}
-            </div>
-            <div className="kr-kuku-guide-grid">
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">🎛</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS3A")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS3ADesc")}
-                  </div>
-                </div>
-              </div>
-              <div className="kr-kuku-guide-item">
-                <div className="kr-kuku-guide-icon">⚡</div>
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{t("kuku.guideS3B")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(212,212,216,0.78)" }}>
-                    {t("kuku.guideS3BDesc")}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
-
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
-          <div style={{ display: "flex", gap: 6 }}>
-            {[0, 1, 2].map((idx) => (
-              <button
-                key={idx}
-                type="button"
-                className={`kr-kuku-page-dot ${step === idx ? "active" : ""}`}
-                onClick={() => setStep(idx as 0 | 1 | 2)}
-              />
+            </li>
+          ))}
+        </ul>
+        <footer className="flex flex-wrap items-center justify-between gap-1 border-t border-border pt-3">
+          <div className="flex">
+            {pages.map(({ title }, idx) => (
+              <Button type="button" key={idx} variant="ghost" size="icon-sm"
+                aria-label={title} aria-current={step === idx ? "step" : undefined}
+                onClick={() => setStep(idx as 0 | 1 | 2)}>
+                <span className={step === idx ? "h-1.5 w-4 rounded-full bg-foreground" : "size-1.5 rounded-full bg-input"} />
+              </Button>
             ))}
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="flex items-center gap-1">
             {step > 0 && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 34, minHeight: 34 }}
-                onClick={() => setStep((s) => (s - 1) as 0 | 1 | 2)}
-              >
+              <Button type="button" variant="ghost"
+                onClick={() => setStep((s) => (s - 1) as 0 | 1 | 2)}>
                 {t("kuku.guidePrev")}
-              </button>
+              </Button>
             )}
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ height: 34, minHeight: 34, padding: "0 16px" }}
-              onClick={nextOrDone}
-            >
+            <Button type="button" onClick={nextOrDone}>
               {step < 2 ? t("kuku.guideNext") : t("kuku.guideStart")}
-            </button>
+            </Button>
           </div>
-        </div>
-      </div>
+        </footer>
+      </Card>
     </div>
   );
 }
@@ -207,8 +142,9 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
 
   return (
     <div className="kr-kuku-edge-zones kr-kuku-floating-ctl">
-      <button
+      <Button variant="ghost" size="sm"
         type="button"
+        aria-pressed={rightClickModeHeld}
         className={`kr-kuku-edge-pill ${rightClickModeHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
@@ -223,10 +159,11 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         onPointerCancel={() => onRightClickModeHold(false)}
       >
         {t("kuku.edgeRightClick")}
-      </button>
+      </Button>
 
-      <button
+      <Button variant="ghost" size="sm"
         type="button"
+        aria-pressed={shiftHeld}
         className={`kr-kuku-edge-pill ${shiftHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
@@ -245,10 +182,11 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         }}
       >
         Shift
-      </button>
+      </Button>
 
-      <button
+      <Button variant="ghost" size="sm"
         type="button"
+        aria-pressed={cmdHeld}
         className={`kr-kuku-edge-pill ${cmdHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
@@ -267,7 +205,7 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         }}
       >
         {isMacTarget ? "⌘" : "Ctrl"}
-      </button>
+      </Button>
     </div>
   );
 }

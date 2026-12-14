@@ -1,3 +1,10 @@
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { CameraOff, ImagePlus, Monitor, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { DecisionDialog } from "./DecisionDialog";
+import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
 import type {
@@ -200,7 +207,7 @@ export function DesktopQrLoginPanel({
         setSecondsLeft(Math.max(0, Math.ceil((ch.expires_at_ms - Date.now()) / 1000)));
       })
       .catch((e) => {
-        const msg = String(e);
+        const msg = String(e) === "TypeError: Failed to fetch" ? t("desk.qrUnavailable") : String(e);
         setQrError(msg);
         onShowToast(msg);
       })
@@ -248,27 +255,9 @@ export function DesktopQrLoginPanel({
   const isScanned = challenge?.status === "scanned";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "4px 0" }}>
-      <div style={{ fontSize: 12.5, color: "var(--text-secondary)", textAlign: "center", lineHeight: 1.5 }}>
-        {t("kuku.qrLoginDesc")}
-      </div>
-
-      <div
-        style={{
-          position: "relative",
-          width: 236,
-          height: 236,
-          borderRadius: 16,
-          background: "#ffffff",
-          border: "1px solid rgba(15, 23, 42, 0.08)",
-          padding: 12,
-          boxShadow: "0 8px 28px rgba(0,0,0,0.18)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          overflow: "hidden",
-        }}
-      >
+    <div className="flex flex-col items-center gap-3.5">
+      <p className="text-center text-sm text-muted-foreground">{t("desk.accountQrHint")}</p>
+      <div className="relative flex aspect-square w-[228px] max-w-full items-center justify-center overflow-hidden rounded-xl border border-border bg-white p-3">
         {loading ? (
           <div style={{ fontSize: 12.5, color: "#52525b" }}>{t("kuku.qrGenerating")}</div>
         ) : qrError || !qrSvg ? (
@@ -285,16 +274,16 @@ export function DesktopQrLoginPanel({
             <div style={{ fontSize: 11.5, color: "#dc2626", lineHeight: 1.4, wordBreak: "break-word" }}>
               {qrError || t("kuku.qrExpiredTitle")}
             </div>
-            <button type="button" className="kr-btn primary" onClick={loadNewQr}>
+            <Button type="button" size="sm" onClick={loadNewQr}>
               {t("kuku.qrRefreshBtn")}
-            </button>
+            </Button>
           </div>
         ) : (
           <svg
             viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
             width="212"
             height="212"
-            shapeRendering="crispEdges"
+            shapeRendering="crispEdges" role="img" aria-label={t("kuku.modeQrTab")}
           >
             <rect width={qrSvg.viewBoxSize} height={qrSvg.viewBoxSize} fill="#ffffff" />
             <path d={qrSvg.pathData} fill="#111827" />
@@ -347,61 +336,37 @@ export function DesktopQrLoginPanel({
             ) : (
               <>
                 <div style={{ fontSize: 13, fontWeight: 700 }}>{t("kuku.qrExpiredTitle")}</div>
-                <button type="button" className="kr-btn primary" onClick={loadNewQr}>
+                <Button type="button" size="sm" onClick={loadNewQr}>
                   {t("kuku.qrRefreshBtn")}
-                </button>
+                </Button>
               </>
             )}
           </div>
         )}
       </div>
 
-      <div style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 10 }}>
-        <span>
-          {isExpired
-            ? t("kuku.qrExpiredTitle")
-            : t("kuku.qrExpiresIn", { sec: secondsLeft })}
-        </span>
-        <button
-          type="button"
-          style={{
-            border: "none",
-            background: "transparent",
-            color: "var(--accent-text)",
-            fontSize: 11.5,
-            cursor: "pointer",
-            padding: 0,
-          }}
-          onClick={loadNewQr}
-        >
-          {t("kuku.qrRefreshBtn")}
-        </button>
-      </div>
-
-      <div
-        style={{
-          width: "100%",
-          borderTop: "1px solid var(--border-subtle)",
-          paddingTop: 10,
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-        }}
-      >
+      {(loading || (!qrError && qrSvg && (!isExpired || isScanned))) && (
+        <div className="flex items-center gap-3 text-xs text-muted-foreground">
+          {!loading && <span>{t("kuku.qrExpiresIn", { sec: secondsLeft })}</span>}
+          <Button type="button" variant="link" size="xs" className="px-0" onClick={loadNewQr}>
+            <RefreshCw />{t("kuku.qrRefreshBtn")}
+          </Button>
+        </div>
+      )}
+      <div className="flex w-full flex-col gap-2 border-t border-border pt-4">
         <ControlCenterSsoSection
           t={t}
           showDivider={false}
           onShowToast={onShowToast}
           onSuccess={onSuccess}
         />
-        <button
+        <Button
           type="button"
-          className="kr-btn"
-          style={{ width: "100%" }}
+          variant="ghost" className="h-auto min-h-9 w-full whitespace-normal"
           onClick={onSwitchOtherMethods}
         >
-          {t("kuku.otherLoginMethodsBtn")}
-        </button>
+          {t("desk.accountOther")}
+        </Button>
       </div>
     </div>
   );
@@ -938,201 +903,77 @@ export function MobileQrScannerModal({
       .finally(() => setSubmitting(false));
   };
 
+  const openSettings = () => {
+    void remoteApi.openMobileAppSettings().then((opened) => {
+      logDiag(
+        "info",
+        "qr.camera",
+        `[qr.camera] openMobileAppSettings opened=${opened}`
+      );
+      if (!opened) {
+        onShowToast(t("kuku.qrCameraOpenSettingsFailed"));
+      }
+    });
+  };
+  const retryCamera = () => {
+    setCameraError(null);
+    setRetryNonce(n => n + 1);
+  };
+  const directToSettings = isAndroid && cameraError?.kind === "permanently_denied";
+  const pasteHint = t(onDirectConnectQr ? "desk.scanAlternative" : "desk.scanPaste");
+
   return (
-    <div className="kr-modal-backdrop" onClick={onClose}>
-      <div
-        className="kr-card"
-        style={{ width: "100%", maxWidth: 440, padding: 16, display: "flex", flexDirection: "column", gap: 12 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span style={{ fontSize: 15, fontWeight: 700 }}>
-            {scannedInfo ? t("kuku.qrConfirmTitle") : t("kuku.qrScanModalTitle")}
-          </span>
-          <button type="button" className="kr-btn" onClick={onClose}>
-            ✕
-          </button>
-        </div>
-
+    <Dialog open={open} onOpenChange={next => { if (!next) onClose(); }}>
+      <DialogContent className="ku-mobile-scan" showCloseButton={false} aria-describedby={undefined}>
+        <header className="flex min-w-0 items-center justify-between gap-2">
+          <DialogTitle>{scannedInfo ? t("kuku.qrConfirmTitle") : t("kuku.qrScanModalTitle")}</DialogTitle>
+          <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0"
+            aria-label={t("desk.close")} onClick={onClose}><X /></Button>
+        </header>
         {scannedInfo ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 12,
-                background: "var(--bg-elevated)",
-                border: "1px solid var(--border-subtle)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-              }}
-            >
-              <div style={{ fontSize: 14, fontWeight: 700 }}>{scannedInfo.desktop_name}</div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                {t("kuku.qrTargetPlatform", { os: scannedInfo.os_platform.toUpperCase() })}
+          <div className="grid min-h-0 min-w-0 gap-4 overflow-y-auto p-1">
+            <div className="flex items-center gap-3 rounded-lg bg-muted/70 p-3">
+              <Monitor className="size-5 shrink-0" />
+              <div className="min-w-0">
+                <p className="font-semibold [overflow-wrap:anywhere]">{scannedInfo.desktop_name}</p>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  {t("kuku.qrTargetPlatform", { os: scannedInfo.os_platform.toUpperCase() })}
+                </p>
               </div>
             </div>
-
-            <div
-              style={{
-                padding: "9px 11px",
-                borderRadius: 10,
-                background: "rgba(245, 158, 11, 0.12)",
-                border: "1px solid rgba(245, 158, 11, 0.38)",
-                fontSize: 12,
-                color: "var(--text-secondary)",
-                lineHeight: 1.5,
-              }}
-            >
-              {t("kuku.qrStrangerEnvNotice")}
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                {t("kuku.qrTempTimeoutLabel")}
-              </span>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
-                {[15, 30, 60, 120].map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`kr-btn ${idleMins === m ? "primary" : ""}`}
-                    style={{ padding: "0 4px", fontSize: 11.5 }}
-                    onClick={() => setIdleMins(m)}
-                  >
-                    {t("kuku.qrTempMinsOption", { mins: m })}
-                  </button>
+            <Alert className="border-amber-500/40 bg-amber-500/10">
+              <ShieldAlert /><AlertDescription className="text-foreground">{t("kuku.qrStrangerEnvNotice")}</AlertDescription>
+            </Alert>
+            <div className="grid min-w-0 gap-2">
+              <p className="text-sm font-medium">{t("kuku.qrTempTimeoutLabel")}</p>
+              <RadioGroup aria-label={t("kuku.qrTempTimeoutLabel")} value={String(idleMins)}
+                onValueChange={v => setIdleMins(Number(v))} className="grid-cols-2 gap-2">
+                {[15, 30, 60, 120].map(m => (
+                  <label key={m} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border px-3 text-sm has-[[data-state=checked]]:border-foreground has-[[data-state=checked]]:bg-muted">
+                    <RadioGroupItem value={String(m)} />{t("kuku.qrTempMinsOption", { mins: m })}
+                  </label>
                 ))}
-              </div>
+              </RadioGroup>
             </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}>
-              <button
-                type="button"
-                className="kr-btn primary"
-                style={{ height: 42, fontWeight: 700 }}
-                disabled={submitting}
-                onClick={() => submitConfirm("temporary")}
-              >
+            <div className="grid min-w-0 gap-2">
+              <Button type="button" disabled={submitting} onClick={() => submitConfirm("temporary")}>
                 {t("kuku.qrConfirmTempBtn", { mins: idleMins })}
-              </button>
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 40, fontWeight: 600 }}
-                disabled={submitting}
-                onClick={() => submitConfirm("trusted")}
-              >
+              </Button>
+              <Button type="button" variant="outline" disabled={submitting} onClick={() => submitConfirm("trusted")}>
                 {t("kuku.qrConfirmTrustedBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div
-              style={{
-                width: "100%",
-                aspectRatio: "1 / 1",
-                maxHeight: "min(62vh, 360px)",
-                minHeight: 280,
-                borderRadius: 14,
-                overflow: "hidden",
-                background: "#09090b",
-                position: "relative",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <video
-                ref={videoRef}
-                muted
-                playsInline
-                autoPlay
-                style={{ width: "100%", height: "100%", objectFit: "cover" }}
-              />
-              <div
-                style={{
-                  position: "absolute",
-                  width: "74%",
-                  maxWidth: 264,
-                  aspectRatio: "1 / 1",
-                  border: "1.5px solid rgba(56, 189, 248, 0.48)",
-                  borderRadius: 18,
-                  boxShadow: "0 0 0 999px rgba(0, 0, 0, 0.42)",
-                  pointerEvents: "none",
-                }}
-              >
-                <span
-                  style={{
-                    position: "absolute",
-                    top: -1,
-                    left: -1,
-                    width: 24,
-                    height: 24,
-                    borderTop: "3.5px solid #38bdf8",
-                    borderLeft: "3.5px solid #38bdf8",
-                    borderTopLeftRadius: 18,
-                  }}
-                />
-                <span
-                  style={{
-                    position: "absolute",
-                    top: -1,
-                    right: -1,
-                    width: 24,
-                    height: 24,
-                    borderTop: "3.5px solid #38bdf8",
-                    borderRight: "3.5px solid #38bdf8",
-                    borderTopRightRadius: 18,
-                  }}
-                />
-                <span
-                  style={{
-                    position: "absolute",
-                    bottom: -1,
-                    left: -1,
-                    width: 24,
-                    height: 24,
-                    borderBottom: "3.5px solid #38bdf8",
-                    borderLeft: "3.5px solid #38bdf8",
-                    borderTopLeftRadius: 0,
-                    borderBottomLeftRadius: 18,
-                  }}
-                />
-                <span
-                  style={{
-                    position: "absolute",
-                    bottom: -1,
-                    right: -1,
-                    width: 24,
-                    height: 24,
-                    borderBottom: "3.5px solid #38bdf8",
-                    borderRight: "3.5px solid #38bdf8",
-                    borderBottomRightRadius: 18,
-                  }}
-                />
-              </div>
+          <div className="grid min-h-0 min-w-0 gap-3 overflow-y-auto p-1">
+            <div className="ku-scan-viewfinder" data-error={Boolean(cameraError)}>
+              <video ref={videoRef} muted playsInline autoPlay
+                className="size-full object-cover" />
+              {!cameraError && <span className="ku-scan-guide" aria-hidden="true" />}
               {cameraError && (
-                <div
-                  style={{
-                    position: "absolute",
-                    inset: 0,
-                    background: "rgba(9,9,11,0.9)",
-                    padding: 18,
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 10,
-                    textAlign: "center",
-                    fontSize: 12.5,
-                    lineHeight: 1.5,
-                    color: "#e4e4e7",
-                  }}
-                >
-                  <div>
+                <div className="relative grid justify-items-center gap-3 p-5 text-center">
+                  <CameraOff className="size-6 text-muted-foreground" />
+                  <p role="status" className="text-sm leading-6">
                     {cameraError.kind === "permanently_denied"
                       ? t("kuku.qrCameraPermanentlyDeniedHint")
                       : cameraError.kind === "permission_denied"
@@ -1142,86 +983,21 @@ export function MobileQrScannerModal({
                           : cameraError.kind === "unsupported"
                             ? t("kuku.qrCameraUnsupported")
                             : t("kuku.qrCameraFallbackHint")}
-                  </div>
+                  </p>
                   {cameraError.kind !== "unsupported" && (
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        width: "100%",
-                        maxWidth: 256,
-                        marginTop: 2,
-                      }}
-                    >
-                      {isAndroid && cameraError.kind === "permanently_denied" ? (
+                    <div className="grid w-full gap-2">
+                      {directToSettings ? (
                         <>
-                          <button
-                            type="button"
-                            className="kr-btn primary"
-                            style={{ width: "100%" }}
-                            onClick={() => {
-                              void remoteApi.openMobileAppSettings().then((opened) => {
-                                logDiag(
-                                  "info",
-                                  "qr.camera",
-                                  `[qr.camera] openMobileAppSettings opened=${opened}`
-                                );
-                                if (!opened) {
-                                  onShowToast(t("kuku.qrCameraOpenSettingsFailed"));
-                                }
-                              });
-                            }}
-                          >
-                            {t("kuku.qrCameraOpenSettingsBtn")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            style={{ width: "100%" }}
-                            onClick={() => {
-                              setCameraError(null);
-                              setRetryNonce((n) => n + 1);
-                            }}
-                          >
-                            {t("kuku.qrCameraRetryBtn")}
-                          </button>
+                          <Button type="button" onClick={openSettings}>{t("kuku.qrCameraOpenSettingsBtn")}</Button>
+                          <Button type="button" variant="outline" onClick={retryCamera}>{t("kuku.qrCameraRetryBtn")}</Button>
                         </>
                       ) : (
                         <>
-                          <button
-                            type="button"
-                            className="kr-btn primary"
-                            style={{ width: "100%" }}
-                            onClick={() => {
-                              setCameraError(null);
-                              setRetryNonce((n) => n + 1);
-                            }}
-                          >
-                            {cameraError.kind === "permission_denied"
-                              ? t("kuku.qrCameraRequestPermBtn")
-                              : t("kuku.qrCameraRetryBtn")}
-                          </button>
+                          <Button type="button" onClick={retryCamera}>
+                            {t(cameraError.kind === "permission_denied" ? "kuku.qrCameraRequestPermBtn" : "kuku.qrCameraRetryBtn")}
+                          </Button>
                           {isAndroid && (
-                            <button
-                              type="button"
-                              className="kr-btn"
-                              style={{ width: "100%" }}
-                              onClick={() => {
-                                void remoteApi.openMobileAppSettings().then((opened) => {
-                                  logDiag(
-                                    "info",
-                                    "qr.camera",
-                                    `[qr.camera] openMobileAppSettings opened=${opened}`
-                                  );
-                                  if (!opened) {
-                                    onShowToast(t("kuku.qrCameraOpenSettingsFailed"));
-                                  }
-                                });
-                              }}
-                            >
-                              {t("kuku.qrCameraOpenSettingsBtn")}
-                            </button>
+                            <Button type="button" variant="outline" onClick={openSettings}>{t("kuku.qrCameraOpenSettingsBtn")}</Button>
                           )}
                         </>
                       )}
@@ -1252,66 +1028,30 @@ export function MobileQrScannerModal({
                 void handlePickQrPhoto(f);
               }}
             />
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ width: "100%" }}
-              onClick={() => photoInputRef.current?.click()}
-            >
-              {t("kuku.qrPickPhotoBtn")}
-            </button>
-
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                className="kr-input"
-                style={{ flex: 1 }}
-                value={manualUri}
-                onChange={(e) => setManualUri(e.target.value)}
-                placeholder={t("kuku.qrPastePlaceholder")}
-              />
-              <button
-                type="button"
-                className="kr-btn primary"
-                disabled={!manualUri.trim()}
-                onClick={() => handleDetectedRaw(manualUri)}
-              >
+            <Button type="button" variant="outline" onClick={() => photoInputRef.current?.click()}>
+              <ImagePlus />{t("kuku.qrPickPhotoBtn")}
+            </Button>
+            <div className="flex min-w-0 items-center gap-2">
+              <Input className="h-11 min-w-0 flex-1" value={manualUri}
+                onChange={e => setManualUri(e.target.value)} aria-label={pasteHint} placeholder={pasteHint}
+                title={t("kuku.qrPastePlaceholder")} />
+              <Button type="button" disabled={!manualUri.trim()} onClick={() => handleDetectedRaw(manualUri)}>
                 {t("kuku.qrParseBtn")}
-              </button>
+              </Button>
             </div>
-
             {!signedIn && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  fontSize: 11.5,
-                  color: "var(--text-secondary)",
-                }}
-              >
-                <span style={{ flex: 1, minWidth: 0 }}>{t("kuku.qrSignInPhoneFirst")}</span>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5, flexShrink: 0 }}
-                  onClick={() => {
-                    onClose();
-                    onRequireSignIn();
-                  }}
-                >
-                  {t("app.modeLogin")}
-                </button>
+              <div className="flex items-center justify-between gap-2 rounded-lg border p-3">
+                <span className="min-w-0 flex-1 text-sm leading-5 text-muted-foreground">{t("kuku.qrSignInPhoneFirst")}</span>
+                <Button type="button" variant="outline" onClick={() => {
+                  onClose();
+                  onRequireSignIn();
+                }}>{t("app.modeLogin")}</Button>
               </div>
             )}
           </div>
         )}
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1337,51 +1077,25 @@ export function IncomingApprovalModal({ pending, t, onResolve }: IncomingApprova
   if (!pending || secLeft <= 0) return null;
 
   return (
-    <div className="kr-modal-backdrop" style={{ zIndex: 95 }}>
-      <div
-        className="kr-card"
-        style={{
-          width: "100%",
-          maxWidth: 380,
-          padding: 18,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-          borderColor: "var(--accent-border)",
-        }}
-      >
-        <div style={{ fontSize: 15, fontWeight: 700 }}>{t("kuku.incomingApprovalTitle")}</div>
-        <div style={{ fontSize: 13, color: "var(--text-primary)", lineHeight: 1.55 }}>
-          {t("kuku.incomingApprovalDesc", {
-            name: pending.client_name,
-            os: pending.client_platform,
-            addr: pending.peer_addr,
-          })}
-        </div>
-        {pending.is_self_hosted && (
-          <div style={{ fontSize: 11.5, color: "#d97706" }}>
-            {t("kuku.selfHostedMandatoryTag")}
-          </div>
-        )}
-        <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-          <button
-            type="button"
-            className="kr-btn danger"
-            style={{ flex: 1 }}
-            onClick={() => onResolve(pending.request_id, false)}
-          >
-            {t("kuku.incomingRejectBtn")}
-          </button>
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ flex: 1 }}
-            onClick={() => onResolve(pending.request_id, true)}
-          >
-            {t("kuku.incomingAcceptBtn", { sec: secLeft })}
-          </button>
-        </div>
-      </div>
-    </div>
+    <DecisionDialog icon={ShieldAlert} warning explicitChoice
+      title={t("kuku.incomingApprovalTitle")}
+      description={t("kuku.incomingApprovalDesc", {
+        name: pending.client_name,
+        os: pending.client_platform,
+        addr: pending.peer_addr,
+      })}
+      onCancel={() => onResolve(pending.request_id, false)}
+      actions={<>
+        <Button type="button" variant="outline" data-initial-focus=""
+          onClick={() => onResolve(pending.request_id, false)}>{t("kuku.incomingRejectBtn")}</Button>
+        <Button type="button" onClick={() => onResolve(pending.request_id, true)}>
+          {t("kuku.incomingAcceptBtn", { sec: secLeft })}
+        </Button>
+      </>}
+    >
+      {pending.is_self_hosted && (
+        <p className="rounded-md border p-3 text-sm font-medium">{t("kuku.selfHostedMandatoryTag")}</p>
+      )}
+    </DecisionDialog>
   );
 }

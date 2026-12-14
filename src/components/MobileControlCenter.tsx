@@ -1,4 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { panelNavigation } from "./stagePanelKeys";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
+import {
+  ArrowLeft, ArrowRightLeft, BookOpen, ChevronRight, Command, Eye, Folder,
+  Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, PictureInPicture2,
+  Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Unplug, Volume2, VolumeX, X,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
 import type {
@@ -180,27 +190,23 @@ function isAllDisplaysTarget(target: RemoteTargetSummary): boolean {
   return norm === "all" || norm === "desktop-all";
 }
 
-function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange: () => void }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      className={`kr-kuku-switch ${checked ? "on" : ""}`}
-      onClick={onChange}
-    >
-      <span className="kr-kuku-switch-knob" />
-    </button>
-  );
+function ToggleSwitch({ label, checked, onChange }: {
+  label: string;
+  checked: boolean;
+  onChange: () => void;
+}) {
+  return <Switch aria-label={label} checked={checked} onCheckedChange={() => onChange()} />;
 }
 
 function InteractiveRangeSlider({
+  label,
   value,
   min,
   max,
   step,
   onCommit,
 }: {
+  label: string;
   value: number;
   min: number;
   max: number;
@@ -250,17 +256,27 @@ function InteractiveRangeSlider({
       style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", userSelect: "none" }}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <button
+      <Button variant="outline" size="sm"
         type="button"
         className="kr-btn"
         style={{ width: 28, minWidth: 28, height: 28, minHeight: 28, padding: 0, fontSize: 15, fontWeight: 700 }}
         onClick={() => stepBy(-step * 2)}
       >
         −
-      </button>
+      </Button>
       <div
         ref={trackRef}
+        tabIndex={0}
+        onKeyDown={(event) => {
+          const delta = event.key === "ArrowLeft" || event.key === "ArrowDown" ? -step :
+            event.key === "ArrowRight" || event.key === "ArrowUp" ? step : 0;
+          if (!delta || event.altKey || event.ctrlKey || event.metaKey) return;
+          event.preventDefault();
+          event.stopPropagation();
+          stepBy(delta);
+        }}
         role="slider"
+        aria-label={label}
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={draft}
@@ -314,7 +330,7 @@ function InteractiveRangeSlider({
             width: "100%",
             height: 6,
             borderRadius: 999,
-            background: "rgba(255, 255, 255, 0.16)",
+            background: "var(--input)",
             position: "relative",
             overflow: "hidden",
           }}
@@ -324,7 +340,7 @@ function InteractiveRangeSlider({
               width: `${pct}%`,
               height: "100%",
               borderRadius: 999,
-              background: "var(--accent-btn-grad, #2563eb)",
+              background: "var(--primary)",
             }}
           />
         </div>
@@ -336,22 +352,22 @@ function InteractiveRangeSlider({
             width: 18,
             height: 18,
             borderRadius: 999,
-            background: "#ffffff",
-            border: "2.5px solid var(--accent, #2563eb)",
-            boxShadow: "0 2px 8px rgba(0,0,0,0.45)",
+            background: "var(--background)",
+            border: "2.5px solid var(--primary)",
+            boxShadow: "0 2px 8px rgb(0 0 0 / .14)",
             transform: "translate(-50%, -50%)",
             pointerEvents: "none",
           }}
         />
       </div>
-      <button
+      <Button variant="outline" size="sm"
         type="button"
         className="kr-btn"
         style={{ width: 28, minWidth: 28, height: 28, minHeight: 28, padding: 0, fontSize: 15, fontWeight: 700 }}
         onClick={() => stepBy(step * 2)}
       >
         +
-      </button>
+      </Button>
     </div>
   );
 }
@@ -546,6 +562,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       ? displayModesInfo
       : null;
 
+  // Keep the panel inside the transformed stage (and its pointer/wheel boundary).
+  // A document-level portal would lose stage rotation and system PiP visibility.
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!open || !panel.current) return;
+    panel.current.scrollTop = 0;
+    panel.current.focus({ preventScroll: true });
+  }, [open, page]);
+
   if (!open) return null;
 
   const trafficMb = sessionTrafficBytes / (1024 * 1024);
@@ -625,21 +650,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
   const renderBackHeader = (title: string, backTo: ControlCenterPage = "main") => (
     <div className="kr-kuku-subhead">
-      <button
-        type="button"
-        className="kr-kuku-back-btn"
-        onClick={() => setPage(backTo)}
-      >
-        ‹
-      </button>
-      <span className="kr-kuku-subhead-title">{title}</span>
-      <button
-        type="button"
-        className="kr-kuku-back-btn"
-        onClick={onClose}
-      >
-        ✕
-      </button>
+      {page !== "main" && (
+        <Button variant="ghost" size="sm" type="button" className="kr-kuku-back-btn" aria-label={t("kuku.navBack")}
+          onClick={() => setPage(backTo)}>
+          <ArrowLeft />
+        </Button>
+      )}
+      <h2 id="ku-controls-title" className="kr-kuku-subhead-title">{title}</h2>
+      <Button variant="ghost" size="sm" type="button" className="kr-kuku-back-btn" aria-label={t("common.close")} onClick={onClose}>
+        <X />
+      </Button>
     </div>
   );
 
@@ -653,83 +673,61 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         onClose();
       }}
     >
-      <div
-        className="kr-kuku-sheet kr-kuku-floating-ctl"
+      <Card
+        {...panelNavigation}
+        ref={panel}
+        role="dialog"
+        tabIndex={-1}
+        aria-labelledby="ku-controls-title"
+        className="kr-kuku-sheet kr-kuku-floating-ctl ku-touch-controls"
+        data-page={page}
         onPointerDown={(e) => e.stopPropagation()}
         onWheel={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
         {page === "main" && (
           <>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  fontSize: 12.5,
-                  color: "rgba(228, 228, 231, 0.88)",
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ opacity: 0.78 }}>⇅</span>
-                  <span>{t("kuku.trafficUsed")}</span>
-                </span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() => setPage("network")}
-                    title={transportBadge.tooltip}
-                    className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}
-                    style={{ cursor: "pointer" }}
-                  >
-                    {transportBadge.label}
-                  </button>
-                  <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
-                    {trafficMb.toFixed(2)} MB
-                  </strong>
-                </span>
-              </div>
-
-              <button
+            {renderBackHeader(activeHost.host_name || activeTarget.name)}
+            <div className="ku-control-summary">
+              <Button variant="ghost" size="sm"
                 type="button"
+                className="ku-control-privacy"
+                data-protected={privacyProtected}
                 onClick={() => setPage("security")}
-                style={{
-                  alignSelf: "flex-start",
-                  background: "transparent",
-                  border: "none",
-                  padding: "2px 0",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  color: privacyProtected ? "#34d399" : "#f59e0b",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  cursor: "pointer",
-                }}
               >
-                <span>🛡</span>
-                <span>{privacyProtected ? t("kuku.privacyOk") : t("kuku.privacyWarn")}</span>
-              </button>
+                {privacyProtected ? <ShieldCheck /> : <ShieldAlert />}
+                {privacyProtected ? t("kuku.privacyOk") : t("kuku.privacyWarn")}
+              </Button>
+              <Button variant="ghost" size="sm"
+                type="button"
+                onClick={() => setPage("network")}
+                title={transportBadge.tooltip}
+                className="ku-control-network"
+              >
+                <span>{transportBadge.label}</span>
+                <span className="sr-only">{t("kuku.trafficUsed")}</span>
+                <span>{trafficMb.toFixed(2)} MB</span>
+                <ChevronRight />
+              </Button>
             </div>
 
             {!isDesktopTarget && (
               <div className="kr-android-mobile-quick-row">
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
                   onClick={() => onSendNav("vol_up")}
                 >
                   {t("stage.railVolUp")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
                   onClick={() => onSendNav("vol_down")}
                 >
                   {t("stage.railVolDown")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
                   onClick={() => {
@@ -738,15 +736,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {t("stage.navNotifications")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
                   onClick={() => onSendNav("wake")}
                 >
                   {t("stage.railWake")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-android-mobile-quick-btn"
                   onClick={() => {
@@ -755,12 +753,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {t("stage.railLock")}
-                </button>
+                </Button>
               </div>
             )}
 
             <div className="kr-kuku-quick-strip">
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-quick-tile"
                 onClick={() => {
@@ -768,38 +766,41 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onExitKeepBackground();
                 }}
               >
-                <span style={{ fontSize: 18 }}>⇥</span>
+                <LogOut />
                 <span>{t("kuku.exitKeepBg")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
+                aria-pressed={landscapeRotated}
                 className={`kr-kuku-quick-tile ${landscapeRotated ? "active" : ""}`}
                 onClick={onToggleRotateScreen}
               >
-                <span style={{ fontSize: 18 }}>⟳</span>
+                <RotateCw />
                 <span>{t("kuku.rotateScreen")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
+                aria-pressed={remoteAudioEnabled}
                 className={`kr-kuku-quick-tile ${remoteAudioEnabled ? "active" : ""}`}
                 onClick={() => (onToggleRemoteAudio ?? onToggleHostMuted)()}
               >
-                <span style={{ fontSize: 18 }}>{remoteAudioEnabled ? "🔊" : "🔇"}</span>
+                {remoteAudioEnabled ? <Volume2 /> : <VolumeX />}
                 <span>{remoteAudioEnabled ? t("kuku.soundOn") : t("kuku.soundMuted")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
+                aria-pressed={viewOnlyMode}
                 className={`kr-kuku-quick-tile ${viewOnlyMode ? "active" : ""}`}
                 onClick={onToggleViewOnlyMode}
               >
-                <span style={{ fontSize: 18 }}>👁</span>
+                <Eye />
                 <span>{t("kuku.viewOnly")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-quick-tile"
                 onClick={() => {
@@ -807,11 +808,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onEnterMiniWindow();
                 }}
               >
-                <span style={{ fontSize: 18 }}>⧉</span>
+                <PictureInPicture2 />
                 <span>{t("kuku.miniWindow")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-quick-tile"
                 onClick={() => {
@@ -820,13 +821,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onClose();
                 }}
               >
-                <span style={{ fontSize: 18 }}>⛶</span>
+                <Maximize />
                 <span>{t("kuku.fullscreenWin")}</span>
-              </button>
+              </Button>
 
               {onToggleMobileNative1To1 && (
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={isMobileNative1To1}
                   className={`kr-kuku-quick-tile ${isMobileNative1To1 ? "active" : ""}`}
                   onClick={() => {
                     onToggleMobileNative1To1();
@@ -837,21 +839,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     1:1
                   </span>
                   <span>{t("kuku.mobileNative1To1Quick")}</span>
-                </button>
+                </Button>
               )}
 
               {showMicInQuickBar && (
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={micEnabled}
                   className={`kr-kuku-quick-tile ${micEnabled ? "active" : ""}`}
                   onClick={onToggleMic}
                 >
-                  <span style={{ fontSize: 18 }}>🎙</span>
+                  <Mic />
                   <span>{t("kuku.microphone")}</span>
-                </button>
+                </Button>
               )}
 
-              <button
+              <Button variant="destructive" size="sm"
                 type="button"
                 className="kr-kuku-quick-tile danger"
                 onClick={() => {
@@ -859,12 +862,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onDisconnectSession();
                 }}
               >
-                <span style={{ fontSize: 18 }}>✕</span>
+                <Power />
                 <span>{t("kuku.disconnectNow")}</span>
-              </button>
+              </Button>
             </div>
 
-            <div style={{ fontSize: 12, fontWeight: 600, color: "rgba(212, 212, 216, 0.72)" }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted-foreground)" }}>
               {t("kuku.sectionControls")}
             </div>
 
@@ -874,14 +877,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span className="kr-kuku-keycap-badge">A</span>
                   <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
                 </div>
-                <ToggleSwitch checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
+                <ToggleSwitch label={t("kuku.enableKeymap")} checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
               </div>
               {activeKeymap && presets.length > 0 && (
                 <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
                   {presets.map((p) => {
                     const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
                     return (
-                      <button
+                      <Button variant="outline" size="sm"
                         key={p.id}
                         type="button"
                         className={`kr-btn ${selected ? "primary" : ""}`}
@@ -889,7 +892,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         onClick={() => onSelectPreset(p)}
                       >
                         {p.name}
-                      </button>
+                      </Button>
                     );
                   })}
                 </div>
@@ -899,8 +902,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {isDesktopTarget && (
               <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
                 <div className="kr-kuku-segmented">
-                  <button
+                  <Button variant="ghost" size="sm"
                     type="button"
+                    aria-pressed={desktopTouchMode === "touch"}
                     className={`kr-kuku-seg-btn ${desktopTouchMode === "touch" ? "active" : ""}`}
                     onClick={() => onChangeDesktopTouchMode("touch")}
                   >
@@ -908,9 +912,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {desktopTouchMode === "touch" && (
                       <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                     )}
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
+                    aria-pressed={desktopTouchMode === "trackpad"}
                     className={`kr-kuku-seg-btn ${desktopTouchMode === "trackpad" ? "active" : ""}`}
                     onClick={() => onChangeDesktopTouchMode("trackpad")}
                   >
@@ -918,12 +923,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {desktopTouchMode === "trackpad" && (
                       <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                     )}
-                  </button>
+                  </Button>
                 </div>
                 {desktopTouchMode === "touch" ? (
                   <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
                     <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.virtualMouse")}</span>
-                    <ToggleSwitch
+                    <ToggleSwitch label={t("kuku.virtualMouse")}
                       checked={touchVirtualMouseEnabled}
                       onChange={() => onToggleTouchVirtualMouse?.()}
                     />
@@ -931,16 +936,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 ) : (
                   <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
                     <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
-                    <ToggleSwitch checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                    <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
                   </div>
                 )}
               </div>
             )}
 
             <div className="kr-kuku-card-group">
-              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("display")}>
+              <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("display")}>
                 <span className="kr-kuku-nav-left">
-                  <span>🖥</span>
+                  <Monitor />
                   <span>{t("kuku.menuDisplay")}</span>
                 </span>
                 <span className="kr-kuku-nav-right">
@@ -949,29 +954,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       ? t("kuku.fpsDynamicSummary", { quality: qualitySummary })
                       : t("kuku.fpsSummary", { fps: targetFps, quality: qualitySummary })}
                   </span>
-                  <span>›</span>
+                  <ChevronRight />
                 </span>
-              </button>
+              </Button>
 
-              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("security")}>
+              <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("security")}>
                 <span className="kr-kuku-nav-left">
-                  <span>🛡</span>
+                  <ShieldCheck />
                   <span>{t("kuku.menuSecurity")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
 
-              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("peripherals")}>
+              <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("peripherals")}>
                 <span className="kr-kuku-nav-left">
-                  <span>🔌</span>
+                  <Unplug />
                   <span>{t("kuku.menuPeripherals")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
 
-              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("more")}>
+              <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("more")}>
                 <span className="kr-kuku-nav-left">
-                  <span>⊞</span>
+                  <LayoutGrid />
                   <span>{t("kuku.menuMore")}</span>
                 </span>
                 <span className="kr-kuku-nav-right">
@@ -979,22 +984,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {transportBadge.label}
                   </span>
                   <span>{rttDisplay} ms</span>
-                  <span>›</span>
+                  <ChevronRight />
                 </span>
-              </button>
+              </Button>
 
               {activeHost.supports_remote_ota && (
-                <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("host_ota")}>
+                <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("host_ota")}>
                   <span className="kr-kuku-nav-left">
-                    <span>↻</span>
+                    <RotateCw />
                     <span>{t("stage.hostOtaMenuBtn")}</span>
                   </span>
                   <span className="kr-kuku-nav-right">
                     <span
                       style={{
                         color: hasRemoteHostOtaUpdate(remoteHostUpdateStatus)
-                          ? "#34d399"
-                          : "rgba(212, 212, 216, 0.72)",
+                          ? "var(--ku-good)"
+                          : "var(--muted-foreground)",
                       }}
                     >
                       {hasRemoteHostOtaUpdate(remoteHostUpdateStatus) &&
@@ -1008,20 +1013,20 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           ).replace(/^v/i, "")}`
                         : ""}
                     </span>
-                    <span>›</span>
+                    <ChevronRight />
                   </span>
-                </button>
+                </Button>
               )}
             </div>
 
             <div className="kr-kuku-card-group">
-              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("shortcuts")}>
+              <Button variant="ghost" size="sm" type="button" className="kr-kuku-nav-row" onClick={() => setPage("shortcuts")}>
                 <span className="kr-kuku-nav-left">
-                  <span>{isMacTarget ? "⌘" : "⊞"}</span>
+                  {isMacTarget ? <Command /> : <Keyboard />}
                   <span>{t("kuku.menuShortcuts")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
             </div>
           </>
         )}
@@ -1043,7 +1048,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               ];
               return (
                 <>
-                  <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                  <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
                     {t("kuku.mobileDefaultOrientTitle")}
                   </div>
                   <div className="kr-kuku-card-group" style={{ padding: 10, gap: 8 }}>
@@ -1051,9 +1056,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {orientOptions.map((opt) => {
                         const active = currentOrientMode === opt.mode;
                         return (
-                          <button
+                          <Button variant="ghost" size="sm"
                             key={opt.mode}
                             type="button"
+                            aria-pressed={active}
                             className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
                             style={{ height: 34, fontSize: 12 }}
                             onClick={() => {
@@ -1067,14 +1073,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             {active && (
                               <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                             )}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
                     <div
                       style={{
                         fontSize: 11.5,
-                        color: "rgba(161,161,170,0.88)",
+                        color: "var(--muted-foreground)",
                         lineHeight: 1.4,
                       }}
                     >
@@ -1091,7 +1097,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 !isAllDisplaysTarget(activeTarget) &&
                 onMatchMobileScreenResolution)) && (
               <>
-                <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
                   {t("kuku.mobilePixelViewTitle")}
                 </div>
                 <div className="kr-kuku-card-group" style={{ padding: 10 }}>
@@ -1110,8 +1116,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     }}
                   >
                     {onToggleMobileNative1To1 && (
-                      <button
+                      <Button variant="ghost" size="sm"
                         type="button"
+                        aria-pressed={isMobileNative1To1}
                         className={`kr-kuku-seg-btn ${isMobileNative1To1 ? "active" : ""}`}
                         style={{ height: 36, fontSize: 12, padding: "0 8px" }}
                         onClick={() => {
@@ -1124,13 +1131,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                               pct: Math.round(mobileNative1To1Zoom * 100),
                             })
                           : t("kuku.mobileNative1To1Btn")}
-                      </button>
+                      </Button>
                     )}
                     {isDesktopTarget &&
                       activeTarget.id !== "all" &&
                       !isAllDisplaysTarget(activeTarget) &&
                       onMatchMobileScreenResolution && (
-                      <button
+                      <Button variant="ghost" size="sm"
                         type="button"
                         disabled={switchingDisplayRes}
                         className="kr-kuku-seg-btn"
@@ -1153,7 +1160,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         {mobileMatchedScreenLabel
                           ? t("kuku.matchMobileScreenBtn", { res: mobileMatchedScreenLabel })
                           : t("kuku.matchMobileScreenShortBtn")}
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
@@ -1282,7 +1289,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 };
                 return (
                   <>
-                    <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                    <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
                       {t("stage.proHostDisplayResLabel")}
                     </div>
                     <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 10 }}>
@@ -1316,7 +1323,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         ];
                         return (
                           <KrSelect
-                            ariaLabel="mobile-host-display-resolution"
+                            ariaLabel={t("stage.proHostDisplayResLabel")}
                             className="kr-input"
                             disabled={switchingDisplayRes}
                             value={selectVal}
@@ -1414,11 +1421,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             gap: 8,
                             padding: "5px 9px",
                             borderRadius: 8,
-                            background: "rgba(59, 130, 246, 0.14)",
-                            border: "1px solid rgba(59, 130, 246, 0.3)",
+                            background: "var(--secondary)",
+                            border: "1px solid var(--border)",
                           }}
                         >
-                          <span style={{ fontSize: 11.5, color: "#93c5fd", fontWeight: 550 }}>
+                          <span style={{ fontSize: 11.5, color: "var(--foreground)", fontWeight: 550 }}>
                             {(() => {
                               const resLabel =
                                 savedDisplayResPolicy.kind === "fit_window"
@@ -1432,14 +1439,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             })()}
                           </span>
                           {onClearDisplayResolutionPolicy && (
-                            <button
+                            <Button variant="outline" size="sm"
                               type="button"
                               className="kr-btn"
                               onClick={onClearDisplayResolutionPolicy}
                               style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
                             >
                               {t("stage.resScopeClearRuleBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       )}
@@ -1455,28 +1462,28 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             opacity: isHiDpiUnsupportedOnMonitor ? 0.58 : undefined,
                           }}
                         >
-                          <span style={{ fontSize: 13, color: "#f4f4f5" }}>
+                          <span style={{ fontSize: 13, color: "var(--foreground)" }}>
                             {t("stage.hiDpiToggleLabel")}
                           </span>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                             {isHiDpiUnsupportedOnMonitor && (
-                              <button
+                              <Button variant="ghost" size="sm"
                                 type="button"
                                 onClick={handleMobileToggleHostHiDpi}
                                 style={{
                                   fontSize: 11,
                                   padding: "2px 7px",
                                   borderRadius: 999,
-                                  border: "1px solid rgba(255,255,255,0.18)",
-                                  background: "rgba(255,255,255,0.08)",
-                                  color: "rgba(228,228,231,0.85)",
+                                  border: "1px solid var(--border)",
+                                  background: "var(--muted)",
+                                  color: "var(--muted-foreground)",
                                   cursor: "pointer",
                                 }}
                               >
                                 {t("stage.hiDpiUnsupportedBadge")}
-                              </button>
+                              </Button>
                             )}
-                            <ToggleSwitch
+                            <ToggleSwitch label={t("stage.hiDpiToggleLabel")}
                               checked={effectiveHiDpiEnabled && !isHiDpiUnsupportedOnMonitor}
                               onChange={handleMobileToggleHostHiDpi}
                             />
@@ -1488,7 +1495,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 );
               })()}
 
-            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
+            <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{t("kuku.lblFps")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 10 }}>
               <div
                 style={{
@@ -1497,33 +1504,36 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   gap: 6,
                 }}
               >
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={fpsAuto}
                   className={`kr-kuku-seg-btn ${fpsAuto ? "active" : ""}`}
                   style={{ height: 34, fontSize: 12 }}
                   onClick={() => onChangeTargetFps(null)}
                 >
                   {t("kuku.fpsDynamic")}
-                </button>
+                </Button>
                 {fpsOptions.map((fps) => (
-                  <button
+                  <Button variant="ghost" size="sm"
                     key={fps}
                     type="button"
+                    aria-pressed={!fpsAuto && highlightedFps === fps}
                     className={`kr-kuku-seg-btn ${!fpsAuto && highlightedFps === fps ? "active" : ""}`}
                     style={{ height: 34, fontSize: 12 }}
                     onClick={() => onChangeTargetFps(fps)}
                   >
                     {t("kuku.fpsUnit", { fps })}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
 
-            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblQuality")}</div>
+            <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{t("kuku.lblQuality")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
               <div className="kr-kuku-segmented">
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={qualityTab === "preset"}
                   className={`kr-kuku-seg-btn ${qualityTab === "preset" ? "active" : ""}`}
                   onClick={() => {
                     setQualityTab("preset");
@@ -1533,9 +1543,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {t("kuku.tabPresetQuality")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={qualityTab === "custom"}
                   className={`kr-kuku-seg-btn ${qualityTab === "custom" ? "active" : ""}`}
                   onClick={() => {
                     setQualityTab("custom");
@@ -1548,7 +1559,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {t("kuku.tabCustomBitrate")}
-                </button>
+                </Button>
               </div>
 
               {qualityTab === "preset" ? (
@@ -1597,15 +1608,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   ].map((opt) => {
                     const isSelected = customBitrateMbps == null && opt.active;
                     return (
-                      <button
+                      <Button variant="ghost" size="sm"
                         key={opt.preset}
                         type="button"
+                        aria-pressed={isSelected}
                         className={`kr-kuku-seg-btn ${isSelected ? "active" : ""}`}
                         style={{ height: 34, fontSize: 12 }}
                         onClick={() => onApplyStreamQuality(opt.preset, null)}
                       >
                         {opt.label}
-                      </button>
+                      </Button>
                     );
                   })}
                 </div>
@@ -1613,13 +1625,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "4px 2px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
                     <span>{t("kuku.targetBitrate")}</span>
-                    <strong style={{ color: "#67e8f9" }}>
+                    <strong style={{ color: "var(--foreground)" }}>
                       {(customBitrateMbps ?? defaultCustomMbps) < 1
                         ? `${Math.round((customBitrateMbps ?? 0.2) * 1000)} Kbps (${customBitrateMbps}M)`
                         : `${customBitrateMbps ?? defaultCustomMbps} Mbps`}
                     </strong>
                   </div>
-                  <InteractiveRangeSlider
+                  <InteractiveRangeSlider label={t("kuku.targetBitrate")}
                     min={1}
                     max={50}
                     step={0.5}
@@ -1633,7 +1645,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   />
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                     {[2, 4, 8, 12, 20, 30, 50].map((mb) => (
-                      <button
+                      <Button variant="outline" size="sm"
                         key={mb}
                         type="button"
                         className={`kr-btn ${customBitrateMbps === mb ? "primary" : ""}`}
@@ -1646,18 +1658,18 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         }}
                       >
                         {`${mb}M`}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
               )}
 
-              <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.9)" }}>
+              <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                 {t("kuku.estDataPerMin", { mb: estMbPerMin })}
               </div>
             </div>
 
-            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+            <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
               {t("kuku.multiMonitorTitle")}
             </div>
             <div className="kr-kuku-card-group">
@@ -1670,7 +1682,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     key={`${host.host_id}:${target.id}`}
                     style={{ display: "flex", alignItems: "center", gap: 6, paddingRight: isVirt ? 8 : 0 }}
                   >
-                    <button
+                    <Button variant="ghost" size="sm"
                       type="button"
                       className="kr-kuku-nav-row"
                       style={{ flex: 1, minWidth: 0 }}
@@ -1685,8 +1697,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             width: 16,
                             height: 16,
                             borderRadius: 999,
-                            border: `2px solid ${selected ? "var(--accent, #2563eb)" : "rgba(255,255,255,0.35)"}`,
-                            background: selected ? "var(--accent, #2563eb)" : "transparent",
+                            border: `2px solid ${selected ? "var(--primary)" : "var(--border)"}`,
+                            background: selected ? "var(--primary)" : "transparent",
                             display: "inline-block",
                             flexShrink: 0,
                           }}
@@ -1698,9 +1710,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <span className="kr-kuku-nav-right" style={{ flexShrink: 0 }}>
                         {target.resolution[0]}×{target.resolution[1]} · {target.refresh_rate}Hz
                       </span>
-                    </button>
+                    </Button>
                     {isVirt && host.host_id === activeHost.host_id && (
-                      <button
+                      <Button variant="outline" size="sm"
                         type="button"
                         className="kr-btn"
                         disabled={virtualDispBusy}
@@ -1722,7 +1734,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         }}
                       >
                         {t("stage.removeVirtualDisplayBtn")}
-                      </button>
+                      </Button>
                     )}
                   </div>
                 );
@@ -1735,7 +1747,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     flexDirection: "column",
                     gap: 8,
                     padding: "10px 12px",
-                    borderTop: "1px solid rgba(255,255,255,0.08)",
+                    borderTop: "1px solid var(--muted)",
                   }}
                 >
                   <div
@@ -1746,14 +1758,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       gap: 8,
                     }}
                   >
-                    <span style={{ fontSize: 12, color: "rgba(212,212,216,0.8)" }}>
+                    <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
                       {t("stage.virtualDisplaySectionTitle")}
                     </span>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <span style={{ fontSize: 11.5, color: "rgba(212,212,216,0.85)" }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                         {t("stage.virtualDisplayHiDpiToggle")}
                       </span>
-                      <ToggleSwitch
+                      <ToggleSwitch label={t("stage.virtualDisplayHiDpiToggle")}
                         checked={virtualDispHiDpi}
                         onChange={() => {
                           setVirtualDispHiDpiTouched(true);
@@ -1762,7 +1774,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       />
                     </div>
                   </div>
-                  <button
+                  <Button variant="destructive" size="sm"
                     type="button"
                     className={`kr-btn ${activeTarget.capabilities.desktop?.is_virtual ? "danger" : "primary"}`}
                     disabled={virtualDispBusy}
@@ -1822,14 +1834,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {activeTarget.capabilities.desktop?.is_virtual
                       ? t("secondDisplay.oneTapDisableBtn")
                       : t("secondDisplay.oneTapEnableBtn")}
-                  </button>
+                  </Button>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
                     {[
                       { label: "+ 1080p", w: 1920, h: 1080, hz: 60 },
                       { label: "+ 2K 144Hz", w: 2560, h: 1440, hz: 144 },
                       { label: "+ 4K", w: 3840, h: 2160, hz: 60 },
                     ].map((preset) => (
-                      <button
+                      <Button variant="outline" size="sm"
                         key={preset.label}
                         type="button"
                         className="kr-btn"
@@ -1873,7 +1885,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         }}
                       >
                         {preset.label}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
@@ -1890,29 +1902,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secBlackoutTitle")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2 }}>
                     {t("kuku.secBlackoutDesc")}
                   </div>
                 </div>
-                <ToggleSwitch checked={blackoutEnabled} onChange={onToggleBlackout} />
+                <ToggleSwitch label={t("kuku.secBlackoutTitle")} checked={blackoutEnabled} onChange={onToggleBlackout} />
               </div>
 
               <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                   <div>
                     <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secAutoUnlockTitle")}</div>
-                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2 }}>
                       {t("kuku.secAutoUnlockDesc")}
                     </div>
                   </div>
-                  <ToggleSwitch
+                  <ToggleSwitch label={t("kuku.secAutoUnlockTitle")}
                     checked={autoUnlockEnabled}
                     onChange={() => onChangeAutoUnlock(!autoUnlockEnabled, autoUnlockPassword)}
                   />
                 </div>
                 {autoUnlockEnabled && (
                   <div style={{ display: "flex", gap: 8 }}>
-                    <input
+                    <Input
                       type="password"
                       className="kr-input"
                       style={{ flex: 1, height: 34, fontSize: 13 }}
@@ -1920,7 +1932,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       onChange={(e) => onChangeAutoUnlock(true, e.target.value)}
                       placeholder={t("kuku.secAutoUnlockPh")}
                     />
-                    <button
+                    <Button variant="default" size="sm"
                       type="button"
                       className="kr-btn primary"
                       style={{ height: 34, minHeight: 34, fontSize: 12 }}
@@ -1931,36 +1943,36 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       }}
                     >
                       {t("kuku.secUnlockNowBtn")}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
 
               <div className="kr-kuku-row-item">
                 <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secLockOnExit")}</span>
-                <ToggleSwitch checked={lockHostOnExit} onChange={onToggleLockHostOnExit} />
+                <ToggleSwitch label={t("kuku.secLockOnExit")} checked={lockHostOnExit} onChange={onToggleLockHostOnExit} />
               </div>
 
               {onToggleRemoteAudio && (
                 <div className="kr-kuku-row-item" style={{ alignItems: "flex-start", gap: 10 }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.remoteAudioTitle")}</div>
-                    <div style={{ fontSize: 11.5, color: "rgba(255,255,255,0.58)", marginTop: 2, lineHeight: 1.4 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2, lineHeight: 1.4 }}>
                       {t("kuku.remoteAudioDesc")}
                     </div>
                   </div>
-                  <ToggleSwitch checked={remoteAudioEnabled} onChange={onToggleRemoteAudio} />
+                  <ToggleSwitch label={t("kuku.remoteAudioTitle")} checked={remoteAudioEnabled} onChange={onToggleRemoteAudio} />
                 </div>
               )}
 
               <div className="kr-kuku-row-item">
                 <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secHostMute")}</span>
-                <ToggleSwitch checked={hostMuted} onChange={onToggleHostMuted} />
+                <ToggleSwitch label={t("kuku.secHostMute")} checked={hostMuted} onChange={onToggleHostMuted} />
               </div>
 
               <div className="kr-kuku-row-item">
                 <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secRestoreSound")}</span>
-                <ToggleSwitch checked={restoreSoundOnExit} onChange={onToggleRestoreSoundOnExit} />
+                <ToggleSwitch label={t("kuku.secRestoreSound")} checked={restoreSoundOnExit} onChange={onToggleRestoreSoundOnExit} />
               </div>
             </div>
           </>
@@ -1983,7 +1995,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 return (
                   <div className="kr-kuku-row-item">
                     <span>{t(modeLabelKey)}</span>
-                    <ToggleSwitch checked={effMode !== "direct"} onChange={onToggleSmartMacWinMap} />
+                    <ToggleSwitch label={t(modeLabelKey)} checked={effMode !== "direct"} onChange={onToggleSmartMacWinMap} />
                   </div>
                 );
               })()}
@@ -1996,7 +2008,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div
                     style={{
                       fontSize: 11.5,
-                      color: "rgba(161,161,170,0.85)",
+                      color: "var(--muted-foreground)",
                       marginTop: 2,
                       lineHeight: 1.35,
                     }}
@@ -2004,7 +2016,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {t("stage.proMagicKeyboardGrabDesc")}
                   </div>
                 </div>
-                <ToggleSwitch
+                <ToggleSwitch label={t("stage.proMagicKeyboardGrab")}
                   checked={stagePrefs.captureSystemShortcuts}
                   onChange={() => {
                     const next = saveStageShortcutPreferences({
@@ -2023,7 +2035,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div
                     style={{
                       fontSize: 11.5,
-                      color: "rgba(161,161,170,0.85)",
+                      color: "var(--muted-foreground)",
                       marginTop: 2,
                       lineHeight: 1.35,
                     }}
@@ -2031,7 +2043,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {t("stage.proTrackpadPassthroughDesc")}
                   </div>
                 </div>
-                <ToggleSwitch
+                <ToggleSwitch label={t("stage.proTrackpadPassthrough")}
                   checked={stagePrefs.trackpadGesturePassthrough}
                   onChange={() => {
                     const next = saveStageShortcutPreferences({
@@ -2069,7 +2081,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <div
                         style={{
                           fontSize: 11.5,
-                          color: "rgba(161,161,170,0.85)",
+                          color: "var(--muted-foreground)",
                           marginTop: 2,
                           lineHeight: 1.4,
                         }}
@@ -2081,9 +2093,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {imeBarOptions.map((opt) => {
                         const active = currentImeBarMode === opt.mode;
                         return (
-                          <button
+                          <Button variant="ghost" size="sm"
                             key={opt.mode}
                             type="button"
+                            aria-pressed={active}
                             className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
                             style={{ height: 34, fontSize: 12 }}
                             onClick={() => {
@@ -2097,7 +2110,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             {active && (
                               <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                             )}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -2110,9 +2123,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5 }}>
                       <span>{t("kuku.periphPtrSpeed")}</span>
-                      <strong style={{ color: "#67e8f9" }}>{pointerSpeed.toFixed(1)}x</strong>
+                      <strong style={{ color: "var(--foreground)" }}>{pointerSpeed.toFixed(1)}x</strong>
                     </div>
-                    <InteractiveRangeSlider
+                    <InteractiveRangeSlider label={t("kuku.periphPtrSpeed")}
                       min={0.6}
                       max={2.2}
                       step={0.1}
@@ -2128,11 +2141,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           <div style={{ fontSize: 14, fontWeight: 500 }}>
                             {t("stage.hideHostCursorBtn")}
                           </div>
-                          <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                          <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                             {t("stage.hideHostCursorDesc")}
                           </div>
                         </div>
-                        <ToggleSwitch
+                        <ToggleSwitch label={t("stage.hideHostCursorBtn")}
                           checked={hostCursorHidden}
                           onChange={onToggleHostCursorHidden}
                         />
@@ -2142,28 +2155,28 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div className="kr-kuku-row-item">
                     <div>
                       <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.periphAutoHideTitle")}</div>
-                      <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                      <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                         {t("kuku.periphAutoHideDesc")}
                       </div>
                     </div>
-                    <ToggleSwitch checked={autoHideCursor} onChange={onToggleAutoHideCursor} />
+                    <ToggleSwitch label={t("kuku.periphAutoHideTitle")} checked={autoHideCursor} onChange={onToggleAutoHideCursor} />
                   </div>
 
                   <div className="kr-kuku-row-item">
                     <div>
                       <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.periphEdgeZonesTitle")}</div>
-                      <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                      <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                         {t("kuku.periphEdgeZonesDesc")}
                       </div>
                     </div>
-                    <ToggleSwitch checked={edgeShortcutsVisible} onChange={onToggleEdgeShortcuts} />
+                    <ToggleSwitch label={t("kuku.periphEdgeZonesTitle")} checked={edgeShortcutsVisible} onChange={onToggleEdgeShortcuts} />
                   </div>
                 </>
               )}
 
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.periphGamepad")}</span>
-                <span style={{ fontSize: 12.5, color: gamepadConnected ? "#34d399" : "rgba(161,161,170,0.85)" }}>
+                <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
                   {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
                 </span>
               </div>
@@ -2172,11 +2185,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             <div className="kr-kuku-card-group">
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.microphone")}</span>
-                <ToggleSwitch checked={micEnabled} onChange={onToggleMic} />
+                <ToggleSwitch label={t("kuku.microphone")} checked={micEnabled} onChange={onToggleMic} />
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.periphShowMicQuick")}</span>
-                <ToggleSwitch checked={showMicInQuickBar} onChange={onToggleShowMicInQuickBar} />
+                <ToggleSwitch label={t("kuku.periphShowMicQuick")} checked={showMicInQuickBar} onChange={onToggleShowMicInQuickBar} />
               </div>
             </div>
           </>
@@ -2187,7 +2200,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuMore"))}
 
             <div className="kr-kuku-card-group">
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
                 onClick={() => {
@@ -2196,14 +2209,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 }}
               >
                 <span className="kr-kuku-nav-left">
-                  <span>📁</span>
+                  <Folder />
                   <span>{t("kuku.moreFileTransfer")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
 
               {onOpenPortMapping && (
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-kuku-nav-row"
                   onClick={() => {
@@ -2212,7 +2225,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   <span className="kr-kuku-nav-left">
-                    <span>⇄</span>
+                    <ArrowRightLeft />
                     <span>{t("portMapping.entryBtn")}</span>
                   </span>
                   <span className="kr-kuku-nav-right">
@@ -2230,34 +2243,34 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           fontWeight: 700,
                           lineHeight: 1,
                           background: "rgba(52, 211, 153, 0.18)",
-                          color: "#34d399",
+                          color: "var(--ku-good)",
                           border: "1px solid rgba(52, 211, 153, 0.36)",
                         }}
                       >
                         {portMappingActiveCount}
                       </span>
                     )}
-                    <span>›</span>
+                    <ChevronRight />
                   </span>
-                </button>
+                </Button>
               )}
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
                 onClick={() => setPage("network")}
               >
                 <span className="kr-kuku-nav-left">
-                  <span>📶</span>
+                  <Signal />
                   <span>{t("kuku.moreNetworkStatus")}</span>
                 </span>
                 <span className="kr-kuku-nav-right">
-                  <span style={{ color: "#34d399" }}>{rttDisplay} ms</span>
-                  <span>›</span>
+                  <span style={{ color: "var(--ku-good)" }}>{rttDisplay} ms</span>
+                  <ChevronRight />
                 </span>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
                 onClick={() => {
@@ -2266,22 +2279,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 }}
               >
                 <span className="kr-kuku-nav-left">
-                  <span>⧉</span>
+                  <PictureInPicture2 />
                   <span>{t("kuku.miniWindow")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
 
               <div className="kr-kuku-row-item">
                 <div style={{ minWidth: 0, flex: 1, paddingRight: 8 }}>
                   <div style={{ fontSize: 14, fontWeight: 500 }}>
                     {t("stage.prefKeepConnOnExitTitle")}
                   </div>
-                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2, lineHeight: 1.4 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2, lineHeight: 1.4 }}>
                     {t("stage.prefKeepConnOnExitDesc")}
                   </div>
                 </div>
-                <ToggleSwitch
+                <ToggleSwitch label={t("stage.prefKeepConnOnExitTitle")}
                   checked={stagePrefs.keepConnectionOnStageExit}
                   onChange={() =>
                     setStagePrefs((prev) =>
@@ -2300,11 +2313,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     <div style={{ fontSize: 14, fontWeight: 500 }}>
                       {t("stage.prefMobileAutoPipTitle")}
                     </div>
-                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2, lineHeight: 1.4 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", marginTop: 2, lineHeight: 1.4 }}>
                       {t("stage.prefMobileAutoPipDesc")}
                     </div>
                   </div>
-                  <ToggleSwitch
+                  <ToggleSwitch label={t("stage.prefMobileAutoPipTitle")}
                     checked={stagePrefs.mobileAutoPipOnBackground}
                     onChange={() =>
                       setStagePrefs((prev) =>
@@ -2349,7 +2362,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <div
                         style={{
                           fontSize: 11.5,
-                          color: "rgba(161,161,170,0.85)",
+                          color: "var(--muted-foreground)",
                           marginTop: 2,
                           lineHeight: 1.4,
                         }}
@@ -2361,9 +2374,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       {topHudOptions.map((opt) => {
                         const active = curTopHudMode === opt.mode;
                         return (
-                          <button
+                          <Button variant="ghost" size="sm"
                             key={opt.mode}
                             type="button"
+                            aria-pressed={active}
                             className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
                             style={{ height: 34, fontSize: 12 }}
                             onClick={() => {
@@ -2391,7 +2405,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             {active && (
                               <span className="kr-kuku-seg-indicator" aria-hidden="true" />
                             )}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -2401,29 +2415,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.moreAutoHideBar")}</span>
-                <ToggleSwitch checked={autoHideToolbar} onChange={onToggleAutoHideToolbar} />
+                <ToggleSwitch label={t("kuku.moreAutoHideBar")} checked={autoHideToolbar} onChange={onToggleAutoHideToolbar} />
               </div>
 
               {onToggleShowHudStats && (
                 <div className="kr-kuku-row-item">
                   <div>
                     <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.showHudStatsTitle")}</div>
-                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                       {t("kuku.showHudStatsDesc")}
                     </div>
                   </div>
-                  <ToggleSwitch checked={showHudStats} onChange={onToggleShowHudStats} />
+                  <ToggleSwitch label={t("kuku.showHudStatsTitle")} checked={showHudStats} onChange={onToggleShowHudStats} />
                 </div>
               )}
 
               {onToggleAutoClipboard && (
                 <div className="kr-kuku-row-item">
                   <span>{t("kuku.moreAutoClip")}</span>
-                  <ToggleSwitch checked={autoClipboard} onChange={onToggleAutoClipboard} />
+                  <ToggleSwitch label={t("kuku.moreAutoClip")} checked={autoClipboard} onChange={onToggleAutoClipboard} />
                 </div>
               )}
 
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
                 onClick={() => {
@@ -2432,15 +2446,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 }}
               >
                 <span className="kr-kuku-nav-left">
-                  <span>📖</span>
+                  <BookOpen />
                   <span>{t("kuku.moreGuide")}</span>
                 </span>
-                <span className="kr-kuku-nav-right">›</span>
-              </button>
+                <span className="kr-kuku-nav-right"><ChevronRight /></span>
+              </Button>
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: onPasteLocalBundleToRemote ? "1fr 1fr 1fr" : "1fr 1fr", gap: 8 }}>
-              <button
+              <Button variant="outline" size="sm"
                 type="button"
                 className="kr-btn"
                 onClick={() => {
@@ -2449,8 +2463,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 }}
               >
                 {t("kuku.morePushClip")}
-              </button>
-              <button
+              </Button>
+              <Button variant="outline" size="sm"
                 type="button"
                 className="kr-btn"
                 onClick={() => {
@@ -2459,9 +2473,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 }}
               >
                 {t("kuku.morePullClip")}
-              </button>
+              </Button>
               {onPasteLocalBundleToRemote && (
-                <button
+                <Button variant="default" size="sm"
                   type="button"
                   className="kr-btn primary"
                   onClick={() => {
@@ -2470,7 +2484,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {t("stage.pasteLocalBundleBtn")}
-                </button>
+                </Button>
               )}
             </div>
           </>
@@ -2484,16 +2498,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <div className="kr-kuku-row-item">
                   <div>
                     <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.showHudStatsTitle")}</div>
-                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                       {t("kuku.showHudStatsDesc")}
                     </div>
                   </div>
-                  <ToggleSwitch checked={showHudStats} onChange={onToggleShowHudStats} />
+                  <ToggleSwitch label={t("kuku.showHudStatsTitle")} checked={showHudStats} onChange={onToggleShowHudStats} />
                 </div>
               )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTransport")}</span>
-                <strong style={{ color: "#67e8f9" }}>
+                <strong style={{ color: "var(--foreground)" }}>
                   {isHostOnLan(activeHost)
                     ? udpFastActive
                       ? t("kuku.netLanUdp")
@@ -2514,7 +2528,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
                 <div className="kr-kuku-row-item">
                   <span>{t("proHome.telemLanAddr")}</span>
-                  <strong style={{ color: "#34d399" }}>
+                  <strong style={{ color: "var(--ku-good)" }}>
                     {formatCleanPeerAddr(activeHost.addr)}
                   </strong>
                 </div>
@@ -2522,21 +2536,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               {isHostDirectWanP2p(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
                 <div className="kr-kuku-row-item">
                   <span>{t("proHome.telemP2pAddr")}</span>
-                  <strong style={{ color: "#38bdf8" }}>
+                  <strong style={{ color: "var(--foreground)" }}>
                     {formatCleanPeerAddr(activeHost.addr)}
                   </strong>
                 </div>
               )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netRtt")}</span>
-                <strong style={{ color: "#34d399" }}>{rttDisplay} ms</strong>
+                <strong style={{ color: "var(--ku-good)" }}>{rttDisplay} ms</strong>
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netSessionState")}</span>
                 <strong
                   style={{
                     color:
-                      pipelineDiag?.sessionState === "degraded" ? "#f59e0b" : "#34d399",
+                      pipelineDiag?.sessionState === "degraded" ? "var(--ku-warn)" : "var(--ku-good)",
                   }}
                 >
                   {pipelineDiag?.sessionState === "degraded"
@@ -2551,7 +2565,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span>{t("kuku.netFecStatus")}</span>
                   <strong
                     style={{
-                      color: pipelineDiag?.fecActive ? "#67e8f9" : "#34d399",
+                      color: pipelineDiag?.fecActive ? "var(--foreground)" : "var(--ku-good)",
                     }}
                   >
                     {pipelineDiag?.fecActive
@@ -2575,7 +2589,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netLiveSpeed")}</span>
-                <strong style={{ color: "#67e8f9" }}>
+                <strong style={{ color: "var(--foreground)" }}>
                   {liveSpeedKbps / 8 < 0.5
                     ? t("kuku.netIdleZeroSpeed")
                     : liveSpeedKbps / 8 >= 1024
@@ -2627,14 +2641,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             hostSt?.update_mode === "ui_hot"
               ? "rgba(34, 197, 94, 0.18)"
               : hostSt?.update_mode === "core_silent"
-              ? "rgba(99, 102, 241, 0.24)"
+              ? "var(--muted)"
               : "rgba(245, 158, 11, 0.18)";
           const tierColor =
             hostSt?.update_mode === "ui_hot"
-              ? "#4ade80"
+              ? "var(--ku-good)"
               : hostSt?.update_mode === "core_silent"
-              ? "#a5b4fc"
-              : "#fbbf24";
+              ? "var(--foreground)"
+              : "var(--ku-warn)";
 
           return (
             <>
@@ -2642,7 +2656,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-card-group">
                 <div className="kr-kuku-row-item" style={{ flexWrap: "wrap", gap: 8 }}>
                   <span style={{ fontSize: 13.5 }}>{t("stage.hostOtaCurrentVerLabel")}</span>
-                  <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
+                  <strong style={{ fontVariantNumeric: "tabular-nums", color: "var(--foreground)" }}>
                     {hostCurVer ? `v${hostCurVer.replace(/^v/i, "")}` : "—"}
                   </strong>
                 </div>
@@ -2651,11 +2665,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div className="kr-kuku-row-item" style={{ flexWrap: "wrap", gap: 8 }}>
                     <span style={{ fontSize: 13.5 }}>{t("stage.hostOtaTargetVerLabel")}</span>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <strong style={{ color: "#34d399", fontVariantNumeric: "tabular-nums" }}>
+                      <strong style={{ color: "var(--ku-good)", fontVariantNumeric: "tabular-nums" }}>
                         v{hostSt.latest_version.replace(/^v/i, "")}
                       </strong>
                       {hostSt.file_size_bytes > 0 && (
-                        <span style={{ fontSize: 11.5, color: "rgba(212,212,216,0.72)" }}>
+                        <span style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                           {formatRemoteHostOtaBytes(hostSt.file_size_bytes)}
                         </span>
                       )}
@@ -2693,7 +2707,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         alignItems: "center",
                         gap: 8,
                         fontSize: 12.5,
-                        color: otaError ? "#fca5a5" : otaDone ? "#4ade80" : "#e4e4e7",
+                        color: otaError ? "var(--destructive)" : otaDone ? "var(--ku-good)" : "var(--foreground)",
                       }}
                     >
                       <span style={{ minWidth: 0, wordBreak: "break-word" }}>
@@ -2705,6 +2719,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     </div>
                     <div
                       role="progressbar"
+                      aria-label={t("stage.hostOtaMenuBtn")}
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={pct}
@@ -2712,7 +2727,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         width: "100%",
                         height: 6,
                         borderRadius: 999,
-                        background: "rgba(255, 255, 255, 0.14)",
+                        background: "var(--muted)",
                         overflow: "hidden",
                       }}
                     >
@@ -2722,10 +2737,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           height: "100%",
                           borderRadius: 999,
                           background: otaError
-                            ? "#ef4444"
+                            ? "var(--destructive)"
                             : otaDone
-                            ? "#22c55e"
-                            : "linear-gradient(90deg, #6366f1 0%, #22d3ee 100%)",
+                            ? "var(--ku-good)"
+                            : "var(--primary)",
                           transition: "width 0.16s ease",
                         }}
                       />
@@ -2741,7 +2756,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       alignItems: "stretch",
                       gap: 4,
                       fontSize: 12,
-                      color: "rgba(212,212,216,0.85)",
+                      color: "var(--muted-foreground)",
                       lineHeight: 1.5,
                     }}
                   >
@@ -2751,7 +2766,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </div>
 
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                <button
+                <Button variant="outline" size="sm"
                   type="button"
                   className="kr-btn"
                   style={{ flex: "1 1 120px", minHeight: 40 }}
@@ -2775,9 +2790,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {checkingHostOta ? t("stage.hostOtaChecking") : t("stage.hostOtaCheckBtn")}
-                </button>
+                </Button>
                 {hasUpdate && (
-                  <button
+                  <Button variant="default" size="sm"
                     type="button"
                     className="kr-btn primary"
                     style={{ flex: "1 1 140px", minHeight: 40 }}
@@ -2798,7 +2813,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     }}
                   >
                     {otaActive ? t("stage.hostOtaUpdatingBtn") : t("stage.hostOtaUpdateNowBtn")}
-                  </button>
+                  </Button>
                 )}
               </div>
             </>
@@ -2832,7 +2847,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   { label: t("kuku.scSelectAll"), combo: "select_all" },
                   { label: t("kuku.scUndo"), combo: "undo" },
                 ].map((item) => (
-                  <button
+                  <Button variant="outline" size="sm"
                     key={item.combo}
                     type="button"
                     className="kr-btn"
@@ -2843,7 +2858,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     }}
                   >
                     {item.label}
-                  </button>
+                  </Button>
                 ))}
               </div>
             ) : (
@@ -2858,7 +2873,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   { label: t("kuku.navWake"), nav: "wake" as const },
                   { label: t("kuku.navLock"), nav: "lock" as const },
                 ].map((item) => (
-                  <button
+                  <Button variant="outline" size="sm"
                     key={item.nav}
                     type="button"
                     className="kr-btn"
@@ -2869,13 +2884,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     }}
                   >
                     {item.label}
-                  </button>
+                  </Button>
                 ))}
               </div>
             )}
           </>
         )}
-      </div>
+      </Card>
     </div>
   );
 }

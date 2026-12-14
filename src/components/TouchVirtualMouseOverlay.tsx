@@ -1,3 +1,5 @@
+import { Mouse } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   useCallback,
   useEffect,
@@ -106,7 +108,7 @@ function SplitWingPointerGraphic({
   rightPressed: boolean;
 }) {
   if (showMoveCross) {
-    // Fig. 4: Crisp #8CB9FF 4-directional move cross centered near the top-left pointer anchor.
+    // Fig. 4: Crisp #a3a3a3 4-directional move cross centered near the top-left pointer anchor.
     return (
       <svg
         width="24"
@@ -123,8 +125,8 @@ function SplitWingPointerGraphic({
       >
         <path
           d="M12 1.8 L16.2 6.2 H13.6 V10.4 H17.8 V7.8 L22.2 12 L17.8 16.2 V13.6 H13.6 V17.8 H16.2 L12 22.2 L7.8 17.8 H10.4 V13.6 H6.2 V16.2 L1.8 12 L6.2 7.8 V10.4 H10.4 V6.2 H7.8 Z"
-          fill="#8CB9FF"
-          stroke="#4B5563"
+          fill="#a3a3a3"
+          stroke="#404040"
           strokeWidth="1.25"
           strokeLinejoin="round"
         />
@@ -148,15 +150,15 @@ function SplitWingPointerGraphic({
         filter: "drop-shadow(0 1.5px 2.6px rgba(0, 0, 0, 0.50))",
       }}
     >
-      {/* Left wing along central spine: fills #8CB9FF when Left Button is held (Fig. 8) */}
+      {/* Left wing along central spine: fills #a3a3a3 when Left Button is held (Fig. 8) */}
       <path
         d="M 2 2 L 3.4 21.4 L 10.5 15.0 Z"
-        fill={leftPressed ? "#8CB9FF" : "#FFFFFF"}
+        fill={leftPressed ? "#a3a3a3" : "#FFFFFF"}
       />
-      {/* Right wing along central spine: fills #8CB9FF when Right Button is held (Fig. 7) */}
+      {/* Right wing along central spine: fills #a3a3a3 when Right Button is held (Fig. 7) */}
       <path
         d="M 2 2 L 10.5 15.0 L 20.2 11.4 Z"
-        fill={rightPressed ? "#8CB9FF" : "#FFFFFF"}
+        fill={rightPressed ? "#a3a3a3" : "#FFFFFF"}
       />
       {/* Spine & outer contour so both wings remain crisp on pure white and pure black remote desktops */}
       <line
@@ -164,14 +166,14 @@ function SplitWingPointerGraphic({
         y1="2"
         x2="10.5"
         y2="15.0"
-        stroke="#7A828E"
+        stroke="#737373"
         strokeWidth="1.05"
         strokeLinecap="round"
       />
       <path
         d="M 2 2 L 3.4 21.4 L 10.5 15.0 L 20.2 11.4 Z"
         fill="none"
-        stroke="#4B5563"
+        stroke="#404040"
         strokeWidth="1.4"
         strokeLinejoin="round"
       />
@@ -1632,7 +1634,7 @@ export function TouchVirtualMouseOverlay({
 
       {/* Fig. 2: Silent 42x42 Circular Floating Button */}
       {mode === "silent" && (
-        <button
+        <Button variant="ghost" size="icon"
           ref={silentDomRef}
           type="button"
           aria-label={t("kuku.vmouseSilentExpandAria")}
@@ -1651,10 +1653,10 @@ export function TouchVirtualMouseOverlay({
             height: SILENT_FAB_SIZE_PX,
             padding: 0,
             borderRadius: 999,
-            background: "rgba(72, 75, 82, 0.86)",
+            background: "rgb(23 23 23 / .9)",
             border: "1px solid rgba(255, 255, 255, 0.24)",
             boxShadow: silentDragging
-              ? "0 8px 22px rgba(0, 0, 0, 0.52), 0 0 0 2px rgba(140, 185, 255, 0.58)"
+              ? "0 8px 22px rgba(0, 0, 0, 0.52), 0 0 0 2px rgb(255 255 255 / .6)"
               : "0 4px 14px rgba(0, 0, 0, 0.42)",
             backdropFilter: "blur(10px)",
             WebkitBackdropFilter: "blur(10px)",
@@ -1667,11 +1669,8 @@ export function TouchVirtualMouseOverlay({
             transform: `translate3d(${silentPosRef.current.leftPx}px, ${silentPosRef.current.topPx}px, 0)`,
           }}
         >
-          <svg width="20" height="24" viewBox="0 0 20 24" fill="none" aria-hidden="true">
-            <rect x="3" y="2" width="14" height="20" rx="7" fill="#FFFFFF" />
-            <rect x="8.7" y="5.3" width="2.6" height="5.2" rx="1.3" fill="rgba(72, 75, 82, 0.94)" />
-          </svg>
-        </button>
+          <Mouse className="size-6" color="#fafafa" aria-hidden="true" />
+        </Button>
       )}
 
       {/* Persistent Active Cluster for Expanded Mouse (Fig. 3/4/5/7/8) & 4-Way Wheel Cross (Fig. 6) */}
@@ -1732,28 +1731,28 @@ export function TouchVirtualMouseOverlay({
                     y="0"
                     width={MOUSE_BODY_WIDTH_PX}
                     height={MOUSE_BODY_HEIGHT_PX}
-                    fill="rgba(220, 236, 255, 0.92)"
+                    fill="rgb(245 245 245 / .95)"
                   />
 
                   {/* Fig. 8: Upper-left quadrant Left Button highlight */}
-                  {leftPressed && <rect x="0" y="0" width="52" height="60" fill="#8CB9FF" />}
+                  {leftPressed && <rect x="0" y="0" width="52" height="60" fill="#a3a3a3" />}
 
                   {/* Fig. 7: Upper-right quadrant Right Button highlight */}
-                  {rightPressed && <rect x="52" y="0" width="52" height="60" fill="#8CB9FF" />}
+                  {rightPressed && <rect x="52" y="0" width="52" height="60" fill="#a3a3a3" />}
 
                   {/* Fig. 5: Lower-half Palm quick-drag touchpad highlight */}
-                  {palmActive && <rect x="0" y="60" width="104" height="60" fill="#8CB9FF" />}
+                  {palmActive && <rect x="0" y="60" width="104" height="60" fill="#a3a3a3" />}
 
                   {/* Quadrant divider seams */}
-                  <line x1="52" y1="1" x2="52" y2="60" stroke="#80868F" strokeWidth="1.45" />
-                  <line x1="1" y1="60" x2="103" y2="60" stroke="#80868F" strokeWidth="1.45" />
+                  <line x1="52" y1="1" x2="52" y2="60" stroke="#737373" strokeWidth="1.45" />
+                  <line x1="1" y1="60" x2="103" y2="60" stroke="#737373" strokeWidth="1.45" />
                 </g>
 
                 {/* Crisp outer mouse body border */}
                 <path
                   d={MOUSE_BODY_PATH}
                   fill="none"
-                  stroke="#80868F"
+                  stroke="#737373"
                   strokeWidth="1.8"
                 />
 
@@ -1764,17 +1763,17 @@ export function TouchVirtualMouseOverlay({
                   width="26"
                   height="36"
                   rx="10"
-                  fill={wheelPillActive ? "#8CB9FF" : "rgba(235, 244, 255, 0.98)"}
-                  stroke="#80868F"
+                  fill={wheelPillActive ? "#a3a3a3" : "rgb(245 245 245 / .98)"}
+                  stroke="#737373"
                   strokeWidth="1.5"
                 />
                 <path
                   d="M 52 12.6 L 56.6 18.8 H 47.4 Z"
-                  fill={wheelPillActive ? "#334155" : "#68707A"}
+                  fill={wheelPillActive ? "#171717" : "#525252"}
                 />
                 <path
                   d="M 52 37.4 L 47.4 31.2 H 56.6 Z"
-                  fill={wheelPillActive ? "#334155" : "#68707A"}
+                  fill={wheelPillActive ? "#171717" : "#525252"}
                 />
 
                 {/* Midline Center `=` Toggle & 1:1 Move Button (26x26, rx=7) */}
@@ -1784,8 +1783,8 @@ export function TouchVirtualMouseOverlay({
                   width="26"
                   height="26"
                   rx="7"
-                  fill={toggleActive ? "#8CB9FF" : "rgba(235, 244, 255, 0.98)"}
-                  stroke="#80868F"
+                  fill={toggleActive ? "#a3a3a3" : "rgb(245 245 245 / .98)"}
+                  stroke="#737373"
                   strokeWidth="1.5"
                 />
                 <line
@@ -1793,7 +1792,7 @@ export function TouchVirtualMouseOverlay({
                   y1="57.4"
                   x2="57.8"
                   y2="57.4"
-                  stroke={toggleActive ? "#334155" : "#68707A"}
+                  stroke={toggleActive ? "#171717" : "#525252"}
                   strokeWidth="2"
                   strokeLinecap="round"
                 />
@@ -1802,7 +1801,7 @@ export function TouchVirtualMouseOverlay({
                   y1="62.6"
                   x2="57.8"
                   y2="62.6"
-                  stroke={toggleActive ? "#334155" : "#68707A"}
+                  stroke={toggleActive ? "#171717" : "#525252"}
                   strokeWidth="2"
                   strokeLinecap="round"
                 />
@@ -1942,8 +1941,8 @@ export function TouchVirtualMouseOverlay({
                 {/* Outer gray halo ring + frosted #808080 body + inner crisp white ring */}
                 <path
                   d={WHEEL_CROSS_PATH}
-                  fill="rgba(116, 120, 128, 0.90)"
-                  stroke="rgba(66, 70, 78, 0.94)"
+                  fill="rgb(82 82 82 / .9)"
+                  stroke="rgb(38 38 38 / .94)"
                   strokeWidth="3.2"
                 />
                 <path
@@ -1956,35 +1955,35 @@ export function TouchVirtualMouseOverlay({
                 {/* Hollow directional arrows on the 4 arms */}
                 <polygon
                   points="66,14 73.5,25.5 58.5,25.5"
-                  fill={upBright ? "rgba(140, 185, 255, 0.52)" : "none"}
+                  fill={upBright ? "rgb(38 38 38 / .72)" : "none"}
                   stroke={upBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="66,118 58.5,106.5 73.5,106.5"
-                  fill={downBright ? "rgba(140, 185, 255, 0.52)" : "none"}
+                  fill={downBright ? "rgb(38 38 38 / .72)" : "none"}
                   stroke={downBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="14,66 25.5,58.5 25.5,73.5"
-                  fill={leftBright ? "rgba(140, 185, 255, 0.52)" : "none"}
+                  fill={leftBright ? "rgb(38 38 38 / .72)" : "none"}
                   stroke={leftBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
                 <polygon
                   points="118,66 106.5,73.5 106.5,58.5"
-                  fill={rightBright ? "rgba(140, 185, 255, 0.52)" : "none"}
+                  fill={rightBright ? "rgb(38 38 38 / .72)" : "none"}
                   stroke={rightBright ? "#FFFFFF" : "rgba(255, 255, 255, 0.72)"}
                   strokeWidth="1.75"
                   strokeLinejoin="round"
                 />
               </svg>
 
-              {/* 34px #8CB9FF circular center joystick puck with 3px crisp white ring */}
+              {/* 34px #a3a3a3 circular center joystick puck with 3px crisp white ring */}
               <div
                 ref={crossPuckDomRef}
                 aria-hidden="true"
@@ -1996,7 +1995,7 @@ export function TouchVirtualMouseOverlay({
                   height: 34,
                   boxSizing: "border-box",
                   borderRadius: 999,
-                  background: "#8CB9FF",
+                  background: "#a3a3a3",
                   border: "3px solid #FFFFFF",
                   boxShadow: "0 3px 10px rgba(0, 0, 0, 0.36)",
                   pointerEvents: "none",

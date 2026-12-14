@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { triggerHapticSafe } from "../api/remote";
 
@@ -184,7 +185,7 @@ export function SwipeableDeviceRow({
           pointerEvents: isOpen ? "auto" : "none",
         }}
       >
-        <button
+        <Button variant="ghost" size="sm"
           type="button"
           className="kr-swipe-action-btn manage"
           onClick={(e) => {
@@ -195,8 +196,8 @@ export function SwipeableDeviceRow({
           }}
         >
           {manageLabel}
-        </button>
-        <button
+        </Button>
+        <Button variant="destructive" size="sm"
           type="button"
           className="kr-swipe-action-btn delete"
           onClick={(e) => {
@@ -207,7 +208,7 @@ export function SwipeableDeviceRow({
           }}
         >
           {deleteLabel}
-        </button>
+        </Button>
       </div>
 
       <div

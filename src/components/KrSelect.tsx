@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export interface KrSelectOption {
   value: string;
@@ -13,26 +13,26 @@ export interface KrSelectProps {
   onChange: (value: string) => void;
   disabled?: boolean;
   className?: string;
-  style?: React.CSSProperties;
+  style?: CSSProperties;
   ariaLabel?: string;
   title?: string;
   placeholder?: string;
   onOpen?: () => void;
 }
 
-interface MenuCoords {
-  left: number;
-  minWidth: number;
-  maxWidth: number;
-  maxHeight: number;
-  top?: number;
-  bottom?: number;
+// Values such as "" mean “automatic” in several panels; Radix reserves "" for
+// clearing its placeholder. Never change the value passed to the caller.
+const itemKey = (raw: string) => "item:" + raw;
+const navigation = ["ArrowUp", "ArrowDown", "Home", "End", "Enter", " ", "Tab", "Escape"];
+
+function keepKeysLocal(event: KeyboardEvent<HTMLElement>) {
+  if (navigation.includes(event.key)) event.stopPropagation();
 }
 
 /**
- * Custom HTML/CSS portaled select control replacing native `<select>` popups.
- * Native WebView2 `<select>` OS popup HWNDs (`Chrome_WidgetWin_1`) fail to open when
- * DirectComposition / `DCompPresenter` is disabled on Windows.
+ * Keep the shared select portaled: Windows WebView2 may not show an OS-native
+ * <select> popup when DirectComposition is disabled. The stage toolbar also
+ * uses the kr-select-menu boundary when dismissing its own menus.
  */
 export function KrSelect({
   value,
@@ -47,318 +47,89 @@ export function KrSelect({
   onOpen,
 }: KrSelectProps) {
   const [open, setOpen] = useState(false);
-  const [activeIdx, setActiveIdx] = useState(-1);
-  const [coords, setCoords] = useState<MenuCoords | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const listboxId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tabDirection = useRef<1 | -1 | null>(null);
+  const current = options.find(option => option.value === value);
+  const label = current?.label ?? placeholder;
 
-  const selectedOption = useMemo(
-    () => options.find((opt) => opt.value === value) ?? null,
-    [options, value]
-  );
-
-  const displayLabel = selectedOption?.label ?? placeholder;
-
-  const findNextEnabledIndex = useCallback(
-    (startIdx: number, delta: 1 | -1): number => {
-      if (options.length === 0) return -1;
-      for (let step = 0; step < options.length; step++) {
-        const idx = (startIdx + delta * step + options.length) % options.length;
-        if (!options[idx]?.disabled) {
-          return idx;
-        }
-      }
-      return -1;
-    },
-    [options]
-  );
-
-  const computeCoords = useCallback((): MenuCoords | null => {
-    const trigger = triggerRef.current;
-    if (!trigger) return null;
-    const rect = trigger.getBoundingClientRect();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 720;
-    const margin = 8;
-    const minWidth = Math.max(80, Math.round(rect.width));
-    const maxWidth = Math.max(minWidth, Math.min(vw - margin * 2, Math.max(rect.width, 420)));
-    const rawMenuW = menuRef.current?.offsetWidth ?? minWidth;
-    const clampedMenuW = Math.min(Math.max(rawMenuW, minWidth), maxWidth);
-    const left = Math.max(margin, Math.min(rect.left, vw - clampedMenuW - margin));
-
-    const spaceBelow = vh - rect.bottom;
-    const spaceAbove = rect.top;
-    const openUpward = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const availableSpace = openUpward ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(120, Math.min(280, Math.floor(availableSpace - 12)));
-
-    if (openUpward) {
-      return {
-        left,
-        minWidth,
-        maxWidth,
-        maxHeight,
-        bottom: Math.max(margin, Math.round(vh - rect.top + 4)),
-      };
-    }
-    return {
-      left,
-      minWidth,
-      maxWidth,
-      maxHeight,
-      top: Math.max(margin, Math.round(rect.bottom + 4)),
-    };
-  }, []);
-
-  const closeMenu = useCallback((restoreFocus = false) => {
-    setOpen(false);
-    setCoords(null);
-    if (restoreFocus) {
-      triggerRef.current?.focus();
-    }
-  }, []);
-
-  const openMenu = useCallback(() => {
-    if (disabled) return;
-    onOpen?.();
-    const selectedIdx = options.findIndex((o) => o.value === value && !o.disabled);
-    const initialIdx = selectedIdx >= 0 ? selectedIdx : findNextEnabledIndex(0, 1);
-    setActiveIdx(initialIdx);
-    setCoords(computeCoords());
-    setOpen(true);
-  }, [computeCoords, disabled, findNextEnabledIndex, onOpen, options, value]);
-
-  const toggleMenu = useCallback(() => {
-    if (open) {
-      closeMenu(false);
-    } else {
-      openMenu();
-    }
-  }, [closeMenu, open, openMenu]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const nextCoords = computeCoords();
-    if (nextCoords) {
-      setCoords(nextCoords);
-    }
-  }, [open, options.length, computeCoords]);
-
-  useEffect(() => {
-    if (!open || activeIdx < 0) return;
-    const menu = menuRef.current;
-    if (!menu) return;
-    const activeEl = menu.querySelector<HTMLElement>(`[data-kr-opt-idx="${activeIdx}"]`);
-    if (activeEl && typeof activeEl.scrollIntoView === "function") {
-      activeEl.scrollIntoView({ block: "nearest" });
-    }
-  }, [open, activeIdx]);
-
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (!target) return;
-      if (triggerRef.current?.contains(target)) return;
-      if (menuRef.current?.contains(target)) return;
-      closeMenu(false);
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeMenu(true);
-        return;
-      }
-      if (ev.key === "Tab") {
-        closeMenu(false);
-        return;
-      }
-      if (ev.key === "ArrowDown") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setActiveIdx((prev) => findNextEnabledIndex(prev < 0 ? 0 : prev + 1, 1));
-        return;
-      }
-      if (ev.key === "ArrowUp") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setActiveIdx((prev) => findNextEnabledIndex(prev < 0 ? options.length - 1 : prev - 1, -1));
-        return;
-      }
-      if (ev.key === "Home") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setActiveIdx(findNextEnabledIndex(0, 1));
-        return;
-      }
-      if (ev.key === "End") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setActiveIdx(findNextEnabledIndex(options.length - 1, -1));
-        return;
-      }
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const picked = activeIdx >= 0 ? options[activeIdx] : null;
-        if (picked && !picked.disabled) {
-          if (picked.value !== value) {
-            onChange(picked.value);
-          }
-          closeMenu(true);
-        } else {
-          closeMenu(true);
-        }
-      }
-    };
-    const handleWindowResize = () => {
-      closeMenu(false);
-    };
-    const handleScroll = (ev: Event) => {
-      const target = ev.target as Node | null;
-      if (target && menuRef.current?.contains(target)) {
-        return;
-      }
-      closeMenu(false);
-    };
-
-    window.addEventListener("pointerdown", handlePointerDown, true);
-    window.addEventListener("keydown", handleKeyDown, true);
-    window.addEventListener("resize", handleWindowResize);
-    window.addEventListener("scroll", handleScroll, true);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown, true);
-      window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("resize", handleWindowResize);
-      window.removeEventListener("scroll", handleScroll, true);
-    };
-  }, [activeIdx, closeMenu, findNextEnabledIndex, onChange, options, open, value]);
-
-  const handleTriggerKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (disabled || open) return;
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
-      ev.preventDefault();
-      openMenu();
-    }
-  };
-
-  const triggerClass = className ? `${className} kr-select-trigger` : "kr-input kr-select-trigger";
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
 
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listboxId : undefined}
-        aria-label={ariaLabel}
-        title={title ?? displayLabel}
-        disabled={disabled}
-        className={triggerClass}
+    <Select
+      open={open && !disabled}
+      disabled={disabled}
+      value={current ? itemKey(current.value) : ""}
+      onOpenChange={next => {
+        if (next && disabled) return;
+        if (next && !open) onOpen?.();
+        setOpen(next);
+      }}
+      onValueChange={key => {
+        const picked = options.find(option => itemKey(option.value) === key);
+        if (picked && !picked.disabled && picked.value !== value) onChange(picked.value);
+      }}
+    >
+      <SelectTrigger
+        ref={trigger}
+        className={className ? className + " kr-select-trigger" : "kr-input kr-select-trigger"}
         style={style}
-        onClick={toggleMenu}
-        onKeyDown={handleTriggerKeyDown}
+        title={title ?? label}
+        aria-label={ariaLabel || title || label}
+        onKeyDown={event => {
+          keepKeysLocal(event);
+          // A focused but closed selector must not apply a new setting from a
+          // single printable key (typeahead is available once open).
+          if (event.key.length === 1 && event.key !== " ") event.preventDefault();
+        }}
       >
-        <span className="kr-select-label">{displayLabel}</span>
-        <svg
-          className={open ? "kr-select-chevron is-open" : "kr-select-chevron"}
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M4 6L8 10L12 6"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </button>
-
-      {open &&
-        coords &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={menuRef}
-            id={listboxId}
-            role="listbox"
-            className="kr-pro-dropdown kr-select-menu"
-            style={{
-              position: "fixed",
-              zIndex: 2147483000,
-              left: coords.left,
-              top: coords.top,
-              bottom: coords.bottom,
-              minWidth: coords.minWidth,
-              maxWidth: coords.maxWidth,
-              maxHeight: coords.maxHeight,
-            }}
-          >
-            {options.map((opt, idx) => {
-              const isSelected = opt.value === value;
-              const isActive = idx === activeIdx;
-              const optClasses = [
-                "kr-select-option",
-                isSelected ? "is-selected" : "",
-                isActive ? "is-active" : "",
-                opt.disabled ? "is-disabled" : "",
-              ]
-                .filter(Boolean)
-                .join(" ");
-
-              return (
-                <button
-                  key={`${idx}-${opt.value}`}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  disabled={opt.disabled}
-                  data-kr-opt-idx={idx}
-                  className={optClasses}
-                  onMouseEnter={() => {
-                    if (!opt.disabled) setActiveIdx(idx);
-                  }}
-                  onClick={() => {
-                    if (opt.disabled) return;
-                    if (opt.value !== value) {
-                      onChange(opt.value);
-                    }
-                    closeMenu(true);
-                  }}
-                >
-                  <span className="kr-select-option-text">{opt.label}</span>
-                  {isSelected && (
-                    <svg
-                      className="kr-select-check"
-                      width="14"
-                      height="14"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M3.5 8.5L6.5 11.5L12.5 5"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  )}
-                </button>
-              );
-            })}
-          </div>,
-          document.body
-        )}
-    </>
+        <SelectValue placeholder={placeholder}>{label}</SelectValue>
+      </SelectTrigger>
+      <SelectContent
+        className="kr-select-menu" position="popper" align="start" sideOffset={5} collisionPadding={8}
+        onEscapeKeyDown={event => event.stopPropagation()}
+        onKeyDown={event => {
+          keepKeysLocal(event);
+          if (event.key === "Tab") {
+            event.preventDefault();
+            tabDirection.current = event.shiftKey ? -1 : 1;
+            setOpen(false);
+            return;
+          }
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+          // Preserve the original wrap at the two ends, skipping disabled rows.
+          const items = event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]:not([data-disabled])');
+          if (!items.length) return;
+          const fromEnd = event.key === "ArrowDown";
+          if (event.target === items[fromEnd ? items.length - 1 : 0]) {
+            event.preventDefault();
+            items[fromEnd ? 0 : items.length - 1].focus();
+          }
+        }}
+        onCloseAutoFocus={event => {
+          // Radix traps Tab in an open list. Restore the old Tab/Shift+Tab
+          // traversal when leaving the selector instead of swallowing the key.
+          const dir = tabDirection.current;
+          tabDirection.current = null;
+          const owner = trigger.current;
+          if (!dir || !owner) return;
+          const root = owner.closest('[role="dialog"],[role="alertdialog"]') ?? document;
+          const stops = Array.from(root.querySelectorAll<HTMLElement>(
+            'a[href],button,input,textarea,select,[tabindex]'
+          )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length > 0 &&
+            !el.closest('[inert]') && getComputedStyle(el).visibility !== "hidden");
+          const index = stops.indexOf(owner);
+          if (index < 0) return;
+          event.preventDefault();
+          stops[(index + dir + stops.length) % stops.length].focus();
+        }}
+      >
+        {options.map((option, index) => (
+          <SelectItem key={index + ":" + option.value} value={itemKey(option.value)}
+            disabled={option.disabled} textValue={option.label} title={option.label}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }

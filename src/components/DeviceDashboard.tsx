@@ -1,3 +1,14 @@
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { ChevronDown, Ellipsis, RefreshCw, Search, SearchX, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
+  DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
 import { useMemo, useState } from "react";
 import { copyTextSafe, triggerHapticSafe } from "../api/remote";
 import type {
@@ -11,8 +22,8 @@ import type {
   SavedHostBookmark,
   TransportPathKind,
 } from "../types/remote";
+import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
 import {
-  DeviceGroupManagerModal,
   useCustomDeviceGroups,
   useDeviceLocalMeta,
   type AssignableDeviceSummary,
@@ -483,6 +494,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const showHistorySection =
     effectiveFilter === "all" || effectiveFilter === "history" || isCustomGroupFilter;
 
+  const mobileFilters = isMobile ? [
+    { id: "all", name: t("mobile.filterAll"), count: totalDevices },
+    ...customGroups.map(group => ({
+      id: group.id, name: group.name,
+      count: assignableDevices.filter(device => isDeviceInGroup(device.id, group.id)).length,
+    })),
+    { id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length },
+    { id: "desktop", name: t("mobile.filterDesktop"), count: totalDesktops },
+    { id: "phone", name: t("mobile.filterPhone"), count: totalPhones },
+    { id: "history", name: t("mobile.filterHistory"), count: unconnectedDiscovered.length + unconnectedBookmarks.length },
+  ] : [];
+  const currentFilter = mobileFilters.find(filter => filter.id === effectiveFilter);
+
   return (
     <div className="kr-devices-layout">
       {/* Desktop Middle Filter Column (matches Desktop prototype) */}
@@ -492,7 +516,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
               {t("mobile.filterTitle")}
             </span>
-            <button
+            <Button variant="outline" size="sm"
               type="button"
               className="kr-btn"
               style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5 }}
@@ -500,10 +524,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             >
               <GroupFolderIcon size={13} />
               <span>{t("mobile.groupEditBtn")}</span>
-            </button>
+            </Button>
           </div>
 
-          <button
+          <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "all" ? "active" : ""}`}
             onClick={() => setDeviceFilter("all")}
           >
@@ -511,23 +535,23 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {t("mobile.filterAllSub", { total: totalDevices, online: onlineDevices })}
             </span>
-          </button>
+          </Button>
 
           {customGroups.map((grp) => {
             const grpCount = assignableDevices.filter((d) => isDeviceInGroup(d.id, grp.id)).length;
             return (
-              <button
+              <Button variant="ghost" size="sm"
                 key={grp.id}
                 className={`kr-filter-btn ${effectiveFilter === grp.id ? "active" : ""}`}
                 onClick={() => setDeviceFilter(grp.id)}
               >
                 <span style={{ fontSize: 13.5, fontWeight: 600 }}>{grp.name}</span>
                 <span style={{ fontSize: 11, color: "var(--text-muted)" }}>({grpCount})</span>
-              </button>
+              </Button>
             );
           })}
 
-          <button
+          <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
           >
@@ -535,9 +559,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {t("mobile.filterVmSub", { hosts: vmHostEntries.length, vms: totalVms })}
             </span>
-          </button>
+          </Button>
 
-          <button
+          <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "desktop" ? "active" : ""}`}
             onClick={() => setDeviceFilter("desktop")}
           >
@@ -545,9 +569,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {t("mobile.filterDesktopSub", { pcs: totalDesktops })}
             </span>
-          </button>
+          </Button>
 
-          <button
+          <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "phone" ? "active" : ""}`}
             onClick={() => setDeviceFilter("phone")}
           >
@@ -555,9 +579,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {t("mobile.filterPhoneSub", { phones: totalPhones })}
             </span>
-          </button>
+          </Button>
 
-          <button
+          <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "history" ? "active" : ""}`}
             onClick={() => setDeviceFilter("history")}
           >
@@ -567,214 +591,187 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 nodes: unconnectedDiscovered.length + unconnectedBookmarks.length,
               })}
             </span>
-          </button>
+          </Button>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <button className="kr-btn primary" style={{ width: "100%", height: 38 }} onClick={onOpenAddModal}>
+          <Button variant="default" size="sm" className="kr-btn primary" style={{ width: "100%", height: 38 }} onClick={onOpenAddModal}>
             + {t("mobile.addDeviceBtn")}
-          </button>
+          </Button>
         </div>
       </aside>
 
       {/* Main Content Area (Desktop & Mobile unified cards) */}
-      <section className="kr-dashboard kr-scroll">
+      <section className={"kr-dashboard kr-scroll" + (isMobile ? " ku-mobile-dashboard" : "")}>
         {/* Mobile Horizontal Filter Chips (matches Mobile prototype top pill strip) */}
-        <div className="kr-mobile-chips">
-          <button
-            className={`kr-chip-pill ${effectiveFilter === "all" ? "active" : ""}`}
-            onClick={() => setDeviceFilter("all")}
-          >
-            {t("mobile.filterAll")} ({totalDevices})
-          </button>
-          {customGroups.map((grp) => {
-            const grpCount = assignableDevices.filter((d) => isDeviceInGroup(d.id, grp.id)).length;
-            return (
-              <button
-                key={grp.id}
-                className={`kr-chip-pill ${effectiveFilter === grp.id ? "active" : ""}`}
-                onClick={() => setDeviceFilter(grp.id)}
-              >
-                {grp.name} ({grpCount})
-              </button>
-            );
-          })}
-          <button
-            className={`kr-chip-pill ${effectiveFilter === "vm" ? "active" : ""}`}
-            onClick={() => setDeviceFilter("vm")}
-          >
-            {t("mobile.filterVm")} ({vmHostEntries.length})
-          </button>
-          <button
-            className={`kr-chip-pill ${effectiveFilter === "desktop" ? "active" : ""}`}
-            onClick={() => setDeviceFilter("desktop")}
-          >
-            {t("mobile.filterDesktop")} ({totalDesktops})
-          </button>
-          <button
-            className={`kr-chip-pill ${effectiveFilter === "phone" ? "active" : ""}`}
-            onClick={() => setDeviceFilter("phone")}
-          >
-            {t("mobile.filterPhone")} ({totalPhones})
-          </button>
-          <button
-            className={`kr-chip-pill ${effectiveFilter === "history" ? "active" : ""}`}
-            onClick={() => setDeviceFilter("history")}
-          >
-            {t("mobile.filterHistory")} ({unconnectedDiscovered.length + unconnectedBookmarks.length})
-          </button>
-        </div>
-
-        {/* Search, Add Device, Group Edit & Refresh Toolbar */}
-        <div className="kr-toolbar" style={{ flexWrap: "wrap" }}>
-          <div style={{ flex: "1 1 160px", minWidth: 140, position: "relative", display: "flex", alignItems: "center" }}>
-            <span style={{ position: "absolute", left: 11, color: "var(--text-muted)", pointerEvents: "none", display: "flex" }}>
-              <SearchIcon size={15} />
-            </span>
-            <input
-              className="kr-input"
-              style={{ paddingLeft: 34 }}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("mobile.searchPlaceholder")}
-            />
-          </div>
-          <button
-            type="button"
-            className="kr-btn primary"
-            title={t("mobile.addDeviceBtn")}
-            aria-label={t("mobile.addDeviceBtn")}
-            onClick={onOpenAddModal}
-            style={{ height: 36, padding: "0 10px", gap: 4, flexShrink: 0 }}
-          >
-            <RemoteAssistPlusIcon size={14} />
-            <span>{t("mobile.addDeviceShortBtn")}</span>
-          </button>
-          {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
-            <button
-              type="button"
-              className="kr-btn"
-              title={t("secondDisplay.title")}
-              aria-label={t("secondDisplay.title")}
-              onClick={() => onOpenWirelessSecondDisplay(undefined)}
-              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
-            >
-              <WirelessSecondDisplayIcon size={15} />
-              <span className="kr-hide-mobile">{t("secondDisplay.shortBtn")}</span>
-            </button>
-          )}
-          {onOpenPortMapping && (
-            <button
-              type="button"
-              className="kr-btn"
-              title={t("portMapping.panelTitle")}
-              aria-label={t("portMapping.panelTitle")}
-              onClick={() => onOpenPortMapping(undefined)}
-              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
-            >
-              <PortMappingIcon size={14} />
-              <span>{t("portMapping.entryBtn")}</span>
-              {renderPortMappingBadge(portMappingTotalActiveCount)}
-            </button>
-          )}
-          <button
-            type="button"
-            className="kr-btn"
-            onClick={() => setGroupModalOpen(true)}
-            style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
-          >
-            <GroupFolderIcon size={14} />
-            <span>{t("mobile.groupEditBtn")}</span>
-          </button>
-          <button type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
-            {t("mobile.batchControlsBtn")}
-          </button>
-        </div>
-
-        {/* Compact Phone Agent Quick Strip on Mobile only when agentHostStatus is active */}
-        {agentHostStatus?.supported && (
-          <div
-            className="kr-card kr-show-mobile"
-            style={{
-              width: "100%",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "9px 12px",
-              borderColor: agentHostStatus.listening ? "var(--online-border)" : "var(--border-subtle)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <span
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 999,
-                  flexShrink: 0,
-                  background: agentHostStatus.listening ? "var(--online)" : "var(--text-muted)",
-                }}
-              />
-              <span style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {agentHostStatus.listening
-                  ? t("mobile.agentQuickReady", { port: agentHostStatus.krp_port })
-                  : t("mobile.agentQuickPaused")}
-              </span>
+        {isMobile ? (
+          <div className="ku-mobile-device-bar">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-3 top-3 size-4 text-muted-foreground" aria-hidden="true" />
+                <Input type="search" className="h-10 pl-9" value={searchQuery}
+                  onChange={event => setSearchQuery(event.target.value)}
+                  placeholder={t("desk.mobileSearch")} aria-label={t("mobile.searchPlaceholder")} />
+              </div>
+              <Button type="button" className="h-10 gap-1" aria-label={t("mobile.addDeviceBtn")} onClick={onOpenAddModal}>
+                <RemoteAssistPlusIcon size={16} />
+                {t("mobile.addDeviceShortBtn")}
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="outline" size="icon" className="size-10"
+                    data-device-actions aria-label={t("desk.deviceActions")}>
+                    <Ellipsis aria-hidden="true" />{onOpenPortMapping && renderPortMappingBadge(portMappingTotalActiveCount)}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="ku-mobile-popover min-w-48">
+                  <DropdownMenuItem onSelect={() => onRefreshSync()}>
+                    <RefreshCw />{t("desk.mobileRefresh")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setGroupModalOpen(true)}>
+                    <GroupFolderIcon size={16} />{t("mobile.groupEditBtn")}
+                  </DropdownMenuItem>
+                  {(hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay || onOpenPortMapping) &&
+                    <DropdownMenuSeparator />}
+                  {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
+                    <DropdownMenuItem onSelect={() => onOpenWirelessSecondDisplay(undefined)}>
+                      <WirelessSecondDisplayIcon size={16} />{t("secondDisplay.title")}
+                    </DropdownMenuItem>
+                  )}
+                  {onOpenPortMapping && (
+                    <DropdownMenuItem onSelect={() => onOpenPortMapping(undefined)}>
+                      <PortMappingIcon size={16} />{t("portMapping.panelTitle")}
+                      {renderPortMappingBadge(portMappingTotalActiveCount)}
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
-            <button
-              className="kr-btn"
-              style={{ height: 30, minHeight: 30, fontSize: 11.5, flexShrink: 0 }}
-              onClick={onOpenAgentSettings}
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" data-device-filter
+                    className="h-10 min-w-0 max-w-full gap-1.5 px-1.5 text-sm"
+                    aria-label={t("desk.filterMobile") + ": " + currentFilter?.name}>
+                    <span className="truncate">{currentFilter?.name}</span>
+                    <span className="tabular-nums text-muted-foreground">{currentFilter?.count}</span>
+                    <ChevronDown aria-hidden="true" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="ku-mobile-popover min-w-60">
+                  <DropdownMenuLabel>{t("desk.filterMobile")}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup value={effectiveFilter} onValueChange={setDeviceFilter}>
+                    {mobileFilters.map(({id, name, count}) => (
+                      <DropdownMenuRadioItem key={id} value={id}>
+                        <span className="min-w-0 flex-1 break-words">{name}</span>
+                        <span className="tabular-nums text-muted-foreground">{count}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              {agentHostStatus?.supported && (
+                <Button type="button" variant="ghost" size="sm" data-host-privacy
+                  title={t("mobile.agentQuickManage")} className="h-auto min-h-10 max-w-full gap-1.5 whitespace-normal px-1 text-xs font-normal text-muted-foreground"
+                  onClick={onOpenAgentSettings}>
+                  <span className={"size-2 shrink-0 rounded-full " + (agentHostStatus.listening ? "bg-emerald-600" : "bg-muted-foreground/60")} />
+                  {agentHostStatus.listening
+                    ? t("mobile.agentQuickReady", { port: agentHostStatus.krp_port })
+                    : t("mobile.agentQuickPaused")}
+                  <span aria-hidden="true">›</span>
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="kr-toolbar" style={{ flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 160px", minWidth: 140, position: "relative", display: "flex", alignItems: "center" }}>
+              <span style={{ position: "absolute", left: 11, color: "var(--text-muted)", pointerEvents: "none", display: "flex" }}>
+                <SearchIcon size={15} />
+              </span>
+              <Input
+                className="kr-input"
+                style={{ paddingLeft: 34 }}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("mobile.searchPlaceholder")}
+              />
+            </div>
+            <Button variant="default" size="sm"
+              type="button"
+              className="kr-btn primary"
+              title={t("mobile.addDeviceBtn")}
+              aria-label={t("mobile.addDeviceBtn")}
+              onClick={onOpenAddModal}
+              style={{ height: 36, padding: "0 10px", gap: 4, flexShrink: 0 }}
             >
-              {t("mobile.agentQuickManage")}
-            </button>
+              <RemoteAssistPlusIcon size={14} />
+              <span>{t("mobile.addDeviceShortBtn")}</span>
+            </Button>
+            {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
+              <Button variant="outline" size="sm"
+                type="button"
+                className="kr-btn"
+                title={t("secondDisplay.title")}
+                aria-label={t("secondDisplay.title")}
+                onClick={() => onOpenWirelessSecondDisplay(undefined)}
+                style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+              >
+                <WirelessSecondDisplayIcon size={15} />
+                <span className="kr-hide-mobile">{t("secondDisplay.shortBtn")}</span>
+              </Button>
+            )}
+            {onOpenPortMapping && (
+              <Button variant="outline" size="sm"
+                type="button"
+                className="kr-btn"
+                title={t("portMapping.panelTitle")}
+                aria-label={t("portMapping.panelTitle")}
+                onClick={() => onOpenPortMapping(undefined)}
+                style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+              >
+                <PortMappingIcon size={14} />
+                <span>{t("portMapping.entryBtn")}</span>
+                {renderPortMappingBadge(portMappingTotalActiveCount)}
+              </Button>
+            )}
+            <Button variant="outline" size="sm"
+              type="button"
+              className="kr-btn"
+              onClick={() => setGroupModalOpen(true)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <GroupFolderIcon size={14} />
+              <span>{t("mobile.groupEditBtn")}</span>
+            </Button>
+            <Button variant="outline" size="sm" type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
+              {t("mobile.batchControlsBtn")}
+            </Button>
           </div>
         )}
 
         {/* Cloud Auto-Discovery Hero Banner if neither signed in nor Private Cloud configured */}
         {!account?.signed_in && !privateCloud?.enabled && (
-          <div
-            className="kr-card"
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              borderColor: "var(--accent-border)",
-              background: "var(--accent-soft)",
-            }}
-          >
-            <div style={{ minWidth: 200, flex: 1 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                {t("hosts.signInPromptTitle")}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3, lineHeight: 1.45 }}>
-                {t("hosts.signInPromptDesc")}
-              </div>
+          <Card className="gap-4 p-4">
+            <div>
+              <h3 className="text-sm font-semibold">{t(isMobile ? "desk.guestDevices" : "hosts.signInPromptTitle")}</h3>
+              <p className="mt-1 text-sm leading-5 text-muted-foreground">{t(isMobile ? "desk.guestOptions" : "hosts.signInPromptDesc")}</p>
             </div>
-            <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
-              {isMobile ? (
-                <button className="kr-btn primary" onClick={() => onOpenAuthModal("login")}>
-                  {t("app.modeLogin")}
-                </button>
-              ) : (
-                <>
-                  <button className="kr-btn primary" onClick={() => onOpenAuthModal("qr")}>
-                    {t("kuku.modeQrTab")}
-                  </button>
-                  <button className="kr-btn" onClick={() => onOpenAuthModal("login")}>
-                    {t("app.modeLogin")}
-                  </button>
-                </>
+            <div className="flex flex-wrap items-center gap-2">
+              {!isMobile && (
+                <Button type="button" onClick={() => onOpenAuthModal("qr")}>{t("kuku.modeQrTab")}</Button>
               )}
-              <button className="kr-btn" onClick={() => onOpenAuthModal("register")}>
+              <Button type="button" variant={isMobile ? "default" : "outline"} onClick={() => onOpenAuthModal("login")}>
+                {t("app.modeLogin")}
+              </Button>
+              <Button type="button" variant="outline" onClick={() => onOpenAuthModal("register")}>
                 {t("app.modeRegister")}
-              </button>
-              <button className="kr-btn" onClick={() => onOpenAuthModal("private")}>
+              </Button>
+              <Button type="button" variant="ghost" onClick={() => onOpenAuthModal("private")}>
                 {t("app.modePrivate")}
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         )}
 
         {/* Section 1: Grouped KuKuVM Emulator Hosts */}
@@ -993,33 +990,33 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                   {entry.kind === "connected" ? (
                                     <>
-                                      <button
+                                      <Button variant="default" size="sm"
                                         className="kr-btn primary"
                                         style={{ flex: 1 }}
                                         onClick={() => onEnterVmControl(entry.host.host_id, tg)}
                                       >
                                         {t("hosts.watchStream")}
-                                      </button>
+                                      </Button>
                                       {tg.capabilities.android?.supports_vm_lifecycle && (
-                                        <button
+                                        <Button variant="outline" size="sm"
                                           className="kr-btn"
                                           onClick={() =>
                                             onControlTarget(entry.host.host_id, tg.id, isLive ? "stop" : "start")
                                           }
                                         >
                                           {isLive ? t("hosts.stopTarget") : t("hosts.startTarget")}
-                                        </button>
+                                        </Button>
                                       )}
                                     </>
                                   ) : (
-                                    <button
+                                    <Button variant="default" size="sm"
                                       className="kr-btn primary"
                                       style={{ width: "100%" }}
                                       disabled={!entry.node.online || connecting}
                                       onClick={() => onEnterCloudTarget(entry.node, tg.id, "window")}
                                     >
                                       {t("hosts.watchStream")}
-                                    </button>
+                                    </Button>
                                   )}
                                 </div>
                               </div>
@@ -1030,12 +1027,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
                       {entry.kind === "connected" && (
                         <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, fontSize: 11.5 }}>
-                          <button className="kr-btn" onClick={() => onRefreshHostTargets(entry.host.host_id)}>
+                          <Button variant="outline" size="sm" className="kr-btn" onClick={() => onRefreshHostTargets(entry.host.host_id)}>
                             {t("hosts.refreshBtn")}
-                          </button>
-                          <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                          </Button>
+                          <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
                             {t("hosts.disconnectBtn")}
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </>
@@ -1139,10 +1136,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 </span>
                               );
                             })()}
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
-                              className="kr-btn kr-show-mobile"
-                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                              className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (primaryTarget) {
@@ -1155,8 +1151,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 }
                               }}
                             >
-                              ⋯
-                            </button>
+                              <Ellipsis aria-hidden="true" />
+                            </Button>
                           </div>
                         </div>
                         <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
@@ -1165,27 +1161,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </div>
                         <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           {targets.map((tg) => (
-                            <button
+                            <Button variant="default" size="sm"
                               key={tg.id}
                               className="kr-btn primary"
                               onClick={() => onEnterVmControl(entry.host.host_id, tg)}
                             >
                               {targets.length > 1 ? tg.name : t("hosts.watchStream")}
-                            </button>
+                            </Button>
                           ))}
                           {primaryTarget && (
                             <>
                               {isDesktopTargetSecondDisplayEligible(primaryTarget) &&
                                 onOpenWirelessSecondDisplay && (
-                                  <button
+                                  <Button variant="outline" size="sm"
                                     className="kr-btn"
                                     onClick={() => onOpenWirelessSecondDisplay(entry.host.host_id)}
                                   >
                                     {t("secondDisplay.shortBtn")}
-                                  </button>
+                                  </Button>
                                 )}
                               {onOpenPortMapping && (
-                                <button
+                                <Button variant="outline" size="sm"
                                   type="button"
                                   className="kr-btn"
                                   style={{ gap: 5 }}
@@ -1195,25 +1191,25 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   {renderPortMappingBadge(
                                     portMappingActiveCountByDevice?.[entry.host.host_id] ?? 0
                                   )}
-                                </button>
+                                </Button>
                               )}
-                              <button
+                              <Button variant="outline" size="sm"
                                 className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}
                               >
                                 {t("terminal.toolRemoteTerminal")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="sm"
                                 className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")}
                               >
                                 {t("mobile.tabTools")}
-                              </button>
+                              </Button>
                             </>
                           )}
-                          <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                          <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
                             {t("hosts.disconnectBtn")}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     </div>
@@ -1257,17 +1253,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span className="grid min-w-0 gap-0.5">
+<span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {displayNodeName}
                         </span>
+                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{n.os_platform}</span>
+                          </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
-                            className="kr-btn kr-show-mobile"
-                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                             onClick={(e) => {
                               e.stopPropagation();
                               openManageSheet({
@@ -1277,8 +1275,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               });
                             }}
                           >
-                            ⋯
-                          </button>
+                            <Ellipsis aria-hidden="true" />
+                          </Button>
                         </div>
                       </div>
                       {n.online && n.krp_port <= 0 && (
@@ -1287,26 +1285,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </div>
                       )}
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button
+                        <Button variant="default" size="sm"
                           className="kr-btn primary"
                           disabled={!canStreamDesktop || connecting}
                           onClick={() => onConnectCloudNode(n, n.targets[0]?.id)}
                         >
                           {t("hosts.watchStream")}
-                        </button>
+                        </Button>
                         {canStreamDesktop &&
                           isMeshNodeSecondDisplayEligible(n) &&
                           onOpenWirelessSecondDisplay && (
-                            <button
+                            <Button variant="outline" size="sm"
                               className="kr-btn"
                               disabled={connecting}
                               onClick={() => onOpenWirelessSecondDisplay(n.device_id)}
                             >
                               {t("secondDisplay.shortBtn")}
-                            </button>
+                            </Button>
                           )}
                         {onOpenPortMapping && (
-                          <button
+                          <Button variant="outline" size="sm"
                             type="button"
                             className="kr-btn"
                             disabled={connecting}
@@ -1317,7 +1315,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             {renderPortMappingBadge(
                               portMappingActiveCountByDevice?.[n.device_id] ?? 0
                             )}
-                          </button>
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -1418,10 +1416,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   </span>
                                 );
                               })()}
-                              <button
+                              <Button variant="ghost" size="sm"
                                 type="button"
-                                className="kr-btn kr-show-mobile"
-                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                                className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   if (tg) {
@@ -1434,8 +1431,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   }
                                 }}
                               >
-                                ⋯
-                              </button>
+                                <Ellipsis aria-hidden="true" />
+                              </Button>
                             </div>
                           </div>
                           <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
@@ -1445,31 +1442,31 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                             {tg && (
                               <>
-                                <button
+                                <Button variant="outline" size="sm"
                                   className={`kr-btn ${isActive ? "active" : "primary"}`}
                                   onClick={() => onSelectConnectedTarget(entry.host, tg, "stage")}
                                 >
                                   {isActive ? t("hosts.watching") : t("hosts.watchStream")}
-                                </button>
-                                <button
+                                </Button>
+                                <Button variant="outline" size="sm"
                                   className="kr-btn"
                                   onClick={() => onSelectConnectedTarget(entry.host, tg, "transfer")}
                                 >
                                   {t("mobile.tabTools")}
-                                </button>
+                                </Button>
                               </>
                             )}
                             {canBlackout && tg && (
-                              <button
+                              <Button variant="outline" size="sm"
                                 className="kr-btn"
                                 onClick={() => onControlTarget(entry.host.host_id, tg.id, "blackout_on")}
                               >
                                 {t("hosts.blackoutOn")}
-                              </button>
+                              </Button>
                             )}
-                            <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                            <Button variant="destructive" size="sm" className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
                               {t("hosts.disconnectBtn")}
-                            </button>
+                            </Button>
                           </div>
                         </div>
                       </div>
@@ -1510,17 +1507,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       </span>
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                          <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span className="grid min-w-0 gap-0.5">
+<span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {displayPhoneNode}
+                          </span>
+                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{n.os_platform}</span>
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                               {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                             </span>
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
-                              className="kr-btn kr-show-mobile"
-                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                              className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openManageSheet({
@@ -1530,18 +1529,18 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 });
                               }}
                             >
-                              ⋯
-                            </button>
+                              <Ellipsis aria-hidden="true" />
+                            </Button>
                           </div>
                         </div>
                         <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
-                          <button
+                          <Button variant="default" size="sm"
                             className="kr-btn primary"
                             disabled={!n.online || connecting}
                             onClick={() => onConnectCloudNode(n)}
                           >
                             {t("hosts.watchStream")}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     </div>
@@ -1597,17 +1596,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span className="kr-status-pill online">{t("hosts.discoveredLabel")}</span>
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
-                            className="kr-btn kr-show-mobile"
-                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                             onClick={(e) => {
                               e.stopPropagation();
                               openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk });
                             }}
                           >
-                            ⋯
-                          </button>
+                            <Ellipsis aria-hidden="true" />
+                          </Button>
                         </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -1615,13 +1613,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         {p.beacon.requires_pin ? ` · ${t("hosts.pinNeededBadge")}` : ""}
                       </div>
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
-                        <button
+                        <Button variant="default" size="sm"
                           className="kr-btn primary"
                           disabled={connecting}
                           onClick={() => onConnectAddr(displayLanName, p.addr, p.beacon.requires_pin)}
                         >
                           {t("hosts.connectBtn")}
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -1668,28 +1666,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
-                            className="kr-btn kr-show-mobile"
-                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
                             onClick={(e) => {
                               e.stopPropagation();
                               openManageSheet({ kind: "bookmark", bookmark: bm });
                             }}
                           >
-                            ⋯
-                          </button>
+                            <Ellipsis aria-hidden="true" />
+                          </Button>
                         </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{bm.addr}</div>
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
-                        <button
+                        <Button variant="outline" size="sm"
                           className="kr-btn"
                           disabled={connecting}
                           onClick={() => onConnectAddr(displayBmName, bm.addr, false, bm.security_pin)}
                         >
                           {t("hosts.connectBtn")}
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -1697,6 +1694,18 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   );
                 })}
           </div>
+        )}
+
+        {isMobile && totalDevices > 0 && (q || effectiveFilter !== "all") && (
+          <Empty className="ku-device-no-results border-none py-8">
+            <EmptyHeader>
+              <EmptyMedia variant="icon"><SearchX aria-hidden="true" /></EmptyMedia>
+              <EmptyTitle>{t("desk.noFilter")}</EmptyTitle>
+            </EmptyHeader>
+            <Button type="button" variant="outline" onClick={() => { setDeviceFilter("all"); setSearchQuery(""); }}>
+              {t("desk.clearFilter")}
+            </Button>
+          </Empty>
         )}
 
         {totalDevices === 0 && account?.signed_in && (
@@ -1707,7 +1716,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
         {hiddenDeviceKeys.length > 0 && (
           <div style={{ display: "flex", justifyContent: "center", paddingTop: 4 }}>
-            <button
+            <Button variant="outline" size="sm"
               type="button"
               className="kr-btn"
               style={{ height: 30, fontSize: 12, borderRadius: 999 }}
@@ -1717,7 +1726,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               }}
             >
               {t("hosts.restoreHiddenBtn", { count: hiddenDeviceKeys.length })}
-            </button>
+            </Button>
           </div>
         )}
 
@@ -1760,358 +1769,325 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             d.kind === "connected"
               ? `${d.target.resolution[0]}×${d.target.resolution[1]} · ${d.target.refresh_rate}Hz`
               : d.kind === "cloud"
-              ? `${d.node.os_platform}${d.node.online ? "" : ` · ${t("hosts.nodeOffline")}`}`
+              ? d.node.os_platform
               : d.kind === "discovered"
               ? `${d.peer.addr} · ${d.peer.beacon.platform}`
               : d.bookmark.addr;
 
+          const closeDetail = () => {
+            setMobileDetail(null);
+            setSheetDeleteConfirm(false);
+          };
+
           return (
-            <div
-              className="kr-kuku-sheet-backdrop"
-              onClick={() => {
-                setMobileDetail(null);
-                setSheetDeleteConfirm(false);
-              }}
-            >
-              <div
-                className="kr-kuku-sheet"
-                onClick={(e) => e.stopPropagation()}
+            <Dialog open onOpenChange={open => { if (!open) closeDetail(); }}>
+              <DialogContent
+                className="ku-device-sheet"
+                showCloseButton={false}
+                onOpenAutoFocus={event => {
+                  event.preventDefault();
+                  (event.target as HTMLElement).querySelector<HTMLButtonElement>("[data-sheet-close]")?.focus();
+                }}
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                    {isDesktop ? <MacHostIcon size={26} /> : <PhoneDeviceIcon size={24} />}
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 15, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {displayTitle}
-                        </span>
-                        <span className={`kr-status-pill ${isOnline ? "online" : "offline"}`}>
-                          {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
-                        </span>
-                        {d.kind === "connected" && (() => {
-                          const chip = resolveHostTransportSummary(t, d.host, {
-                            compact: false,
-                            includeRtt: true,
-                          });
-                          return (
-                            <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                              {chip.label}
-                            </span>
-                          );
-                        })()}
-                      </div>
-                      <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 2 }}>
-                        {subline}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
-                    onClick={() => {
-                      setMobileDetail(null);
-                      setSheetDeleteConfirm(false);
-                    }}
-                  >
-                    {t("stage.mobileCloseSheet")}
-                  </button>
-                </div>
-
-                {/* Editable Device Alias / Remark */}
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                    {t("hosts.deviceAliasLabel")}
+                <header className="flex min-w-0 items-center gap-3 border-b px-5 py-4">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted" aria-hidden="true">
+                    {isDesktop ? <MacHostIcon size={20} /> : <PhoneDeviceIcon size={20} />}
                   </span>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="kr-input"
-                      style={{ flex: 1, height: 34, fontSize: 13 }}
-                      value={aliasDraft}
-                      maxLength={40}
-                      placeholder={originalName}
-                      onChange={(e) => setAliasDraft(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 34, padding: "0 12px", fontSize: 12.5 }}
-                      onClick={() => {
-                        saveAlias(devId, aliasDraft);
-                        onSetDeviceRemark?.(devId, aliasDraft);
-                        triggerHapticSafe("light");
-                        onShowToast?.(t("hosts.deviceAliasSavedToast"));
-                      }}
-                    >
-                      {t("hosts.saveAliasBtn")}
-                    </button>
-                  </div>
-                </div>
-
-                {canControl && (
-                  <button
-                    type="button"
-                    className="kr-btn primary"
-                    style={{ width: "100%", height: 40, fontSize: 14 }}
-                    onClick={() => {
-                      setMobileDetail(null);
-                      setSheetDeleteConfirm(false);
-                      if (d.kind === "connected") {
-                        if (d.isDesktop) {
-                          onEnterVmControl(d.host.host_id, d.target, false);
-                        } else {
-                          onSelectConnectedTarget(d.host, d.target, "stage", false);
-                        }
-                      } else if (d.kind === "cloud") {
-                        onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
-                      } else if (d.kind === "discovered") {
-                        onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
-                      } else {
-                        onConnectAddr(displayTitle, d.bookmark.addr, false, d.bookmark.security_pin);
-                      }
-                    }}
-                  >
-                    {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
-                  </button>
-                )}
-
-                {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ width: "100%", height: 38 }}
-                    onClick={() => {
-                      setMobileDetail(null);
-                      setSheetDeleteConfirm(false);
-                      if (d.kind === "cloud") {
-                        onPromptPasswordConnect({ label: displayTitle, meshNode: d.node });
-                      } else if (d.kind === "discovered") {
-                        onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
-                      } else if (d.kind === "bookmark") {
-                        onPromptPasswordConnect({ label: displayTitle, addr: d.bookmark.addr });
-                      }
-                    }}
-                  >
-                    {t("hosts.connectWithPasswordAction")}
-                  </button>
-                )}
-
-                {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 38 }}
-                      onClick={() => {
-                        setMobileDetail(null);
-                        setSheetDeleteConfirm(false);
-                        if (d.kind === "connected") {
-                          if (d.isDesktop) {
-                            onEnterVmControl(d.host.host_id, d.target, true);
-                          } else {
-                            onSelectConnectedTarget(d.host, d.target, "stage", true);
-                          }
-                        } else {
-                          onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
-                        }
-                      }}
-                    >
-                      {t("proHome.toolViewMode")}
-                    </button>
-
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 38 }}
-                      onClick={() => {
-                        setMobileDetail(null);
-                        setSheetDeleteConfirm(false);
-                        if (d.kind === "connected") {
-                          onSelectConnectedTarget(d.host, d.target, "transfer");
-                        } else {
-                          onEnterCloudTarget(
-                            d.node,
-                            d.node.targets[0]?.id ?? "primary",
-                            "transfer"
-                          );
-                        }
-                      }}
-                    >
-                      {t("proHome.toolFileTransfer")}
-                    </button>
-                  </div>
-                )}
-
-                {isDesktop &&
-                  (d.kind === "connected" || (d.kind === "cloud" && canControl)) &&
-                  ((d.kind === "connected" && isDesktopTargetSecondDisplayEligible(d.target)) ||
-                    (d.kind === "cloud" && isMeshNodeSecondDisplayEligible(d.node))) &&
-                  onOpenWirelessSecondDisplay && (
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ width: "100%", height: 38 }}
-                      onClick={() => {
-                        setMobileDetail(null);
-                        setSheetDeleteConfirm(false);
-                        onOpenWirelessSecondDisplay(
-                          d.kind === "connected" ? d.host.host_id : d.node.device_id
-                        );
-                      }}
-                    >
-                      <WirelessSecondDisplayIcon size={15} />
-                      <span>{t("secondDisplay.shortBtn")}</span>
-                    </button>
-                  )}
-
-                {(d.kind === "connected" || d.kind === "cloud") && onOpenPortMapping && (
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ width: "100%", height: 38, gap: 6 }}
-                    onClick={() => {
-                      setMobileDetail(null);
-                      setSheetDeleteConfirm(false);
-                      onOpenPortMapping(devId);
-                    }}
-                  >
-                    <PortMappingIcon size={15} />
-                    <span>{t("portMapping.entryBtn")}</span>
-                    {renderPortMappingBadge(portMappingActiveCountByDevice?.[devId] ?? 0)}
-                  </button>
-                )}
-
-                {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ width: "100%", height: 38 }}
-                    onClick={() => {
-                      setMobileDetail(null);
-                      setSheetDeleteConfirm(false);
-                      if (d.kind === "connected") {
-                        onSelectConnectedTarget(d.host, d.target, "terminal");
-                      } else {
-                        onEnterCloudTarget(
-                          d.node,
-                          d.node.targets[0]?.id ?? "primary",
-                          "terminal"
-                        );
-                      }
-                    }}
-                  >
-                    {t("terminal.toolRemoteTerminal")}
-                  </button>
-                )}
-
-                {customGroups.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                      {t("mobile.groupAssignLabel")}
-                    </span>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {customGroups.map((grp) => {
-                        const inGrp = isDeviceInGroup(devId, grp.id);
+                  <div className="grid min-w-0 flex-1 gap-1">
+                    <DialogTitle className="truncate text-base" title={displayTitle}>{displayTitle}</DialogTitle>
+                    <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs">
+                      <span className={isOnline ? "text-emerald-700 dark:text-emerald-400" : undefined}>
+                        {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                      </span>
+                      <span className="min-w-0 break-all">{subline}</span>
+                      {d.kind === "connected" && (() => {
+                        const chip = resolveHostTransportSummary(t, d.host, {
+                          compact: false,
+                          includeRtt: true,
+                        });
                         return (
-                          <button
-                            key={grp.id}
-                            type="button"
-                            className={`kr-chip-pill ${inGrp ? "active" : ""}`}
-                            style={{ height: 28, fontSize: 11.5 }}
-                            onClick={() => toggleDeviceInGroup(devId, grp.id)}
-                          >
-                            {inGrp ? `✓ ${grp.name}` : `+ ${grp.name}`}
-                          </button>
+                          <span className={`kr-pro-transport-chip ${chip.tone}`}>
+                            {chip.label}
+                          </span>
                         );
-                      })}
-                    </div>
+                      })()}
+                    </DialogDescription>
                   </div>
-                )}
+                  <Button type="button" variant="ghost" size="icon" data-sheet-close
+                    aria-label={t("stage.mobileCloseSheet")} onClick={closeDetail}>
+                    <X aria-hidden="true" />
+                  </Button>
+                </header>
+                <div className="ku-device-sheet-body min-h-0 overflow-y-auto p-5">
+                  {sheetDeleteConfirm ? (
+                    <section role="alert" className="grid gap-4">
+                      <p className="break-words text-sm leading-6">
+                        {d.kind === "connected"
+                          ? t("hosts.confirmDisconnectHint", { name: displayTitle })
+                          : t("hosts.confirmDeleteDeviceHint", { name: displayTitle })}
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button variant="outline" autoFocus size="default"
+                          type="button"
+                          onClick={() => setSheetDeleteConfirm(false)}
+                        >
+                          {t("common.cancel")}
+                        </Button>
+                        <Button variant="destructive" size="default"
+                          type="button"
+                          onClick={() => executeAnimatedDelete(d)}
+                        >
+                          {d.kind === "connected"
+                            ? t("hosts.confirmDisconnectBtn")
+                            : t("hosts.confirmDeleteBtn")}
+                        </Button>
+                      </div>
+                    </section>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3">
+                      {canControl && (
+                        <Button variant="default" size="default"
+                          type="button"
+                          onClick={() => {
+                            setMobileDetail(null);
+                            setSheetDeleteConfirm(false);
+                            if (d.kind === "connected") {
+                              if (d.isDesktop) {
+                                onEnterVmControl(d.host.host_id, d.target, false);
+                              } else {
+                                onSelectConnectedTarget(d.host, d.target, "stage", false);
+                              }
+                            } else if (d.kind === "cloud") {
+                              onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                            } else if (d.kind === "discovered") {
+                              onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
+                            } else {
+                              onConnectAddr(displayTitle, d.bookmark.addr, false, d.bookmark.security_pin);
+                            }
+                          }}
+                        >
+                          {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                        </Button>
+                      )}
+                      {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                          <Button variant="outline" size="default"
+                            type="button"
+                            onClick={() => {
+                              setMobileDetail(null);
+                              setSheetDeleteConfirm(false);
+                              if (d.kind === "connected") {
+                                if (d.isDesktop) {
+                                  onEnterVmControl(d.host.host_id, d.target, true);
+                                } else {
+                                  onSelectConnectedTarget(d.host, d.target, "stage", true);
+                                }
+                              } else {
+                                onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
+                              }
+                            }}
+                          >
+                            {t("proHome.toolViewMode")}
+                          </Button>
 
-                {/* Secondary Utilities + Confirmed Delete / Disconnect */}
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ flex: 1, height: 36 }}
-                    onClick={() => {
-                      void copyTextSafe(devId).then((ok) => {
-                        if (ok) onShowToast?.(t("hosts.deviceIdCopiedToast"));
-                      });
-                    }}
-                  >
-                    {t("hosts.copyDeviceIdBtn")}
-                  </button>
-                  {d.kind === "connected" && (
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ flex: 1, height: 36 }}
-                      onClick={() => {
-                        onRefreshHostTargets(d.host.host_id);
-                        setMobileDetail(null);
-                      }}
-                    >
-                      {t("proHome.toolRefresh")}
-                    </button>
-                  )}
-                </div>
+                          <Button variant="outline" size="default"
+                            type="button"
+                            onClick={() => {
+                              setMobileDetail(null);
+                              setSheetDeleteConfirm(false);
+                              if (d.kind === "connected") {
+                                onSelectConnectedTarget(d.host, d.target, "transfer");
+                              } else {
+                                onEnterCloudTarget(
+                                  d.node,
+                                  d.node.targets[0]?.id ?? "primary",
+                                  "transfer"
+                                );
+                              }
+                            }}
+                          >
+                            {t("proHome.toolFileTransfer")}
+                          </Button>
+                        </div>
+                      )}
+                      <Collapsible className="border-t pt-2">
+                        <CollapsibleTrigger asChild>
+                          <Button type="button" variant="ghost" className="group w-full justify-between px-1">
+                            {t("desk.mobileTools")}
+                            <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                          </Button>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className="grid grid-cols-1 gap-2 py-2">
+                          {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                setMobileDetail(null);
+                                setSheetDeleteConfirm(false);
+                                if (d.kind === "cloud") {
+                                  onPromptPasswordConnect({ label: displayTitle, meshNode: d.node });
+                                } else if (d.kind === "discovered") {
+                                  onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
+                                } else if (d.kind === "bookmark") {
+                                  onPromptPasswordConnect({ label: displayTitle, addr: d.bookmark.addr });
+                                }
+                              }}
+                            >
+                              {t("hosts.connectWithPasswordAction")}
+                            </Button>
+                          )}
+                          {isDesktop &&
+                            (d.kind === "connected" || (d.kind === "cloud" && canControl)) &&
+                            ((d.kind === "connected" && isDesktopTargetSecondDisplayEligible(d.target)) ||
+                              (d.kind === "cloud" && isMeshNodeSecondDisplayEligible(d.node))) &&
+                            onOpenWirelessSecondDisplay && (
+                              <Button variant="outline" size="default"
+                                type="button"
+                                onClick={() => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenWirelessSecondDisplay(
+                                    d.kind === "connected" ? d.host.host_id : d.node.device_id
+                                  );
+                                }}
+                              >
+                                <WirelessSecondDisplayIcon size={15} />
+                                <span>{t("secondDisplay.shortBtn")}</span>
+                              </Button>
+                            )}
 
-                {!sheetDeleteConfirm ? (
-                  <button
-                    type="button"
-                    className="kr-btn danger"
-                    style={{ width: "100%", height: 38 }}
-                    onClick={() => {
-                      triggerHapticSafe("medium");
-                      setSheetDeleteConfirm(true);
-                    }}
-                  >
-                    {d.kind === "connected"
-                      ? t("hosts.disconnectBtn")
-                      : t("hosts.deleteDeviceBtn")}
-                  </button>
-                ) : (
-                  <div
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      background: "rgba(239, 68, 68, 0.12)",
-                      border: "1px solid rgba(239, 68, 68, 0.35)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ fontSize: 12, color: "var(--text-strong)", lineHeight: 1.45 }}>
-                      {d.kind === "connected"
-                        ? t("hosts.confirmDisconnectHint", { name: displayTitle })
-                        : t("hosts.confirmDeleteDeviceHint", { name: displayTitle })}
-                    </div>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button
+                          {(d.kind === "connected" || d.kind === "cloud") && onOpenPortMapping && (
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                setMobileDetail(null);
+                                setSheetDeleteConfirm(false);
+                                onOpenPortMapping(devId);
+                              }}
+                            >
+                              <PortMappingIcon size={15} />
+                              <span>{t("portMapping.entryBtn")}</span>
+                              {renderPortMappingBadge(portMappingActiveCountByDevice?.[devId] ?? 0)}
+                            </Button>
+                          )}
+
+                          {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                setMobileDetail(null);
+                                setSheetDeleteConfirm(false);
+                                if (d.kind === "connected") {
+                                  onSelectConnectedTarget(d.host, d.target, "terminal");
+                                } else {
+                                  onEnterCloudTarget(
+                                    d.node,
+                                    d.node.targets[0]?.id ?? "primary",
+                                    "terminal"
+                                  );
+                                }
+                              }}
+                            >
+                              {t("terminal.toolRemoteTerminal")}
+                            </Button>
+                          )}
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                void copyTextSafe(devId).then((ok) => {
+                                  if (ok) onShowToast?.(t("hosts.deviceIdCopiedToast"));
+                                });
+                              }}
+                            >
+                              {t("hosts.copyDeviceIdBtn")}
+                            </Button>
+                            {d.kind === "connected" && (
+                              <Button variant="outline" size="default"
+                                type="button"
+                                onClick={() => {
+                                  onRefreshHostTargets(d.host.host_id);
+                                  setMobileDetail(null);
+                                }}
+                              >
+                                {t("proHome.toolRefresh")}
+                              </Button>
+                            )}
+                          </div>
+                        </CollapsibleContent>
+                      </Collapsible>
+                      <Collapsible className="border-t pt-2" defaultOpen={!canControl}>
+                        <CollapsibleTrigger asChild>
+                          <Button type="button" variant="ghost" className="group w-full justify-between px-1">
+                            {customGroups.length ? t("desk.mobileDetails") : t("desk.mobileDetailsSingle")}
+                            <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                          </Button>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className="grid gap-2 py-2">
+                          <label className="text-xs text-muted-foreground" htmlFor="ku-device-alias">
+                            {t("hosts.deviceAliasLabel")}
+                          </label>
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <Input
+                              id="ku-device-alias" className="h-10 min-w-0 flex-1"
+                              value={aliasDraft}
+                              maxLength={40}
+                              placeholder={originalName}
+                              onChange={(e) => setAliasDraft(e.target.value)}
+                            />
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                saveAlias(devId, aliasDraft);
+                                onSetDeviceRemark?.(devId, aliasDraft);
+                                triggerHapticSafe("light");
+                                onShowToast?.(t("hosts.deviceAliasSavedToast"));
+                              }}
+                            >
+                              {t("hosts.saveAliasBtn")}
+                            </Button>
+                          </div>
+                          {customGroups.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                                {t("mobile.groupAssignLabel")}
+                              </span>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {customGroups.map((grp) => {
+                                  const inGrp = isDeviceInGroup(devId, grp.id);
+                                  return (
+                                    <Button variant="ghost" size="default"
+                                      key={grp.id}
+                                      type="button"
+                                      aria-pressed={inGrp}
+                                      className={`kr-chip-pill ${inGrp ? "active" : ""}`}
+                                      onClick={() => toggleDeviceInGroup(devId, grp.id)}
+                                    >
+                                      {inGrp ? `✓ ${grp.name}` : `+ ${grp.name}`}
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </CollapsibleContent>
+                      </Collapsible>
+                      <Button variant="ghost" data-removal-request className="text-destructive hover:bg-destructive/10 hover:text-destructive" size="default"
                         type="button"
-                        className="kr-btn"
-                        style={{ flex: 1, height: 34 }}
-                        onClick={() => setSheetDeleteConfirm(false)}
-                      >
-                        {t("common.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        className="kr-btn danger"
-                        style={{ flex: 1, height: 34, fontWeight: 700 }}
-                        onClick={() => executeAnimatedDelete(d)}
+                        onClick={() => {
+                          triggerHapticSafe("medium");
+                          setSheetDeleteConfirm(true);
+                        }}
                       >
                         {d.kind === "connected"
-                          ? t("hosts.confirmDisconnectBtn")
-                          : t("hosts.confirmDeleteBtn")}
-                      </button>
+                          ? t("hosts.disconnectBtn")
+                          : t("hosts.deleteDeviceBtn")}
+                      </Button>
                     </div>
-                  </div>
-                )}
-              </div>
-            </div>
+                  )}
+                </div>
+              </DialogContent>
+            </Dialog>
           );
         })()}
 

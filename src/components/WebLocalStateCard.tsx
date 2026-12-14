@@ -1,3 +1,9 @@
+import { ChevronDown, Download, KeyRound, Trash2, Upload } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useRef, useState } from "react";
 import { isWebControllerRuntime } from "../api/remote";
 import {
@@ -23,59 +29,26 @@ export function WebLoginPersistenceToggle(props: {
   if (!isWebControllerRuntime()) return null;
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 6,
-        padding: "8px 10px",
-        borderRadius: 8,
-        background: "var(--bg-elevated)",
-        border: "1px solid var(--border-subtle)",
+    <RadioGroup
+      name="kuku-web-persist-mode"
+      aria-label={t("desk.webSession")}
+      value={ephemeral ? "temporary" : "persistent"}
+      onValueChange={mode => {
+        const temporary = mode === "temporary";
+        setWebEphemeralLoginMode(temporary);
+        setEphemeral(temporary);
       }}
+      className="gap-1 rounded-lg border p-1 text-xs"
     >
-      <label
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 7,
-          fontSize: 12,
-          cursor: "pointer",
-        }}
-      >
-        <input
-          type="radio"
-          name="kuku-web-persist-mode"
-          checked={!ephemeral}
-          onChange={() => {
-            setWebEphemeralLoginMode(false);
-            setEphemeral(false);
-          }}
-        />
+      <label className="flex cursor-pointer items-center gap-2 rounded-md p-2 has-[[data-state=checked]]:bg-muted">
+        <RadioGroupItem value="persistent" />
         <span>{t("webLocal.rememberLoginLabel")}</span>
       </label>
-      <label
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 7,
-          fontSize: 12,
-          cursor: "pointer",
-          color: "var(--text-secondary)",
-        }}
-      >
-        <input
-          type="radio"
-          name="kuku-web-persist-mode"
-          checked={ephemeral}
-          onChange={() => {
-            setWebEphemeralLoginMode(true);
-            setEphemeral(true);
-          }}
-        />
+      <label className="flex cursor-pointer items-center gap-2 rounded-md p-2 has-[[data-state=checked]]:bg-muted">
+        <RadioGroupItem value="temporary" />
         <span>{t("webLocal.ephemeralLoginLabel")}</span>
       </label>
-    </div>
+    </RadioGroup>
   );
 }
 
@@ -109,42 +82,20 @@ export function WebLocalStateCard(props: {
   };
 
   return (
-    <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("webLocal.cardTitle")}</span>
-        <span className={`kr-status-pill ${ephemeral ? "" : "online"}`}>
-          {ephemeral ? t("webLocal.modeEphemeral") : t("webLocal.modePersistent")}
-        </span>
-      </div>
-      <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-        {t("webLocal.cardDesc")}
-      </div>
-
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          padding: "8px 10px",
-          borderRadius: 8,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            {t("webLocal.deviceIdLabel")}
-          </span>
-          <code style={{ fontSize: 12, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
-            {dev.device_id}
-          </code>
+    <Card className="ku-web-settings min-w-0 gap-4 p-4">
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">{t("webLocal.cardTitle")}</h3>
+          <Badge variant="secondary">{ephemeral ? t("webLocal.modeEphemeral") : t("webLocal.modePersistent")}</Badge>
         </div>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{ fontSize: 12 }}
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">{t("webLocal.cardDesc")}</p>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/60 p-3">
+        <div className="grid min-w-0 gap-1">
+          <span className="text-xs text-muted-foreground">{t("webLocal.deviceIdLabel")}</span>
+          <code className="break-all text-xs">{dev.device_id}</code>
+        </div>
+        <Button type="button" variant="outline" size="sm"
           onClick={() => {
             const next = !ephemeral;
             setWebEphemeralLoginMode(next);
@@ -152,27 +103,12 @@ export function WebLocalStateCard(props: {
           }}
         >
           {ephemeral ? t("webLocal.switchToPersistent") : t("webLocal.switchToEphemeral")}
-        </button>
+        </Button>
       </div>
-
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-          padding: "10px 12px",
-          borderRadius: 8,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{t("webLocal.transportTitle")}</span>
-          <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-            {t("webLocal.transportDesc")}
-          </span>
-        </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+      <section className="grid gap-2">
+        <h4 className="text-sm font-medium">{t("webLocal.transportTitle")}</h4>
+        <p className="text-xs leading-5 text-muted-foreground">{t("webLocal.transportDesc")}</p>
+        <div role="group" aria-label={t("webLocal.transportTitle")} className="flex flex-wrap gap-2">
           {(
             [
               ["auto", t("webLocal.transportAuto")],
@@ -182,11 +118,8 @@ export function WebLocalStateCard(props: {
           ).map(([modeKey, label]) => {
             const active = transportMode === modeKey;
             return (
-              <button
-                key={modeKey}
-                type="button"
-                className={`kr-btn ${active ? "primary" : ""}`}
-                style={{ fontSize: 12 }}
+              <Button key={modeKey} type="button" variant={active ? "default" : "outline"}
+                size="sm" aria-pressed={active} title={label}
                 onClick={() => {
                   const saved = setWebTransportMode(modeKey);
                   setTransportModeState(saved);
@@ -194,55 +127,20 @@ export function WebLocalStateCard(props: {
                   setStatusMsg(t("webLocal.transportSwitchedToast", { mode: label }));
                 }}
               >
-                {label}
-              </button>
+                {modeKey === "auto" ? t("desk.webAuto")
+                  : modeKey === "https_stream" ? t("desk.webStream") : t("desk.webPoll")}
+              </Button>
             );
           })}
         </div>
-      </div>
-
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        <button type="button" className="kr-btn" style={{ fontSize: 12 }} onClick={handleExport}>
-          {t("webLocal.exportBtn")}
-        </button>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{ fontSize: 12 }}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          {t("webLocal.importBtn")}
-        </button>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{ fontSize: 12 }}
-          onClick={() => {
-            const cleared = resetPinnedHostIdentities();
-            setStatusMsg(t("webLocal.hostKeysResetToast", { count: cleared }));
-          }}
-        >
-          {t("webLocal.resetHostKeysBtn")}
-        </button>
-        <button
-          type="button"
-          className="kr-btn"
-          style={{
-            fontSize: 12,
-            color: "var(--danger, #ef4444)",
-            borderColor: "rgba(239, 68, 68, 0.45)",
-          }}
-          onClick={() => {
-            if (!window.confirm(t("webLocal.wipeConfirm"))) return;
-            void wipeAllWebLocalData().then(() => {
-              setStatusMsg(t("webLocal.wipedToast"));
-              onAfterWipe?.();
-              window.location.reload();
-            });
-          }}
-        >
-          {t("webLocal.wipeAllBtn")}
-        </button>
+      </section>
+      <div className="flex flex-wrap gap-2 border-t pt-4">
+        <Button type="button" variant="outline" size="sm" onClick={handleExport}>
+          <Download aria-hidden="true" />{t("webLocal.exportBtn")}
+        </Button>
+        <Button type="button" variant="outline" size="sm" onClick={() => fileInputRef.current?.click()}>
+          <Upload aria-hidden="true" />{t("webLocal.importBtn")}
+        </Button>
         <input
           ref={fileInputRef}
           type="file"
@@ -264,9 +162,39 @@ export function WebLocalStateCard(props: {
           }}
         />
       </div>
-      {statusMsg && (
-        <div style={{ fontSize: 12, color: "var(--accent-text, #60a5fa)" }}>{statusMsg}</div>
-      )}
-    </div>
+      <Collapsible className="border-t pt-2">
+        <CollapsibleTrigger asChild>
+          <Button type="button" variant="ghost" className="group flex w-full justify-between px-1">
+            {t("desk.webManage")}<ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+          </Button>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <p className="mb-3 px-1 text-xs text-muted-foreground">{t("desk.webClearHint")}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="sm"
+              onClick={() => {
+                const cleared = resetPinnedHostIdentities();
+                setStatusMsg(t("webLocal.hostKeysResetToast", { count: cleared }));
+              }}
+            >
+              <KeyRound aria-hidden="true" />{t("webLocal.resetHostKeysBtn")}
+            </Button>
+            <Button type="button" variant="destructive" size="sm"
+              onClick={() => {
+                if (!window.confirm(t("webLocal.wipeConfirm"))) return;
+                void wipeAllWebLocalData().then(() => {
+                  setStatusMsg(t("webLocal.wipedToast"));
+                  onAfterWipe?.();
+                  window.location.reload();
+                });
+              }}
+            >
+              <Trash2 aria-hidden="true" />{t("webLocal.wipeAllBtn")}
+            </Button>
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
+      {statusMsg && <div role="status" className="break-words text-xs">{statusMsg}</div>}
+    </Card>
   );
 }

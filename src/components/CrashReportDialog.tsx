@@ -1,3 +1,7 @@
+import { Checkbox } from "@/components/ui/checkbox";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { remoteApi } from "../api/remote";
@@ -128,11 +132,11 @@ export function CrashReportDialog({
       {t("crash.noPendingReport")}
     </div>
   ) : (
-    <div
+    <div className="ku-crash-body"
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 14,
+        gap: 16,
         padding: standalone ? "20px 22px" : "22px 24px",
         maxHeight: standalone ? "100vh" : "88vh",
         overflowY: "auto",
@@ -174,7 +178,7 @@ export function CrashReportDialog({
         style={{
           padding: "11px 13px",
           borderRadius: 10,
-          background: "var(--bg-elevated)",
+          background: "var(--card)",
           border: "1px solid var(--border-subtle)",
           display: "flex",
           flexDirection: "column",
@@ -195,7 +199,7 @@ export function CrashReportDialog({
             fontSize: 12,
             fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
             color: "var(--text-primary)",
-            background: "rgba(0,0,0,0.16)",
+            background: "var(--muted)",
             padding: "8px 10px",
             borderRadius: 7,
             maxHeight: 92,
@@ -217,7 +221,7 @@ export function CrashReportDialog({
         style={{
           padding: "11px 13px",
           borderRadius: 10,
-          background: "var(--bg-elevated)",
+          background: "var(--card)",
           border: "1px solid var(--border-subtle)",
           display: "flex",
           flexDirection: "column",
@@ -238,10 +242,9 @@ export function CrashReportDialog({
             lineHeight: 1.45,
           }}
         >
-          <input
-            type="checkbox"
+          <Checkbox
             checked={includeEnv}
-            onChange={(e) => setIncludeEnv(e.target.checked)}
+            onCheckedChange={(checked) => setIncludeEnv(checked === true)}
             style={{ marginTop: 2 }}
           />
           <div style={{ minWidth: 0 }}>
@@ -265,10 +268,9 @@ export function CrashReportDialog({
               lineHeight: 1.45,
             }}
           >
-            <input
-              type="checkbox"
+            <Checkbox
               checked={includeBreadcrumbs}
-              onChange={(e) => setIncludeBreadcrumbs(e.target.checked)}
+              onCheckedChange={(checked) => setIncludeBreadcrumbs(checked === true)}
               style={{ marginTop: 2 }}
             />
             <div style={{ minWidth: 0 }}>
@@ -286,9 +288,9 @@ export function CrashReportDialog({
           <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
             {t("crash.optNoteLabel")}
           </span>
-          <textarea
-            className="kr-input"
+          <Textarea
             rows={2}
+            aria-label={t("crash.optNoteLabel")}
             value={userNote}
             onChange={(e) => setUserNote(e.target.value)}
             placeholder={t("crash.optNotePlaceholder")}
@@ -328,42 +330,42 @@ export function CrashReportDialog({
         </div>
       )}
 
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "flex-end", marginTop: 2 }}>
-        <button
+      <div className="ku-crash-footer">
+        <Button
           type="button"
-          className="kr-btn"
+          variant="outline" size="sm"
           disabled={submitting}
           onClick={() => void handleAction("dismiss")}
         >
           {t("crash.btnDismiss")}
-        </button>
+        </Button>
         {standalone && (
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={submitting}
             onClick={() => void handleAction("relaunch_only")}
           >
             {t("crash.btnRelaunchOnly")}
-          </button>
+          </Button>
         )}
-        <button
+        <Button
           type="button"
-          className="kr-btn"
+          variant="outline" size="sm"
           disabled={submitting}
           onClick={() => void handleAction("submit_only")}
         >
           {submitting ? t("crash.btnSubmitting") : t("crash.btnSubmitOnly")}
-        </button>
+        </Button>
         {standalone && (
-          <button
+          <Button
             type="button"
-            className="kr-btn primary"
+            size="sm"
             disabled={submitting}
             onClick={() => void handleAction("submit_relaunch")}
           >
             {submitting ? t("crash.btnSubmitting") : t("crash.btnSubmitAndRelaunch")}
-          </button>
+          </Button>
         )}
       </div>
     </div>
@@ -371,16 +373,7 @@ export function CrashReportDialog({
 
   if (standalone) {
     return (
-      <div
-        className="kr-shell"
-        style={{
-          minHeight: "100vh",
-          background: "var(--bg-surface, #141622)",
-          color: "var(--text-primary, #f1f5f9)",
-          display: "flex",
-          flexDirection: "column",
-        }}
-      >
+      <div className="kr-shell ku-crash-window">
         {cardContent}
       </div>
     );
@@ -400,8 +393,8 @@ export function CrashReportDialog({
         padding: 16,
       }}
     >
-      <div
-        className="kr-card"
+      <Card
+        className="overflow-hidden p-0 shadow-none" role="dialog" aria-modal="true" aria-label={t("crash.windowTitle")}
         style={{
           width: "min(540px, 96vw)",
           background: "var(--bg-surface, #161826)",
@@ -413,7 +406,7 @@ export function CrashReportDialog({
         }}
       >
         {cardContent}
-      </div>
+      </Card>
     </div>
   );
 }
