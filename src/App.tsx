@@ -1,3 +1,11 @@
+import { DecisionDialog } from "./components/DecisionDialog";
+import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   capturePointerSafe,
@@ -14353,16 +14361,8 @@ export default function App() {
 
       {accountModalOpen && (
         <div className="kr-modal-backdrop" onClick={() => setAccountModalOpen(false)}>
-          <form
-            className="kr-card"
-            style={{
-              width: "100%",
-              maxWidth: 410,
-              padding: "clamp(12px, 4vw, 18px)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
+          <Card className="ku-auth-modal gap-0 p-0" role="dialog" aria-modal="true" aria-labelledby="ku-account-title">
+          <form className="ku-auth-form"
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
@@ -14380,19 +14380,16 @@ export default function App() {
               }
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>
-                {!isMobileUi && authMode === "qr" ? t("kuku.modeQrTab") : t("app.accountModalTitle")}
-              </div>
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 28, minHeight: 28, padding: "0 8px" }}
-                onClick={() => setAccountModalOpen(false)}
-              >
-                ✕
-              </button>
-            </div>
+            <header className="flex items-center justify-between gap-3">
+              <h2 id="ku-account-title" className="text-lg font-semibold">
+                {!isMobileUi && authMode === "qr" ? t("kuku.modeQrTab") :
+                  authMode === "private" ? t("desk.accountPrivate") :
+                  authMode === "register" ? t("desk.accountCreate") :
+                  forgotPasswordOpen ? t("app.forgotPasswordTitle") : t("desk.accountLabel")}
+              </h2>
+              <Button type="button" variant="ghost" size="icon-sm" className="-mr-1.5" aria-label={t("app.cancel")}
+                onClick={() => setAccountModalOpen(false)}><X /></Button>
+            </header>
 
             <WebLoginPersistenceToggle t={t} />
 
@@ -14422,56 +14419,26 @@ export default function App() {
               />
             ) : (
               <>
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: 6,
-                  }}
-                >
+                <div className="ku-auth-methods" role="group" aria-label={t("desk.accountMoreWays")}>
                   {!isMobileUi && (
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
-                      onClick={() => setAuthMode("qr")}
-                    >
-                      {t("kuku.modeQrTab")}
-                    </button>
+                    <Button type="button" variant="ghost" size="sm"
+                      onClick={() => setAuthMode("qr")}>{t("desk.accountQR")}</Button>
                   )}
-                  <button
-                    type="button"
-                    className={`kr-btn ${authMode === "login" && !forgotPasswordOpen ? "primary" : ""}`}
-                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
+                  <Button type="button" variant="ghost" size="sm" aria-pressed={authMode === "login" && !forgotPasswordOpen}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("login");
-                    }}
-                  >
-                    {t("app.modeLogin")}
-                  </button>
-                  <button
-                    type="button"
-                    className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
-                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
+                    }}>{t("desk.accountLogin")}</Button>
+                  <Button type="button" variant="ghost" size="sm" aria-pressed={authMode === "register"}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("register");
-                    }}
-                  >
-                    {t("app.modeRegister")}
-                  </button>
-                  <button
-                    type="button"
-                    className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
-                    style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
+                    }}>{t("desk.accountRegister")}</Button>
+                  <Button type="button" variant="ghost" size="sm" aria-pressed={authMode === "private"}
                     onClick={() => {
                       setForgotPasswordOpen(false);
                       setAuthMode("private");
-                    }}
-                  >
-                    {t("app.modePrivate")}
-                  </button>
+                    }}>{t("desk.accountCloud")}</Button>
                 </div>
                 {authMode === "private" ? (
                   <>
@@ -14497,9 +14464,9 @@ export default function App() {
                           <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
                             {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
                           </strong>
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn"
+                            variant="outline" size="sm"
                             style={{ height: 22, minHeight: 22, padding: "0 7px", fontSize: 11 }}
                             onClick={() => {
                               void navigator.clipboard
@@ -14513,12 +14480,13 @@ export default function App() {
                             }}
                           >
                             {t("hosts.copyPeerIdBtn")}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     )}
-                    <input
-                      className="kr-input"
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-privateNodeInput" className="text-[13px]">{t("desk.accountNode")}</Label>
+                      <Input id="ku-auth-privateNodeInput"
                       value={privateNodeInput}
                       onChange={(e) => {
                         const nextVal = e.target.value;
@@ -14539,39 +14507,40 @@ export default function App() {
                       }}
                       placeholder={t("hosts.privateNodePlaceholder")}
                     />
-                    <input
-                      className="kr-input"
+                    </div>
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-privateKeyInput" className="text-[13px]">{t("desk.accountNodeKey")}</Label>
+                      <Input id="ku-auth-privateKeyInput"
                       type="password"
                       value={privateKeyInput}
                       onChange={(e) => setPrivateKeyInput(e.target.value)}
                       placeholder={t("hosts.privateKeyPlaceholder")}
                     />
+                    </div>
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         onClick={() => setAccountModalOpen(false)}
                       >
                         {t("app.cancel")}
-                      </button>
-                      <button
+                      </Button>
+                      <Button
                         type="submit"
-                        className="kr-btn primary"
+                        size="sm"
                         disabled={privateBusy || !privateNodeInput.trim()}
                       >
                         {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                      </button>
+                      </Button>
                     </div>
                   </>
                 ) : forgotPasswordOpen ? (
                   <>
-                    <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.forgotPasswordTitle")}</div>
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
                       {t("app.forgotPasswordDesc")}
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
-                      <input
-                        className="kr-input"
+                      <Input aria-label={t("desk.accountEmail")}
                         style={{ flex: 1 }}
                         type="email"
                         required
@@ -14579,9 +14548,9 @@ export default function App() {
                         onChange={(e) => setEmailInput(e.target.value)}
                         placeholder={t("app.emailPlaceholder")}
                       />
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         style={{ whiteSpace: "nowrap" }}
                         disabled={resetBusy || resetCooldownSecs > 0 || !emailInput.trim()}
                         onClick={() => void handleSendPasswordResetCode()}
@@ -14589,10 +14558,11 @@ export default function App() {
                         {resetCooldownSecs > 0
                           ? t("app.resendCodeCountdown", { secs: resetCooldownSecs })
                           : t("app.sendResetCodeBtn")}
-                      </button>
+                      </Button>
                     </div>
-                    <input
-                      className="kr-input"
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-resetCodeInput" className="text-[13px]">{t("desk.accountReset")}</Label>
+                      <Input id="ku-auth-resetCodeInput"
                       inputMode="numeric"
                       maxLength={6}
                       required
@@ -14600,32 +14570,22 @@ export default function App() {
                       onChange={(e) => setResetCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
                       placeholder={t("app.resetCodePlaceholder")}
                     />
-                    <input
-                      className="kr-input"
+                    </div>
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-resetNewPwdInput" className="text-[13px]">{t("desk.accountNewPwd")}</Label>
+                      <Input id="ku-auth-resetNewPwdInput"
                       type="password"
                       required
                       value={resetNewPwdInput}
                       onChange={(e) => setResetNewPwdInput(e.target.value)}
                       placeholder={t("app.resetNewPasswordPlaceholder")}
                     />
+                    </div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
-                      <button
-                        type="button"
-                        style={{
-                          background: "none",
-                          border: "none",
-                          padding: 0,
-                          color: "var(--accent-text)",
-                          fontSize: 12,
-                          cursor: "pointer",
-                        }}
-                        onClick={() => setForgotPasswordOpen(false)}
-                      >
-                        {t("app.backToLoginLink")}
-                      </button>
-                      <button
+                      <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setForgotPasswordOpen(false)}>{t("app.backToLoginLink")}</Button>
+                      <Button
                         type="submit"
-                        className="kr-btn primary"
+                        size="sm"
                         disabled={
                           resetBusy ||
                           !emailInput.trim() ||
@@ -14634,14 +14594,11 @@ export default function App() {
                         }
                       >
                         {t("app.confirmResetPasswordBtn")}
-                      </button>
+                      </Button>
                     </div>
                   </>
                 ) : (
                   <>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                      {t("app.accountModalDesc")}
-                    </div>
                     <ControlCenterSsoSection
                       t={t}
                       onShowToast={showToast}
@@ -14669,104 +14626,87 @@ export default function App() {
                         }
                       }}
                     />
-                    <input
-                      className="kr-input"
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-emailInput" className="text-[13px]">{t("desk.accountEmail")}</Label>
+                      <Input id="ku-auth-emailInput"
                       type="email"
                       required
                       value={emailInput}
                       onChange={(e) => setEmailInput(e.target.value)}
                       placeholder={t("app.emailPlaceholder")}
                     />
-                    <input
-                      className="kr-input"
+                    </div>
+                    <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-passwordInput" className="text-[13px]">{t("desk.accountPassword")}</Label>
+                      <Input id="ku-auth-passwordInput"
                       type="password"
                       required
                       value={passwordInput}
                       onChange={(e) => setPasswordInput(e.target.value)}
                       placeholder={t("app.passwordPlaceholder")}
                     />
+                    </div>
                     {authMode === "login" && (
                       <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -4 }}>
-                        <button
-                          type="button"
-                          style={{
-                            background: "none",
-                            border: "none",
-                            padding: 0,
-                            color: "var(--accent-text)",
-                            fontSize: 11.5,
-                            cursor: "pointer",
-                          }}
-                          onClick={() => setForgotPasswordOpen(true)}
-                        >
-                          {t("app.forgotPasswordLink")}
-                        </button>
+                        <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setForgotPasswordOpen(true)}>{t("app.forgotPasswordLink")}</Button>
                       </div>
                     )}
                     {authMode === "register" && (
-                      <input
-                        className="kr-input"
+                      <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-displayNameInput" className="text-[13px]">{t("desk.accountDisplay")}</Label>
+                      <Input id="ku-auth-displayNameInput"
                         value={displayNameInput}
                         onChange={(e) => setDisplayNameInput(e.target.value)}
                         placeholder={t("app.displayNamePlaceholder")}
                       />
-                    )}
-                    <div
-                      style={{
-                        padding: "9px 10px",
-                        borderRadius: 8,
-                        background: "rgba(239, 68, 68, 0.14)",
-                        border: "1px solid rgba(239, 68, 68, 0.45)",
-                        color: "var(--danger-text)",
-                        fontSize: 11.5,
-                        lineHeight: 1.5,
-                      }}
-                    >
-                      {t("app.securityWarnAgent")}
                     </div>
-                    <label style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={selfAccountAck}
-                        onChange={(e) => setSelfAccountAck(e.target.checked)}
-                      />
+                    )}
+                    <Alert variant="destructive" className="border-destructive/30">
+                      <ShieldAlert />
+                      <AlertTitle>{t("desk.securityNotice")}</AlertTitle>
+                      <AlertDescription className="text-xs leading-relaxed">{t("app.securityWarnAgent")}</AlertDescription>
+                    </Alert>
+                    <Label className="items-start gap-2 text-xs leading-relaxed" htmlFor="ku-self-account">
+                      <Checkbox id="ku-self-account" checked={selfAccountAck} className="mt-0.5"
+                        onCheckedChange={(checked) => setSelfAccountAck(checked === true)} />
                       <span>{t("app.securityWarnAck")}</span>
-                    </label>
+                    </Label>
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         onClick={() => {
                           setAccountModalOpen(false);
                           setSelfAccountAck(false);
                         }}
                       >
                         {t("app.cancel")}
-                      </button>
-                      <button type="submit" className="kr-btn primary" disabled={!selfAccountAck || authBusy}>
+                      </Button>
+                      <Button type="submit" disabled={!selfAccountAck || authBusy}>
                         {authMode === "register" ? t("app.confirmRegister") : t("app.confirmSignIn")}
-                      </button>
+                      </Button>
                     </div>
                   </>
                 )}
               </>
             )}
           </form>
+          </Card>
         </div>
       )}
 
       {accountManageOpen && account?.signed_in && (
         <div className="kr-modal-backdrop" onClick={() => setAccountManageOpen(false)}>
-          <div
-            className="kr-card"
+          <Card
+            className="ku-manage-modal p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("app.accountManageBtn")}
             style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.accountManageTitle")}</div>
-              <button type="button" className="kr-btn" onClick={() => setAccountManageOpen(false)}>
+              <Button type="button" variant="outline" size="sm" onClick={() => setAccountManageOpen(false)}>
                 {t("app.cancel")}
-              </button>
+              </Button>
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               {account.display_name ?? account.email}
@@ -14788,16 +14728,19 @@ export default function App() {
               }}
             >
               <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("app.changePasswordTitle")}</div>
-              <input
-                className="kr-input"
+              <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-currentPwdInput" className="text-[13px]">{t("desk.accountCurrentPwd")}</Label>
+                      <Input id="ku-auth-currentPwdInput"
                 type="password"
                 required
                 value={currentPwdInput}
                 onChange={(e) => setCurrentPwdInput(e.target.value)}
                 placeholder={t("app.currentPasswordPlaceholder")}
               />
-              <input
-                className="kr-input"
+                    </div>
+              <div className="grid min-w-0 gap-1.5">
+                      <Label htmlFor="ku-auth-newPwdInput" className="text-[13px]">{t("desk.accountNewPwd")}</Label>
+                      <Input id="ku-auth-newPwdInput"
                 type="password"
                 required
                 minLength={6}
@@ -14805,9 +14748,10 @@ export default function App() {
                 onChange={(e) => setNewPwdInput(e.target.value)}
                 placeholder={t("app.newPasswordPlaceholder")}
               />
-              <button type="submit" className="kr-btn primary" disabled={authBusy}>
+                    </div>
+              <Button type="submit" size="sm" disabled={authBusy}>
                 {t("app.changePasswordBtn")}
-              </button>
+              </Button>
             </form>
             <div
               style={{
@@ -14829,9 +14773,9 @@ export default function App() {
               <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
                 {t("app.deleteAccountViaFeedbackDesc")}
               </div>
-              <button
+              <Button
                 type="button"
-                className="kr-btn"
+                variant="outline" size="sm"
                 onClick={() => {
                   setAccountManageOpen(false);
                   setAboutInitialTab("feedback");
@@ -14840,9 +14784,9 @@ export default function App() {
                 }}
               >
                 {t("app.deleteAccountViaFeedbackBtn")}
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         </div>
       )}
 
@@ -14913,44 +14857,26 @@ export default function App() {
       />
 
       {disconnectConfirmHostId && (
-        <div
-          className="kr-modal-backdrop"
-          onClick={() => setDisconnectConfirmHostId(null)}
-        >
-          <div
-            className="kr-card kr-pm-confirm-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("portMapping.disconnectConfirmTitle")}
-            </div>
-            <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-              {t("portMapping.disconnectConfirmMessage", {
-                count: portMappingActiveCountByDevice[disconnectConfirmHostId] ?? 0,
-              })}
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => setDisconnectConfirmHostId(null)}
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn danger"
-                onClick={() => {
-                  const target = disconnectConfirmHostId;
-                  setDisconnectConfirmHostId(null);
-                  void disconnectHostCleanly(target);
-                }}
-              >
-                {t("kuku.disconnectNow")}
-              </button>
-            </div>
-          </div>
-        </div>
+        <DecisionDialog icon={ShieldAlert} warning
+          title={t("portMapping.disconnectConfirmTitle")}
+          description={t("portMapping.disconnectConfirmMessage", {
+            count: portMappingActiveCountByDevice[disconnectConfirmHostId] ?? 0,
+          })}
+          onCancel={() => setDisconnectConfirmHostId(null)}
+          actions={<>
+            <Button type="button" variant="outline" data-initial-focus="" onClick={() => setDisconnectConfirmHostId(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="button" variant="destructive"
+              onClick={() => {
+                const target = disconnectConfirmHostId;
+                setDisconnectConfirmHostId(null);
+                void disconnectHostCleanly(target);
+              }}>
+              {t("kuku.disconnectNow")}
+            </Button>
+          </>}
+        />
       )}
 
       <AboutAndFeedbackModal
@@ -15293,7 +15219,7 @@ export default function App() {
                     host: hostLabel,
                   })}
                 </span>
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   style={{
                     border: "1px solid rgba(255,255,255,0.45)",
@@ -15318,7 +15244,7 @@ export default function App() {
                   }}
                 >
                   {t(st.paused ? "mcpHost.aiResumeBtn" : "mcpHost.aiPauseBtn")}
-                </button>
+                </Button>
               </div>
             );
           })}
@@ -15412,7 +15338,7 @@ export default function App() {
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
               {secondDisplayStageProvisioning.status === "error" && (
                 <>
-                  <button
+                  <Button variant="default" size="sm"
                     type="button"
                     className="kr-btn primary"
                     disabled={wirelessSecondDisplayBusy}
@@ -15422,8 +15348,8 @@ export default function App() {
                     }}
                   >
                     {t("secondDisplay.retryBtn")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="outline" size="sm"
                     type="button"
                     className="kr-btn"
                     style={{
@@ -15446,10 +15372,10 @@ export default function App() {
                     {secondDisplayStageErrorCopied
                       ? t("secondDisplay.copiedErrorBtn")
                       : t("secondDisplay.copyErrorBtn")}
-                  </button>
+                  </Button>
                 </>
               )}
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 aria-label={t("common.close")}
                 onClick={() => broadcastSecondDisplayProvisioning(null)}
@@ -15469,7 +15395,7 @@ export default function App() {
                 }}
               >
                 ✕
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -15487,21 +15413,7 @@ export default function App() {
       />
 
       {toast && (
-        <div
-          style={{
-            position: "fixed",
-            bottom: "calc(72px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
-            right: 14,
-            maxWidth: "calc(100vw - 28px)",
-            padding: "8px 12px",
-            borderRadius: 10,
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-strong)",
-            boxShadow: "var(--shadow-lg)",
-            fontSize: 12.5,
-            zIndex: 96,
-          }}
-        >
+        <div role="status" className="ku-toast">
           {toast}
         </div>
       )}
@@ -15511,41 +15423,30 @@ export default function App() {
   // Standalone single-app chrome-free layout (`docs/08` §7.3)
   if (standaloneReq) {
     return (
-      <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "#000" }}>
-        <div
-          style={{
-            minHeight: 36,
-            padding:
-              "calc(env(safe-area-inset-top, 0px) + 6px) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px))",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            background: "var(--bg-chrome)",
-            borderBottom: "1px solid var(--border-subtle)",
-          }}
-        >
-          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-            {standaloneReq.title ?? standaloneReq.package_name}
+      <div className="flex size-full flex-col bg-black">
+        <header className="ku-app-window-bar">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold">
+            <Monitor className="size-4 shrink-0" aria-hidden="true" />
+            <span className="truncate" title={standaloneReq.title ?? standaloneReq.package_name}>
+              {standaloneReq.title ?? standaloneReq.package_name}
+            </span>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div className="flex flex-wrap items-center gap-1">
             {activeHost && (
               <>
-                <button
-                  className="kr-btn"
+                <Button type="button" size="sm" variant="ghost"
                   onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "back")}
                 >
-                  {t("stage.navBack")}
-                </button>
-                <button
-                  className="kr-btn"
+                  <ArrowLeft />{t("stage.navBack")}
+                </Button>
+                <Button type="button" size="sm" variant="ghost"
                   onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "home")}
                 >
-                  {t("stage.navHome")}
-                </button>
+                  <House />{t("stage.navHome")}
+                </Button>
               </>
             )}
-            <button
-              className="kr-btn"
+            <Button type="button" size="sm" variant="outline"
               onClick={() => {
                 if (isDedicatedStandaloneWindow) {
                   void remoteApi.showMainAppWindow("devices").catch(() => {});
@@ -15554,23 +15455,22 @@ export default function App() {
                 }
               }}
             >
-              {t("stage.openManagerBtn")}
-            </button>
+              <PanelsTopLeft />{t("stage.openManagerBtn")}
+            </Button>
           </div>
-        </div>
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            position: "relative",
-            overflow: "hidden",
-          }}
-        >
+        </header>
+        <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+          {!standaloneBooting && !activeHost && (
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background p-5 text-center text-sm text-muted-foreground" role="status">
+              <MonitorOff aria-hidden="true" className="mb-2 size-7" />
+              <strong className="text-base font-semibold text-foreground">{t("desk.launchInactive")}</strong>
+              {t("desk.launchInactiveHint")}
+            </div>
+          )}
           {standaloneBooting ? (
-            <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-              {t("stage.standaloneBooting", { pkg: standaloneReq.package_name })}
+            <div role="status" className="flex size-full flex-col items-center justify-center gap-3 bg-background p-5 text-center text-sm text-muted-foreground">
+              <LoaderCircle className="size-6 motion-safe:animate-spin" aria-hidden="true" />
+              <span className="max-w-full break-words">{t("stage.standaloneBooting", { pkg: standaloneReq.package_name })}</span>
             </div>
           ) : (
             <canvas
@@ -15795,7 +15695,7 @@ export default function App() {
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
               {t("stage.fastConnectingHint")}
             </div>
-            <button
+            <Button variant="outline" size="sm"
               type="button"
               className="kr-btn"
               onClick={() => {
@@ -15804,7 +15704,7 @@ export default function App() {
               }}
             >
               {t("stage.cancelConnectBtn")}
-            </button>
+            </Button>
           </div>
         );
       }
@@ -15901,198 +15801,125 @@ export default function App() {
       ? localCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
       : "— — —";
     return (
-      <section className="kr-dashboard kr-scroll" style={{ gap: 14 }}>
-        <div style={{ padding: "2px 2px 0" }}>
-          <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("mobile.assistPageTitle")}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3, lineHeight: 1.5 }}>
-            {t("mobile.assistPageSub")}
-          </div>
-        </div>
-
-        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 16 }}>
-          <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("proHome.assistPartnerTitle")}
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              {t("proHome.assistPartnerIdLabel")}
-            </span>
-            <input
-              className="kr-input"
-              value={assistTargetInput}
-              onChange={(e) => setAssistTargetInput(e.target.value)}
-              placeholder={t("proHome.assistPartnerIdPlaceholder")}
-            />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              {t("proHome.assistVerifyCodeLabel")}
-            </span>
-            <input
-              className="kr-input"
-              type="password"
-              value={assistCodeInput}
-              onChange={(e) => setAssistCodeInput(e.target.value)}
-              placeholder={t("proHome.assistVerifyCodePlaceholder")}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && assistTargetInput.trim() && !connecting) {
-                  triggerConnectAssistInput(assistTargetInput, assistCodeInput);
-                }
-              }}
-            />
-          </div>
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ height: 42, fontWeight: 700, marginTop: 2 }}
-            disabled={!assistTargetInput.trim() || connecting}
-            onClick={() => triggerConnectAssistInput(assistTargetInput, assistCodeInput)}
-          >
-            {connecting ? t("hosts.connectingBtn") : t("proHome.assistConnectBtn")}
-          </button>
-        </div>
-
-        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 16 }}>
-          <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("proHome.assistLocalTitle")}
-          </div>
-
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 10,
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-subtle)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                {t("proHome.assistLocalIdLabel")}
-              </div>
-              <div
-                style={{
-                  fontSize: 19,
-                  fontWeight: 700,
-                  letterSpacing: "0.04em",
-                  fontVariantNumeric: "tabular-nums",
-                  color: "var(--text-strong)",
-                  marginTop: 2,
-                }}
-              >
-                {formattedLocalCode}
-              </div>
-              {!localCodeRaw && (
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
-                  {t("proHome.assistNeedPrivateOrLogin")}
-                </div>
-              )}
+      <section className="kr-dashboard kr-scroll ku-mobile-assist" aria-label={t("mobile.assistPageTitle")}>
+        <div className="mx-auto grid w-full max-w-lg min-w-0 gap-6 py-2">
+          <div className="grid min-w-0 gap-4">
+            <h2 className="text-lg font-semibold tracking-tight">{t("desk.start")}</h2>
+            <div className="grid min-w-0 gap-2">
+              <Label htmlFor="mobile-peer-id">{t("desk.peerId")}</Label>
+              <Input id="mobile-peer-id" className="h-11" title={t("proHome.assistPartnerIdLabel")}
+                value={assistTargetInput}
+                onChange={(e) => setAssistTargetInput(e.target.value)}
+                placeholder={t("desk.peerHint")}
+              />
             </div>
-            <button
-              type="button"
-              className="kr-btn"
-              onClick={() => {
-                const codeTxt = agentHostStatus?.dynamic_token
-                  ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
-                  : "";
-                const shareTxt = `${t("proHome.assistLocalIdLabel")}: ${
-                  localCodeRaw || agentHostStatus?.host_name || ""
-                }${codeTxt}`;
-                void navigator.clipboard?.writeText(shareTxt).catch(() => {});
-                showToast(t("proHome.assistCopiedToast"));
-              }}
-            >
-              {t("proHome.assistCopyShareBtn")}
-            </button>
-          </div>
-
-          {agentHostStatus?.supported && (
-            <>
-              <div
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: 10,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                    {t("proHome.assistDynCodeLabel")}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 16,
-                      fontWeight: 700,
-                      fontVariantNumeric: "tabular-nums",
-                      color: "var(--text-strong)",
-                      marginTop: 2,
-                    }}
-                  >
-                    {agentHostStatus.dynamic_token
-                      ? agentHostStatus.dynamic_token
-                      : (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
-                      ? t("proHome.assistStaticPinActive")
-                      : "— — — —"}
-                  </div>
-                  {Boolean(
-                    agentHostStatus.dynamic_token &&
-                      (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
-                  ) && (
-                    <div style={{ fontSize: 11, color: "var(--online-text)", marginTop: 2 }}>
-                      {t("proHome.assistDualCredentialSub")}
-                    </div>
-                  )}
-                </div>
-                <button type="button" className="kr-btn" onClick={() => setActiveSection("settings")}>
-                  {t("proHome.footerSettings")}
-                </button>
-              </div>
-
-              <button
-                type="button"
-                className={`kr-btn ${agentHostStatus.listening ? "danger" : "primary"}`}
-                style={{ height: 40 }}
-                onClick={() => {
-                  if (!agentHostStatus.listening) {
-                    setPendingEnableHostAction(() => () => {
-                      void remoteApi
-                        .resumeAgentHosting()
-                        .then((st) => {
-                          setAgentHostStatus(st);
-                          showToast(t("agentShield.resumedToast"));
-                        })
-                        .catch((e) => {
-                          showToast(String(e));
-                          setActiveSection("settings");
-                        });
-                    });
-                  } else {
-                    void remoteApi
-                      .stopAllAgentSessions("assist_stop_hosting")
-                      .then((st) => {
-                        setAgentHostStatus(st);
-                        showToast(t("agentShield.stoppedToast"));
-                      })
-                      .catch((e) => showToast(String(e)));
+            <div className="grid min-w-0 gap-2">
+              <Label htmlFor="mobile-peer-password">{t("desk.secureEntry")}</Label>
+              <Input id="mobile-peer-password" className="h-11" title={t("proHome.assistVerifyCodePlaceholder")}
+                type="password"
+                value={assistCodeInput}
+                onChange={(e) => setAssistCodeInput(e.target.value)}
+                placeholder={t("desk.codeHint")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && assistTargetInput.trim() && !connecting) {
+                    triggerConnectAssistInput(assistTargetInput, assistCodeInput);
                   }
                 }}
+              />
+            </div>
+            <Button type="button" className="h-11"
+              disabled={!assistTargetInput.trim() || connecting}
+              onClick={() => triggerConnectAssistInput(assistTargetInput, assistCodeInput)}
+            >
+              {connecting ? t("hosts.connectingBtn") : t("proHome.assistConnectBtn")}
+            </Button>
+          </div>
+          <div className="grid min-w-0 gap-3 border-t pt-5">
+            <h2 className="text-base font-semibold tracking-tight">{t("desk.receive")}</h2>
+            {agentHostStatus?.supported && (
+              <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+                <span className={agentHostStatus.listening ? "size-2 shrink-0 rounded-full bg-emerald-600" : "size-2 shrink-0 rounded-full bg-muted-foreground/50"} />
+                {t(agentHostStatus.listening ? "desk.allowState" : "desk.pauseState")}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 p-3">
+              <div className="min-w-0">
+                <p className="text-xs text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
+                <p className="mt-1 text-xl font-semibold tracking-wide tabular-nums">{formattedLocalCode}</p>
+              </div>
+              <Button type="button" variant="outline" className="h-10"
+                onClick={() => {
+                  const codeTxt = agentHostStatus?.dynamic_token
+                    ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
+                    : "";
+                  const shareTxt = `${t("proHome.assistLocalIdLabel")}: ${
+                    localCodeRaw || agentHostStatus?.host_name || ""
+                  }${codeTxt}`;
+                  void navigator.clipboard?.writeText(shareTxt).catch(() => {});
+                  showToast(t("proHome.assistCopiedToast"));
+                }}
               >
-                {agentHostStatus.listening
-                  ? t("proHome.assistStopAllowBtn")
-                  : t("proHome.assistAllowBtn")}
-              </button>
-            </>
-          )}
+                <Copy />{t("desk.copyInvite")}
+              </Button>
+              {!localCodeRaw && <p className="w-full text-xs leading-5 text-muted-foreground">{t("proHome.assistNeedPrivateOrLogin")}</p>}
+            </div>
+            {agentHostStatus?.supported && (
+              <>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs text-muted-foreground">{t("proHome.assistDynCodeLabel")}</p>
+                    <p className="mt-1 break-all text-sm font-medium tabular-nums">
+                      {agentHostStatus.dynamic_token
+                        ? agentHostStatus.dynamic_token
+                        : (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
+                        ? t("proHome.assistStaticPinActive")
+                        : "— — — —"}
+                    </p>
+                    {Boolean(
+                      agentHostStatus.dynamic_token &&
+                        (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
+                    ) && (
+                      <p className="text-xs text-muted-foreground">{t("proHome.assistDualCredentialSub")}</p>
+                    )}
+                  </div>
+                  <Button type="button" variant="outline" className="h-10" onClick={() => setActiveSection("settings")}>
+                    {t("proHome.footerSettings")}
+                  </Button>
+                </div>
+                <Button type="button" variant={agentHostStatus.listening ? "destructive" : "outline"} className="h-11"
+                  onClick={() => {
+                    if (!agentHostStatus.listening) {
+                      setPendingEnableHostAction(() => () => {
+                        void remoteApi
+                          .resumeAgentHosting()
+                          .then((st) => {
+                            setAgentHostStatus(st);
+                            showToast(t("agentShield.resumedToast"));
+                          })
+                          .catch((e) => {
+                            showToast(String(e));
+                            setActiveSection("settings");
+                          });
+                      });
+                    } else {
+                      void remoteApi
+                        .stopAllAgentSessions("assist_stop_hosting")
+                        .then((st) => {
+                          setAgentHostStatus(st);
+                          showToast(t("agentShield.stoppedToast"));
+                        })
+                        .catch((e) => showToast(String(e)));
+                    }
+                  }}
+                >
+                  {agentHostStatus.listening
+                    ? t("proHome.assistStopAllowBtn")
+                    : t("proHome.assistAllowBtn")}
+                </Button>
+              </>
+            )}
+            <p className="text-xs leading-5 text-muted-foreground">{t("desk.privacy")}</p>
+          </div>
         </div>
       </section>
     );
@@ -16416,46 +16243,47 @@ export default function App() {
       <div className="kr-main-col">
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
         {activeSection !== "settings" && (
-        <header className="kr-mobile-header">
+        <header className="kr-mobile-header ku-mobile-header">
           <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-            <KuKuBotLogo size={26} />
+            <span aria-label={t("app.brand")} role="img"><KuKuBotLogo size={24} /></span>
             <span style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-              {t("app.brand")}
+              {activeSection === "devices" ? t("mobile.tabDevices")
+                  : activeSection === "apps" ? t("mobile.tabApps")
+                  : activeSection === "assist" ? t("mobile.tabAssist")
+                  : activeSection === "transfer" ? t("mobile.tabTools")
+                  : t("app.brand")}
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <button
+          <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <Button variant="ghost" size="icon"
               type="button"
-              className="kr-btn"
-              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              className="ku-mobile-action"
               aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-            </button>
+            </Button>
             {eligibleSecondDisplayHosts.length > 0 && (
-              <button
+              <Button variant="ghost" size="icon"
                 type="button"
-                className="kr-btn"
-                style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+                className="ku-mobile-action"
                 aria-label={t("secondDisplay.shortBtn")}
                 title={t("secondDisplay.title")}
                 onClick={() => handleOpenWirelessSecondDisplay()}
               >
                 <WirelessSecondDisplayIcon size={16} />
-              </button>
+              </Button>
             )}
-            <button
+            <Button variant="ghost" size="icon"
               type="button"
-              className="kr-btn"
-              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              className="ku-mobile-action"
               aria-label={t("mobile.qrDirectBtn")}
               title={t("mobile.qrDirectBtn")}
               onClick={() => setQrScannerOpen(true)}
             >
               <ScanConnectIcon size={17} />
-            </button>
-            <button
+            </Button>
+            <Button variant="ghost" size="icon"
               type="button"
               className="kr-mobile-avatar-btn"
               aria-label={
@@ -16486,7 +16314,7 @@ export default function App() {
                 online={Boolean(account?.cloud_online || privateCloud?.enabled)}
                 showOnlineDot={Boolean(account?.signed_in || privateCloud?.enabled)}
               />
-            </button>
+            </Button>
           </div>
         </header>
         )}
@@ -16689,7 +16517,7 @@ export default function App() {
                 {activeHost.host_name}
               </span>
               <div style={{ display: "flex", gap: 4 }}>
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   style={{
                     border: "none",
@@ -16706,8 +16534,8 @@ export default function App() {
                   }}
                 >
                   {t("kuku.pipExpand")}
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   style={{
                     border: "none",
@@ -16726,7 +16554,7 @@ export default function App() {
                   }}
                 >
                   ✕
-                </button>
+                </Button>
               </div>
             </div>
             <canvas
@@ -16748,17 +16576,21 @@ export default function App() {
         )}
 
         {/* Mobile 5-Slot Bottom Tab Bar: 设备 | 应用 | 扫网连 | 文件 | 我的 (`多控` replaced by `应用`) */}
-        <nav className="kr-mobile-tabs">
-          <button
+        <nav className="kr-mobile-tabs ku-mobile-tabs" aria-label={t("desk.mobileHeading")}>
+          <Button variant="ghost" size="sm"
             type="button"
+            data-page="devices"
+            aria-current={activeSection === "devices" ? "page" : undefined}
             className={`kr-mobile-tab-btn ${activeSection === "devices" ? "active" : ""}`}
             onClick={() => setActiveSection("devices")}
           >
             <MonitorIcon size={19} />
             <span>{t("mobile.tabDevices")}</span>
-          </button>
-          <button
+          </Button>
+          <Button variant="ghost" size="sm"
             type="button"
+            data-page="apps"
+            aria-current={activeSection === "apps" ? "page" : undefined}
             className={`kr-mobile-tab-btn ${activeSection === "apps" ? "active" : ""}`}
             onClick={() => setActiveSection("apps")}
           >
@@ -16777,9 +16609,11 @@ export default function App() {
                 }}
               />
             )}
-          </button>
-          <button
+          </Button>
+          <Button variant="ghost" size="sm"
             type="button"
+            data-page="assist"
+            aria-current={activeSection === "assist" ? "page" : undefined}
             className={`kr-fab-wrap ${activeSection === "assist" ? "active" : ""}`}
             onClick={() => setActiveSection("assist")}
           >
@@ -16787,17 +16621,21 @@ export default function App() {
               <RemoteAssistPlusIcon size={21} />
             </span>
             <span>{t("mobile.tabAssist")}</span>
-          </button>
-          <button
+          </Button>
+          <Button variant="ghost" size="sm"
             type="button"
+            data-page="transfer"
+            aria-current={activeSection === "transfer" ? "page" : undefined}
             className={`kr-mobile-tab-btn ${activeSection === "transfer" ? "active" : ""}`}
             onClick={() => setActiveSection("transfer")}
           >
             <FolderTransferIcon size={19} />
             <span>{t("mobile.tabTools")}</span>
-          </button>
-          <button
+          </Button>
+          <Button variant="ghost" size="sm"
             type="button"
+            data-page="settings"
+            aria-current={activeSection === "settings" ? "page" : undefined}
             className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
             style={{ position: "relative" }}
             onClick={() => {
@@ -16831,7 +16669,7 @@ export default function App() {
                 {unreadNoticesCount}
               </span>
             )}
-          </button>
+          </Button>
         </nav>
       </div>
 

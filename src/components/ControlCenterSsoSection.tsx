@@ -1,3 +1,5 @@
+import { ExternalLink } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listenHostEvent, remoteApi } from "../api/remote";
@@ -241,9 +243,9 @@ export function ControlCenterSsoSection({
             {t("app.ssoCopyLinkRiskHint")}
           </div>
           <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               style={{ flex: 1, fontSize: 12 }}
               onClick={() => {
                 void remoteApi
@@ -252,20 +254,20 @@ export function ControlCenterSsoSection({
               }}
             >
               {t("app.ssoReopenBrowserBtn")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               style={{ fontSize: 12 }}
               onClick={() => {
                 setCopyConfirmOpen(true);
               }}
             >
               {t("app.ssoCopyLinkBtn")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               style={{ fontSize: 12 }}
               onClick={() => {
                 setCopyConfirmOpen(false);
@@ -274,7 +276,7 @@ export function ControlCenterSsoSection({
               }}
             >
               {t("app.cancel")}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -327,16 +329,16 @@ export function ControlCenterSsoSection({
                   {t("app.ssoCopyLinkConfirmDesc")}
                 </div>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     onClick={() => setCopyConfirmOpen(false)}
                   >
                     {t("app.cancel")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    className="kr-btn danger"
+                    variant="outline" size="sm" className="text-destructive hover:text-destructive"
                     style={{ fontWeight: 700 }}
                     onClick={() => {
                       const url = challenge.authorize_url;
@@ -349,7 +351,7 @@ export function ControlCenterSsoSection({
                     }}
                   >
                     {t("app.ssoCopyLinkConfirmBtn")}
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>,
@@ -360,37 +362,32 @@ export function ControlCenterSsoSection({
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <button
-        type="button"
-        className="kr-btn primary"
-        style={{ width: "100%", justifyContent: "center", fontWeight: 700, minHeight: 36 }}
-        disabled={startingCode !== null}
-        onClick={() => handleStart(undefined)}
-      >
-        {startingCode === "__control__"
-          ? t("app.ssoOpeningBrowser")
-          : t("app.ssoControlCenterBtn")}
-      </button>
+    <div className="ku-sso-options">
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("desk.accountSSOTitle")}>
+        <Button
+          type="button"
+          variant="outline" size="sm" className="h-auto min-h-9 flex-1 whitespace-normal"
+          disabled={startingCode !== null}
+          title={t("app.ssoControlCenterBtn")}
+          onClick={() => handleStart(undefined)}
+        >
+          {startingCode === "__control__"
+            ? t("app.ssoOpeningBrowser")
+            : <>{t("desk.accountConsole")}<ExternalLink aria-hidden="true" /></>}
+        </Button>
 
-      <button
-        type="button"
-        className="kr-btn"
-        style={{
-          width: "100%",
-          justifyContent: "center",
-          fontWeight: 600,
-          minHeight: 33,
-          fontSize: 12,
-        }}
-        disabled={startingCode !== null}
-        onClick={() => handleStart(undefined, "kukuvm")}
-      >
-        {startingCode === "kukuvm:__control__"
-          ? t("app.ssoOpeningBrowser")
-          : t("app.ssoVmControlCenterBtn")}
-      </button>
-
+        <Button
+          type="button"
+          variant="outline" size="sm" className="h-auto min-h-9 flex-1 whitespace-normal"
+          disabled={startingCode !== null}
+          title={t("app.ssoVmControlCenterBtn")}
+          onClick={() => handleStart(undefined, "kukuvm")}
+        >
+          {startingCode === "kukuvm:__control__"
+            ? t("app.ssoOpeningBrowser")
+            : <>{t("desk.accountVm")}<ExternalLink aria-hidden="true" /></>}
+        </Button>
+      </div>
       {providers.length > 0 && (
         <div
           style={{
@@ -400,10 +397,10 @@ export function ControlCenterSsoSection({
           }}
         >
           {providers.map((p) => (
-            <button
+            <Button
               key={p.provider_code}
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               style={{
                 justifyContent: "center",
                 gap: 6,
@@ -420,7 +417,7 @@ export function ControlCenterSsoSection({
                 size={15}
               />
               <span>{p.display_name}</span>
-            </button>
+            </Button>
           ))}
         </div>
       )}

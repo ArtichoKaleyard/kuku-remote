@@ -1,5 +1,12 @@
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { KeyRound, MonitorCog, Route, ShieldAlert, X } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { DecisionDialog } from "./DecisionDialog";
+import { Label } from "@/components/ui/label";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
@@ -352,71 +359,25 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
   return (
     <div className="kr-modal-backdrop" onClick={onClose}>
-      <div
-        className="kr-card"
-        style={{
-          width: "100%",
-          maxWidth: 500,
-          maxHeight: "90vh",
-          overflowY: "auto",
-          padding: 18,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ fontSize: 15.5, fontWeight: 700 }}>{t("mobile.addDeviceModalTitle")}</div>
-          <button type="button" className="kr-btn" onClick={onClose}>
-            {t("app.cancel")}
-          </button>
-        </div>
-
-        {/* 4-Mode Segmented Tabs: Peer ID | 1-Click Linux | LAN / IP | Official Account / QR */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(4, 1fr)",
-            gap: 6,
-          }}
-        >
-          <button
-            type="button"
-            className={`kr-btn ${tab === "peer_id" ? "primary" : ""}`}
-            style={{ fontSize: 12, padding: "0 6px" }}
-            onClick={() => setTab("peer_id")}
-          >
-            {t("hosts.addTabPeerId")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "linux" ? "primary" : ""}`}
-            style={{ fontSize: 12, padding: "0 6px" }}
-            onClick={() => setTab("linux")}
-          >
-            {t("linuxEnroll.tabTitle")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "lan" ? "primary" : ""}`}
-            style={{ fontSize: 12, padding: "0 6px" }}
-            onClick={() => setTab("lan")}
-          >
-            {t("hosts.addTabLan")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "account" ? "primary" : ""}`}
-            style={{ fontSize: 12, padding: "0 6px" }}
-            onClick={() => setTab("account")}
-          >
-            {t("hosts.addTabAccount")}
-          </button>
-        </div>
-
+      <Card className="overflow-visible p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("desk.addTitle")}
+        style={{ width: "100%", maxWidth: 544, maxHeight: "90vh", overflowY: "auto", gap: 20 }}
+        onClick={(e) => e.stopPropagation()}>
+        <header className="flex items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold">{t("desk.addTitle")}</h2>
+          <Button type="button" variant="ghost" size="icon-sm" aria-label={t("app.cancel")} title={t("app.cancel")} onClick={onClose}>
+            <X />
+          </Button>
+        </header>
+        {/* Manual activation: keyboard navigation alone must not start Linux enrollment. */}
+        <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="gap-5">
+          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-4" aria-label={t("desk.addTitle")}>
+            <TabsTrigger className="h-8" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
+            <TabsTrigger className="h-8" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
+            <TabsTrigger className="h-8" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
+            <TabsTrigger className="h-8" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+          </TabsList>
         {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
-        {tab === "linux" && (
+          <TabsContent value="linux" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {!account?.signed_in ? (
               <div
@@ -435,9 +396,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("linuxEnroll.cardDesc")}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn primary"
+                    size="sm"
                     style={{ flex: 1 }}
                     onClick={() => {
                       onClose();
@@ -445,10 +406,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {isMobile ? t("app.modeLogin") : t("kuku.modeQrTab")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ flex: 1 }}
                     onClick={() => {
                       onClose();
@@ -456,7 +417,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {t("app.modeRegister")}
-                  </button>
+                  </Button>
                 </div>
               </div>
             ) : (
@@ -496,15 +457,15 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                         </span>
                       )}
                       {!legacyTokenUnsupported && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn"
+                          variant="outline" size="sm"
                           style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
                           disabled={mintingToken}
                           onClick={() => void mintEnrollToken()}
                         >
                           {t("linuxEnroll.refreshTokenBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </div>
@@ -521,36 +482,36 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                         ["user", "linuxEnroll.modeUser"],
                       ] as const
                     ).map(([mKey, labelKey]) => (
-                      <button
+                      <Button
                         key={mKey}
                         type="button"
-                        className={`kr-btn ${linuxInstallMode === mKey ? "primary" : ""}`}
+                        size="sm" variant={linuxInstallMode === mKey ? "default" : "outline"} aria-pressed={linuxInstallMode === mKey}
                         style={{ fontSize: 11.5, padding: "0 6px", height: 30, minHeight: 30 }}
                         onClick={() => setLinuxInstallMode(mKey)}
                       >
                         {t(labelKey)}
-                      </button>
+                      </Button>
                     ))}
                   </div>
 
                   {/* Mirror selector */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                    <button
+                    <Button
                       type="button"
-                      className={`kr-btn ${linuxMirror === "cn" ? "primary" : ""}`}
+                      size="sm" variant={linuxMirror === "cn" ? "default" : "outline"} aria-pressed={linuxMirror === "cn"}
                       style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
                       onClick={() => setLinuxMirror("cn")}
                     >
                       {t("linuxEnroll.mirrorCn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className={`kr-btn ${linuxMirror === "intl" ? "primary" : ""}`}
+                      size="sm" variant={linuxMirror === "intl" ? "default" : "outline"} aria-pressed={linuxMirror === "intl"}
                       style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
                       onClick={() => setLinuxMirror("intl")}
                     >
                       {t("linuxEnroll.mirrorGlobal")}
-                    </button>
+                    </Button>
                   </div>
 
                   {/* Optional Device Name */}
@@ -558,8 +519,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     <span style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
                       {t("linuxEnroll.nameLabel")}
                     </span>
-                    <input
-                      className="kr-input"
+                    <Input
                       value={linuxPresetName}
                       onChange={(e) => setLinuxPresetName(e.target.value)}
                       placeholder={t("linuxEnroll.namePlaceholder")}
@@ -578,11 +538,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       userSelect: "none",
                     }}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={linuxAllowMcp}
-                      onChange={(e) => {
-                        const nextVal = e.target.checked;
+                      onCheckedChange={checked => {
+                        const nextVal = checked === true;
                         setLinuxAllowMcp(nextVal);
                         if (!legacyTokenUnsupported) {
                           void mintEnrollToken(linuxPresetName, nextVal);
@@ -631,9 +590,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       : buildLinuxInstallCommand()}
                   </div>
 
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn primary"
+                    size="sm"
                     disabled={mintingToken && !enrollTokenView && !legacyTokenUnsupported}
                     onClick={() => {
                       const cmd = buildLinuxInstallCommand();
@@ -643,7 +602,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {t("linuxEnroll.copyCmdBtn")}
-                  </button>
+                  </Button>
 
                   {newlyOnlineNode ? (
                     <div
@@ -662,23 +621,23 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       </div>
                       {onConnectEnrolledNode && (
                         <div style={{ display: "flex", gap: 8 }}>
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn primary"
+                            size="sm"
                             style={{ flex: 1 }}
                             onClick={() => onConnectEnrolledNode(newlyOnlineNode, true)}
                           >
                             {t("linuxEnroll.openTerminalBtn")}
-                          </button>
+                          </Button>
                           {newlyOnlineNode.node_kind !== "linux_server" && (
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               style={{ flex: 1 }}
                               onClick={() => onConnectEnrolledNode(newlyOnlineNode, false)}
                             >
                               {t("linuxEnroll.openControlBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       )}
@@ -711,9 +670,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       {t("linuxEnroll.cliQrDesc")}
                     </div>
                   </div>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ flexShrink: 0, fontSize: 12 }}
                     onClick={() => {
                       onClose();
@@ -721,16 +680,53 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {t("linuxEnroll.cliQrActionBtn")}
-                  </button>
+                  </Button>
                 </div>
               </>
             )}
           </div>
-        )}
+          </TabsContent>
 
         {/* ================= TAB 1: PASSWORD / 9-DIGIT PEER ID CONNECT (OFFICIAL + LAN + PRIVATE) ================= */}
-        {tab === "peer_id" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <TabsContent value="peer_id" className="min-w-0">
+          <div className="flex flex-col gap-5">
+            {/* Target 9-Digit Peer ID / LAN IP / Hostname + Security Code / Custom Password */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <Label htmlFor="ku-add-id">{t("desk.peerId")}</Label>
+              <Input id="ku-add-id"
+                value={peerIdInput}
+                onChange={(e) => setPeerIdInput(e.target.value)}
+                placeholder={t("desk.peerHint")}
+                style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: 13.5 }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
+                    handleSubmitPeerIdOrAddr();
+                  }
+                }}
+              />
+              <Label className="mt-2" htmlFor="ku-add-code">{t("desk.secureEntry")}</Label>
+              <Input id="ku-add-code"
+                type="password"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder={t("hosts.privatePinPlaceholder")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
+                    handleSubmitPeerIdOrAddr();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                style={{ marginTop: 8, height: 38 }}
+                disabled={connecting || privateBusy || !peerIdInput.trim()}
+                onClick={handleSubmitPeerIdOrAddr}
+              >
+                {connecting ? t("hosts.connectingBtn") : t("desk.connectNow")}
+              </Button>
+            </div>
+
             {privateCloud?.peer_code && (
               <div
                 style={{
@@ -758,56 +754,17 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   >
                     {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
                   </strong>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
                     onClick={() => onCopyPeerId(privateCloud.peer_code)}
                   >
                     {t("hosts.copyPeerIdBtn")}
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
-
-            {/* Target 9-Digit Peer ID / LAN IP / Hostname + Security Code / Custom Password */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
-                {t("hosts.connectByPeerIdTitle")}
-              </div>
-              <input
-                className="kr-input"
-                value={peerIdInput}
-                onChange={(e) => setPeerIdInput(e.target.value)}
-                placeholder={t("hosts.peerIdPlaceholder")}
-                style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: 13.5 }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
-                    handleSubmitPeerIdOrAddr();
-                  }
-                }}
-              />
-              <input
-                className="kr-input"
-                type="password"
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value)}
-                placeholder={t("hosts.privatePinPlaceholder")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
-                    handleSubmitPeerIdOrAddr();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="kr-btn primary"
-                disabled={connecting || privateBusy || !peerIdInput.trim()}
-                onClick={handleSubmitPeerIdOrAddr}
-              >
-                {connecting ? t("hosts.connectingBtn") : t("hosts.connectByPeerIdAction")}
-              </button>
-            </div>
 
             {/* Optional Self-Hosted Private Cloud Node Status or Collapsible Setup */}
             {privateCloud?.enabled && !editingPrivateNode ? (
@@ -845,14 +802,14 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     {t("hosts.privateNodeConnectedShort", { url: privateCloud.ws_url ?? "" })}
                   </span>
                 </div>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
                   onClick={() => setEditingPrivateNode(true)}
                 >
                   {t("hosts.privateNodeEditBtn")}
-                </button>
+                </Button>
               </div>
             ) : (
               <details
@@ -878,8 +835,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
                     {t("hosts.privateNodeSetupHint")}
                   </div>
-                  <input
-                    className="kr-input"
+                  <Input
                     value={privateNodeInput}
                     onChange={(e) => {
                       const nextVal = e.target.value;
@@ -901,17 +857,16 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     placeholder={t("hosts.privateNodePlaceholder")}
                   />
                   <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="kr-input"
+                    <Input
                       type="password"
                       style={{ flex: 1 }}
                       value={privateKeyInput}
                       onChange={(e) => setPrivateKeyInput(e.target.value)}
                       placeholder={t("hosts.privateKeyPlaceholder")}
                     />
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       disabled={privateBusy || !privateNodeInput.trim()}
                       onClick={() => {
                         onSavePrivateCloud();
@@ -919,7 +874,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       }}
                     >
                       {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                    </button>
+                    </Button>
                   </div>
                   <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}>
                     <summary className="kr-details-toggle">
@@ -942,25 +897,25 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </details>
             )}
           </div>
-        )}
+          </TabsContent>
 
         {/* ================= TAB 3: LAN SCAN & MANUAL IP:PORT / HOSTNAME ================= */}
-        {tab === "lan" && (
+          <TabsContent value="lan" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
                 {t("hosts.lanDirectFormTitle")}
               </span>
               {!isWebControllerRuntime() && (
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   style={{ height: 27, minHeight: 27, padding: "0 10px", fontSize: 11.5 }}
                   disabled={effectiveScanning}
                   onClick={handleTriggerLanScan}
                 >
                   {effectiveScanning ? t("hosts.scanningBtn") : t("hosts.scanLanBtn")}
-                </button>
+                </Button>
               )}
             </div>
 
@@ -982,10 +937,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("hosts.lanDiscoveredListTitle", { count: effectiveDiscovered.length })}
                 </div>
                 {effectiveDiscovered.map((peer) => (
-                  <button
+                  <Button
                     key={`${peer.beacon.host_id}:${peer.addr}`}
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     disabled={connecting}
                     style={{
                       display: "flex",
@@ -1030,13 +985,13 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent-text)", flexShrink: 0 }}>
                       {t("hosts.connectBtn")}
                     </span>
-                  </button>
+                  </Button>
                 ))}
               </div>
             )}
 
-            <input
-              className="kr-input"
+            <Input
+              aria-label={t("hosts.lanDirectFormTitle")}
               value={manualAddr}
               onChange={(e) => setManualAddr(e.target.value)}
               placeholder={t("hosts.manualAddrPlaceholder")}
@@ -1046,11 +1001,11 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 }
               }}
             />
-            <input
-              className="kr-input"
+            <Input
               type="password"
               value={pinInput}
               onChange={(e) => setPinInput(e.target.value)}
+              aria-label={t("desk.secureEntry")}
               placeholder={t("hosts.pinPlaceholder")}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && manualAddr.trim() && !connecting) {
@@ -1058,14 +1013,14 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 }
               }}
             />
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               disabled={connecting || !manualAddr.trim()}
               onClick={onConnectManual}
             >
               {connecting ? t("hosts.connectingBtn") : t("hosts.connectBtn")}
-            </button>
+            </Button>
 
             <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
               <summary className="kr-details-toggle">
@@ -1148,14 +1103,12 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     />
                   </div>
                 </details>
-                <input
-                  className="kr-input"
+                <Input
                   value={shNameInput}
                   onChange={(e) => setShNameInput(e.target.value)}
                   placeholder={t("hosts.selfHostedNamePlaceholder")}
                 />
-                <input
-                  className="kr-input"
+                <Input
                   value={shUrlInput}
                   onChange={(e) => {
                     const nextVal = e.target.value;
@@ -1195,6 +1148,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 {isWebControllerRuntime() && setShLinkModeInput && (
                   <KrSelect
                     className="kr-input"
+                    ariaLabel={t("hosts.relayLinkModeLabel")}
                     value={shLinkModeInput}
                     onChange={(val) => setShLinkModeInput(val as RelayLinkMode)}
                     options={[
@@ -1204,49 +1158,46 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     ]}
                   />
                 )}
-                <input
-                  className="kr-input"
+                <Input
                   value={shPubkeyInput}
                   onChange={(e) => setShPubkeyInput(e.target.value)}
                   placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
                 />
                 <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    className="kr-input"
+                  <Input
                     type="password"
                     value={shKeyInput}
                     onChange={(e) => setShKeyInput(e.target.value)}
                     placeholder={t("hosts.selfHostedKeyPlaceholder")}
                   />
-                  <button type="button" className="kr-btn" onClick={onAddSelfHosted}>
+                  <Button type="button" variant="outline" size="sm" onClick={onAddSelfHosted}>
                     {t("hosts.addSelfHostedBtn")}
-                  </button>
+                  </Button>
                 </div>
                 {(selectedSelfHostedId || shUrlInput.trim()) && (
                   <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="kr-input"
+                    <Input
                       value={shRoomInput}
                       onChange={(e) => setShRoomInput(e.target.value)}
                       placeholder={t("hosts.selfHostedRoomPlaceholder")}
                     />
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn primary"
+                      size="sm"
                       disabled={connecting || !shRoomInput.trim()}
                       onClick={onConnectSelfHostedRoom}
                     >
                       {t("hosts.connectRoomBtn")}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
             </details>
           </div>
-        )}
+          </TabsContent>
 
         {/* ================= TAB 4: OFFICIAL CLOUD ACCOUNT AUTO-SYNC & CLI QR PAIRING ================= */}
-        {tab === "account" && (
+          <TabsContent value="account" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div
               style={{
@@ -1268,9 +1219,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {isMobile ? t("kuku.qrScanDesktopDesc") : t("linuxEnroll.cliQrDesc")}
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 style={{ flexShrink: 0 }}
                 onClick={() => {
                   onClose();
@@ -1278,7 +1229,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 }}
               >
                 {isMobile ? t("kuku.modeQrTab") : t("linuxEnroll.cliQrActionBtn")}
-              </button>
+              </Button>
             </div>
 
             {account?.signed_in ? (
@@ -1300,16 +1251,16 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
                   {t("hosts.accountSyncedDesc")}
                 </div>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn primary"
+                  size="sm"
                   onClick={() => {
                     onSyncAccountDevices();
                     onClose();
                   }}
                 >
                   {t("hosts.cloudRefreshBtn")}
-                </button>
+                </Button>
               </div>
             ) : (
               <div
@@ -1328,9 +1279,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("hosts.signInPromptDesc")}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn primary"
+                    size="sm"
                     style={{ flex: 1 }}
                     onClick={() => {
                       onClose();
@@ -1338,10 +1289,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {isMobile ? t("app.modeLogin") : t("kuku.modeQrTab")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ flex: 1 }}
                     onClick={() => {
                       onClose();
@@ -1349,13 +1300,14 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     }}
                   >
                     {t("app.modeRegister")}
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
           </div>
-        )}
-      </div>
+          </TabsContent>
+        </Tabs>
+      </Card>
     </div>
   );
 }
@@ -1420,129 +1372,63 @@ export function PinPromptModal({
   const showCredentialInput = live ? live.credentialAccepted : true;
 
   return (
-    <div className="kr-modal-backdrop" onClick={onCancel}>
-      <div
-        className="kr-card"
-        style={{ width: 400, maxWidth: "94vw", display: "flex", flexDirection: "column", gap: 11 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ fontSize: 15, fontWeight: 700 }}>
-            {live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
-          </div>
-          <span style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 600 }}>
-            {pinPrompt.label}
-          </span>
-        </div>
-
-        {live && live.manualApprovalActive !== false && (
-          <div
-            style={{
-              padding: "9px 11px",
-              borderRadius: 9,
-              background: "var(--accent-soft)",
-              border: "1px solid var(--accent-border)",
-              color: "var(--text-primary)",
-              fontSize: 12.5,
-              lineHeight: 1.5,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-            }}
-          >
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                background: "#6366f1",
-                boxShadow: "0 0 0 3px rgba(99, 102, 241, 0.2)",
-                flexShrink: 0,
-              }}
-            />
-            <span style={{ fontVariantNumeric: "tabular-nums" }}>
-              {t("stage.authPendingBanner", { sec: secLeft })}
-            </span>
-          </div>
-        )}
-
+    <DecisionDialog
+      title={live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
+      description={pinPrompt.label}
+      icon={KeyRound}
+      onCancel={onCancel}
+      actions={<>
+        <Button type="button" variant="outline" size="sm"
+          data-initial-focus={!showCredentialInput || submitting ? "" : undefined} onClick={onCancel}>
+          {t("app.cancel")}
+        </Button>
         {showCredentialInput && (
-          <>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              {live ? t("stage.authPendingInputHint") : `${pinPrompt.label} · ${t("stage.pinModalHint")}`}
-            </div>
-            <input
-              autoFocus
-              className="kr-input"
-              type="password"
-              disabled={submitting}
-              value={pinPromptInput}
-              onChange={(e) => {
-                if (errorMessage) onClearError?.();
-                setPinPromptInput(e.target.value);
-              }}
-              placeholder={t("stage.authDualCodePlaceholder")}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && pinPromptInput.trim() && !submitting) {
-                  onConfirm(trustDevice);
-                }
-              }}
-            />
-            {live && (
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 11.5,
-                  color: "var(--text-secondary)",
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={trustDevice}
-                  onChange={(e) => setTrustDevice(e.target.checked)}
-                />
-                <span>{t("stage.authTrustDeviceLabel")}</span>
-              </label>
-            )}
-          </>
+          <Button type="button" size="sm" disabled={submitting || !pinPromptInput.trim()} onClick={() => onConfirm(trustDevice)}>
+            {submitting ? t("hosts.connectingBtn") : t("stage.pinConfirmBtn")}
+          </Button>
         )}
-
-        {errorMessage && (
-          <div
-            style={{
-              padding: "7px 10px",
-              borderRadius: 8,
-              background: "var(--danger-soft)",
-              border: "1px solid var(--danger-border)",
-              color: "var(--danger-text)",
-              fontSize: 12,
-              lineHeight: 1.45,
-            }}
-          >
-            {errorMessage}
-          </div>
-        )}
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-          <button type="button" className="kr-btn" onClick={onCancel}>
-            {t("app.cancel")}
-          </button>
-          {showCredentialInput && (
-            <button
-              type="button"
-              className="kr-btn primary"
-              disabled={submitting || !pinPromptInput.trim()}
-              onClick={() => onConfirm(trustDevice)}
-            >
-              {submitting ? t("hosts.connectingBtn") : t("stage.pinConfirmBtn")}
-            </button>
-          )}
+      </>}
+    >
+      {live && live.manualApprovalActive !== false && (
+        <div className="rounded-lg bg-muted p-3 text-sm leading-relaxed tabular-nums" role="timer">
+          {t("stage.authPendingBanner", { sec: secLeft })}
         </div>
-      </div>
-    </div>
+      )}
+      {showCredentialInput && (
+        <>
+          <Label htmlFor="ku-prompt-value" className="text-sm font-normal leading-relaxed">
+            {live ? t("stage.authPendingInputHint") : t("stage.pinModalHint")}
+          </Label>
+          <Input
+            id="ku-prompt-value"
+            data-initial-focus=""
+            aria-invalid={Boolean(errorMessage)}
+            aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
+            type="password"
+            disabled={submitting}
+            value={pinPromptInput}
+            onChange={(e) => {
+              if (errorMessage) onClearError?.();
+              setPinPromptInput(e.target.value);
+            }}
+            placeholder={t("stage.authDualCodePlaceholder")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && pinPromptInput.trim() && !submitting) {
+                onConfirm(trustDevice);
+              }
+            }}
+          />
+          {live && (
+            <Label className="items-start leading-relaxed">
+              <Checkbox className="mt-0.5" checked={trustDevice}
+                onCheckedChange={checked => setTrustDevice(checked === true)} />
+              {t("stage.authTrustDeviceLabel")}
+            </Label>
+          )}
+        </>
+      )}
+      {errorMessage && <p role="alert" id="ku-prompt-error" className="text-sm text-destructive">{errorMessage}</p>}
+    </DecisionDialog>
   );
 }
 
@@ -1570,34 +1456,30 @@ export function VmSwitchGuardModal({
   if (!prompt) return null;
   const runningNames = prompt.runningOthers.map((tg) => tg.name).join("\u3001");
   return (
-    <div className="kr-modal-backdrop" onClick={onCancel}>
-      <div
-        className="kr-card"
-        style={{ width: 420, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 12 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ fontSize: 15.5, fontWeight: 700 }}>{t("hosts.vmGuardTitle")}</div>
-        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          {t("hosts.vmGuardDesc", {
-            host: prompt.host.host_name,
-            count: prompt.runningOthers.length,
-            running: runningNames,
-            target: prompt.target.name,
-          })}
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <button type="button" className="kr-btn primary" onClick={onStopOthersAndStart}>
+    <DecisionDialog
+      title={t("hosts.vmGuardTitle")}
+      description={t("hosts.vmGuardDesc", {
+        host: prompt.host.host_name,
+        count: prompt.runningOthers.length,
+        running: runningNames,
+        target: prompt.target.name,
+      })}
+      icon={MonitorCog}
+      onCancel={onCancel}
+      actions={
+        <div className="grid w-full min-w-0 grid-cols-1 gap-2">
+          <Button type="button" variant="destructive" size="sm" onClick={onStopOthersAndStart}>
             {t("hosts.vmGuardStopOthersBtn", { target: prompt.target.name })}
-          </button>
-          <button type="button" className="kr-btn" onClick={onStartAnyway}>
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={onStartAnyway}>
             {t("hosts.vmGuardMultiBtn", { target: prompt.target.name })}
-          </button>
-          <button type="button" className="kr-btn" onClick={onCancel}>
+          </Button>
+          <Button type="button" variant="secondary" size="sm" data-initial-focus="" onClick={onCancel}>
             {t("hosts.vmGuardViewOnlyBtn")}
-          </button>
+          </Button>
         </div>
-      </div>
-    </div>
+      }
+    />
   );
 }
 
@@ -1628,60 +1510,31 @@ export function HostKeyChangedModal({
   t,
 }: HostKeyChangedModalProps) {
   if (!prompt) return null;
-  const fpRow = (label: string, fp: string, accent: boolean) => (
-    <div style={{ display: "flex", justifyContent: "space-between", gap: 12, fontSize: 12.5 }}>
-      <span style={{ color: "var(--text-secondary)" }}>{label}</span>
-      <code
-        style={{
-          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-          fontWeight: 700,
-          letterSpacing: 0.5,
-          color: accent ? "var(--danger, #d14343)" : "var(--text-primary)",
-        }}
-      >
-        {fp}
-      </code>
-    </div>
-  );
   return (
-    <div className="kr-modal-backdrop" onClick={busy ? undefined : onCancel}>
-      <div
-        className="kr-card"
-        role="alertdialog"
-        aria-modal="true"
-        style={{ width: 440, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 12 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ fontSize: 15.5, fontWeight: 700 }}>{t("errors.hostKeyChangedTitle")}</div>
-        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          {t("errors.hostKeyChangedDesc", { host: prompt.hostLabel })}
-        </div>
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            padding: "10px 12px",
-            borderRadius: 10,
-            background: "var(--bg-subtle, rgba(127, 127, 127, 0.08))",
-          }}
-        >
-          {fpRow(t("errors.hostKeyChangedPinnedFp"), prompt.oldFp, false)}
-          {fpRow(t("errors.hostKeyChangedPresentedFp"), prompt.newFp, true)}
-        </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          {t("errors.hostKeyChangedVerifyHint")}
-        </div>
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="kr-btn" disabled={busy} onClick={onCancel}>
-            {t("errors.hostKeyChangedCancelBtn")}
-          </button>
-          <button type="button" className="kr-btn primary" disabled={busy} onClick={onRetrust}>
-            {t("errors.hostKeyChangedRetrustBtn")}
-          </button>
-        </div>
-      </div>
-    </div>
+    <DecisionDialog
+      title={t("errors.hostKeyChangedTitle")}
+      description={t("errors.hostKeyChangedDesc", { host: prompt.hostLabel })}
+      icon={ShieldAlert}
+      onCancel={onCancel}
+      busy={busy}
+      warning
+      actions={<>
+        <Button type="button" variant="outline" size="sm" disabled={busy} data-initial-focus="" onClick={onCancel}>
+          {t("errors.hostKeyChangedCancelBtn")}
+        </Button>
+        <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={onRetrust}>
+          {t("errors.hostKeyChangedRetrustBtn")}
+        </Button>
+      </>}
+    >
+      <dl className="grid min-w-0 grid-cols-1 gap-1 rounded-lg border p-3 text-xs">
+        <dt className="text-muted-foreground">{t("errors.hostKeyChangedPinnedFp")}</dt>
+        <dd className="mb-2 select-text break-all font-mono">{prompt.oldFp}</dd>
+        <dt className="text-muted-foreground">{t("errors.hostKeyChangedPresentedFp")}</dt>
+        <dd className="select-text break-all font-mono font-semibold text-destructive">{prompt.newFp}</dd>
+      </dl>
+      <p className="text-sm font-medium leading-relaxed">{t("errors.hostKeyChangedVerifyHint")}</p>
+    </DecisionDialog>
   );
 }
 
@@ -1715,93 +1568,33 @@ export function SelfHostedFallbackConsentModal({
 }: SelfHostedFallbackConsentModalProps) {
   if (!prompt) return null;
 
-  const node = (
-    <div className="kr-modal-backdrop" onClick={busy ? undefined : onCancel}>
-      <div
-        className="kr-card"
-        role="alertdialog"
-        aria-modal="true"
-        style={{
-          width: 450,
-          maxWidth: "94vw",
-          padding: 18,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ fontSize: 15.5, fontWeight: 700 }}>
-          {t("relayFallback.modalTitle")}
-        </div>
-
-        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          {t("relayFallback.modalDesc", {
-            relay: prompt.relayName,
-            target: prompt.targetLabel || t("relayFallback.defaultTargetLabel"),
-          })}
-        </div>
-
-        {prompt.detail && (
-          <div
-            style={{
-              padding: "9px 11px",
-              borderRadius: 9,
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-subtle)",
-              fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-              fontSize: 11.5,
-              color: "var(--text-secondary)",
-              lineHeight: 1.45,
-              wordBreak: "break-all",
-              maxHeight: 96,
-              overflowY: "auto",
-            }}
-          >
-            {prompt.detail}
-          </div>
-        )}
-
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-          {t("relayFallback.e2eeSafetyNote")}
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
-          <button
-            type="button"
-            className="kr-btn primary"
-            disabled={busy}
-            onClick={onApproveOnce}
-          >
-            {busy ? t("hosts.connectingBtn") : t("relayFallback.approveOnceBtn")}
-          </button>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ flex: 1 }}
-              disabled={busy}
-              onClick={onOpenRelaySettings}
-            >
-              {t("relayFallback.openSettingsBtn")}
-            </button>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ flex: 1 }}
-              disabled={busy}
-              onClick={onCancel}
-            >
-              {t("app.cancel")}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+  return (
+    <DecisionDialog
+      title={t("relayFallback.modalTitle")}
+      description={t("relayFallback.modalDesc", {
+        relay: prompt.relayName,
+        target: prompt.targetLabel || t("relayFallback.defaultTargetLabel"),
+      })}
+      icon={Route}
+      warning
+      busy={busy}
+      onCancel={onCancel}
+      actions={<>
+        <Button type="button" size="sm" className="w-full" disabled={busy} onClick={onApproveOnce}>
+          {busy ? t("hosts.connectingBtn") : t("relayFallback.approveOnceBtn")}
+        </Button>
+        <Button type="button" variant="outline" size="sm" className="flex-1" disabled={busy} onClick={onOpenRelaySettings}>
+          {t("relayFallback.openSettingsBtn")}
+        </Button>
+        <Button type="button" variant="outline" size="sm" className="flex-1" disabled={busy} data-initial-focus="" onClick={onCancel}>
+          {t("app.cancel")}
+        </Button>
+      </>}
+    >
+      {prompt.detail && (
+        <div className="max-h-24 select-text overflow-y-auto rounded-lg bg-muted p-3 text-sm">{prompt.detail}</div>
+      )}
+      <p className="text-sm leading-relaxed">{t("relayFallback.e2eeSafetyNote")}</p>
+    </DecisionDialog>
   );
-
-  if (typeof document !== "undefined" && document.body) {
-    return createPortal(node, document.body);
-  }
-  return node;
 }

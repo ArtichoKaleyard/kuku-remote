@@ -1,3 +1,7 @@
+import { MonitorCog, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { DecisionDialog } from "./DecisionDialog";
 import React, { useEffect } from "react";
 import type {
   DisplayResolutionRequestSpec,
@@ -76,154 +80,37 @@ export function DisplayResolutionScopeModal(
   ];
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("stage.resScopeModalTitle")}
-      onPointerDown={(e) => {
-        e.stopPropagation();
-        if (e.target === e.currentTarget && !busy) {
-          onCancel();
-        }
-      }}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 10060,
-        background: "rgba(9, 13, 22, 0.62)",
-        backdropFilter: "blur(6px)",
-        WebkitBackdropFilter: "blur(6px)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom))",
-      }}
+    <DecisionDialog
+      title={t("stage.resScopeModalTitle")}
+      description={t("stage.resScopeModalTarget", { res: targetSummary })}
+      icon={MonitorCog}
+      busy={busy}
+      onCancel={onCancel}
+      actions={
+        <Button type="button" variant="outline" disabled={busy} data-initial-focus="" onClick={onCancel}>
+          {t("common.cancel")}
+        </Button>
+      }
     >
-      <div
-        style={{
-          width: "100%",
-          maxWidth: 420,
-          borderRadius: 16,
-          background: "var(--bg-surface, #161f2e)",
-          border: "1px solid var(--border-subtle, rgba(148, 163, 184, 0.22))",
-          boxShadow: "0 22px 54px rgba(0, 0, 0, 0.44)",
-          color: "var(--text-primary, #f8fafc)",
-          padding: "18px 18px 16px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <div style={{ fontSize: 15, fontWeight: 700, lineHeight: 1.3 }}>
-              {t("stage.resScopeModalTitle")}
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary, #94a3b8)", lineHeight: 1.4 }}>
-              {t("stage.resScopeModalTarget", { res: targetSummary })}
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label={t("common.cancel")}
-            disabled={busy}
-            onClick={onCancel}
-            style={{
-              width: 28,
-              height: 28,
-              minHeight: 28,
-              borderRadius: 8,
-              border: "1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))",
-              background: "var(--bg-elevated, rgba(255,255,255,0.05))",
-              color: "var(--text-secondary, #94a3b8)",
-              cursor: busy ? "not-allowed" : "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-              fontSize: 15,
-              flexShrink: 0,
-            }}
-          >
-            ✕
-          </button>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {options.map((opt) => (
-            <button
-              key={opt.scope}
-              type="button"
-              data-testid={`res-scope-${opt.scope}`}
-              disabled={busy}
-              onClick={() => onSelectScope(opt.scope)}
-              style={{
-                width: "100%",
-                textAlign: "left",
-                padding: "11px 13px",
-                borderRadius: 12,
-                border: opt.isCurrent
-                  ? "1.5px solid var(--accent, #3b82f6)"
-                  : "1px solid var(--border-subtle, rgba(148, 163, 184, 0.22))",
-                background: opt.isCurrent
-                  ? "rgba(59, 130, 246, 0.12)"
-                  : "var(--bg-elevated, rgba(148, 163, 184, 0.07))",
-                color: "var(--text-primary, #f8fafc)",
-                cursor: busy ? "wait" : "pointer",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                transition: "border-color 0.15s ease, background 0.15s ease",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <span style={{ fontSize: 13.5, fontWeight: 650 }}>{opt.title}</span>
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 600,
-                    padding: "2px 7px",
-                    borderRadius: 999,
-                    background: opt.isCurrent
-                      ? "var(--accent, #3b82f6)"
-                      : "rgba(148, 163, 184, 0.16)",
-                    color: opt.isCurrent ? "#ffffff" : "var(--text-secondary, #cbd5e1)",
-                  }}
-                >
-                  {opt.isCurrent ? t("stage.resScopeActiveTag") : opt.badge}
-                </span>
-              </div>
-              <div
-                style={{
-                  fontSize: 12,
-                  color: "var(--text-secondary, #94a3b8)",
-                  lineHeight: 1.42,
-                }}
-              >
-                {opt.desc}
-              </div>
-            </button>
-          ))}
-        </div>
-
-        <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 2 }}>
-          <button
-            type="button"
-            className="kr-btn"
-            disabled={busy}
-            onClick={onCancel}
-            style={{ height: 32, minHeight: 32, padding: "0 14px", fontSize: 12.5 }}
-          >
-            {t("common.cancel")}
-          </button>
-        </div>
+      <Button type="button" aria-label={t("common.cancel")} disabled={busy}
+        className="absolute right-3 top-3" variant="ghost" size="icon-sm" onClick={onCancel}>
+        <X />
+      </Button>
+      <div className="grid min-w-0 grid-cols-1 gap-2">
+        {options.map(opt => (
+          <Button key={opt.scope} type="button" variant={opt.isCurrent ? "secondary" : "outline"}
+            className="h-auto w-full min-w-0 flex-col items-stretch gap-1.5 whitespace-normal p-3 text-left"
+            data-testid={"res-scope-" + opt.scope} disabled={busy} onClick={() => onSelectScope(opt.scope)}>
+            <span className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+              {opt.title}
+              <Badge variant={opt.isCurrent ? "default" : "secondary"}>
+                {opt.isCurrent ? t("stage.resScopeActiveTag") : opt.badge}
+              </Badge>
+            </span>
+            <span className="text-xs font-normal leading-relaxed text-muted-foreground">{opt.desc}</span>
+          </Button>
+        ))}
       </div>
-    </div>
+    </DecisionDialog>
   );
 }

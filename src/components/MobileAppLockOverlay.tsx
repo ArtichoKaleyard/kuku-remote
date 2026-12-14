@@ -1,3 +1,8 @@
+import { Delete, Fingerprint, LockKeyhole, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, remoteApi } from "../api/remote";
 
@@ -106,14 +111,14 @@ function NineDotGesturePad({ onComplete, errorFlash, surface = "dark" }: Gesture
   };
 
   const isCard = surface === "card";
-  const strokeColor = errorFlash ? "#ef4444" : isCard ? "#6366f1" : "#38bdf8";
+  const strokeColor = errorFlash ? "#ef4444" : isCard ? "var(--foreground)" : "#fafafa";
   const activeRingFill = errorFlash
     ? "rgba(239, 68, 68, 0.16)"
     : isCard
-    ? "rgba(99, 102, 241, 0.16)"
-    : "rgba(56, 189, 248, 0.2)";
+    ? "color-mix(in srgb, var(--foreground) 16%, transparent)"
+    : "rgba(255,255,255,0.2)";
   const idleRingFill = isCard
-    ? "rgba(99, 102, 241, 0.07)"
+    ? "color-mix(in srgb, var(--foreground) 7%, transparent)"
     : "rgba(255, 255, 255, 0.06)";
   const idleRingStroke = isCard
     ? "rgba(100, 116, 139, 0.52)"
@@ -275,139 +280,45 @@ export function MobileAppLockOverlay({
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 120,
-        background: "linear-gradient(180deg, #090d16 0%, #111827 100%)",
-        color: "#f8fafc",
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "safe center",
-        gap: 14,
-        padding:
-          "calc(16px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) 20px calc(16px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
-        overflowY: "auto",
-      }}
-    >
-      <div style={{ fontSize: 18, fontWeight: 700 }}>{t("kuku.appLockTitle")}</div>
-      <div style={{ fontSize: 12.5, color: errorMsg ? "#f87171" : "rgba(248,250,252,0.7)" }}>
-        {errorMsg ??
-          (config.mode === "gesture"
-            ? t("kuku.appLockDrawGestureHint")
-            : t("kuku.appLockEnterPinHint"))}
+    <div role="dialog" aria-modal="true" aria-label={t("kuku.appLockTitle")} className="ku-lock-overlay">
+      <div className="flex size-12 items-center justify-center rounded-full bg-white/10">
+        <LockKeyhole className="size-5" aria-hidden="true" />
       </div>
-
+      <h1 className="text-lg font-semibold tracking-tight">{t("kuku.appLockTitle")}</h1>
+      <p role="status" className={errorMsg ? "text-sm text-red-400" : "text-sm text-neutral-300"}>
+        {errorMsg ?? t(config.mode === "gesture" ? "kuku.appLockDrawGestureHint" : "kuku.appLockEnterPinHint")}
+      </p>
       {config.mode === "gesture" ? (
-        <NineDotGesturePad
-          errorFlash={errorFlash}
-          onComplete={(pattern) => verifySecret(pattern)}
-        />
+        <NineDotGesturePad errorFlash={errorFlash} onComplete={pattern => verifySecret(pattern)} />
       ) : (
         <>
-          <div style={{ display: "flex", gap: 12, margin: "6px 0 8px" }}>
-            {[0, 1, 2, 3, 4, 5].map((idx) => (
-              <span
-                key={idx}
-                style={{
-                  width: 12,
-                  height: 12,
-                  borderRadius: 999,
-                  background: idx < pinBuf.length ? "#38bdf8" : "rgba(255,255,255,0.18)",
-                  border: "1px solid rgba(255,255,255,0.35)",
-                }}
-              />
+          <div className="my-2 flex gap-3" aria-hidden="true">
+            {[0, 1, 2, 3, 4, 5].map(idx => (
+              <span key={idx} className="size-3 rounded-full border border-white/40 bg-white/10 data-[filled=true]:bg-white"
+                data-filled={idx < pinBuf.length} />
             ))}
           </div>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(3, 68px)",
-              gap: 14,
-            }}
-          >
-            {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => appendPinDigit(d)}
-                style={{
-                  width: 68,
-                  height: 68,
-                  borderRadius: 999,
-                  border: "1px solid rgba(255,255,255,0.18)",
-                  background: "rgba(255,255,255,0.07)",
-                  color: "#fff",
-                  fontSize: 22,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                {d}
-              </button>
+          <div className="ku-lock-pad">
+            {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map(d => (
+              <Button key={d} type="button" variant="ghost" onClick={() => appendPinDigit(d)}>{d}</Button>
             ))}
-            <button
-              type="button"
-              onClick={() => {
-                if (config.biometricEnabled) triggerBiometric();
-              }}
-              style={{
-                width: 68,
-                height: 68,
-                borderRadius: 999,
-                border: "none",
-                background: "transparent",
-                color: config.biometricEnabled ? "#38bdf8" : "transparent",
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: config.biometricEnabled ? "pointer" : "default",
-              }}
-            >
-              {config.biometricEnabled ? t("kuku.appLockBioShort") : ""}
-            </button>
-            <button
-              type="button"
-              onClick={() => appendPinDigit("0")}
-              style={{
-                width: 68,
-                height: 68,
-                borderRadius: 999,
-                border: "1px solid rgba(255,255,255,0.18)",
-                background: "rgba(255,255,255,0.07)",
-                color: "#fff",
-                fontSize: 22,
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
-            >
-              0
-            </button>
-            <button
-              type="button"
-              onClick={() => setPinBuf((p) => p.slice(0, -1))}
-              style={{
-                width: 68,
-                height: 68,
-                borderRadius: 999,
-                border: "none",
-                background: "transparent",
-                color: "rgba(255,255,255,0.8)",
-                fontSize: 18,
-                cursor: "pointer",
-              }}
-            >
-              ⌫
-            </button>
+            {config.biometricEnabled
+              ? <Button type="button" variant="ghost" className="ku-lock-action"
+                  title={t("kuku.appLockBioShort")} aria-label={t("kuku.appLockBioBtn")} onClick={triggerBiometric}>
+                  <Fingerprint className="size-6" />
+                </Button>
+              : <span aria-hidden="true" />}
+            <Button type="button" variant="ghost" onClick={() => appendPinDigit("0")}>0</Button>
+            <Button type="button" variant="ghost" className="ku-lock-action" aria-label={t("desk.eraseDigit")}
+              onClick={() => setPinBuf(p => p.slice(0, -1))}>
+              <Delete className="size-5" />
+            </Button>
           </div>
         </>
       )}
-
       {config.biometricEnabled && config.mode === "gesture" && (
-        <button type="button" className="kr-btn" onClick={triggerBiometric}>
-          {t("kuku.appLockBioBtn")}
-        </button>
+        <Button type="button" variant="ghost" className="h-11 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+          onClick={triggerBiometric}><Fingerprint />{t("kuku.appLockBioBtn")}</Button>
       )}
     </div>
   );
@@ -470,126 +381,102 @@ export function AppLockSetupModal({
   };
 
   return (
-    <div className="kr-modal-backdrop" onClick={onClose}>
-      <div
-        className="kr-card"
-        style={{ width: "100%", maxWidth: 380, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 15, fontWeight: 700 }}>{t("kuku.appLockSetupTitle")}</span>
-          <button type="button" className="kr-btn" onClick={onClose}>
-            ✕
-          </button>
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-          <button
-            type="button"
-            className={`kr-btn ${mode === "pin" ? "primary" : ""}`}
-            onClick={() => {
-              setMode("pin");
-              setErr(null);
-            }}
-          >
-            {t("kuku.appLockModePin")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${mode === "gesture" ? "primary" : ""}`}
-            onClick={() => {
-              setMode("gesture");
-              setGesture1(null);
-              setErr(null);
-            }}
-          >
-            {t("kuku.appLockModeGesture")}
-          </button>
-        </div>
-
-        {biometricAvailable && (
-          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13 }}>
-            <span>{t("kuku.appLockEnableBioLabel")}</span>
-            <input
-              type="checkbox"
-              checked={bioOn}
-              onChange={(e) => setBioOn(e.target.checked)}
-            />
-          </label>
-        )}
-
-        {err && <div style={{ fontSize: 12, color: "var(--danger-text)" }}>{err}</div>}
-
-        {mode === "pin" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <input
-              className="kr-input"
-              type="password"
-              inputMode="numeric"
-              maxLength={6}
-              value={pin1}
-              onChange={(e) => setPin1(e.target.value.replace(/\D/g, ""))}
-              placeholder={t("kuku.appLockPinPlaceholder1")}
-            />
-            <input
-              className="kr-input"
-              type="password"
-              inputMode="numeric"
-              maxLength={6}
-              value={pin2}
-              onChange={(e) => setPin2(e.target.value.replace(/\D/g, ""))}
-              placeholder={t("kuku.appLockPinPlaceholder2")}
-            />
-            <button type="button" className="kr-btn primary" onClick={handleSavePin}>
-              {t("kuku.appLockSaveBtn")}
-            </button>
+    <Dialog open={open} onOpenChange={next => { if (!next) onClose(); }}>
+      <DialogContent className="ku-lock-setup" showCloseButton={false} aria-describedby={undefined}>
+        <header className="flex items-center justify-between gap-2">
+          <DialogTitle>{t("kuku.appLockSetupTitle")}</DialogTitle>
+          <Button type="button" size="icon" variant="ghost" className="size-10 shrink-0" aria-label={t("desk.close")}
+            onClick={onClose}><X /></Button>
+        </header>
+        <div className="grid min-h-0 min-w-0 gap-4 overflow-y-auto p-1">
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
+            <Button type="button" variant={mode === "pin" ? "outline" : "ghost"} aria-pressed={mode === "pin"}
+              className="h-auto min-h-10 px-1 whitespace-normal" onClick={() => {
+                setMode("pin");
+                setErr(null);
+              }}>
+              {t("kuku.appLockModePin")}
+            </Button>
+            <Button type="button" variant={mode === "gesture" ? "outline" : "ghost"} aria-pressed={mode === "gesture"}
+              className="h-auto min-h-10 px-1 whitespace-normal" onClick={() => {
+                setMode("gesture");
+                setGesture1(null);
+                setErr(null);
+              }}>
+              {t("kuku.appLockModeGesture")}
+            </Button>
           </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              {gesture1 ? t("kuku.appLockGestureConfirmHint") : t("kuku.appLockGestureFirstHint")}
+          {biometricAvailable && (
+            <label className="flex min-h-10 items-center justify-between gap-3 text-sm">
+              {t("kuku.appLockEnableBioLabel")}
+              <Switch checked={bioOn} onCheckedChange={setBioOn} />
+            </label>
+          )}
+          {err && <p role="alert" className="text-sm text-destructive">{err}</p>}
+          {mode === "pin" ? (
+            <div className="grid min-w-0 gap-3">
+              <Input className="h-11" aria-label={t("kuku.appLockPinPlaceholder1")}
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={pin1}
+                onChange={(e) => setPin1(e.target.value.replace(/\D/g, ""))}
+                placeholder={t("kuku.appLockPinPlaceholder1")}
+              />
+              <Input className="h-11" aria-label={t("kuku.appLockPinPlaceholder2")}
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={pin2}
+                onChange={(e) => setPin2(e.target.value.replace(/\D/g, ""))}
+                placeholder={t("kuku.appLockPinPlaceholder2")}
+              />
+              <Button type="button" className="h-11" onClick={handleSavePin}>{t("kuku.appLockSaveBtn")}</Button>
             </div>
-            <NineDotGesturePad
-              surface="card"
-              onComplete={(pat) => {
-                const count = pat.split("-").length;
-                if (count < 4) {
-                  setErr(t("kuku.appLockGestureMinDotsErr"));
-                  return;
-                }
-                if (!gesture1) {
-                  setGesture1(pat);
-                  setErr(null);
-                } else if (gesture1 === pat) {
-                  onSave({
-                    enabled: true,
-                    mode: "gesture",
-                    secretHash: hashLockSecret(pat),
-                    biometricEnabled: biometricAvailable && bioOn,
-                  });
-                  onClose();
-                } else {
-                  setGesture1(null);
-                  setErr(t("kuku.appLockMismatchErr"));
-                }
+          ) : (
+            <div className="grid justify-items-center gap-3">
+              <p role="status" className="text-center text-sm text-muted-foreground">
+                {gesture1 ? t("kuku.appLockGestureConfirmHint") : t("kuku.appLockGestureFirstHint")}
+              </p>
+              <NineDotGesturePad
+                surface="card"
+                onComplete={(pat) => {
+                  const count = pat.split("-").length;
+                  if (count < 4) {
+                    setErr(t("kuku.appLockGestureMinDotsErr"));
+                    return;
+                  }
+                  if (!gesture1) {
+                    setGesture1(pat);
+                    setErr(null);
+                  } else if (gesture1 === pat) {
+                    onSave({
+                      enabled: true,
+                      mode: "gesture",
+                      secretHash: hashLockSecret(pat),
+                      biometricEnabled: biometricAvailable && bioOn,
+                    });
+                    onClose();
+                  } else {
+                    setGesture1(null);
+                    setErr(t("kuku.appLockMismatchErr"));
+                  }
+                }}
+              />
+            </div>
+          )}
+          {config.enabled && (
+            <Button type="button" variant="destructive" className="h-11"
+              onClick={() => {
+                onSave({ enabled: false, mode: "pin", secretHash: "", biometricEnabled: false });
+                onClose();
               }}
-            />
-          </div>
-        )}
-
-        {config.enabled && (
-          <button
-            type="button"
-            className="kr-btn danger"
-            onClick={() => {
-              onSave({ enabled: false, mode: "pin", secretHash: "", biometricEnabled: false });
-              onClose();
-            }}
-          >
-            {t("kuku.appLockDisableBtn")}
-          </button>
-        )}
-      </div>
-    </div>
+            >
+              {t("kuku.appLockDisableBtn")}
+            </Button>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

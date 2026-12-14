@@ -1,3 +1,7 @@
+import { panelNavigation } from "./stagePanelKeys";
+import { ArrowLeft, Check, Circle, Loader2, X } from "lucide-react";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import {
   useCallback,
   useEffect,
@@ -3110,7 +3114,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     const effectiveRailRatio =
                       mobileTopHudDragRatio ?? stagePrefs.mobileTopHudRailRatio;
                     return (
-                      <button
+                      <Button variant="ghost" size="sm"
                         type="button"
                         className="kr-kuku-top-hud-reveal-tab kr-kuku-floating-ctl"
                         aria-label={t("kuku.expandTopHudAria")}
@@ -3217,7 +3221,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         >
                           <polyline points="9 18 15 12 9 6" />
                         </svg>
-                      </button>
+                      </Button>
                     );
                   }
                   const speedBytesKB = liveSpeedKbps / 8;
@@ -3241,7 +3245,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     : "";
 
                   return (
-                    <div className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
+                    <div {...panelNavigation} className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
                       <div
                         className="kr-kuku-top-hud-group"
                         style={{
@@ -3255,7 +3259,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         }}
                       >
                         {/* Dedicated Back Pill (never squeezed by signal or lag icons) */}
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
                           className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                           style={{ flexShrink: 0 }}
@@ -3284,7 +3288,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               />
                               <span
                                 style={{
-                                  color: "#67e8f9",
+                                  color: "#fafafa",
                                   fontVariantNumeric: "tabular-nums",
                                   whiteSpace: "nowrap",
                                 }}
@@ -3295,13 +3299,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               </span>
                             </>
                           )}
-                        </button>
+                        </Button>
 
                         {/* Compact HUD Controls: Signal Button (click -> RTT & FPS) + Rotate + Lag Button + Anti-Mistouch Collapse */}
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
-                            aria-label="Network Signal"
+                            aria-label={t("desk.stageSignal")}
                             title={transportBadge.tooltip}
                             className="kr-kuku-floating-ctl"
                             onClick={() => {
@@ -3363,10 +3367,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <span className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}>
                               {transportBadge.label}
                             </span>
-                          </button>
+                          </Button>
 
                           {onToggleRotateScreen && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               title={t("kuku.rotateScreen")}
                               aria-label={t("kuku.rotateScreen")}
@@ -3403,13 +3407,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <path d="M19 8.5a4.5 4.5 0 0 1 .5 6.5L17.5 17" />
                                 <polyline points="17.5 13.8 17.5 17 20.7 17" />
                               </svg>
-                            </button>
+                            </Button>
                           )}
 
                           {isNetworkLagging && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
-                              aria-label="Network Latency Notice"
+                              aria-label={t("desk.stageLag")}
                               className="kr-kuku-floating-ctl"
                               onClick={() => {
                                 setSignalPopupOpen(false);
@@ -3422,7 +3426,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 padding: 0,
                                 borderRadius: 999,
                                 border: "1.5px solid rgba(255, 255, 255, 0.28)",
-                                background: "linear-gradient(135deg, #f59e0b 0%, #ea580c 100%)",
+                                background: "#9a3412",
                                 boxShadow: "0 4px 12px rgba(234, 88, 12, 0.42)",
                                 display: "inline-flex",
                                 alignItems: "center",
@@ -3460,11 +3464,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               >
                                 !
                               </span>
-                            </button>
+                            </Button>
                           )}
 
                           {activeHost.targets.length > 1 && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                               style={{
@@ -3487,7 +3491,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 }
                               }}
                             >
-                              <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+                              <span style={{ color: "#fafafa", fontWeight: 700 }}>
                                 {t("stage.quickMonitorPill", {
                                   cur:
                                     Math.max(
@@ -3500,11 +3504,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 })}
                               </span>
                               <span style={{ opacity: 0.85 }}>⟳</span>
-                            </button>
+                            </Button>
                           )}
 
                           {viewOnlyMode && onToggleViewOnlyMode && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                               style={{
@@ -3517,13 +3521,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               onClick={onToggleViewOnlyMode}
                             >
                               <span style={{ whiteSpace: "nowrap" }}>{t("proHome.viewModeBarLabel")}</span>
-                              <span style={{ color: "#67e8f9", whiteSpace: "nowrap" }}>
+                              <span style={{ color: "#fafafa", whiteSpace: "nowrap" }}>
                                 {t("proHome.viewModeResumeCtrl")}
                               </span>
-                            </button>
+                            </Button>
                           )}
 
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
                             title={t("kuku.collapseTopHudAria")}
                             aria-label={t("kuku.collapseTopHudAria")}
@@ -3564,7 +3568,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               <polyline points="11 17 6 12 11 7" />
                               <polyline points="18 17 13 12 18 7" />
                             </svg>
-                          </button>
+                          </Button>
                         </div>
 
                         {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Codec + Encryption + Copy All) */}
@@ -3620,7 +3624,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <div style={{ fontSize: 10.5, color: "rgba(161, 161, 170, 0.9)" }}>
                                   {t("kuku.signalFpsLabel")}
                                 </div>
-                                <div style={{ fontSize: 14, fontWeight: 700, color: "#67e8f9", marginTop: 2 }}>
+                                <div style={{ fontSize: 14, fontWeight: 700, color: "#fafafa", marginTop: 2 }}>
                                   {streamStats.fps > 0 ? `${streamStats.fps} FPS` : "0 FPS"}
                                 </div>
                               </div>
@@ -3654,7 +3658,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               </div>
                             )}
                             <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
-                              <button
+                              <Button variant="ghost" size="sm"
                                 type="button"
                                 onClick={() => {
                                   const txt = [
@@ -3681,8 +3685,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 }}
                               >
                                 {t("proHome.telemCopyAll")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="ghost" size="sm"
                                 type="button"
                                 onClick={() => setSignalPopupOpen(false)}
                                 style={{
@@ -3698,7 +3702,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 }}
                               >
                                 {t("kuku.gotItBtn")}
-                              </button>
+                              </Button>
                             </div>
                           </div>
                         )}
@@ -3733,7 +3737,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               {t("kuku.netHighLatencyTip")}
                             </div>
                             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                              <button
+                              <Button variant="ghost" size="sm"
                                 type="button"
                                 onClick={() => setLagPopupOpen(false)}
                                 style={{
@@ -3749,7 +3753,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 }}
                               >
                                 {t("kuku.gotItBtn")}
-                              </button>
+                              </Button>
                             </div>
                           </div>
                         )}
@@ -3762,15 +3766,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               (Math.abs(viewport.panX) > 0.02 ||
                                 Math.abs(viewport.panY) > 0.02))) &&
                           onResetViewport && (
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                               style={{ whiteSpace: "nowrap", flexShrink: 0 }}
                               onClick={onResetViewport}
                             >
                               <span>{Math.round(viewport.zoom * 100)}%</span>
-                              <span style={{ color: "#22d3ee" }}>↺</span>
-                            </button>
+                              <span style={{ color: "#fafafa" }}>↺</span>
+                            </Button>
                           )}
                       </div>
                     </div>
@@ -4005,82 +4009,58 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   })()}
 
                   {showPreFrameCard && (
-                    <div className="kr-stage-placeholder">
-                      {isStopped ? (
-                        <OfflineScreenArt size={52} />
-                      ) : (
-                        <KukuLogo size={52} />
-                      )}
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
-                        <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-                          {activeTarget.name}
+                    <div className="kr-stage-placeholder ku-stage-wait">
+                      <Card className="ku-stage-status">
+                        <div className="flex min-w-0 items-center gap-3">
+                          {isStopped ? <OfflineScreenArt size={38} /> : <KukuLogo size={38} />}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-base font-semibold" title={activeTarget.name}>{activeTarget.name}</div>
+                            <div className="truncate text-xs text-muted-foreground" title={activeHost.host_name}>
+                              {activeHost.host_name} · {frameW} × {frameH} · {activeTarget.refresh_rate} Hz
+                            </div>
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                          {activeHost.host_name} · {frameW}×{frameH} · {activeTarget.refresh_rate}Hz
-                        </div>
-                      </div>
-
-                      {!isStopped && (
-                        <div className="kr-stage-progress-track" role="progressbar" aria-label="loading">
-                          <div className="kr-stage-progress-fill" />
-                        </div>
-                      )}
-
-                      {!isStopped && !isStarting && !streamStale && !isMobile && (
-                        <div className="kr-pro-conn-steps">
-                          <span className="done">✓ {t("proHome.connStep1")}</span>
-                          <span className="done">✓ {t("proHome.connStep2")}</span>
-                          <span className={activeHost.connected ? "done" : "active"}>
-                            {activeHost.connected ? "✓" : "●"} {t("proHome.connStep3")}
-                          </span>
-                          <span className="active">● {t("proHome.connStep4")}</span>
-                        </div>
-                      )}
-
-                      <div
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 500,
-                          color: isStopped
-                            ? "var(--text-muted)"
+                        <div className="flex items-center gap-2 text-sm font-medium" role="status">
+                          {!isStopped && <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />}
+                          {isStopped
+                            ? t("stage.stoppedOverlay")
+                            : isStarting
+                            ? t("stage.bootingOverlay", { name: activeTarget.name })
                             : streamStale
-                            ? "#f59e0b"
-                            : "var(--accent-text)",
-                          maxWidth: 340,
-                          lineHeight: 1.5,
-                        }}
-                      >
-                        {isStopped
-                          ? t("stage.stoppedOverlay")
-                          : isStarting
-                          ? t("stage.bootingOverlay", { name: activeTarget.name })
-                          : streamStale
-                          ? t("stage.reconnecting")
-                          : t("stage.connectingOverlay", { name: activeTarget.name })}
-                      </div>
+                            ? t("stage.reconnecting")
+                            : t("desk.stageProgress", { name: activeTarget.name })}
+                        </div>
+                        {!isStopped && !isStarting && !streamStale && !isMobile && (
+                          <ol aria-label={t("desk.stageDetails")} className="grid gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
+                            <li><Check />{t("proHome.connStep1")}</li>
+                            <li><Check />{t("proHome.connStep2")}</li>
+                            <li>{activeHost.connected ? <Check /> : <Loader2 className="animate-spin" />}{t("proHome.connStep3")}</li>
+                            <li className="text-foreground"><span className="size-3.5 text-center">•</span>{t("proHome.connStep4")}</li>
+                          </ol>
+                        )}
+                        {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                          <Button variant="default" size="sm"
+                            type="button"
+                            className="kr-kuku-floating-ctl self-center"
+                            onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
+                          >
+                            {t("stage.startNowBtn")}
+                          </Button>
+                        )}
 
-                      {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                        <button
-                          type="button"
-                          className="kr-btn primary kr-kuku-floating-ctl"
-                          onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
-                        >
-                          {t("stage.startNowBtn")}
-                        </button>
-                      )}
-
-                      {!isStopped && streamStale && !isHandoffHolding && (
-                        <button
-                          type="button"
-                          className="kr-btn primary kr-kuku-floating-ctl"
-                          onClick={() => {
-                            setStreamStale(false);
-                            onReconnect();
-                          }}
-                        >
-                          {t("stage.reconnectBtn")}
-                        </button>
-                      )}
+                        {!isStopped && streamStale && !isHandoffHolding && (
+                          <Button variant="default" size="sm"
+                            type="button"
+                            className="kr-kuku-floating-ctl self-center"
+                            onClick={() => {
+                              setStreamStale(false);
+                              onReconnect();
+                            }}
+                          >
+                            {t("stage.reconnectBtn")}
+                          </Button>
+                        )}
+                      </Card>
                     </div>
                   )}
 
@@ -4094,12 +4074,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         transform: "translateX(-50%)",
                         padding: "6px 14px",
                         borderRadius: 999,
-                        background: "rgba(13, 18, 28, 0.86)",
+                        background: "var(--card)",
                         backdropFilter: "blur(12px)",
                         WebkitBackdropFilter: "blur(12px)",
-                        border: "1px solid rgba(99, 102, 241, 0.45)",
+                        border: "1px solid var(--border)",
                         boxShadow: "0 8px 24px rgba(0, 0, 0, 0.42)",
-                        color: "#e0e7ff",
+                        color: "var(--foreground)",
                         fontSize: 12,
                         fontWeight: 600,
                         display: "flex",
@@ -4113,30 +4093,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         textOverflow: "ellipsis",
                       }}
                     >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <circle
-                          cx="12"
-                          cy="12"
-                          r="9"
-                          stroke="rgba(165, 180, 252, 0.25)"
-                          strokeWidth="2.6"
-                        />
-                        <path
-                          d="M21 12a9 9 0 0 0-9-9"
-                          stroke="#818cf8"
-                          strokeWidth="2.6"
-                          strokeLinecap="round"
-                        >
-                          <animateTransform
-                            attributeName="transform"
-                            type="rotate"
-                            from="0 12 12"
-                            to="360 12 12"
-                            dur="0.8s"
-                            repeatCount="indefinite"
-                          />
-                        </path>
-                      </svg>
+                      <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                         {t("stage.hostHandoffHoldPill", {
                           version: handoffHold.newVersion.replace(/^v/i, ""),
@@ -4208,7 +4165,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       }}
                     >
                       <span>{t("stage.reconnecting")}</span>
-                      <button
+                      <Button variant="outline" size="sm"
                         className="kr-btn"
                         style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
                         onClick={() => {
@@ -4217,7 +4174,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         }}
                       >
                         {t("stage.reconnectBtn")}
-                      </button>
+                      </Button>
                     </div>
                   )}
 
@@ -4235,91 +4192,31 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         background: hasFirstFrame ? "rgba(0, 0, 0, 0.42)" : "rgba(0, 0, 0, 0.72)",
                       }}
                     >
-                      <div
-                        style={{
-                          minWidth: 196,
-                          maxWidth: 280,
-                          padding: reconnectStatus.active ? "20px 26px" : "18px 22px",
-                          borderRadius: 14,
-                          background: "rgba(13, 18, 28, 0.94)",
-                          backdropFilter: "blur(16px)",
-                          WebkitBackdropFilter: "blur(16px)",
-                          border: "1px solid rgba(255, 255, 255, 0.12)",
-                          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.65)",
-                          display: "flex",
-                          flexDirection: "column",
-                          alignItems: "center",
-                          gap: 12,
-                          textAlign: "center",
-                          color: "#f8fafc",
-                        }}
-                      >
-                        {reconnectStatus.active ? (
-                          <>
-                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                              <circle
-                                cx="12"
-                                cy="12"
-                                r="9"
-                                stroke="rgba(255, 255, 255, 0.16)"
-                                strokeWidth="2.4"
-                              />
-                              <path
-                                d="M21 12a9 9 0 0 0-9-9"
-                                stroke="#ffffff"
-                                strokeWidth="2.4"
-                                strokeLinecap="round"
-                              >
-                                <animateTransform
-                                  attributeName="transform"
-                                  type="rotate"
-                                  from="0 12 12"
-                                  to="360 12 12"
-                                  dur="0.85s"
-                                  repeatCount="indefinite"
-                                />
-                              </path>
-                            </svg>
-                            <div
-                              style={{
-                                fontSize: 14,
-                                fontWeight: 600,
-                                letterSpacing: "0.01em",
-                                fontVariantNumeric: "tabular-nums",
-                              }}
-                            >
-                              {t("kuku.reconnectingAttempt", {
-                                current: reconnectStatus.attempt,
-                                max: reconnectStatus.maxAttempts,
-                              })}
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.45 }}>
-                              {t("kuku.reconnectExhaustedTitle")}
-                            </div>
-                            <div style={{ display: "flex", gap: 8, width: "100%", justifyContent: "center" }}>
-                              <button
-                                type="button"
-                                className="kr-btn primary"
-                                style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 12px" }}
-                                onClick={() => onRetryReconnectNow?.()}
-                              >
-                                {t("kuku.reconnectRetryBtn")}
-                              </button>
-                              <button
-                                type="button"
-                                className="kr-btn"
-                                style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 12px" }}
-                                onClick={onBackToDevices}
-                              >
-                                {t("kuku.reconnectExitBtn")}
-                              </button>
-                            </div>
-                          </>
-                        )}
-                      </div>
+                      <Card {...panelNavigation} className="ku-reconnect-panel" role="status">
+                      {reconnectStatus.active ? (
+                        <>
+                          <Loader2 aria-hidden="true" className="size-6 animate-spin" />
+                          <p className="text-sm font-medium tabular-nums">
+                            {t("kuku.reconnectingAttempt", {
+                              current: reconnectStatus.attempt,
+                              max: reconnectStatus.maxAttempts,
+                            })}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <h2 className="text-base font-semibold">{t("kuku.reconnectExhaustedTitle")}</h2>
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            <Button type="button" onClick={() => onRetryReconnectNow?.()}>
+                              {t("kuku.reconnectRetryBtn")}
+                            </Button>
+                            <Button type="button" variant="outline" onClick={onBackToDevices}>
+                              {t("kuku.reconnectExitBtn")}
+                            </Button>
+                          </div>
+                        </>
+                      )}
+                    </Card>
                     </div>
                   )}
 
@@ -4525,6 +4422,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 {/* Non-Blocking Stage Transfer Progress Pill */}
                 {stageTransferProgress && (
                   <div
+                    {...panelNavigation}
                     className="kr-stage-transfer-pill kr-kuku-floating-ctl"
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => {
@@ -4578,17 +4476,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             )}
                       </span>
                       {!stageTransferProgress.active && (
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
-                          className="kr-stage-pill-close"
+                          className="kr-stage-pill-close size-8"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDismissTransferProgress?.();
                           }}
                           aria-label={t("common.close")}
                         >
-                          ×
-                        </button>
+                          <X />
+                        </Button>
                       )}
                     </div>
                     {stageTransferProgress.active && stageTransferProgress.activeFileName && (
@@ -4616,7 +4514,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             </span>
                           )}
                           {onRevealLocalPath && (
-                            <button
+                            <Button variant="outline" size="sm"
                               type="button"
                               className="kr-btn"
                               style={{ height: 25, minHeight: 25, fontSize: 11, padding: "0 8px" }}
@@ -4626,7 +4524,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               }}
                             >
                               {t("stage.revealInFolderBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       )}
@@ -4636,37 +4534,39 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 {/* Android Dropped APK 2-Action Prompt */}
                 {pendingApkDropPrompt && (
                   <div
+                    {...panelNavigation}
+                    role="dialog" aria-labelledby="ku-package-title"
                     className="kr-stage-apk-prompt kr-kuku-floating-ctl"
                     onPointerDown={(e) => e.stopPropagation()}
                   >
-                    <div className="kr-stage-apk-title">
+                    <div id="ku-package-title" className="kr-stage-apk-title">
                       {t("stage.apkDropPromptTitle", {
                         count: pendingApkDropPrompt.files.length,
                         name: pendingApkDropPrompt.files[0]?.fileName ?? "app.apk",
                       })}
                     </div>
                     <div className="kr-stage-apk-actions">
-                      <button
+                      <Button variant="default" size="sm"
                         type="button"
                         className="kr-btn primary"
                         onClick={() => onResolveApkDropPrompt?.("install")}
                       >
                         {t("stage.apkInstallBtn")}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="sm"
                         type="button"
                         className="kr-btn"
                         onClick={() => onResolveApkDropPrompt?.("share")}
                       >
                         {t("stage.apkSendShareBtn")}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="sm"
                         type="button"
                         className="kr-btn ghost"
                         onClick={() => onResolveApkDropPrompt?.("cancel")}
                       >
                         {t("common.cancel")}
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -4674,7 +4574,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 {/* Remote Clipboard Large / Entry File Banner */}
                 {pendingRemoteClipboardBanner && (
                   <div
-                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
+                    {...panelNavigation}
+                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl" role="status"
                     onPointerDown={(e) => e.stopPropagation()}
                   >
                     <span className="kr-stage-clipboard-text">
@@ -4695,29 +4596,30 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             ).toFixed(1),
                           })}
                     </span>
-                    <button
+                    <Button variant="default" size="sm"
                       type="button"
                       className="kr-btn primary"
                       style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
                       onClick={() => onConfirmSyncRemoteClipboard?.()}
                     >
                       {t("stage.remoteClipboardCopyBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button variant="ghost" size="sm"
                       type="button"
-                      className="kr-stage-pill-close"
+                      className="kr-stage-pill-close size-8"
                       aria-label={t("common.close")}
                       onClick={() => onDismissRemoteClipboardBanner?.()}
                     >
-                      ×
-                    </button>
+                      <X />
+                    </Button>
                   </div>
                 )}
 
                 {/* Local Clipboard Entry File Banner (Smart Clipboard anti-traffic-drain prompt) */}
                 {!pendingRemoteClipboardBanner && pendingLocalClipboardBanner && (
                   <div
-                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
+                    {...panelNavigation}
+                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl" role="status"
                     onPointerDown={(e) => e.stopPropagation()}
                   >
                     <span className="kr-stage-clipboard-text">
@@ -4738,22 +4640,22 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             ).toFixed(1),
                           })}
                     </span>
-                    <button
+                    <Button variant="default" size="sm"
                       type="button"
                       className="kr-btn primary"
                       style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
                       onClick={() => onConfirmSyncLocalClipboard?.()}
                     >
                       {t("stage.localClipboardSyncBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button variant="ghost" size="sm"
                       type="button"
-                      className="kr-stage-pill-close"
+                      className="kr-stage-pill-close size-8"
                       aria-label={t("common.close")}
                       onClick={() => onDismissLocalClipboardBanner?.()}
                     >
-                      ×
-                    </button>
+                      <X />
+                    </Button>
                   </div>
                 )}
 
@@ -4944,9 +4846,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             gap: 10,
                           }}
                         >
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
-                            aria-label="Middle Click"
+                            aria-label={t("desk.mouseMiddle")}
                             className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${midBtnHeld ? "pressed" : ""}`}
                             style={{ width: 42, height: 42, background: "rgba(24, 26, 34, 0.36)" }}
                             onPointerDown={(e) => {
@@ -4967,11 +4869,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             }}
                           >
                             <KukuMouseIcon highlight="middle" />
-                          </button>
+                          </Button>
 
                           <div
                             role="slider"
-                            aria-label="Scroll Wheel"
+                            aria-label={t("desk.mouseWheel")}
                             aria-valuenow={wheelThumbOffsetPx}
                             className="kr-kuku-wheel-strip kr-kuku-floating-ctl"
                             style={{ background: "rgba(22, 24, 32, 0.36)" }}
@@ -5044,9 +4946,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         </div>
 
                         {/* Draggable & Globally Persisted Left Mouse Button (long-press + drag to move) */}
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
-                          aria-label="Left Click / Hold to Drag / Long-Press Move"
+                          aria-label={t("desk.mouseLeft")}
                           className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${
                             leftBtnHeld ? "pressed" : ""
                           } ${draggingMouseBtn === "left" ? "dragging-pos" : ""}`}
@@ -5067,12 +4969,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onPointerCancel={(e) => handleMouseBtnUp("left", 0x01, e)}
                         >
                           <KukuMouseIcon highlight="left" />
-                        </button>
+                        </Button>
 
                         {/* Draggable & Globally Persisted Right Mouse Button (long-press + drag to move) */}
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
-                          aria-label="Right Click / Long-Press Move"
+                          aria-label={t("desk.mouseRight")}
                           className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${
                             rightBtnHeld ? "pressed" : ""
                           } ${draggingMouseBtn === "right" ? "dragging-pos" : ""}`}
@@ -5093,7 +4995,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onPointerCancel={(e) => handleMouseBtnUp("right", 0x02, e)}
                         >
                           <KukuMouseIcon highlight="right" />
-                        </button>
+                        </Button>
                       </div>
                     );
                   })()}
@@ -5106,7 +5008,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   className="kr-android-dock-rail kr-kuku-floating-ctl"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
-                  <button
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5117,8 +5019,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <polyline points="15 18 9 12 15 6" />
                     </svg>
                     <span>{t("stage.navBack")}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5129,8 +5031,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <circle cx="12" cy="12" r="8" />
                     </svg>
                     <span>{t("stage.navHome")}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5141,10 +5043,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <rect x="5" y="5" width="14" height="14" rx="2.5" />
                     </svg>
                     <span>{t("stage.navRecents")}</span>
-                  </button>
+                  </Button>
 
                   {activeTarget.capabilities.node_kind === "android_device" && onSendKeyCombo && (
-                    <button
+                    <Button variant="ghost" size="sm"
                       type="button"
                       className="kr-android-rail-btn"
                       disabled={!isTargetRunning || viewOnlyMode}
@@ -5156,11 +5058,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         <path d="M13.73 21a2 2 0 0 1-3.46 0" />
                       </svg>
                       <span>{t("stage.navNotifications")}</span>
-                    </button>
+                    </Button>
                   )}
 
                   {activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                    <button
+                    <Button variant="ghost" size="sm"
                       type="button"
                       className="kr-android-rail-btn"
                       disabled={!isTargetRunning || viewOnlyMode}
@@ -5172,12 +5074,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         <polyline points="21 3 21 9 15 9" />
                       </svg>
                       <span>{t("stage.railRotate")}</span>
-                    </button>
+                    </Button>
                   )}
 
                   <div className="kr-android-rail-divider" />
 
-                  <button
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5190,8 +5092,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <line x1="16" y1="12" x2="22" y2="12" />
                     </svg>
                     <span>{t("stage.railVolUp")}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5203,8 +5105,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <line x1="16" y1="12" x2="22" y2="12" />
                     </svg>
                     <span>{t("stage.railVolDown")}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5221,8 +5123,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <line x1="20" y1="12" x2="22" y2="12" />
                     </svg>
                     <span>{t("stage.railWake")}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
@@ -5234,12 +5136,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <path d="M8 11V7a4 4 0 0 1 8 0v4" />
                     </svg>
                     <span>{t("stage.railLock")}</span>
-                  </button>
+                  </Button>
 
                   <div className="kr-android-rail-divider" />
 
                   {onToggleKeymapMaster && (
-                    <button
+                    <Button variant="ghost" size="sm"
                       type="button"
                       className={`kr-android-rail-btn ${activeKeymap ? "active" : ""}`}
                       disabled={!isTargetRunning || viewOnlyMode}
@@ -5255,11 +5157,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         <line x1="8" y1="15" x2="16" y2="15" />
                       </svg>
                       <span>{t("stage.railKeymap")}</span>
-                    </button>
+                    </Button>
                   )}
 
                   {onOpenFileTransfer && (
-                    <button
+                    <Button variant="ghost" size="sm"
                       type="button"
                       className="kr-android-rail-btn"
                       title={t("stage.proFileTransferBtn")}
@@ -5269,7 +5171,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
                       </svg>
                       <span>{t("stage.railFiles")}</span>
-                    </button>
+                    </Button>
                   )}
                 </aside>
               )}
@@ -5302,13 +5204,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   {!mobileKeyboardOpen && (
                     <>
                       <div
+                        {...panelNavigation}
                         data-btn-count={isDesktopTarget ? 4 : 5}
                         className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
                           toolbarAutoHidden || (isLandscapeStage && railCollapsed) ? "auto-hidden" : ""
                         }`}
                       >
                         {isLandscapeStage && (
-                          <button
+                          <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-kuku-rail-toggle"
                             aria-label={t("stage.collapseRailAria")}
@@ -5317,11 +5220,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                               <polyline points="9 18 15 12 9 6" />
                             </svg>
-                          </button>
+                          </Button>
                         )}
                         {isDesktopTarget ? (
                           <>
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-bar-btn"
                               onClick={() => onSendKeyCombo?.("mission_control")}
@@ -5333,9 +5236,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <rect x="13" y="13" width="8" height="7" rx="1.5" />
                               </svg>
                               <span>{t("stage.mobileShowWindows")}</span>
-                            </button>
+                            </Button>
 
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-bar-btn"
                               onClick={() => onSendKeyCombo?.("show_desktop")}
@@ -5346,11 +5249,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <line x1="12" y1="18" x2="12" y2="21" />
                               </svg>
                               <span>{t("stage.mobileShowDesktop")}</span>
-                            </button>
+                            </Button>
                           </>
                         ) : (
                           <>
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-bar-btn"
                               onClick={() => onSendNav("back")}
@@ -5359,9 +5262,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <polyline points="15 18 9 12 15 6" />
                               </svg>
                               <span>{t("stage.navBack")}</span>
-                            </button>
+                            </Button>
 
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-bar-btn"
                               onClick={() => onSendNav("home")}
@@ -5370,9 +5273,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <circle cx="12" cy="12" r="8" />
                               </svg>
                               <span>{t("stage.navHome")}</span>
-                            </button>
+                            </Button>
 
-                            <button
+                            <Button variant="ghost" size="sm"
                               type="button"
                               className="kr-kuku-bar-btn"
                               onClick={() => onSendNav("recents")}
@@ -5381,12 +5284,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <rect x="5" y="5" width="14" height="14" rx="2.5" />
                               </svg>
                               <span>{t("stage.navRecents")}</span>
-                            </button>
+                            </Button>
                           </>
                         )}
 
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
+                          aria-expanded={mobileKeyboardOpen}
                           className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
                           onClick={() => {
                             setMobileActionsOpen(false);
@@ -5402,10 +5306,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <line x1="8" y1="15" x2="16" y2="15" />
                           </svg>
                           <span>{t("stage.mobileKeyboard")}</span>
-                        </button>
+                        </Button>
 
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
+                          aria-expanded={mobileActionsOpen}
                           className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
                           onClick={() => {
                             setMobileKeyboardOpen(false);
@@ -5419,11 +5324,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <circle cx="16" cy="16.5" r="1" fill="currentColor" />
                           </svg>
                           <span>{t("stage.mobileActions")}</span>
-                        </button>
+                        </Button>
                       </div>
 
                       {isLandscapeStage && (toolbarAutoHidden || railCollapsed) && (
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
                           className="kr-kuku-rail-reveal-tab kr-kuku-floating-ctl"
                           aria-label={t("stage.expandRailAria")}
@@ -5435,11 +5340,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                             <polyline points="15 18 9 12 15 6" />
                           </svg>
-                        </button>
+                        </Button>
                       )}
 
                       {!isLandscapeStage && toolbarAutoHidden && (
-                        <button
+                        <Button variant="ghost" size="sm"
                           type="button"
                           className="kr-kuku-portrait-reveal-pill kr-kuku-floating-ctl"
                           aria-label={t("stage.expandRailAria")}
@@ -5450,7 +5355,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                             <polyline points="18 15 12 9 6 15" />
                           </svg>
-                        </button>
+                        </Button>
                       )}
                     </>
                   )}
@@ -5601,106 +5506,45 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           );
         })()
       ) : pendingConnect ? (
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            position: "relative",
-            padding: 28,
-            background: "var(--bg-stage, #070b14)",
-          }}
-        >
-          <button
-            type="button"
-            className="kr-btn kr-kuku-floating-ctl"
-            style={{
-              position: "absolute",
-              top: "calc(12px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))",
-              left: "calc(14px + env(safe-area-inset-left, 0px))",
-              height: 36,
-              padding: "0 14px",
-              borderRadius: 999,
-              fontSize: 13,
-              fontWeight: 600,
-              zIndex: 10,
-            }}
-            onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}
-          >
-            ‹ {t("stage.backToDevicesShort")}
-          </button>
-          <div className="kr-stage-placeholder" style={{ position: "relative", inset: "auto" }}>
-            <KukuLogo size={54} />
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
-              <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
-                {pendingConnect.label}
+        <div {...panelNavigation} className="ku-stage-entry">
+          <Button type="button" variant="ghost" className="kr-kuku-floating-ctl justify-self-start"
+            onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}>
+            <ArrowLeft />{t("stage.backToDevicesShort")}
+          </Button>
+          <Card className="ku-stage-status">
+            <div className="flex min-w-0 items-center gap-3">
+              <KukuLogo size={38} />
+              <div className="min-w-0">
+                <h2 className="truncate text-base font-semibold" title={pendingConnect.label}>
+                  {pendingConnect.label}
+                </h2>
+                {pendingConnect.subtitle && (
+                  <div className="text-xs text-muted-foreground">{pendingConnect.subtitle}</div>
+                )}
               </div>
-              {pendingConnect.subtitle && (
-                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  {pendingConnect.subtitle}
-                </div>
-              )}
             </div>
-            <div className="kr-stage-progress-track" role="progressbar" aria-label="connecting">
-              <div className="kr-stage-progress-fill" />
-            </div>
-            <div className="kr-pro-conn-steps">
-              <span className="done">✓ {t("proHome.connStep1")}</span>
-              <span className="active">● {t("proHome.connStep2")}</span>
-              <span>○ {t("proHome.connStep3")}</span>
-              <span>○ {t("proHome.connStep4")}</span>
-            </div>
-            <div
-              style={{
-                fontSize: 12.5,
-                fontWeight: 500,
-                color: "var(--accent-text)",
-                maxWidth: 320,
-                lineHeight: 1.5,
-                textAlign: "center",
-              }}
-            >
-              {t("stage.fastConnectingHint")}
-            </div>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ marginTop: 4, minWidth: 120, borderRadius: 999 }}
-              onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}
-            >
+            <ol aria-label={t("desk.stageDetails")} className="grid gap-3 border-t border-border pt-3 text-sm text-muted-foreground">
+              <li><Check />{t("proHome.connStep1")}</li>
+              <li aria-current="step" className="font-medium text-foreground">
+                <Loader2 className="animate-spin" />{t("proHome.connStep2")}
+              </li>
+              <li><Circle />{t("proHome.connStep3")}</li>
+              <li><Circle />{t("proHome.connStep4")}</li>
+            </ol>
+            <p role="status" className="text-xs text-muted-foreground">{t("stage.fastConnectingHint")}</p>
+            <Button type="button" variant="outline" onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}>
               {t("stage.cancelConnectBtn")}
-            </button>
-          </div>
+            </Button>
+          </Card>
         </div>
       ) : (
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 28,
-            gap: 14,
-            textAlign: "center",
-          }}
-        >
-          <KukuLogo size={54} />
-          <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("stage.emptyTitle")}
-          </div>
-          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", maxWidth: 420, lineHeight: 1.6 }}>
-            {t("stage.emptyDesc")}
-          </div>
-          <button
-            type="button"
-            className="kr-btn primary"
-            onClick={onBackToDevices}
-          >
-            {t("stage.openManagerBtn")}
-          </button>
+        <div {...panelNavigation} className="ku-stage-entry items-center">
+          <Card className="ku-stage-status">
+            <KukuLogo size={38} />
+            <h2 className="text-lg font-semibold tracking-tight">{t("stage.emptyTitle")}</h2>
+            <p className="text-sm text-muted-foreground">{t("stage.emptyDesc")}</p>
+            <Button type="button" onClick={onBackToDevices}>{t("stage.openManagerBtn")}</Button>
+          </Card>
         </div>
       )}
       <DisplayResolutionScopeModal
@@ -5896,7 +5740,7 @@ function StageCanvasRecorderOverlay({
       <span style={{ fontVariantNumeric: "tabular-nums" }}>
         REC {mm}:{ss}
       </span>
-      <button
+      <Button variant="ghost" size="sm"
         type="button"
         onClick={stopAndSaveRecording}
         style={{
@@ -5911,7 +5755,7 @@ function StageCanvasRecorderOverlay({
         }}
       >
         {t("bento.recordStopSaveBtn")}
-      </button>
+      </Button>
     </div>
   );
 }

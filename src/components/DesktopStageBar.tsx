@@ -1,3 +1,7 @@
+import { Slider } from "@/components/ui/slider";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
 import { capturePointerSafe, copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
@@ -275,6 +279,17 @@ function formatTabTitle(
     target: target.name,
     host: host.host_name,
   });
+}
+
+// Local toolbar navigation, including both edges of a slider keystroke,
+// belongs to this control rather than the video canvas.
+function containPanelNavigation(event: React.KeyboardEvent) {
+  if (!event.ctrlKey && !event.altKey && !event.metaKey && !event.nativeEvent.isComposing &&
+      (["Tab", "ArrowLeft", "ArrowRight", "Home", "End", "Enter", " "].includes(event.key) ||
+       (event.target instanceof Element && event.target.matches('[role="slider"]') &&
+        ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key)))) {
+    event.stopPropagation();
+  }
 }
 
 export function DesktopStageBar(props: DesktopStageBarProps) {
@@ -1232,7 +1247,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   return (
     <>
       {isOverlayMode && !isLockedHidden && !relativeMouseLocked && !overlayBarVisible && (
-        <button
+        <Button variant="ghost" size="xs"
           ref={pullTabRef}
           type="button"
           className={`kr-pro-topbar-pull-tab${isDraggingPullTab ? " is-dragging" : ""}`}
@@ -1339,7 +1354,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           >
             <polyline points="6 9 12 15 18 9" />
           </svg>
-        </button>
+        </Button>
       )}
 
       <div
@@ -1375,13 +1390,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         }}
       >
         <header
-          className="kr-pro-topbar"
+          className="kr-pro-topbar ku-stage-toolbar"
+          onKeyDown={containPanelNavigation} onKeyUp={containPanelNavigation}
           style={{ paddingLeft: macTrafficLightInset }}
           data-tauri-drag-region={relativeMouseLocked ? undefined : true}
         >
           {/* Left: Controller / Back badge + Browser-style Display Tabs + `+` + Signal & Timer */}
           <div className="kr-pro-topbar-left">
-            <button
+            <Button variant="ghost" size="xs"
               type="button"
               className="kr-pro-user-chip"
               title={t("stage.proBackToDevicesTitle")}
@@ -1407,7 +1423,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />
                 </svg>
               </span>
-            </button>
+            </Button>
 
             {/* Browser-style Display Tabs */}
             <div className="kr-pro-tabs-track" role="tablist">
@@ -1440,7 +1456,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     className={`kr-pro-tab${isSelected ? " active" : ""}`}
                     style={!showTabClose && !showTabPopout ? { paddingRight: 9 } : undefined}
                   >
-                    <button
+                    <Button variant="ghost" size="xs"
                       type="button"
                       className="kr-pro-tab-main"
                       onClick={() => onSelectTarget(host, target)}
@@ -1480,9 +1496,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       <span className="kr-pro-tab-title">
                         {formatTabTitle(t, host, target)}
                       </span>
-                    </button>
+                    </Button>
                     {showTabPopout && (
-                      <button
+                      <Button variant="ghost" size="icon-xs"
                         type="button"
                         className="kr-pro-tab-close"
                         title={t("stage.openDisplayInNewWindowTitle")}
@@ -1493,10 +1509,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         }}
                       >
                         <span style={{ fontSize: 10.5, lineHeight: 1, fontWeight: 700 }}>↗</span>
-                      </button>
+                      </Button>
                     )}
                     {showTabClose && (
-                      <button
+                      <Button variant="ghost" size="icon-xs"
                         type="button"
                         className="kr-pro-tab-close"
                         disabled={isRemovableVirtualTab ? virtualDispBusy : undefined}
@@ -1523,7 +1539,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <line x1="6" y1="6" x2="18" y2="18" />
                           <line x1="18" y1="6" x2="6" y2="18" />
                         </svg>
-                      </button>
+                      </Button>
                     )}
                   </div>
                 );
@@ -1532,7 +1548,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
             {/* 1-Click Quick Monitor Cycle Pill (Ctrl+Alt+M) + Switcher */}
             {activeHost && hostMonitors.length > 1 && (
-              <button
+              <Button variant="ghost" size="xs"
                 type="button"
                 className="kr-pro-badge-pill accent"
                 title={t("stage.quickSwitchMonitorHint")}
@@ -1554,14 +1570,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       })}
                 </span>
                 <span>⟳</span>
-              </button>
+              </Button>
             )}
 
             {/* `+` Switch Display / Device Button */}
             <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-              <button
+              <Button variant="ghost" size="icon-xs"
                 type="button"
                 className={`kr-pro-icon-btn${openMenu === "switcher" ? " active" : ""}`}
+                aria-expanded={openMenu === "switcher"}
                 title={t("stage.proSwitchTargetTitle")}
                 aria-label={t("stage.proSwitchTargetTitle")}
                 onClick={() => {
@@ -1587,7 +1604,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
-              </button>
+              </Button>
 
               {openMenu === "switcher" && (
                 <div className="kr-pro-popover" style={{ left: 0, top: 34, minWidth: 268 }}>
@@ -1609,7 +1626,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           key={`${host.host_id}:${target.id}`}
                           style={{ display: "flex", alignItems: "center", gap: 4 }}
                         >
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-menu-item${active ? " active" : ""}`}
                             style={{ flex: 1, minWidth: 0 }}
@@ -1632,9 +1649,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 ? "✓"
                                 : `${target.resolution[0]}×${target.resolution[1]}`}
                             </span>
-                          </button>
+                          </Button>
                           {canPopoutRow && (
-                            <button
+                            <Button variant="outline" size="sm"
                               type="button"
                               className="kr-btn"
                               title={t("stage.openDisplayInNewWindowTitle")}
@@ -1646,10 +1663,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               }}
                             >
                               ↗
-                            </button>
+                            </Button>
                           )}
                           {isVirt && activeHost?.host_id === host.host_id && (
-                            <button
+                            <Button variant="outline" size="sm"
                               type="button"
                               className="kr-btn"
                               disabled={virtualDispBusy}
@@ -1658,20 +1675,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               onClick={() => handleRemoveVirtualDisplay(target.id)}
                             >
                               ✕
-                            </button>
+                            </Button>
                           )}
                         </div>
                       );
                     })}
                     {canOpenMultiDisplayWindows && (
-                      <button
+                      <Button variant="default" size="sm"
                         type="button"
                         className="kr-btn primary"
                         style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
                         onClick={handleOpenAllDisplaysInSeparateWindows}
                       >
                         <span>{t("stage.openAllDisplaysMultiWindowBtn")}</span>
-                      </button>
+                      </Button>
                     )}
                     {isDesktopTarget &&
                       activeHost &&
@@ -1688,7 +1705,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           <span>{t("stage.virtualDisplaySectionTitle")}</span>
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-mini-toggle${virtualDispHiDpi ? " active" : ""}`}
                             title={t("stage.hiDpiToggleLabel")}
@@ -1698,9 +1715,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.virtualDisplayHiDpiToggle")} {virtualDispHiDpi ? "ON" : "OFF"}
-                          </button>
+                          </Button>
                         </div>
-                        <button
+                        <Button variant="destructive" size="sm"
                           type="button"
                           className={`kr-btn ${activeTarget?.capabilities.desktop?.is_virtual ? "danger" : "primary"}`}
                           disabled={virtualDispBusy}
@@ -1722,9 +1739,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {activeTarget?.capabilities.desktop?.is_virtual
                             ? t("secondDisplay.oneTapDisableBtn")
                             : t("secondDisplay.oneTapEnableBtn")}
-                        </button>
+                        </Button>
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5 }}>
-                          <button
+                          <Button variant="outline" size="sm"
                             type="button"
                             className="kr-btn"
                             disabled={virtualDispBusy}
@@ -1732,8 +1749,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             onClick={() => handleCreateVirtualDisplay(1920, 1080, 60, virtualDispHiDpi)}
                           >
                             + 1080p
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="sm"
                             type="button"
                             className="kr-btn"
                             disabled={virtualDispBusy}
@@ -1741,8 +1758,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             onClick={() => handleCreateVirtualDisplay(2560, 1440, 144, virtualDispHiDpi)}
                           >
                             + 2K 144Hz
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="sm"
                             type="button"
                             className="kr-btn"
                             disabled={virtualDispBusy}
@@ -1750,12 +1767,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             onClick={() => handleCreateVirtualDisplay(3840, 2160, 60, virtualDispHiDpi)}
                           >
                             + 4K
-                          </button>
+                          </Button>
                         </div>
                       </>
                     )}
                     <div className="kr-pro-divider" />
-                    <button
+                    <Button variant="ghost" size="xs"
                       type="button"
                       className="kr-pro-menu-item"
                       onClick={() => {
@@ -1765,7 +1782,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     >
                       <span>{t("stage.proOpenDeviceManager")}</span>
                       <span style={{ opacity: 0.6 }}>↗</span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -1774,8 +1791,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             {/* Live Transport Badge + FPS + RTT + Resolution + Elapsed Timer */}
             {activeHost && activeTarget && transportBadge && (
               <div style={{ position: "relative", display: "flex", alignItems: "center", flexShrink: 0 }}>
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
+                  aria-expanded={openMenu === "signal"}
                   className={`kr-pro-signal-btn${openMenu === "signal" ? " active" : ""}`}
                   title={`${t("kuku.signalPopupTitle")} · ${transportBadge.tooltip}`}
                   onClick={() =>
@@ -1860,7 +1878,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <span className="kr-pro-timer-wrap">
                     <SessionElapsedClock activeSessionKey={activeSessionKey} />
                   </span>
-                </button>
+                </Button>
 
                 {openMenu === "signal" && (
                   <div className="kr-pro-popover" style={{ left: 0, top: 34, width: 320 }}>
@@ -1962,7 +1980,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     </div>
 
-                    <button
+                    <Button variant="outline" size="sm"
                       type="button"
                       className="kr-btn"
                       style={{ width: "100%", height: 30, fontSize: 12, marginTop: 10 }}
@@ -2000,7 +2018,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       }}
                     >
                       {copiedTelem ? t("proHome.telemCopiedToast") : t("proHome.telemCopyAll")}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
@@ -2017,7 +2035,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           {activeHost && activeTarget && (
             <div className="kr-pro-topbar-right">
               {isDesktopTarget && onToggleRelativeMouse && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-badge-pill${relativeMouseLocked ? " accent" : ""}`}
                   title={
@@ -2032,11 +2050,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       ? t("stage.mouseModeLockedShort")
                       : t("stage.mouseModeControllerShort")}
                   </span>
-                </button>
+                </Button>
               )}
 
               {isDesktopTarget && onToggleHandTool && (
-                <button
+                <Button variant="ghost" size="icon-xs"
                   type="button"
                   className={`kr-pro-icon-btn${handToolActive || spacePanHeld ? " active" : ""}`}
                   title={t("stage.handPanBtnTitle")}
@@ -2058,18 +2076,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" />
                     <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
                   </svg>
-                </button>
+                </Button>
               )}
 
               {isDesktopTarget && onChangeStageScaleMode && (
                 <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-                  <button
+                  <Button variant="ghost" size="xs"
                     type="button"
                     className={`kr-pro-badge-pill${
                       openMenu === "scale" || stageScaleMode !== "adaptive" || fitWindowResolution
                         ? " accent"
                         : ""
                     }`}
+                    aria-expanded={openMenu === "scale"}
                     title={t("stage.scaleMenuTitle")}
                     onClick={() =>
                       setOpenMenu((prev) => (prev === "scale" ? "none" : "scale"))
@@ -2086,7 +2105,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         ? `${Math.round(customPhysicalScale * 100)}%`
                         : t("stage.scaleAdaptiveBadge")}
                     </span>
-                  </button>
+                  </Button>
 
                   {openMenu === "scale" && (
                     <div
@@ -2115,38 +2134,38 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                         }}
                       >
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
                           onClick={() => onChangeStageScaleMode("adaptive")}
                         >
                           {t("stage.scaleAdaptiveBtn")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
                           onClick={() => onChangeStageScaleMode("actual_1_1")}
                         >
                           {t("stage.scaleActual1To1Btn")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
                           onClick={() => onChangeStageScaleMode("stretch")}
                         >
                           {t("stage.scaleStretchBtn")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
                           onClick={() => onChangeStageScaleMode("custom")}
                         >
                           {t("stage.scaleCustomBtn")}
-                        </button>
+                        </Button>
                       </div>
 
                       {onToggleOneToOneFullscreen && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${isOneToOneFullscreen ? " active" : ""}`}
                           title={
@@ -2180,7 +2199,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
                           </svg>
                           <span>{t("stage.oneToOneFullscreenMenuBtn")}</span>
-                        </button>
+                        </Button>
                       )}
 
                       <div className="kr-pro-tile-grid-3">
@@ -2189,14 +2208,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             stageScaleMode === "custom" &&
                             Math.abs(customPhysicalScale - preset) < 0.02;
                           return (
-                            <button
+                            <Button variant="outline" size="xs"
                               key={preset}
                               type="button"
                               className={`kr-pro-chip-btn${activePreset ? " active" : ""}`}
                               onClick={() => onChangeCustomPhysicalScale?.(preset)}
                             >
                               {Math.round(preset * 100)}%
-                            </button>
+                            </Button>
                           );
                         })}
                       </div>
@@ -2211,20 +2230,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             )}
                             %
                           </span>
-                          <input
-                            type="range"
+                          <Slider
+                            aria-label={t("desk.screenScale")}
                             min={25}
                             max={300}
                             step={5}
-                            value={Math.round(
+                            value={[Math.round(
                               (stageScaleMode === "custom"
                                 ? customPhysicalScale
                                 : effectivePhysicalScale) * 100
-                            )}
-                            onChange={(e) =>
-                              onChangeCustomPhysicalScale(Number(e.target.value) / 100)
+                            )]}
+                            onValueChange={([next]) =>
+                              onChangeCustomPhysicalScale(next / 100)
                             }
-                            style={{ flex: 1, accentColor: "#6366f1" }}
+                            style={{ flex: 1 }}
                           />
                         </div>
                       )}
@@ -2238,14 +2257,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                               {t("stage.fitWindowResToggleLabel")}
                             </span>
-                            <button
+                            <Button variant="ghost" size="xs"
                               type="button"
                               disabled={!isTargetRunning || switchingDisplayRes}
                               className={`kr-pro-mini-toggle${fitWindowResolution ? " active" : ""}`}
                               onClick={handleToggleFitWindowResolution}
                             >
                               {fitWindowResolution ? "ON" : "OFF"}
-                            </button>
+                            </Button>
                           </div>
                         )}
 
@@ -2254,7 +2273,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                             {t("stage.hiDpiToggleLabel")}
                           </span>
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             disabled={!isTargetRunning || switchingDisplayRes}
                             aria-disabled={isHiDpiUnsupportedOnMonitor || undefined}
@@ -2271,7 +2290,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               : effectiveHiDpiEnabled
                               ? "ON"
                               : "OFF"}
-                          </button>
+                          </Button>
                         </div>
                       )}
 
@@ -2280,13 +2299,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                             {t("stage.minimapToggleLabel")}
                           </span>
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-mini-toggle${minimapEnabled ? " active" : ""}`}
                             onClick={onToggleMinimap}
                           >
                             {minimapEnabled ? "ON" : "OFF"}
-                          </button>
+                          </Button>
                         </div>
                       )}
 
@@ -2309,7 +2328,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               )}
 
               {isDesktopTarget && isStageOverflowing && onToggleMinimap && (
-                <button
+                <Button variant="ghost" size="icon-xs"
                   type="button"
                   className={`kr-pro-icon-btn${minimapEnabled ? " active" : ""}`}
                   title={t("stage.minimapToggleLabel")}
@@ -2329,28 +2348,28 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <rect x="3" y="4" width="18" height="16" rx="2" />
                     <rect x="11" y="11" width="7" height="6" rx="1" />
                   </svg>
-                </button>
+                </Button>
               )}
 
               {viewOnlyMode && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className="kr-pro-badge-pill"
                   onClick={onToggleViewOnlyMode}
                 >
                   {t("stage.proViewOnly")}
-                </button>
+                </Button>
               )}
 
               {!isDesktopTarget && viewport.zoom > 1.01 && onResetViewport && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className="kr-pro-badge-pill"
                   title={t("stage.zoomResetTitle")}
                   onClick={onResetViewport}
                 >
                   {Math.round(viewport.zoom * 100)}% ↺
-                </button>
+                </Button>
               )}
 
               {gamepadConnected && (
@@ -2375,7 +2394,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               )}
 
               {onToggleOneToOneFullscreen && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
                   title={
@@ -2404,11 +2423,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
                   </svg>
                   <span>{t("stage.oneToOneFullscreenBtn")}</span>
-                </button>
+                </Button>
               )}
 
               {onOpenPortMapping && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-badge-pill${portMappingActiveCount > 0 ? " accent" : ""}`}
                   title={t("portMapping.entryBtn")}
@@ -2430,10 +2449,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       {portMappingActiveCount}
                     </span>
                   )}
-                </button>
+                </Button>
               )}
 
-              <button
+              <Button variant="ghost" size="icon-xs"
                 type="button"
                 className={`kr-pro-icon-btn${topBarMode === "pinned" ? " active" : ""}`}
                 title={
@@ -2479,9 +2498,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
                   </svg>
                 )}
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="icon-xs"
                 type="button"
                 className={`kr-pro-icon-btn${isLockedHidden ? " active" : ""}`}
                 title={t("stage.topBarLockHideBtnTitle")}
@@ -2503,9 +2522,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
                   <line x1="1" y1="1" x2="23" y2="23" />
                 </svg>
-              </button>
+              </Button>
 
-              <button
+              <Button variant="ghost" size="icon-xs"
                 type="button"
                 className="kr-pro-icon-btn"
                 title={isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
@@ -2539,11 +2558,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
                   </svg>
                 )}
-              </button>
+              </Button>
 
-              <button
+              <Button variant="default" size="xs"
                 type="button"
                 className={`kr-pro-control-btn${openMenu === "control" ? " active" : ""}`}
+                aria-expanded={openMenu === "control"}
                 title={t("stage.proControlCenterTooltip")}
                 onClick={() =>
                   setOpenMenu((prev) => (prev === "control" ? "none" : "control"))
@@ -2565,22 +2585,28 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <circle cx="16" cy="17" r="1.3" fill="currentColor" />
                 </svg>
                 <span>{t("stage.proControlCenterBtn")}</span>
-              </button>
+              </Button>
 
               {/* KuKu Pro Desktop Control Center Popover */}
               {openMenu === "control" && (
-                <div className="kr-pro-popover kr-pro-control-popover">
+                <Tabs defaultValue="picture" className="kr-pro-popover kr-pro-control-popover ku-stage-panel">
+                  <TabsList aria-label={t("stage.proControlCenterBtn")} className="w-full">
+                    <TabsTrigger value="picture">{t("desk.stagePicture")}</TabsTrigger>
+                    <TabsTrigger value="pointer">{t("desk.stagePointer")}</TabsTrigger>
+                    <TabsTrigger value="keys">{t("desk.stageKeys")}</TabsTrigger>
+                    <TabsTrigger value="privacy">{t("desk.stagePrivacy")}</TabsTrigger>
+                  </TabsList>
                   {/* 1. Stream Quality & FPS */}
-                  <section className="kr-pro-cc-section">
+                  <TabsContent forceMount value="picture" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionStream")}</span>
-                      <button
+                      <Button variant="ghost" size="xs"
                         type="button"
                         className={`kr-pro-mini-toggle${showHudStats ? " active" : ""}`}
                         onClick={onToggleShowHudStats}
                       >
                         {t("stage.proHudStatsToggle")}
-                      </button>
+                      </Button>
                     </div>
 
                     <div className="kr-pro-seg-row">
@@ -2622,7 +2648,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           },
                         ]
                       ).map((q) => (
-                        <button
+                        <Button variant="ghost" size="xs"
                           key={q.id}
                           type="button"
                           disabled={!isTargetRunning}
@@ -2630,19 +2656,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           onClick={() => applyPreset(q.id)}
                         >
                           {q.label}
-                        </button>
+                        </Button>
                       ))}
                     </div>
 
                     <div className="kr-pro-seg-row">
-                      <button
+                      <Button variant="ghost" size="xs"
                         type="button"
                         disabled={!isTargetRunning}
                         className={`kr-pro-seg-btn${fpsAuto ? " active" : ""}`}
                         onClick={() => onChangeTargetFps?.(null)}
                       >
                         {t("stage.fpsDynamicShort")}
-                      </button>
+                      </Button>
                       {([30, 60, 90, 120, 144] as const).map((fpsVal) => {
                         const fpsList = [30, 60, 90, 120, 144] as const;
                         const activeFpsChip = fpsList.reduce((best, cur) =>
@@ -2650,7 +2676,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         );
                         const isChipActive = !fpsAuto && activeFpsChip === fpsVal;
                         return (
-                          <button
+                          <Button variant="ghost" size="xs"
                             key={fpsVal}
                             type="button"
                             disabled={!isTargetRunning}
@@ -2658,7 +2684,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             onClick={() => onChangeTargetFps?.(fpsVal)}
                           >
                             {fpsVal}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -2726,7 +2752,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             ];
                             return (
                               <KrSelect
-                                ariaLabel="host-display-resolution"
+                                ariaLabel={t("stage.proHostDisplayResLabel")}
                                 className="kr-input"
                                 disabled={!isTargetRunning || switchingDisplayRes}
                                 value={selectVal}
@@ -2774,14 +2800,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               })()}
                             </span>
                             {onClearDisplayResolutionPolicy && (
-                              <button
+                              <Button variant="ghost" size="xs"
                                 type="button"
                                 className="kr-pro-mini-toggle"
                                 onClick={onClearDisplayResolutionPolicy}
                                 style={{ height: 20, padding: "0 7px", fontSize: 10.5 }}
                               >
                                 {t("stage.resScopeClearRuleBtn")}
-                              </button>
+                              </Button>
                             )}
                           </div>
                         )}
@@ -2791,7 +2817,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                               {t("stage.fitWindowResToggleLabel")}
                             </span>
-                            <button
+                            <Button variant="ghost" size="xs"
                               type="button"
                               aria-label="toggle-fit-window-resolution"
                               disabled={!isTargetRunning || switchingDisplayRes}
@@ -2799,7 +2825,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               onClick={handleToggleFitWindowResolution}
                             >
                               {fitWindowResolution ? "ON" : "OFF"}
-                            </button>
+                            </Button>
                           </div>
                         )}
 
@@ -2808,7 +2834,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                               {t("stage.hiDpiToggleLabel")}
                             </span>
-                            <button
+                            <Button variant="ghost" size="xs"
                               type="button"
                               aria-label="toggle-host-hidpi"
                               disabled={!isTargetRunning || switchingDisplayRes}
@@ -2826,7 +2852,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 : effectiveHiDpiEnabled
                                 ? "ON"
                                 : "OFF"}
-                            </button>
+                            </Button>
                           </div>
                         )}
                       </>
@@ -2838,7 +2864,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {t("stage.proBitrateCapLabel")}
                         </span>
                         <KrSelect
-                          ariaLabel="custom-bitrate"
+                          ariaLabel={t("stage.proBitrateCapLabel")}
                           className="kr-input"
                           disabled={!isTargetRunning}
                           value={customBitrateMbps != null ? String(customBitrateMbps) : ""}
@@ -2869,21 +2895,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         />
                       </div>
                     )}
-                  </section>
-
-                  <div className="kr-pro-divider" />
+                  </TabsContent>
 
                   {/* 2. Pointer & Input Mode */}
-                  <section className="kr-pro-cc-section">
+                  <TabsContent forceMount value="pointer" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionInput")}</span>
-                      <button
+                      <Button variant="ghost" size="xs"
                         type="button"
                         className={`kr-pro-mini-toggle${floatingBallEnabled ? " active" : ""}`}
                         onClick={handleToggleFloatingBall}
                       >
                         {t("proHome.floatingBallToggle")}
-                      </button>
+                      </Button>
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                       <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
@@ -2901,20 +2925,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             },
                           ]
                         ).map((opt) => (
-                          <button
+                          <Button variant="ghost" size="xs"
                             key={opt.id}
                             type="button"
                             className={`kr-pro-seg-btn${topBarMode === opt.id ? " active" : ""}`}
                             onClick={() => handleSelectTopBarMode(opt.id)}
                           >
                             {opt.label}
-                          </button>
+                          </Button>
                         ))}
                       </div>
                     </div>
                     {isDesktopTarget && onToggleRelativeMouse && (
                       <div className="kr-pro-seg-row">
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${!relativeMouseLocked ? " active" : ""}`}
                           onClick={() => {
@@ -2924,8 +2948,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           {t("stage.mouseModeControllerShort")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-seg-btn${relativeMouseLocked ? " active" : ""}`}
                           onClick={() => {
@@ -2936,7 +2960,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           {t("stage.mouseModeLockedShort")}
-                        </button>
+                        </Button>
                       </div>
                     )}
                     {isDesktopTarget && onChangeStageScaleMode && (
@@ -2948,34 +2972,34 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                           }}
                         >
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-seg-btn${stageScaleMode === "adaptive" ? " active" : ""}`}
                             onClick={() => onChangeStageScaleMode("adaptive")}
                           >
                             {t("stage.scaleAdaptiveBtn")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
                             onClick={() => onChangeStageScaleMode("actual_1_1")}
                           >
                             {t("stage.scaleActual1To1Btn")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-seg-btn${stageScaleMode === "stretch" ? " active" : ""}`}
                             onClick={() => onChangeStageScaleMode("stretch")}
                           >
                             {t("stage.scaleStretchBtn")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
                             onClick={() => onChangeStageScaleMode("custom")}
                           >
                             {t("stage.scaleCustomBtn")}
-                          </button>
+                          </Button>
                         </div>
                         {stageScaleMode === "custom" && onChangeCustomPhysicalScale && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -2983,14 +3007,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               {STAGE_CUSTOM_SCALE_PRESETS.map((preset) => {
                                 const activePreset = Math.abs(customPhysicalScale - preset) < 0.02;
                                 return (
-                                  <button
+                                  <Button variant="outline" size="xs"
                                     key={preset}
                                     type="button"
                                     className={`kr-pro-chip-btn${activePreset ? " active" : ""}`}
                                     onClick={() => onChangeCustomPhysicalScale(preset)}
                                   >
                                     {Math.round(preset * 100)}%
-                                  </button>
+                                  </Button>
                                 );
                               })}
                             </div>
@@ -2998,16 +3022,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               <span style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 42 }}>
                                 {Math.round(customPhysicalScale * 100)}%
                               </span>
-                              <input
-                                type="range"
+                              <Slider
+                                aria-label={t("desk.screenScale")}
                                 min={25}
                                 max={300}
                                 step={5}
-                                value={Math.round(customPhysicalScale * 100)}
-                                onChange={(e) =>
-                                  onChangeCustomPhysicalScale(Number(e.target.value) / 100)
+                                value={[Math.round(customPhysicalScale * 100)]}
+                                onValueChange={([next]) =>
+                                  onChangeCustomPhysicalScale(next / 100)
                                 }
-                                style={{ flex: 1, accentColor: "#6366f1" }}
+                                style={{ flex: 1 }}
                               />
                             </div>
                           </div>
@@ -3019,20 +3043,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                           {t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
                         </span>
-                        <input
-                          type="range"
+                        <Slider
+                          aria-label={t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
                           min={0.4}
                           max={3.0}
                           step={0.1}
-                          value={pointerSpeed}
-                          onChange={(e) => onChangePointerSpeed(Number(e.target.value))}
-                          style={{ width: 128, accentColor: "#6366f1" }}
+                          value={[pointerSpeed]}
+                          onValueChange={([next]) => onChangePointerSpeed(next)}
+                          style={{ width: 128 }}
                         />
                       </div>
                     )}
                     <div className="kr-pro-tile-grid-2">
                       {onToggleOneToOneFullscreen && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${isOneToOneFullscreen ? " active" : ""}`}
                           title={
@@ -3046,37 +3070,37 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           {t("stage.oneToOneFullscreenMenuBtn")}
-                        </button>
+                        </Button>
                       )}
 
                       {isDesktopTarget && onToggleHandTool && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${handToolActive || spacePanHeld ? " active" : ""}`}
                           onClick={onToggleHandTool}
                         >
                           {t("stage.handPanTileBtn")}
-                        </button>
+                        </Button>
                       )}
 
                       {isDesktopTarget && onToggleMinimap && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${minimapEnabled ? " active" : ""}`}
                           onClick={onToggleMinimap}
                         >
                           {t("stage.minimapToggleLabel")}
-                        </button>
+                        </Button>
                       )}
 
                       {onToggleViewOnlyMode && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${viewOnlyMode ? " active" : ""}`}
                           onClick={onToggleViewOnlyMode}
                         >
                           {t("stage.proViewOnly")}
-                        </button>
+                        </Button>
                       )}
 
                       {isDesktopTarget && onToggleSmartMacWinMap ? (() => {
@@ -3095,18 +3119,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             ? "stage.proSmartKeymapSwapDesc"
                             : "stage.proSmartKeymapDirectDesc";
                         return (
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
                             title={t(keymapDescKey)}
                             onClick={onToggleSmartMacWinMap}
                           >
                             {t(keymapLabelKey)}
-                          </button>
+                          </Button>
                         );
                       })() : (
                         onToggleKeymapMaster && (
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-tile-btn${activeKeymap ? " active" : ""}`}
                             onClick={onToggleKeymapMaster}
@@ -3114,46 +3138,46 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {activeKeymap
                               ? t("drawer.activeKeymapBtn")
                               : t("drawer.activateKeymapBtn")}
-                          </button>
+                          </Button>
                         )
                       )}
 
                       {isDesktopTarget && onToggleCaptureSystemShortcuts && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${captureSystemShortcuts ? " active" : ""}`}
                           title={t("stage.proSystemKeyGrabDesc")}
                           onClick={onToggleCaptureSystemShortcuts}
                         >
                           {t("stage.proSystemKeyGrab")}
-                        </button>
+                        </Button>
                       )}
 
                       {onToggleTrackpadGesturePassthrough && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-tile-btn${trackpadGesturePassthrough ? " active" : ""}`}
                           title={t("stage.proTrackpadPassthroughDesc")}
                           onClick={onToggleTrackpadGesturePassthrough}
                         >
                           {t("stage.proTrackpadPassthrough")}
-                        </button>
+                        </Button>
                       )}
 
                       {isDesktopTarget &&
                         activeTarget?.capabilities.desktop?.supports_hide_host_cursor !== false &&
                         onToggleHostCursorHidden && (
-                          <button
+                          <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-tile-btn${hostCursorHidden ? " active" : ""}`}
                             title={t("stage.hideHostCursorDesc")}
                             onClick={onToggleHostCursorHidden}
                           >
                             {t("stage.hideHostCursorBtn")}
-                          </button>
+                          </Button>
                         )}
 
-                      <button
+                      <Button variant="ghost" size="xs"
                         type="button"
                         className={`kr-pro-tile-btn${cssRotated90 ? " active" : ""}`}
                         onClick={() => {
@@ -3165,31 +3189,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         }}
                       >
                         {t("stage.proRotate90")}
-                      </button>
+                      </Button>
                     </div>
-                  </section>
-
-                  <div className="kr-pro-divider" />
+                  </TabsContent>
 
                   {/* 3. Quick System Shortcuts */}
-                  <section className="kr-pro-cc-section">
+                  <TabsContent forceMount value="keys" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionShortcuts")}</span>
                       {isDesktopTarget && (onToggleStickyModifier || onTapVirtualHidKey) && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-mini-toggle${virtualKeysOpen ? " active" : ""}`}
                           onClick={() => setVirtualKeysOpen((v) => !v)}
                         >
                           {t("stage.proVirtualKeysToggle")}
-                        </button>
+                        </Button>
                       )}
                     </div>
 
                     {isDesktopTarget ? (
                       <>
                         <div className="kr-pro-tile-grid-3">
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3200,8 +3222,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {isMacTarget
                               ? t("stage.desktopSpotlight")
                               : t("stage.desktopTaskMgr")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3210,8 +3232,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.desktopSwitchApp")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3220,10 +3242,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.desktopShowDesktop")}
-                          </button>
+                          </Button>
                           {isMacTarget && (
                             <>
-                              <button
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3232,8 +3254,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macSpaceLeft")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3242,8 +3264,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macMissionControl")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3252,8 +3274,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macSpaceRight")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3262,8 +3284,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macAppExpose")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3272,8 +3294,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macLaunchpad")}
-                              </button>
-                              <button
+                              </Button>
+                              <Button variant="outline" size="xs"
                                 type="button"
                                 className="kr-pro-chip-btn"
                                 onClick={() => {
@@ -3282,10 +3304,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {t("stage.macInputSource")}
-                              </button>
+                              </Button>
                             </>
                           )}
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3294,8 +3316,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.desktopLockScreen")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3304,8 +3326,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.proCtrlAltDel")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button variant="outline" size="xs"
                             type="button"
                             className="kr-pro-chip-btn"
                             onClick={() => {
@@ -3314,7 +3336,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             }}
                           >
                             {t("stage.proWakeScreen")}
-                          </button>
+                          </Button>
                         </div>
 
                         {virtualKeysOpen && (
@@ -3326,7 +3348,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 { bit: 0x04, label: "Alt" },
                                 { bit: 0x08, label: isMacTarget ? "Cmd" : "Win" },
                               ].map((m) => (
-                                <button
+                                <Button variant="ghost" size="xs"
                                   key={m.bit}
                                   type="button"
                                   className={`kr-pro-vkey-btn${
@@ -3335,7 +3357,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                   onClick={() => onToggleStickyModifier(m.bit)}
                                 >
                                   {m.label}
-                                </button>
+                                </Button>
                               ))}
                             {onTapVirtualHidKey &&
                               [
@@ -3348,66 +3370,66 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 { u: 0x51, l: "↓" },
                                 { u: 0x4f, l: "→" },
                               ].map((k) => (
-                                <button
+                                <Button variant="ghost" size="xs"
                                   key={k.u}
                                   type="button"
                                   className="kr-pro-vkey-btn"
                                   onClick={() => onTapVirtualHidKey(k.u)}
                                 >
                                   {k.l}
-                                </button>
+                                </Button>
                               ))}
                           </div>
                         )}
                       </>
                     ) : (
                       <div className="kr-pro-tile-grid-3">
-                        <button
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("back")}
                         >
                           {t("stage.navBack")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("home")}
                         >
                           {t("stage.navHome")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("recents")}
                         >
                           {t("stage.navRecents")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("vol_up")}
                         >
                           {t("stage.navVolUp")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("vol_down")}
                         >
                           {t("stage.navVolDown")}
-                        </button>
-                        <button
+                        </Button>
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => onSendNav("wake")}
                         >
                           {t("stage.proWakeScreen")}
-                        </button>
+                        </Button>
                         {onStopTarget &&
                           isTargetRunning &&
                           activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                            <button
+                            <Button variant="outline" size="xs"
                               type="button"
                               className="kr-pro-chip-btn"
                               onClick={() => {
@@ -3416,32 +3438,30 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               }}
                             >
                               {t("hosts.stopTarget")}
-                            </button>
+                            </Button>
                           )}
                       </div>
                     )}
-                  </section>
-
-                  <div className="kr-pro-divider" />
+                  </TabsContent>
 
                   {/* 4. Collaboration & Privacy Tools */}
-                  <section className="kr-pro-cc-section">
+                  <TabsContent forceMount value="privacy" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionTools")}</span>
                       {onToggleAutoClipboard && (
-                        <button
+                        <Button variant="ghost" size="xs"
                           type="button"
                           className={`kr-pro-mini-toggle${autoClipboard ? " active" : ""}`}
                           onClick={onToggleAutoClipboard}
                         >
                           {t("stage.autoClipBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
 
                     <div className="kr-pro-tile-grid-3">
                       {onOpenFileTransfer && (
-                        <button
+                        <Button variant="outline" size="xs"
                           type="button"
                           className="kr-pro-chip-btn"
                           onClick={() => {
@@ -3450,10 +3470,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           {t("stage.proFileTransferBtn")}
-                        </button>
+                        </Button>
                       )}
                       {onOpenPortMapping && (
-                        <button
+                        <Button variant="outline" size="xs"
                           type="button"
                           className={`kr-pro-chip-btn${portMappingActiveCount > 0 ? " active" : ""}`}
                           onClick={() => {
@@ -3463,26 +3483,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         >
                           {t("portMapping.entryBtn")}
                           {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
-                        </button>
+                        </Button>
                       )}
-                      <button
+                      <Button variant="outline" size="xs"
                         type="button"
                         className="kr-pro-chip-btn"
                         onClick={onPushClipboard}
                       >
                         {t("stage.pushClipBtn")}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="xs"
                         type="button"
                         className="kr-pro-chip-btn"
                         onClick={onPullClipboard}
                       >
                         {t("stage.pullClipBtn")}
-                      </button>
+                      </Button>
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      <input
+                      <Input
                         className="kr-input"
                         style={{ flex: 1, minWidth: 0, height: 29, fontSize: 12 }}
                         value={quickTextInput}
@@ -3494,7 +3514,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         }}
                         placeholder={t("stage.textInputPlaceholder")}
                       />
-                      <button
+                      <Button variant="default" size="sm"
                         type="button"
                         className="kr-btn primary"
                         style={{ height: 29, minHeight: 29, padding: "0 10px", fontSize: 12 }}
@@ -3502,46 +3522,46 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         onClick={onSendText}
                       >
                         {t("stage.sendTextBtn")}
-                      </button>
+                      </Button>
                     </div>
 
                     {isDesktopTarget && (
                       <div className="kr-pro-tile-grid-3">
                         {onToggleRemoteAudio && (
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-chip-btn${remoteAudioEnabled ? " active" : ""}`}
                             onClick={onToggleRemoteAudio}
                           >
                             {remoteAudioEnabled ? t("kuku.remoteAudioOn") : t("kuku.remoteAudioOff")}
-                          </button>
+                          </Button>
                         )}
                         {onToggleHostMuted && (
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-chip-btn${hostMuted ? " active" : ""}`}
                             onClick={onToggleHostMuted}
                           >
                             {t("stage.proHostMute")}
-                          </button>
+                          </Button>
                         )}
                         {onToggleBlackout && (
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-chip-btn${blackoutEnabled ? " active" : ""}`}
                             onClick={onToggleBlackout}
                           >
                             {t("stage.proPrivacyBlackout")}
-                          </button>
+                          </Button>
                         )}
                         {onToggleLockHostOnExit && (
-                          <button
+                          <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-chip-btn${lockHostOnExit ? " active" : ""}`}
                             onClick={onToggleLockHostOnExit}
                           >
                             {t("stage.proLockOnExit")}
-                          </button>
+                          </Button>
                         )}
                       </div>
                     )}
@@ -3699,7 +3719,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           )}
 
                           <div style={{ display: "flex", gap: 6 }}>
-                            <button
+                            <Button variant="outline" size="sm"
                               type="button"
                               className="kr-btn"
                               style={{ flex: 1, height: 26, minHeight: 26, fontSize: 11, padding: "0 8px" }}
@@ -3723,9 +3743,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               }}
                             >
                               {checkingHostOta ? t("stage.hostOtaChecking") : t("stage.hostOtaCheckBtn")}
-                            </button>
+                            </Button>
                             {hasUpdate && (
-                              <button
+                              <Button variant="default" size="sm"
                                 type="button"
                                 className="kr-btn primary"
                                 style={{ flex: 1, height: 26, minHeight: 26, fontSize: 11, padding: "0 8px" }}
@@ -3746,27 +3766,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 {otaActive ? t("stage.hostOtaUpdatingBtn") : t("stage.hostOtaUpdateNowBtn")}
-                              </button>
+                              </Button>
                             )}
                           </div>
                         </div>
                       );
                     })()}
-
-                    {onDisconnectSession && (
-                      <button
-                        type="button"
-                        className="kr-pro-disconnect-btn"
-                        onClick={() => {
-                          setOpenMenu("none");
-                          onDisconnectSession();
-                        }}
-                      >
-                        {t("stage.proDisconnectBtn")}
-                      </button>
-                    )}
-                  </section>
-                </div>
+                  </TabsContent>
+                  {onDisconnectSession && (
+                    <Button variant="destructive" size="xs"
+                      type="button"
+                      className="kr-pro-disconnect-btn"
+                      onClick={() => {
+                        setOpenMenu("none");
+                        onDisconnectSession();
+                      }}
+                    >
+                      {t("stage.proDisconnectBtn")}
+                    </Button>
+                  )}
+                </Tabs>
               )}
             </div>
           )}
@@ -3787,25 +3806,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             {t("proHome.viewModeBarLabel")}
           </span>
           <span className="kr-pro-vm-sep" />
-          <button
+          <Button variant="ghost" size="xs"
             type="button"
             className="kr-pro-vm-btn primary"
             onClick={() => onToggleViewOnlyMode?.()}
           >
             {t("proHome.viewModeResumeCtrl")}
-          </button>
+          </Button>
           {viewport.zoom > 1.01 && onResetViewport && (
-            <button type="button" className="kr-pro-vm-btn" onClick={onResetViewport}>
+            <Button variant="ghost" size="xs" type="button" className="kr-pro-vm-btn" onClick={onResetViewport}>
               {t("proHome.viewModeReset")}
-            </button>
+            </Button>
           )}
-          <button
+          <Button variant="ghost" size="xs"
             type="button"
             className="kr-pro-vm-btn"
             onClick={() => setViewBarHidden(true)}
           >
             × {t("proHome.viewModeHide")}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -3825,7 +3844,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           {floatingBallExpanded && (
             <div className="kr-pro-fb-bar">
               {isLockedHidden ? (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className="kr-pro-fb-item active"
                   onClick={() => {
@@ -3834,10 +3853,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   }}
                 >
                   <span>{t("proHome.fbRestoreTopBar")}</span>
-                </button>
+                </Button>
               ) : (
                 isOverlayMode && (
-                  <button
+                  <Button variant="ghost" size="xs"
                     type="button"
                     className={`kr-pro-fb-item${overlayBarVisible ? " active" : ""}`}
                     onClick={() => {
@@ -3847,26 +3866,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     }}
                   >
                     <span>{t("proHome.fbExpandTopBar")}</span>
-                  </button>
+                  </Button>
                 )
               )}
-              <button
+              <Button variant="ghost" size="xs"
                 type="button"
                 className="kr-pro-fb-item"
                 onClick={onToggleFullscreen}
               >
                 <span>{t("proHome.fbScreens")}</span>
-              </button>
+              </Button>
               {isDesktopTarget && onToggleHostMuted && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-fb-item${hostMuted ? " active" : ""}`}
                   onClick={onToggleHostMuted}
                 >
                   <span>{t("proHome.fbMute")}</span>
-                </button>
+                </Button>
               )}
-              <button
+              <Button variant="ghost" size="xs"
                 type="button"
                 className="kr-pro-fb-item"
                 onClick={() =>
@@ -3880,34 +3899,34 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 }
               >
                 <span>{t("proHome.fbQuality")}</span>
-              </button>
+              </Button>
               {isDesktopTarget && onToggleRelativeMouse && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-fb-item${relativeMouseLocked ? " active" : ""}`}
                   onClick={onToggleRelativeMouse}
                 >
                   <span>{t("proHome.fbMouse")}</span>
-                </button>
+                </Button>
               )}
-              <button
+              <Button variant="ghost" size="xs"
                 type="button"
                 className={`kr-pro-fb-item${viewOnlyMode ? " active" : ""}`}
                 onClick={() => onToggleViewOnlyMode?.()}
               >
                 <span>{t("proHome.fbViewOnly")}</span>
-              </button>
+              </Button>
               {onOpenFileTransfer && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className="kr-pro-fb-item"
                   onClick={onOpenFileTransfer}
                 >
                   <span>{t("proHome.fbFiles")}</span>
-                </button>
+                </Button>
               )}
               {onOpenPortMapping && (
-                <button
+                <Button variant="ghost" size="xs"
                   type="button"
                   className={`kr-pro-fb-item${portMappingActiveCount > 0 ? " active" : ""}`}
                   onClick={() => {
@@ -3919,9 +3938,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     {t("portMapping.entryBtn")}
                     {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
                   </span>
-                </button>
+                </Button>
               )}
-              <button
+              <Button variant="ghost" size="xs"
                 type="button"
                 className="kr-pro-fb-item"
                 onClick={() => {
@@ -3934,11 +3953,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 }}
               >
                 <span>⋯ {t("proHome.fbMore")}</span>
-              </button>
+              </Button>
             </div>
           )}
 
-          <button
+          <Button variant="ghost" size="xs"
             type="button"
             className={`kr-pro-floating-ball${floatingBallExpanded ? " open" : ""}`}
             onPointerDown={(e) => {
@@ -3999,7 +4018,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 boxShadow: `0 0 8px ${signalColor}`,
               }}
             />
-          </button>
+          </Button>
         </div>
       )}
     </>

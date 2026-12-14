@@ -1,3 +1,7 @@
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
 import { useI18n } from "../i18n";
@@ -429,7 +433,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               {t("portMapping.editorSubtitleDevice", { device: deviceName || deviceId })}
             </div>
           </div>
-          <button
+          <Button variant="ghost" size="sm"
             type="button"
             className="kr-modal-close-btn"
             aria-label={t("common.close")}
@@ -437,7 +441,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
             onClick={onClose}
           >
             ✕
-          </button>
+          </Button>
         </div>
 
         {isDuplicate && (
@@ -456,9 +460,9 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
         <div className="kr-pm-field">
           <label className="kr-pm-label">{t("portMapping.editorModeLabel")}</label>
           <div className="kr-pm-mode-grid">
-            <button
+            <Button variant={mode === "tcp" ? "default" : "outline"} size="sm"
               type="button"
-              className={`kr-btn ${mode === "tcp" ? "primary" : ""}`}
+              aria-pressed={mode === "tcp"}
               disabled={saving}
               onClick={() => {
                 setMode("tcp");
@@ -467,10 +471,10 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               }}
             >
               {t("portMapping.editorModeTcp")}
-            </button>
-            <button
+            </Button>
+            <Button variant={mode === "socks5" ? "default" : "outline"} size="sm"
               type="button"
-              className={`kr-btn ${mode === "socks5" ? "primary" : ""}`}
+              aria-pressed={mode === "socks5"}
               disabled={saving}
               onClick={() => {
                 setMode("socks5");
@@ -484,7 +488,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               }}
             >
               {t("portMapping.editorModeSocks5")}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -493,7 +497,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
           <span className="kr-pm-label">{t("portMapping.editorPresetsLabel")}</span>
           <div className="kr-pm-preset-chips">
             {PORT_MAPPING_PRESETS.map((preset) => (
-              <button
+              <Button variant="ghost" size="sm"
                 key={preset.tag}
                 type="button"
                 className={`kr-pm-chip ${presetTag === preset.tag ? "is-active" : ""}`}
@@ -501,7 +505,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
                 onClick={() => handleApplyPreset(preset)}
               >
                 {preset.label}
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -511,10 +515,10 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
           <label className="kr-pm-label" htmlFor="kr-pm-rule-name">
             {t("portMapping.editorNameLabel")}
           </label>
-          <input
+          <Input
             id="kr-pm-rule-name"
             type="text"
-            className={`kr-input ${fieldErrors.name ? "kr-pm-input-invalid" : ""}`}
+            className={`${fieldErrors.name ? "kr-pm-input-invalid" : ""}`}
             maxLength={40}
             value={name}
             placeholder={t("portMapping.editorNamePlaceholder")}
@@ -535,14 +539,14 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
             {t("portMapping.editorLocalPortLabel")}
           </label>
           <div className="kr-pm-input-row">
-            <input
+            <Input
               ref={localPortInputRef}
               id="kr-pm-local-port"
               type="number"
               min={1}
               max={65535}
               inputMode="numeric"
-              className={`kr-input ${fieldErrors.localPort ? "kr-pm-input-invalid" : ""}`}
+              className={`${fieldErrors.localPort ? "kr-pm-input-invalid" : ""}`}
               value={localPort}
               placeholder={t("portMapping.editorLocalPortPlaceholder")}
               disabled={saving}
@@ -553,16 +557,16 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
                 }
               }}
             />
-            <button
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               disabled={saving || pickingPort}
               onClick={() => {
                 void handlePickFreePort();
               }}
             >
               {t("portMapping.editorPickFreePortBtn")}
-            </button>
+            </Button>
           </div>
           {fieldErrors.localPort && (
             <div className="kr-pm-field-error">{fieldErrors.localPort}</div>
@@ -576,10 +580,10 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               <label className="kr-pm-label" htmlFor="kr-pm-target-host">
                 {t("portMapping.editorTargetHostLabel")}
               </label>
-              <input
+              <Input
                 id="kr-pm-target-host"
                 type="text"
-                className={`kr-input ${fieldErrors.targetHost ? "kr-pm-input-invalid" : ""}`}
+                className={`${fieldErrors.targetHost ? "kr-pm-input-invalid" : ""}`}
                 value={targetHost}
                 placeholder={t("portMapping.editorTargetHostPlaceholder")}
                 disabled={saving}
@@ -600,13 +604,13 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               <label className="kr-pm-label" htmlFor="kr-pm-target-port">
                 {t("portMapping.editorTargetPortLabel")}
               </label>
-              <input
+              <Input
                 id="kr-pm-target-port"
                 type="number"
                 min={1}
                 max={65535}
                 inputMode="numeric"
-                className={`kr-input ${fieldErrors.targetPort ? "kr-pm-input-invalid" : ""}`}
+                className={`${fieldErrors.targetPort ? "kr-pm-input-invalid" : ""}`}
                 value={targetPort}
                 placeholder={t("portMapping.editorTargetPortPlaceholder")}
                 disabled={saving}
@@ -636,9 +640,9 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
         {/* Probe connectivity inline result (TCP + connected) */}
         {mode === "tcp" && isConnected && (
           <div className="kr-pm-probe-bar">
-            <button
+            <Button
               type="button"
-              className="kr-btn"
+              variant="outline" size="sm"
               disabled={saving || probing}
               onClick={() => {
                 void handleProbeTarget();
@@ -647,7 +651,7 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
               {probing
                 ? t("portMapping.editorTestingConnBtn")
                 : t("portMapping.editorTestConnBtn")}
-            </button>
+            </Button>
             {probeResult && (
               <span
                 className={`kr-pm-probe-status ${
@@ -674,20 +678,18 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
         {/* Checkboxes */}
         <div className="kr-pm-checkbox-box">
           <label className="kr-pm-checkbox-row">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={enabled}
               disabled={saving}
-              onChange={(e) => setEnabled(e.target.checked)}
+              onCheckedChange={(checked) => setEnabled(checked === true)}
             />
             <span>{t("portMapping.editorEnabledLabel")}</span>
           </label>
           <label className="kr-pm-checkbox-row">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={autoStart}
               disabled={saving}
-              onChange={(e) => setAutoStart(e.target.checked)}
+              onCheckedChange={(checked) => setAutoStart(checked === true)}
             />
             <span>{t("portMapping.editorAutoStartLabel")}</span>
           </label>
@@ -695,47 +697,48 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
 
         {/* Collapsible advanced settings */}
         <div className="kr-pm-advanced">
-          <button
+          <Button variant="ghost" size="sm"
             type="button"
             className="kr-pm-advanced-toggle"
             onClick={() => setAdvancedOpen((prev) => !prev)}
           >
             <span>{advancedOpen ? "▾" : "▸"}</span>
             <span>{t("portMapping.editorAdvancedToggle")}</span>
-          </button>
+          </Button>
           {advancedOpen && (
             <div className="kr-pm-advanced-body">
               <div className="kr-pm-field">
                 <label className="kr-pm-label" htmlFor="kr-pm-bind-ip">
                   {t("portMapping.editorBindIpLabel")}
                 </label>
-                <select
-                  id="kr-pm-bind-ip"
-                  className="kr-input"
+                <Select
                   value={bindIp}
                   disabled={saving}
-                  onChange={(e) => {
-                    setBindIp(e.target.value);
+                  onValueChange={value => {
+                    setBindIp(value);
                     if (fieldErrors.localPort) {
                       setFieldErrors((prev) => ({ ...prev, localPort: undefined }));
                     }
                   }}
                 >
-                  <option value="127.0.0.1">127.0.0.1 (IPv4 Loopback)</option>
-                  <option value="::1">::1 (IPv6 Loopback)</option>
-                </select>
+                  <SelectTrigger id="kr-pm-bind-ip" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent className="z-[104]">
+                    <SelectItem value="127.0.0.1">127.0.0.1 (IPv4 Loopback)</SelectItem>
+                    <SelectItem value="::1">::1 (IPv6 Loopback)</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
               <div className="kr-pm-field">
                 <label className="kr-pm-label" htmlFor="kr-pm-max-streams">
                   {t("portMapping.editorMaxStreamsLabel")}
                 </label>
-                <input
+                <Input
                   id="kr-pm-max-streams"
                   type="number"
                   min={1}
                   max={64}
                   inputMode="numeric"
-                  className={`kr-input ${fieldErrors.maxStreams ? "kr-pm-input-invalid" : ""}`}
+                  className={`${fieldErrors.maxStreams ? "kr-pm-input-invalid" : ""}`}
                   value={maxStreams}
                   disabled={saving}
                   onChange={(e) => {
@@ -760,24 +763,24 @@ export function PortMappingRuleEditorModal(props: PortMappingRuleEditorModalProp
         )}
 
         <div className="kr-pm-modal-footer">
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={saving}
             onClick={onClose}
           >
             {t("common.cancel")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className="kr-btn primary"
+            size="sm"
             disabled={saving}
             onClick={() => {
               void handleSave();
             }}
           >
             {saving ? t("portMapping.editorSavingBtn") : t("portMapping.editorSaveBtn")}
-          </button>
+          </Button>
         </div>
       </div>
     </div>

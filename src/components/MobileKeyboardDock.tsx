@@ -1,3 +1,6 @@
+import { X } from "lucide-react";
+import { panelNavigation } from "./stagePanelKeys";
+import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
 import type { MobileImeShortcutBarMode } from "../utils/stageViewportPreferences";
@@ -778,7 +781,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   });
 
   const renderPcKey = (key: PcKeyDef, extraStyle?: React.CSSProperties) => (
-    <button
+    <Button variant="ghost" size="sm"
       key={`${key.main}-${key.usage}`}
       type="button"
       className="kr-kuku-pckey"
@@ -787,7 +790,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     >
       {key.top && <span className="kr-kuku-pckey-top">{key.top}</span>}
       <span className="kr-kuku-pckey-main">{key.main}</span>
-    </button>
+    </Button>
   );
 
   const imeActive = Boolean(softKeyboardVisible || effectiveKeyboardInsetPx > 0);
@@ -798,9 +801,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     minWidth: 0,
     padding: "0 2px",
     borderRadius: 7,
-    border: "1px solid rgba(255, 255, 255, 0.14)",
-    background: "rgba(45, 48, 60, 0.68)",
-    color: "#f4f4f5",
+    border: "1px solid var(--input)",
+    background: "var(--background)",
+    color: "var(--foreground)",
     fontSize: 11.5,
     fontWeight: 600,
     display: "inline-flex",
@@ -815,9 +818,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
   const quickBarModActiveStyle: React.CSSProperties = {
     ...quickBarBtnBaseStyle,
-    background: "var(--accent-btn-grad, #2563eb)",
-    borderColor: "var(--accent-border, rgba(96, 165, 250, 0.75))",
-    color: "var(--accent-btn-text, #ffffff)",
+    background: "var(--primary)",
+    borderColor: "var(--primary)",
+    color: "var(--primary-foreground)",
   };
 
   return (
@@ -854,7 +857,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       <textarea
         ref={imeRef}
         rows={1}
-        aria-label="Direct IME Input"
+        aria-label={t("desk.remoteIme")}
         inputMode="text"
         enterKeyHint="enter"
         autoCapitalize="none"
@@ -986,6 +989,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           : undefined;
         return (
           <div
+            {...panelNavigation}
             className="kr-kuku-kbd-header"
             style={
               isUltraCompactImeHeader
@@ -999,10 +1003,12 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           >
             <div
               className="kr-kuku-kbd-tabs"
-              style={!showInlineImeShortcuts ? { gap: 20 } : undefined}
+              role="group"
+              aria-label={t("stage.mobileKeyboard")}
             >
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
+                aria-pressed={tab === "ime"}
                 className={`kr-kuku-kbd-tab ${tab === "ime" ? "active" : ""}`}
                 style={compactTabStyle}
                 onPointerDown={(e) => {
@@ -1014,10 +1020,11 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 }}
               >
                 {t("kuku.imeTab")}
-              </button>
+              </Button>
               {!showInlineImeShortcuts && (
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
+                  aria-pressed={tab === "shortcuts"}
                   className={`kr-kuku-kbd-tab ${tab === "shortcuts" ? "active" : ""}`}
                   style={compactTabStyle}
                   onClick={() => {
@@ -1027,10 +1034,11 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   }}
                 >
                   {t("kuku.shortcutsTab")}
-                </button>
+                </Button>
               )}
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
+                aria-pressed={tab === "pc"}
                 className={`kr-kuku-kbd-tab ${tab === "pc" ? "active" : ""}`}
                 style={compactTabStyle}
                 onClick={() => {
@@ -1040,11 +1048,11 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 }}
               >
                 {t("kuku.pcKbdTab")}
-              </button>
+              </Button>
             </div>
-            <button
+            <Button variant="ghost" size="sm"
               type="button"
-              aria-label="Close Keyboard"
+              aria-label={t("desk.remoteCloseKeyboard")}
               className="kr-kuku-kbd-close"
               style={isUltraCompactImeHeader ? { width: 22, height: 22, fontSize: 11 } : undefined}
               onClick={() => {
@@ -1054,8 +1062,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 onClose();
               }}
             >
-              ✕
-            </button>
+              <X />
+            </Button>
           </div>
         );
       })()}
@@ -1068,7 +1076,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               {imeFnExpanded && (
                 <div
                   role="group"
-                  aria-label="Function Keys F1 to F12"
+                  aria-label={t("desk.remoteFnKeys")}
                   style={{
                     display: "grid",
                     gridTemplateColumns: isWideTabletDeck
@@ -1080,42 +1088,42 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   onPointerDown={(e) => e.stopPropagation()}
                 >
                   {FUNCTION_KEYS_F1_F12.map((fnKey) => (
-                    <button
+                    <Button variant="ghost" size="sm"
                       key={fnKey.usage}
                       type="button"
                       style={quickBarBtnBaseStyle}
                       {...bindRepeatablePointerHandlers(fnKey)}
                     >
                       {fnKey.main}
-                    </button>
+                    </Button>
                   ))}
-                  <button
+                  <Button variant="ghost" size="sm"
                     type="button"
                     style={quickBarBtnBaseStyle}
                     {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
                   >
                     Del
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     style={quickBarBtnBaseStyle}
                     {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
                   >
                     Home
-                  </button>
-                  <button
+                  </Button>
+                  <Button variant="ghost" size="sm"
                     type="button"
                     style={quickBarBtnBaseStyle}
                     {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
                   >
                     End
-                  </button>
+                  </Button>
                 </div>
               )}
 
               <div
                 role="toolbar"
-                aria-label="Desktop Quick Keys"
+                aria-label={t("desk.remoteQuickKeys")}
                 style={{
                   display: "grid",
                   gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
@@ -1127,20 +1135,20 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   e.stopPropagation();
                 }}
               >
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   style={quickBarBtnBaseStyle}
                   {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
                 >
                   Esc
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   style={quickBarBtnBaseStyle}
                   {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
                 >
                   Tab
-                </button>
+                </Button>
 
                 {[
                   { bit: MOD_BIT_CTRL, label: "Ctrl" },
@@ -1150,7 +1158,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 ].map((mod) => {
                   const active = (activeVisualModMask & mod.bit) !== 0;
                   return (
-                    <button
+                    <Button variant="ghost" size="sm"
                       key={mod.bit}
                       type="button"
                       aria-pressed={active}
@@ -1162,22 +1170,22 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                       }}
                     >
                       {mod.label}
-                    </button>
+                    </Button>
                   );
                 })}
 
                 {ARROW_KEYS_CLUSTER.map((arrow) => (
-                  <button
+                  <Button variant="ghost" size="sm"
                     key={arrow.usage}
                     type="button"
                     style={quickBarBtnBaseStyle}
                     {...bindRepeatablePointerHandlers(arrow)}
                   >
                     {arrow.main}
-                  </button>
+                  </Button>
                 ))}
 
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   aria-expanded={imeFnExpanded}
                   style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
@@ -1189,19 +1197,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   }}
                 >
                   Fn
-                </button>
+                </Button>
               </div>
             </>
           )}
 
           {!imeActive && (
-            <button
+            <Button variant="ghost" size="sm"
               type="button"
               className="kr-kuku-ime-reopen"
               onClick={focusHiddenIme}
             >
               {t("kuku.imeReopenHint")}
-            </button>
+            </Button>
           )}
         </>
       )}
@@ -1263,7 +1271,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               ].map((mod) => {
                 const active = (activeVisualModMask & mod.bit) !== 0;
                 return (
-                  <button
+                  <Button variant="ghost" size="sm"
                     key={mod.bit}
                     type="button"
                     aria-pressed={active}
@@ -1275,7 +1283,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                     }}
                   >
                     {mod.label}
-                  </button>
+                  </Button>
                 );
               })}
               {[
@@ -1284,14 +1292,14 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 { main: "Del", usage: 0x4c, repeatable: true },
                 { main: "⌫", usage: 0x2a, repeatable: true },
               ].map((key) => (
-                <button
+                <Button variant="ghost" size="sm"
                   key={key.usage}
                   type="button"
                   style={scBtnStyle}
                   {...bindRepeatablePointerHandlers(key)}
                 >
                   {key.main}
-                </button>
+                </Button>
               ))}
             </div>
 
@@ -1304,7 +1312,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {commonCombos.map((combo) => (
-                <button
+                <Button variant="ghost" size="sm"
                   key={combo.label}
                   type="button"
                   style={scBtnStyle}
@@ -1317,15 +1325,15 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   }}
                 >
                   {combo.label}
-                </button>
+                </Button>
               ))}
-              <button
+              <Button variant="ghost" size="sm"
                 type="button"
                 style={scBtnStyle}
                 {...bindRepeatablePointerHandlers({ main: "Enter", usage: 0x28 })}
               >
                 Enter
-              </button>
+              </Button>
             </div>
 
             {/* Row 3: Navigation Strip (Home, End, PgUp, PgDn, Arrows) */}
@@ -1337,14 +1345,14 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {navKeys.map((nav) => (
-                <button
+                <Button variant="ghost" size="sm"
                   key={nav.usage}
                   type="button"
                   style={scBtnStyle}
                   {...bindRepeatablePointerHandlers(nav)}
                 >
                   {nav.main}
-                </button>
+                </Button>
               ))}
             </div>
 
@@ -1360,7 +1368,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               }}
             >
               {FUNCTION_KEYS_F1_F12.map((fnKey) => (
-                <button
+                <Button variant="ghost" size="sm"
                   key={fnKey.usage}
                   type="button"
                   style={{
@@ -1371,7 +1379,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   {...bindRepeatablePointerHandlers(fnKey)}
                 >
                   {fnKey.main}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
@@ -1408,8 +1416,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         >
           {/* Top Modifier Bar: Combo Mode + Esc/Tab (on wide) + Control / Shift / Option / Cmd */}
           <div className="kr-kuku-mod-row">
-            <button
+            <Button variant="ghost" size="sm"
               type="button"
+              aria-pressed={comboMode}
               className={`kr-kuku-combo-toggle ${comboMode ? "checked" : ""}`}
               onClick={() => {
                 const next = !comboMode;
@@ -1421,26 +1430,26 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             >
               <span className="kr-kuku-checkbox">{comboMode ? "✓" : ""}</span>
               <span>{t("kuku.comboMode")}</span>
-            </button>
+            </Button>
 
             {isWideTabletDeck && (
               <>
-                <button
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-kuku-mod-btn"
                   style={{ flex: "0 0 52px" }}
                   {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
                 >
                   Esc
-                </button>
-                <button
+                </Button>
+                <Button variant="ghost" size="sm"
                   type="button"
                   className="kr-kuku-mod-btn"
                   style={{ flex: "0 0 52px" }}
                   {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
                 >
                   Tab
-                </button>
+                </Button>
               </>
             )}
 
@@ -1452,7 +1461,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             ].map((mod) => {
               const isActive = (activeVisualModMask & mod.bit) !== 0;
               return (
-                <button
+                <Button variant="ghost" size="sm"
                   key={mod.bit}
                   type="button"
                   aria-pressed={isActive}
@@ -1463,7 +1472,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   onLostPointerCapture={() => handlePcModifierPointerCancel(mod.bit, mod.usage)}
                 >
                   {mod.label}
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -1519,26 +1528,28 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             </div>
           )}
 
-          {/* 2-Page Pill Indicator */}
-          <div className="kr-kuku-page-dots">
-            <button
+          {/* Name each page so function keys are discoverable without swiping. */}
+          <div {...panelNavigation} className="kr-kuku-page-dots">
+            <Button variant="ghost" size="sm"
               type="button"
-              aria-label="Keyboard Page 1"
+              aria-label={t("desk.remoteLetterKeys")}
+              aria-pressed={pcPage === 0}
               className={`kr-kuku-page-dot ${pcPage === 0 ? "active" : ""}`}
               onClick={() => {
                 stopKeyRepeat();
                 setPcPage(0);
               }}
-            />
-            <button
+            >ABC</Button>
+            <Button variant="ghost" size="sm"
               type="button"
-              aria-label="Keyboard Page 2"
+              aria-label={t("desk.remoteNavigationKeys")}
+              aria-pressed={pcPage === 1}
               className={`kr-kuku-page-dot ${pcPage === 1 ? "active" : ""}`}
               onClick={() => {
                 stopKeyRepeat();
                 setPcPage(1);
               }}
-            />
+            >F1–F12 · ↑↓</Button>
           </div>
         </div>
       )}

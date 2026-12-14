@@ -6,7 +6,10 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider } from "./i18n";
 import { initThemeOnBoot } from "./theme/themeEngine";
 import { installGlobalFrontendDiagHooks } from "./utils/diagLogger";
+import "./ui.css";
 import "./styles.css";
+import "./workspace.css";
+import { TooltipProvider } from "./components/ui/tooltip";
 
 installGlobalFrontendDiagHooks();
 initThemeOnBoot();
@@ -20,7 +23,9 @@ ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
     <ErrorBoundary>
       <I18nProvider>
-        <App />
+        <TooltipProvider delayDuration={350}>
+          <App />
+        </TooltipProvider>
       </I18nProvider>
     </ErrorBoundary>
   </React.StrictMode>

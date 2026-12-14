@@ -18,7 +18,15 @@ import type {
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
-import { KrSelect } from "./KrSelect";
+import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Loader2, LockKeyhole, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardDescription, CardTitle } from "@/components/ui/card";
+import { DecisionDialog } from "./DecisionDialog";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export interface RemoteTerminalViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -1070,231 +1078,79 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const renderLifecycleGate = () => {
     if (lifecycleStage === "system" || lifecycleStage === "connection") {
       return (
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 24,
-          }}
-        >
-          <div
-            style={{
-              maxWidth: 420,
-              width: "100%",
-              padding: "24px 22px",
-              borderRadius: 14,
-              background: "rgba(15, 23, 42, 0.92)",
-              border: "1px solid rgba(56, 189, 248, 0.25)",
-              textAlign: "center",
-            }}
-          >
-            <div style={{ fontSize: 15, fontWeight: 700, color: "#f8fafc", marginBottom: 8 }}>
+        <div className="ku-terminal-gate" role="status">
+          <div className="grid justify-items-center gap-2 text-center text-sm">
+            <Loader2 aria-hidden="true" className="mb-1 size-6 animate-spin text-muted-foreground" />
+            <span className="font-medium">
               {lifecycleStage === "system"
                 ? t("terminal.stageSystemPreparing")
-                : t("terminal.stageConnectingAttempt", {
-                    attempt: connectAttempt.cur,
-                    max: connectAttempt.max,
-                  })}
-            </div>
-            <div style={{ fontSize: 12.5, color: "#94a3b8" }}>
-              {envInfo?.mux_version ?? t("terminal.e2eeZeroVideoBadge")}
-            </div>
+                : t("terminal.stageConnectingAttempt", { attempt: connectAttempt.cur, max: connectAttempt.max })}
+            </span>
+            <span className="text-xs text-muted-foreground">{envInfo?.mux_version ?? t("terminal.e2eeZeroVideoBadge")}</span>
           </div>
         </div>
       );
     }
+    if (lifecycleStage !== "unlock" && lifecycleStage !== "hint") return null;
 
-    if (lifecycleStage === "unlock") {
-      return (
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 20,
-          }}
-        >
-          <div
-            style={{
-              maxWidth: 440,
-              width: "100%",
-              padding: "24px 22px",
-              borderRadius: 14,
-              background: "rgba(15, 23, 42, 0.96)",
-              border: "1px solid rgba(245, 158, 11, 0.38)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 15, fontWeight: 700, color: "#fef3c7" }}>
-                {t("terminal.unlockCardTitle")}
-              </span>
-              {unlockAttempts.used > 0 && (
-                <span
-                  style={{
-                    fontSize: 11.5,
-                    padding: "2px 8px",
-                    borderRadius: 999,
-                    background: "rgba(245, 158, 11, 0.18)",
-                    color: "#fbbf24",
-                  }}
-                >
-                  {t("terminal.unlockAttemptsBadge", {
-                    used: unlockAttempts.used,
-                    max: unlockAttempts.max,
-                  })}
-                </span>
-              )}
-            </div>
-            <div style={{ fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.55 }}>
-              {unlockAutoTrying
-                ? t("terminal.unlockAutoTrying")
-                : t("terminal.unlockCardDesc")}
-            </div>
-            {!unlockAutoTrying && (
-              <>
-                <input
-                  type="password"
-                  autoFocus
-                  value={unlockPassword}
-                  onChange={(ev) => setUnlockPassword(ev.target.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter") void handleSubmitUnlockVerify();
-                  }}
-                  placeholder={t("terminal.unlockInputPlaceholder")}
-                  style={{
-                    padding: "9px 12px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(148, 163, 184, 0.32)",
-                    background: "#090d16",
-                    color: "#f8fafc",
-                    fontSize: 13,
-                  }}
-                />
-                {unlockErrorMsg ? (
-                  <div style={{ fontSize: 12, color: "#fca5a5" }}>{unlockErrorMsg}</div>
-                ) : null}
-                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                  {supportsScreenStage ? (
-                    <button
-                      type="button"
-                      onClick={onSwitchToDesktopStage}
-                      style={{
-                        padding: "7px 12px",
-                        borderRadius: 8,
-                        border: "1px solid rgba(148, 163, 184, 0.28)",
-                        background: "rgba(30, 41, 59, 0.75)",
-                        color: "#e2e8f0",
-                        fontSize: 12.5,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {t("terminal.switchToDesktop")}
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    disabled={unlockBusy || !unlockPassword.trim()}
-                    onClick={() => void handleSubmitUnlockVerify()}
-                    style={{
-                      padding: "7px 16px",
-                      borderRadius: 8,
-                      border: "none",
-                      background: "#0284c7",
-                      color: "#ffffff",
-                      fontSize: 12.5,
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {unlockBusy
-                      ? t("terminal.unlockVerifyingBtn")
-                      : t("terminal.unlockSubmitBtn")}
-                  </button>
-                </div>
-              </>
+    const verifying = lifecycleStage === "unlock";
+    const GateIcon = verifying ? LockKeyhole : AlertCircle;
+    return (
+      <div className="ku-terminal-gate">
+        <Card className="ku-terminal-panel">
+          <div className="flex flex-wrap items-center gap-3">
+            <GateIcon aria-hidden="true" className={verifying ? "size-5" : "size-5 text-destructive"} />
+            <CardTitle className="flex-1 text-base">{verifying ? t("terminal.unlockCardTitle") : t("terminal.openFailed")}</CardTitle>
+            {verifying && unlockAttempts.used > 0 && (
+              <Badge variant="secondary">
+                {t("terminal.unlockAttemptsBadge", { used: unlockAttempts.used, max: unlockAttempts.max })}
+              </Badge>
             )}
           </div>
-        </div>
-      );
-    }
-
-    if (lifecycleStage === "hint") {
-      return (
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 20,
-          }}
-        >
-          <div
-            style={{
-              maxWidth: 440,
-              width: "100%",
-              padding: "24px 22px",
-              borderRadius: 14,
-              background: "rgba(15, 23, 42, 0.96)",
-              border: "1px solid rgba(248, 113, 113, 0.35)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
-          >
-            <div style={{ fontSize: 15, fontWeight: 700, color: "#fecaca" }}>
-              {t("terminal.openFailed")}
-            </div>
-            <div style={{ fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.55 }}>
-              {hintErrorMsg || t("terminal.openFailed")}
-            </div>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
-              {supportsScreenStage ? (
-                <button
-                  type="button"
-                  onClick={onSwitchToDesktopStage}
-                  style={{
-                    padding: "7px 12px",
-                    borderRadius: 8,
-                    border: "1px solid rgba(99, 102, 241, 0.4)",
-                    background: "rgba(99, 102, 241, 0.16)",
-                    color: "#c7d2fe",
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  {t("terminal.switchToDesktop")}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => setBootNonce((n) => n + 1)}
-                style={{
-                  padding: "7px 15px",
-                  borderRadius: 8,
-                  border: "1px solid rgba(56, 189, 248, 0.45)",
-                  background: "rgba(56, 189, 248, 0.18)",
-                  color: "#bae6fd",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  cursor: "pointer",
+          <CardDescription id="ku-terminal-gate-hint" role={verifying ? "status" : "alert"} className="leading-relaxed">
+            {verifying
+              ? (unlockAutoTrying ? t("terminal.unlockAutoTrying") : t("terminal.unlockCardDesc"))
+              : (hintErrorMsg || t("terminal.openFailed"))}
+          </CardDescription>
+          {verifying && !unlockAutoTrying && (
+            <>
+              <Input
+                type="password"
+                autoFocus
+                value={unlockPassword}
+                onChange={(ev) => setUnlockPassword(ev.target.value)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") void handleSubmitUnlockVerify();
                 }}
-              >
-                {t("terminal.retryConnectBtn")}
-              </button>
+                placeholder={t("terminal.unlockInputPlaceholder")}
+                aria-label={t("terminal.unlockInputPlaceholder")}
+                aria-describedby="ku-terminal-gate-hint"
+                aria-invalid={Boolean(unlockErrorMsg)}
+              />
+              {unlockErrorMsg && <p role="alert" className="text-sm text-destructive">{unlockErrorMsg}</p>}
+            </>
+          )}
+          {(!verifying || !unlockAutoTrying) && (
+            <div className="mt-1 flex flex-wrap justify-end gap-2">
+              {supportsScreenStage && (
+                <Button variant="outline" type="button" onClick={onSwitchToDesktopStage}>
+                  <Monitor />{t("terminal.switchToDesktop")}
+                </Button>
+              )}
+              {verifying ? (
+                <Button type="button" disabled={unlockBusy || !unlockPassword.trim()} onClick={() => void handleSubmitUnlockVerify()}>
+                  {unlockBusy ? t("terminal.unlockVerifyingBtn") : t("terminal.unlockSubmitBtn")}
+                </Button>
+              ) : (
+                <Button type="button" onClick={() => setBootNonce((n) => n + 1)}>
+                  <RefreshCw />{t("terminal.retryConnectBtn")}
+                </Button>
+              )}
             </div>
-          </div>
-        </div>
-      );
-    }
-
-    return null;
+          )}
+        </Card>
+      </div>
+    );
   };
 
   const renderTerminalPane = (
@@ -1336,28 +1192,16 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           display: "flex",
           flexDirection: "column",
           background: "#0b1120",
-          borderRadius: 10,
+          borderRadius: 8,
           border: isFocused
-            ? "1px solid rgba(56, 189, 248, 0.55)"
-            : "1px solid rgba(148, 163, 184, 0.18)",
+            ? "1px solid var(--foreground)"
+            : "1px solid var(--border)",
           overflow: "hidden",
           position: "relative",
         }}
       >
         {/* Compact pane header */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            padding: "5px 10px",
-            background: "rgba(15, 23, 42, 0.92)",
-            borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
-            fontSize: 11.5,
-            color: "#94a3b8",
-          }}
-        >
+        <div className="ku-session-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span
               style={{
@@ -1373,15 +1217,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 flexShrink: 0,
               }}
             />
-            <span
-              style={{
-                color: "#e2e8f0",
-                fontWeight: 600,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
+            <span className="truncate font-semibold text-foreground">
               {summary?.custom_title ||
                 summary?.osc_title ||
                 summary?.foreground_cmd ||
@@ -1391,19 +1227,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             {rt?.engine.cwd || summary?.cwd ? (
               <span
                 title={rt?.engine.cwd || summary?.cwd}
-                style={{
-                  color: "#7dd3fc",
-                  background: "rgba(56, 189, 248, 0.1)",
-                  border: "1px solid rgba(56, 189, 248, 0.25)",
-                  borderRadius: 999,
-                  padding: "1px 7px",
-                  fontSize: 10.5,
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  maxWidth: 260,
-                }}
+                className="max-w-64 truncate rounded-sm bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground"
               >
                 {rt?.engine.cwd || summary?.cwd}
               </span>
@@ -1432,168 +1256,79 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               </span>
             ) : null}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <div className="flex shrink-0 items-center gap-1.5">
             {rt && rt.scrollOffset > 0 ? (
-              <button
+              <Button size="xs" variant="outline"
                 type="button"
                 onClick={(ev) => {
                   ev.stopPropagation();
                   rt.scrollOffset = 0;
                   setRenderTick((n) => (n + 1) & 0xfffffff);
                 }}
-                style={{
-                  padding: "2px 7px",
-                  borderRadius: 5,
-                  border: "1px solid rgba(56, 189, 248, 0.4)",
-                  background: "rgba(56, 189, 248, 0.14)",
-                  color: "#38bdf8",
-                  fontSize: 11,
-                  cursor: "pointer",
-                }}
               >
                 {t("terminal.jumpToBottom")}
-              </button>
+              </Button>
             ) : null}
             {rt?.detectedAuthUrl ? (
-              <button
+              <Button size="xs" variant="outline"
                 type="button"
                 onClick={(ev) => {
                   ev.stopPropagation();
                   void remoteApi.openExternalUrl(rt.detectedAuthUrl!);
                   setOauthBridgeOpen(true);
                 }}
-                style={{
-                  padding: "2px 8px",
-                  borderRadius: 5,
-                  border: "1px solid rgba(168, 85, 247, 0.45)",
-                  background: "rgba(168, 85, 247, 0.16)",
-                  color: "#d8b4fe",
-                  fontSize: 11,
-                  cursor: "pointer",
-                }}
               >
                 {t("terminal.openAuthLink")}
-              </button>
+              </Button>
             ) : null}
             {onOpenPortMapping && detectedListenPort !== null ? (
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  padding: "1px 6px 1px 8px",
-                  borderRadius: 999,
-                  border: "1px solid rgba(34, 197, 94, 0.45)",
-                  background: "rgba(34, 197, 94, 0.16)",
-                  color: "#86efac",
-                  fontSize: 11,
-                  fontWeight: 600,
-                }}
-              >
-                <button
+              <span className="inline-flex items-center rounded-md border border-border bg-muted">
+                <Button size="xs" variant="ghost"
                   type="button"
                   onClick={(ev) => {
                     ev.stopPropagation();
                     onOpenPortMapping({ targetPort: detectedListenPort });
                   }}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "inherit",
-                    fontSize: "inherit",
-                    fontWeight: "inherit",
-                    padding: 0,
-                    cursor: "pointer",
-                  }}
                 >
                   {t("portMapping.terminalDetectedChip", { port: detectedListenPort })}
-                </button>
-                <button
+                </Button>
+                <Button size="icon-xs" variant="ghost"
                   type="button"
                   aria-label={t("common.close")}
                   onClick={(ev) => {
                     ev.stopPropagation();
                     setDetectedListenPort(null);
                   }}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "inherit",
-                    fontSize: 12,
-                    lineHeight: 1,
-                    padding: "0 2px",
-                    cursor: "pointer",
-                    opacity: 0.8,
-                  }}
                 >
                   ×
-                </button>
+                </Button>
               </span>
             ) : null}
             {onOpenPortMapping ? (
-              <button
+              <Button size="xs" variant="outline"
                 type="button"
                 onClick={(ev) => {
                   ev.stopPropagation();
                   onOpenPortMapping();
                 }}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  padding: "2px 8px",
-                  borderRadius: 5,
-                  border:
-                    portMappingActiveCount > 0
-                      ? "1px solid rgba(56, 189, 248, 0.48)"
-                      : "1px solid rgba(148, 163, 184, 0.28)",
-                  background:
-                    portMappingActiveCount > 0
-                      ? "rgba(56, 189, 248, 0.16)"
-                      : "rgba(30, 41, 59, 0.72)",
-                  color: portMappingActiveCount > 0 ? "#7dd3fc" : "#cbd5e1",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
               >
                 <span>{t("portMapping.entryBtn")}</span>
                 {portMappingActiveCount > 0 ? (
-                  <span
-                    style={{
-                      padding: "0 5px",
-                      borderRadius: 999,
-                      background: "rgba(34, 197, 94, 0.22)",
-                      color: "#4ade80",
-                      fontSize: 10,
-                      fontWeight: 700,
-                    }}
-                  >
-                    {portMappingActiveCount}
-                  </span>
+                  <Badge variant="secondary">{portMappingActiveCount}</Badge>
                 ) : null}
-              </button>
+              </Button>
             ) : null}
             {pane === "split" ? (
-              <button
+              <Button size="xs" variant="outline"
                 type="button"
                 onClick={(ev) => {
                   ev.stopPropagation();
                   setSplitTermId(null);
                   setFocusedPane("primary");
                 }}
-                style={{
-                  padding: "2px 6px",
-                  borderRadius: 5,
-                  border: "1px solid rgba(148, 163, 184, 0.25)",
-                  background: "transparent",
-                  color: "#94a3b8",
-                  fontSize: 11,
-                  cursor: "pointer",
-                }}
               >
                 {t("terminal.unsplit")}
-              </button>
+              </Button>
             ) : null}
           </div>
         </div>
@@ -1755,62 +1490,32 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
         {/* Tombstone Banner when session exited */}
         {summary?.state === "exited" || rt?.exitedReason ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              padding: "7px 12px",
-              background: "rgba(127, 29, 29, 0.36)",
-              borderTop: "1px solid rgba(248, 113, 113, 0.32)",
-              fontSize: 12,
-              color: "#fecaca",
-            }}
-          >
+          <div role="status" className="ku-session-exit">
             <span>
               {t("terminal.exitedBanner", {
                 code: String(summary?.exit_code ?? rt?.exitedCode ?? 0),
               })}
             </span>
             <div style={{ display: "flex", gap: 8 }}>
-              <button
+              <Button size="xs" variant="outline"
                 type="button"
                 onClick={(ev) => {
                   ev.stopPropagation();
                   void handleOpenNewSession(summary?.shell, pane === "split");
                 }}
-                style={{
-                  padding: "3px 10px",
-                  borderRadius: 6,
-                  border: "1px solid rgba(56, 189, 248, 0.45)",
-                  background: "rgba(56, 189, 248, 0.16)",
-                  color: "#bae6fd",
-                  fontSize: 11.5,
-                  cursor: "pointer",
-                }}
               >
                 {t("terminal.reopenShell")}
-              </button>
+              </Button>
               {termId ? (
-                <button
+                <Button size="sm" variant="outline" className="text-destructive"
                   type="button"
                   onClick={(ev) => {
                     ev.stopPropagation();
                     void handleCloseSession(termId);
                   }}
-                  style={{
-                    padding: "3px 10px",
-                    borderRadius: 6,
-                    border: "1px solid rgba(248, 113, 113, 0.4)",
-                    background: "rgba(248, 113, 113, 0.14)",
-                    color: "#fecaca",
-                    fontSize: 11.5,
-                    cursor: "pointer",
-                  }}
                 >
                   {t("terminal.clearTombstone")}
-                </button>
+                </Button>
               ) : null}
             </div>
           </div>
@@ -1820,211 +1525,48 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   };
 
   const gateView = renderLifecycleGate();
+  const transport = resolveHostTransportSummary(t, host, { compact: false, includeRtt: false });
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        width: "100%",
-        height: "100%",
-        minHeight: 0,
-        background: "#070b14",
-        color: "#e2e8f0",
-        position: "relative",
-      }}
-    >
-      {/* Top Toolbar: Back + Host Identity + Mux Badge + Zero-Video Badge + Telemetry + Actions */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 8,
-          padding: isMobile ? "8px 10px" : "9px 14px",
-          background: "rgba(15, 23, 42, 0.96)",
-          borderBottom: "1px solid rgba(148, 163, 184, 0.16)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            onClick={() =>
-              activeTermId ? void handleDetachBackground(activeTermId) : onBack()
-            }
-            style={{
-              padding: "5px 10px",
-              borderRadius: 7,
-              border: "1px solid rgba(148, 163, 184, 0.25)",
-              background: "rgba(30, 41, 59, 0.8)",
-              color: "#e2e8f0",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
+    <div className="ku-terminal">
+      <div className="ku-terminal-toolbar">
+        <div className="ku-terminal-id">
+          <Button size="sm" variant="ghost" type="button"
+            onClick={() => activeTermId ? void handleDetachBackground(activeTermId) : onBack()}>
             {t("terminal.backKeepAlive")}
-          </button>
-          <span style={{ fontWeight: 700, fontSize: 13.5, color: "#f8fafc" }}>
-            {host.host_name}
-          </span>
-          {(() => {
-            const chip = resolveHostTransportSummary(t, host, {
-              compact: false,
-              includeRtt: false,
-            });
-            return (
-              <span className={`kr-pro-transport-chip on-dark ${chip.tone}`}>
-                {chip.label}
-              </span>
-            );
-          })()}
-          <span
-            style={{
-              padding: "2px 7px",
-              borderRadius: 999,
-              background: "rgba(16, 185, 129, 0.14)",
-              border: "1px solid rgba(16, 185, 129, 0.35)",
-              color: "#34d399",
-              fontSize: 11,
-              fontWeight: 600,
-            }}
-          >
-            {t("terminal.e2eeZeroVideoBadge")} · {Math.max(1, host.rtt_ms)}ms
-          </span>
-          {envInfo?.mux_version ? (
-            <span
-              style={{
-                padding: "2px 7px",
-                borderRadius: 999,
-                background: "rgba(56, 189, 248, 0.12)",
-                border: "1px solid rgba(56, 189, 248, 0.3)",
-                color: "#7dd3fc",
-                fontSize: 11,
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-              }}
-            >
-              {envInfo.mux_version}
-            </span>
-          ) : null}
-          {focusedRuntime?.engine.cwd ? (
-            <span
-              title={focusedRuntime.engine.cwd}
-              style={{
-                padding: "2px 7px",
-                borderRadius: 999,
-                background: "rgba(56, 189, 248, 0.12)",
-                border: "1px solid rgba(56, 189, 248, 0.28)",
-                color: "#7dd3fc",
-                fontSize: 11,
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                maxWidth: 200,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {focusedRuntime.engine.cwd}
-            </span>
-          ) : null}
-          {focusedRuntime && focusedRuntime.engine.lastExitCode !== null ? (
-            <span
-              style={{
-                padding: "2px 7px",
-                borderRadius: 999,
-                background:
-                  focusedRuntime.engine.lastExitCode === 0
-                    ? "rgba(16, 185, 129, 0.16)"
-                    : "rgba(239, 68, 68, 0.18)",
-                border:
-                  focusedRuntime.engine.lastExitCode === 0
-                    ? "1px solid rgba(16, 185, 129, 0.35)"
-                    : "1px solid rgba(248, 113, 113, 0.4)",
-                color: focusedRuntime.engine.lastExitCode === 0 ? "#34d399" : "#fca5a5",
-                fontSize: 11,
-                fontWeight: 600,
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-              }}
-            >
+          </Button>
+          <strong title={host.host_name} className="max-w-48 truncate text-sm font-semibold text-foreground">{host.host_name}</strong>
+          <span>{transport.label}</span>
+          <span>{t("terminal.e2eeZeroVideoBadge")} · {Math.max(1, host.rtt_ms)} ms</span>
+          {envInfo?.mux_version && <code>{envInfo.mux_version}</code>}
+          {focusedRuntime?.engine.cwd && (
+            <code title={focusedRuntime.engine.cwd} className="max-w-52 truncate">{focusedRuntime.engine.cwd}</code>
+          )}
+          {focusedRuntime && focusedRuntime.engine.lastExitCode !== null && (
+            <code className={focusedRuntime.engine.lastExitCode === 0 ? "" : "text-destructive"}>
               exit {focusedRuntime.engine.lastExitCode}
+            </code>
+          )}
+          {telemetry && (
+            <span>CPU {telemetry.cpu_usage_pct.toFixed(0)}% · RAM{" "}
+              {formatBytesCompact(telemetry.mem_used_bytes)}/{formatBytesCompact(telemetry.mem_total_bytes)}
             </span>
-          ) : null}
-          {telemetry ? (
-            <span style={{ fontSize: 11.5, color: "#94a3b8" }}>
-              CPU {telemetry.cpu_usage_pct.toFixed(0)}% · RAM{" "}
-              {formatBytesCompact(telemetry.mem_used_bytes)}/
-              {formatBytesCompact(telemetry.mem_total_bytes)}
-            </span>
-          ) : null}
+          )}
         </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <KrSelect
-            className="kr-input"
-            ariaLabel={t("terminal.defaultShell")}
-            value={selectedShell}
-            onChange={(val) => setSelectedShell(val)}
-            style={{
-              height: 28,
-              minHeight: 28,
-              width: "auto",
-              minWidth: 110,
-              padding: "0 8px",
-              borderRadius: 6,
-              border: "1px solid rgba(148, 163, 184, 0.24)",
-              background: "#0f172a",
-              color: "#cbd5e1",
-              fontSize: 12,
-            }}
-            options={[
-              { value: "", label: t("terminal.defaultShell") },
-              ...availableShells.map((sh) => ({ value: sh, label: sh })),
-            ]}
-          />
-
-          <button
-            type="button"
-            disabled={busyOpening || Boolean(gateView)}
-            onClick={() => void handleOpenNewSession(undefined, false)}
-            style={{
-              padding: "4px 10px",
-              borderRadius: 6,
-              border: "1px solid rgba(56, 189, 248, 0.4)",
-              background: "rgba(56, 189, 248, 0.15)",
-              color: "#7dd3fc",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            + {t("terminal.newTab")}
-          </button>
-
-          {envInfo?.supports_local_co_view && activeTermId && !gateView ? (
-            <button
-              type="button"
-              disabled={coViewBusy}
-              onClick={() => void handleOpenLocalCoView()}
-              title={t("terminal.localCoViewHint")}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "1px solid rgba(16, 185, 129, 0.38)",
-                background: "rgba(16, 185, 129, 0.14)",
-                color: "#6ee7b7",
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {t("terminal.localCoViewBtn")}
-            </button>
-          ) : null}
-
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Select value={"shell:" + selectedShell} onValueChange={(value) => setSelectedShell(value.slice(6))}>
+            <SelectTrigger size="sm" className="max-w-52" aria-label={t("terminal.defaultShell")}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="shell:">{t("terminal.defaultShell")}</SelectItem>
+              {availableShells.map((sh) => <SelectItem key={sh} value={"shell:" + sh}>{sh}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          <Button type="button" size="sm" disabled={busyOpening || Boolean(gateView)}
+            onClick={() => void handleOpenNewSession(undefined, false)}>
+            <Plus />{t("terminal.newTab")}
+          </Button>
           {!isMobile && !gateView ? (
-            <button
-              type="button"
-              disabled={busyOpening}
+            <Button type="button" size="sm" variant="outline" aria-pressed={Boolean(splitTermId)} disabled={busyOpening}
               onClick={() => {
                 if (splitTermId) {
                   setSplitTermId(null);
@@ -2040,181 +1582,66 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                   }
                 }
               }}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "1px solid rgba(148, 163, 184, 0.26)",
-                background: splitTermId ? "rgba(99, 102, 241, 0.22)" : "rgba(30, 41, 59, 0.7)",
-                color: "#e2e8f0",
-                fontSize: 12,
-                cursor: "pointer",
-              }}
             >
               {splitTermId ? t("terminal.unsplit") : t("terminal.splitView")}
-            </button>
+            </Button>
           ) : null}
-
-          <button
-            type="button"
-            onClick={() => setOauthBridgeOpen((v) => !v)}
-            style={{
-              padding: "4px 10px",
-              borderRadius: 6,
-              border: "1px solid rgba(168, 85, 247, 0.35)",
-              background: oauthBridgeOpen
-                ? "rgba(168, 85, 247, 0.24)"
-                : "rgba(30, 41, 59, 0.7)",
-              color: "#e9d5ff",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
-          >
-            {t("terminal.oauthBridgeBtn")}
-          </button>
-
-          {onOpenFileTransfer ? (
-            <button
-              type="button"
-              onClick={onOpenFileTransfer}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "1px solid rgba(148, 163, 184, 0.26)",
-                background: "rgba(30, 41, 59, 0.7)",
-                color: "#cbd5e1",
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {t("terminal.filesBtn")}
-            </button>
-          ) : null}
-
-          {supportsScreenStage ? (
-            <button
-              type="button"
-              onClick={onSwitchToDesktopStage}
-              style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "1px solid rgba(99, 102, 241, 0.4)",
-                background: "rgba(99, 102, 241, 0.16)",
-                color: "#c7d2fe",
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {t("terminal.switchToDesktop")}
-            </button>
-          ) : null}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="outline" size="icon-sm" aria-label={t("desk.more")} title={t("desk.more")}>
+                <Ellipsis />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-52">
+              {onOpenFileTransfer && (
+                <DropdownMenuItem onSelect={onOpenFileTransfer}><FolderOpen />{t("terminal.filesBtn")}</DropdownMenuItem>
+              )}
+              {supportsScreenStage && (
+                <DropdownMenuItem onSelect={onSwitchToDesktopStage}><Monitor />{t("terminal.switchToDesktop")}</DropdownMenuItem>
+              )}
+              {envInfo?.supports_local_co_view && activeTermId && !gateView && (
+                <DropdownMenuItem disabled={coViewBusy} onSelect={() => void handleOpenLocalCoView()}
+                  title={t("terminal.localCoViewHint")}><SquareTerminal />{t("terminal.localCoViewBtn")}</DropdownMenuItem>
+              )}
+              <DropdownMenuItem onSelect={() => setOauthBridgeOpen((v) => !v)}>
+                <KeyRound />{t("terminal.oauthBridgeBtn")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
-
-      {/* Stage 4 (`resume`): Non-intrusive Reconnecting Banner */}
-      {lifecycleStage === "resume" ? (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "6px 14px",
-            background: "rgba(245, 158, 11, 0.18)",
-            borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
-            color: "#fde68a",
-            fontSize: 12,
-            fontWeight: 600,
-          }}
-        >
+      {lifecycleStage === "resume" && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2 text-sm text-foreground">
           <span>{t("terminal.stageResumingBanner")}</span>
-          <button
-            type="button"
-            onClick={() => setBootNonce((n) => n + 1)}
-            style={{
-              padding: "3px 10px",
-              borderRadius: 6,
-              border: "1px solid rgba(251, 191, 36, 0.55)",
-              background: "rgba(245, 158, 11, 0.25)",
-              color: "#fef3c7",
-              fontSize: 11.5,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
+          <Button type="button" size="sm" variant="outline" onClick={() => setBootNonce((n) => n + 1)}>
             {t("terminal.retryConnect", { defaultValue: "Reconnect Now" })}
-          </button>
+          </Button>
         </div>
-      ) : null}
-
-      {/* OAuth Localhost Callback Tunnel Bar */}
-      {oauthBridgeOpen ? (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            flexWrap: "wrap",
-            padding: "7px 14px",
-            background: "rgba(59, 7, 100, 0.32)",
-            borderBottom: "1px solid rgba(168, 85, 247, 0.28)",
-            fontSize: 12,
-          }}
-        >
-          <span style={{ color: "#e9d5ff", fontWeight: 600 }}>
-            {t("terminal.oauthBridgeLabel")}
-          </span>
-          <input
+      )}
+      {oauthBridgeOpen && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-background px-4 py-2 text-sm text-foreground">
+          <label htmlFor="ku-terminal-callback">{t("terminal.oauthBridgeLabel")}</label>
+          <Input
+            id="ku-terminal-callback"
             type="text"
             value={oauthCallbackInput}
             onChange={(ev) => setOauthCallbackInput(ev.target.value)}
             placeholder="http://localhost:54545/callback?code=..."
-            style={{
-              flex: 1,
-              minWidth: 220,
-              padding: "5px 9px",
-              borderRadius: 6,
-              border: "1px solid rgba(168, 85, 247, 0.4)",
-              background: "#0f172a",
-              color: "#f8fafc",
-              fontSize: 12,
-            }}
+            className="min-w-32 flex-1"
           />
-          <button
-            type="button"
-            disabled={oauthBridgeBusy || !oauthCallbackInput.trim()}
-            onClick={() => void handleOauthCallbackSubmit()}
-            style={{
-              padding: "5px 12px",
-              borderRadius: 6,
-              border: "none",
-              background: "#9333ea",
-              color: "#ffffff",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
+          <Button type="button" size="sm" disabled={oauthBridgeBusy || !oauthCallbackInput.trim()}
+            onClick={() => void handleOauthCallbackSubmit()}>
             {t("terminal.oauthBridgeSend")}
-          </button>
+          </Button>
         </div>
-      ) : null}
+      )}
 
       {gateView ? (
         gateView
       ) : (
         <>
           {/* Persistent Multi-Session Tab Strip */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "6px 12px",
-              overflowX: "auto",
-              background: "rgba(15, 23, 42, 0.75)",
-              borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
-            }}
-          >
+          <div className="ku-session-strip">
             {sessions.map((sess, idx) => {
               const isPrimary = sess.term_id === activeTermId;
               const isSplit = sess.term_id === splitTermId;
@@ -2223,41 +1650,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 sess.osc_title ||
                 `${sess.foreground_cmd || sess.shell} #${idx + 1}`;
               return (
-                <div
-                  key={sess.term_id}
-                  onClick={() => {
-                    if (activeTermId && activeTermId !== sess.term_id && activeTermId !== splitTermId) {
-                      void remoteApi.detachRemoteTerminal(host.host_id, target.id, activeTermId).catch(() => {});
-                    }
-                    void handleAttachExisting(sess.term_id, false);
-                  }}
-                  onDoubleClick={() => {
-                    setRenamingTermId(sess.term_id);
-                    setRenameDraft(sess.custom_title ?? label);
-                  }}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    padding: "4px 9px",
-                    borderRadius: 7,
-                    border: isPrimary
-                      ? "1px solid rgba(56, 189, 248, 0.55)"
-                      : isSplit
-                      ? "1px solid rgba(129, 140, 248, 0.45)"
-                      : "1px solid rgba(148, 163, 184, 0.18)",
-                    background: isPrimary
-                      ? "rgba(56, 189, 248, 0.14)"
-                      : isSplit
-                      ? "rgba(99, 102, 241, 0.14)"
-                      : "rgba(30, 41, 59, 0.55)",
-                    fontSize: 12,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                  }}
-                >
+                <div key={sess.term_id} className="ku-session-pill" data-active={isPrimary ? "primary" : isSplit ? "split" : undefined}>
                   {renamingTermId === sess.term_id ? (
-                    <input
+                    <Input aria-label={t("desk.sessionRename")} className="h-7 w-36 px-2 text-xs"
                       type="text"
                       autoFocus
                       value={renameDraft}
@@ -2268,51 +1663,43 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                         if (ev.key === "Enter") void handleSubmitRename(sess.term_id);
                         if (ev.key === "Escape") setRenamingTermId(null);
                       }}
-                      style={{
-                        width: 110,
-                        padding: "1px 5px",
-                        borderRadius: 4,
-                        border: "1px solid #38bdf8",
-                        background: "#0f172a",
-                        color: "#f8fafc",
-                        fontSize: 11.5,
-                      }}
                     />
                   ) : (
-                    <span
-                      style={{
-                        maxWidth: 165,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
+                    <Button size="sm" variant="ghost" className="h-7 min-w-0 gap-2 px-2"
+                      aria-pressed={isPrimary || isSplit}
+                      title={label + " · " + t("desk.sessionTitleHint")}
+                      type="button"
+                      onClick={() => {
+                        if (activeTermId && activeTermId !== sess.term_id && activeTermId !== splitTermId) {
+                          void remoteApi.detachRemoteTerminal(host.host_id, target.id, activeTermId).catch(() => {});
+                        }
+                        void handleAttachExisting(sess.term_id, false);
+                      }}
+                      onDoubleClick={() => {
+                        setRenamingTermId(sess.term_id);
+                        setRenameDraft(sess.custom_title ?? label);
                       }}
                     >
-                      {label}
-                    </span>
+                      <span className="max-w-44 truncate">{label}</span>
+                      {sess.bell_pending && !isPrimary ? (
+                        <Badge variant="secondary">{t("terminal.bellPendingBadge")}</Badge>
+                      ) : null}
+                      {sess.state === "exited" ? (
+                        <span className="text-xs text-destructive">[{sess.exit_code ?? 0}]</span>
+                      ) : null}
+                    </Button>
                   )}
-
-                  {sess.bell_pending && !isPrimary ? (
-                    <span
-                      style={{
-                        padding: "1px 5px",
-                        borderRadius: 999,
-                        background: "rgba(245, 158, 11, 0.2)",
-                        color: "#fbbf24",
-                        fontSize: 10.5,
-                        fontWeight: 700,
-                      }}
-                    >
-                      {t("terminal.bellPendingBadge")}
-                    </span>
-                  ) : null}
-
-                  {sess.state === "exited" ? (
-                    <span style={{ color: "#f87171", fontSize: 10.5 }}>
-                      [{sess.exit_code ?? 0}]
-                    </span>
-                  ) : null}
-
-                  <button
+                  {renamingTermId !== sess.term_id && (
+                    <Button type="button" variant="ghost" size="icon-xs" title={t("desk.sessionRename")}
+                      aria-label={t("desk.sessionRename") + ": " + label}
+                      onClick={() => {
+                        setRenamingTermId(sess.term_id);
+                        setRenameDraft(sess.custom_title ?? label);
+                      }}>
+                      <Pencil aria-hidden="true" />
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="icon-xs" aria-label={t("terminal.closeSessionTitle") + ": " + label}
                     type="button"
                     title={t("terminal.closeSessionTitle")}
                     onClick={(ev) => {
@@ -2323,17 +1710,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                         setClosePromptSession(sess);
                       }
                     }}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      color: "#94a3b8",
-                      fontSize: 12,
-                      padding: "0 2px",
-                      cursor: "pointer",
-                    }}
                   >
-                    ×
-                  </button>
+                    <X aria-hidden="true" />
+                  </Button>
                 </div>
               );
             })}
@@ -2355,17 +1734,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           </div>
 
           {/* AI CLI Quick Action & Mobile Hotkey Bar */}
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 5,
-              padding: isMobile ? "6px 8px 10px" : "6px 12px 8px",
-              background: "rgba(15, 23, 42, 0.96)",
-              borderTop: "1px solid rgba(148, 163, 184, 0.16)",
-            }}
-          >
-            <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+          <div className="ku-terminal-keys" data-mobile={isMobile}>
+            <div className="flex gap-1.5">
               {[
                 { label: "Esc", action: () => sendTextToPane(focusedPane, "\x1b") },
                 { label: "Tab", action: () => sendTextToPane(focusedPane, "\t") },
@@ -2388,72 +1758,37 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 { label: "Ctrl+Z", action: () => sendTextToPane(focusedPane, "\x1a") },
                 { label: "y + Enter", action: () => sendTextToPane(focusedPane, "y\r") },
               ].map((btn) => (
-                <button
+                <Button size="sm" variant="outline" className="font-mono"
                   key={btn.label}
                   type="button"
                   onClick={() => {
                     btn.action();
                     focusTerminalInput(focusedPane);
                   }}
-                  style={{
-                    padding: "4px 9px",
-                    borderRadius: 6,
-                    border: "1px solid rgba(148, 163, 184, 0.24)",
-                    background: "rgba(30, 41, 59, 0.85)",
-                    color: "#e2e8f0",
-                    fontSize: 11.5,
-                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                    flexShrink: 0,
-                    cursor: "pointer",
-                  }}
                 >
                   {btn.label}
-                </button>
+                </Button>
               ))}
 
-              <button
+              <Button size="sm" aria-pressed={ctrlArmed} variant={ctrlArmed ? "default" : "outline"}
                 type="button"
                 onClick={() => {
                   setCtrlArmed((v) => !v);
                   focusTerminalInput(focusedPane);
                 }}
-                style={{
-                  padding: "4px 9px",
-                  borderRadius: 6,
-                  border: ctrlArmed
-                    ? "1px solid #38bdf8"
-                    : "1px solid rgba(148, 163, 184, 0.24)",
-                  background: ctrlArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
-                  color: "#e2e8f0",
-                  fontSize: 11.5,
-                  flexShrink: 0,
-                  cursor: "pointer",
-                }}
               >
                 Ctrl
-              </button>
+              </Button>
 
-              <button
+              <Button size="sm" aria-pressed={altArmed} variant={altArmed ? "default" : "outline"}
                 type="button"
                 onClick={() => {
                   setAltArmed((v) => !v);
                   focusTerminalInput(focusedPane);
                 }}
-                style={{
-                  padding: "4px 9px",
-                  borderRadius: 6,
-                  border: altArmed
-                    ? "1px solid #38bdf8"
-                    : "1px solid rgba(148, 163, 184, 0.24)",
-                  background: altArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
-                  color: "#e2e8f0",
-                  fontSize: 11.5,
-                  flexShrink: 0,
-                  cursor: "pointer",
-                }}
               >
                 Alt
-              </button>
+              </Button>
 
               {[
                 { label: "↑", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOA" : "\x1b[A" },
@@ -2464,30 +1799,19 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 { label: "-", seq: "-" },
                 { label: "|", seq: "|" },
               ].map((k) => (
-                <button
+                <Button size="sm" variant="outline" className="font-mono"
                   key={k.label}
                   type="button"
                   onClick={() => {
                     sendTextToPane(focusedPane, k.seq);
                     focusTerminalInput(focusedPane);
                   }}
-                  style={{
-                    padding: "4px 9px",
-                    borderRadius: 6,
-                    border: "1px solid rgba(148, 163, 184, 0.24)",
-                    background: "rgba(30, 41, 59, 0.85)",
-                    color: "#e2e8f0",
-                    fontSize: 11.5,
-                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                    flexShrink: 0,
-                    cursor: "pointer",
-                  }}
                 >
                   {k.label}
-                </button>
+                </Button>
               ))}
 
-              <button
+              <Button size="sm" variant="secondary"
                 type="button"
                 onClick={async () => {
                   if (!focusedRuntime) return;
@@ -2501,19 +1825,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                   }
                   focusTerminalInput(focusedPane);
                 }}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: "1px solid rgba(56, 189, 248, 0.35)",
-                  background: "rgba(56, 189, 248, 0.14)",
-                  color: "#bae6fd",
-                  fontSize: 11.5,
-                  flexShrink: 0,
-                  cursor: "pointer",
-                }}
               >
                 {t("terminal.pasteBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         </>
@@ -2521,217 +1835,76 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
       {/* Multiline Paste Confirmation Guard (`docs/11` §7) */}
       {pendingMultilinePaste ? (
-        <div
-          onClick={() => setPendingMultilinePaste(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 92,
-            background: "rgba(2, 6, 23, 0.74)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-          }}
+        <DecisionDialog
+          icon={ClipboardPaste}
+          warning
+          title={t("terminal.multilinePasteTitle", { lines: pendingMultilinePaste.text.split(/\r?\n/).length })}
+          description={t("terminal.multilinePasteDesc")}
+          onCancel={() => setPendingMultilinePaste(null)}
+          actions={<>
+            <Button type="button" data-initial-focus variant="outline" onClick={() => {
+              setPendingMultilinePaste(null);
+              requestAnimationFrame(() => focusTerminalInput(focusedPane));
+            }}>
+              {t("terminal.closeCancelBtn")}
+            </Button>
+            <Button type="button" onClick={() => {
+              const req = pendingMultilinePaste;
+              setPendingMultilinePaste(null);
+              const tid = req.pane === "split" ? splitTermId : activeTermId;
+              const rt = tid ? runtimesRef.current.get(tid) : undefined;
+              if (rt) {
+                sendTextToPane(req.pane, rt.engine.encodePastePayload(req.text));
+              }
+              requestAnimationFrame(() => focusTerminalInput(req.pane));
+            }}>
+              {t("terminal.multilinePasteConfirm")}
+            </Button>
+          </>}
         >
-          <div
-            onClick={(ev) => ev.stopPropagation()}
-            style={{
-              maxWidth: 480,
-              width: "100%",
-              borderRadius: 14,
-              background: "#0f172a",
-              border: "1px solid rgba(251, 191, 36, 0.42)",
-              padding: "18px 18px",
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
-            <div style={{ fontSize: 14.5, fontWeight: 700, color: "#fef3c7" }}>
-              {t("terminal.multilinePasteTitle", {
-                lines: pendingMultilinePaste.text.split(/\r?\n/).length,
-              })}
-            </div>
-            <div style={{ fontSize: 12.5, color: "#94a3b8", lineHeight: 1.5 }}>
-              {t("terminal.multilinePasteDesc")}
-            </div>
-            <pre
-              style={{
-                margin: 0,
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "#020617",
-                border: "1px solid rgba(148, 163, 184, 0.2)",
-                color: "#e2e8f0",
-                fontSize: 11.5,
-                fontFamily: TERM_FONT_STACK,
-                maxHeight: 180,
-                overflow: "auto",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-all",
-              }}
-            >
-              {pendingMultilinePaste.text.slice(0, 4000)}
-            </pre>
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                fontSize: 12,
-                color: "#cbd5e1",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={skipMultilinePastePrompt}
-                onChange={(ev) => setSkipMultilinePastePrompt(ev.target.checked)}
-              />
-              <span>{t("terminal.multilinePasteSkipSession")}</span>
-            </label>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingMultilinePaste(null);
-                  focusTerminalInput(focusedPane);
-                }}
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: 8,
-                  border: "1px solid rgba(148, 163, 184, 0.28)",
-                  background: "transparent",
-                  color: "#cbd5e1",
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                {t("terminal.closeCancelBtn")}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const req = pendingMultilinePaste;
-                  setPendingMultilinePaste(null);
-                  const tid = req.pane === "split" ? splitTermId : activeTermId;
-                  const rt = tid ? runtimesRef.current.get(tid) : undefined;
-                  if (rt) {
-                    sendTextToPane(req.pane, rt.engine.encodePastePayload(req.text));
-                  }
-                  focusTerminalInput(req.pane);
-                }}
-                style={{
-                  padding: "7px 14px",
-                  borderRadius: 8,
-                  border: "1px solid rgba(56, 189, 248, 0.45)",
-                  background: "rgba(56, 189, 248, 0.22)",
-                  color: "#e0f2fe",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                {t("terminal.multilinePasteConfirm")}
-              </button>
-            </div>
-          </div>
-        </div>
+          <pre className="m-0 max-h-44 min-w-0 overflow-auto rounded-md border border-border bg-muted p-3 text-xs whitespace-pre-wrap break-all"
+            style={{ fontFamily: TERM_FONT_STACK }}>
+            {pendingMultilinePaste.text.slice(0, 4000)}
+          </pre>
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox checked={skipMultilinePastePrompt} onCheckedChange={value => setSkipMultilinePastePrompt(value === true)} />
+            {t("terminal.multilinePasteSkipSession")}
+          </label>
+        </DecisionDialog>
       ) : null}
 
-      {/* 3-Way Close Session Modal (`Detach & Keep Running` vs `Close & Terminate Process` vs `Cancel`) */}
+      {/* Keep running, terminate, or cancel are intentionally distinct. */}
       {closePromptSession ? (
-        <div
-          onClick={() => setClosePromptSession(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 90,
-            background: "rgba(2, 6, 23, 0.72)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-          }}
-        >
-          <div
-            onClick={(ev) => ev.stopPropagation()}
-            style={{
-              maxWidth: 400,
-              width: "100%",
-              borderRadius: 14,
-              background: "#0f172a",
-              border: "1px solid rgba(148, 163, 184, 0.24)",
-              padding: "20px 18px",
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
-            <div style={{ fontSize: 14.5, fontWeight: 700, color: "#f8fafc" }}>
-              {t("terminal.closeModalTitle")}
-            </div>
-            <div style={{ fontSize: 12.5, color: "#94a3b8", lineHeight: 1.5 }}>
-              {t("terminal.closeModalDesc")}
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                const tid = closePromptSession.term_id;
-                setClosePromptSession(null);
-                void handleDetachSingleSession(tid);
-              }}
-              style={{
-                padding: "9px 12px",
-                borderRadius: 8,
-                border: "1px solid rgba(56, 189, 248, 0.45)",
-                background: "rgba(56, 189, 248, 0.16)",
-                color: "#e0f2fe",
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
-            >
+        <DecisionDialog
+          icon={SquareTerminal}
+          title={t("terminal.closeModalTitle")}
+          description={t("terminal.closeModalDesc")}
+          onCancel={() => setClosePromptSession(null)}
+          actions={<div className="grid w-full gap-2">
+            <Button type="button" onClick={() => {
+              const tid = closePromptSession.term_id;
+              setClosePromptSession(null);
+              void handleDetachSingleSession(tid);
+            }}>
               {t("terminal.closeKeepRunningBtn")}
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button type="button" variant="outline" className="text-destructive hover:text-destructive"
               onClick={() => {
                 const tid = closePromptSession.term_id;
                 setClosePromptSession(null);
                 void handleCloseSession(tid);
-              }}
-              style={{
-                padding: "9px 12px",
-                borderRadius: 8,
-                border: "1px solid rgba(248, 113, 113, 0.45)",
-                background: "rgba(239, 68, 68, 0.16)",
-                color: "#fecaca",
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
-            >
+              }}>
               {t("terminal.closeKillProcessBtn")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setClosePromptSession(null)}
-              style={{
-                padding: "8px 12px",
-                borderRadius: 8,
-                border: "1px solid rgba(148, 163, 184, 0.22)",
-                background: "transparent",
-                color: "#cbd5e1",
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
-            >
+            </Button>
+            <Button type="button" variant="ghost" data-initial-focus onClick={() => setClosePromptSession(null)}>
               {t("terminal.closeCancelBtn")}
-            </button>
-          </div>
-        </div>
+            </Button>
+          </div>}
+        >
+          <code className="block truncate rounded-md bg-muted px-3 py-2 text-sm">
+            {closePromptSession.custom_title || closePromptSession.osc_title || closePromptSession.foreground_cmd || closePromptSession.shell}
+          </code>
+        </DecisionDialog>
       ) : null}
     </div>
   );

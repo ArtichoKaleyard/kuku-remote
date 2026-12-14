@@ -1,4 +1,7 @@
 import React from "react";
+import { CircleAlert, RotateCw } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { reportHotUiBootFailure } from "../api/remote";
 import enMessages from "../i18n/locales/en-US.json";
 import zhMessages from "../i18n/locales/zh-CN.json";
@@ -50,32 +53,16 @@ export class ErrorBoundary extends React.Component<
       const isZh = lang.toLowerCase().startsWith("zh");
       const dict = isZh ? zhMessages : enMessages;
       return (
-        <div
-          style={{
-            minHeight: "100%",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 24,
-            background: "var(--bg-canvas, #09090b)",
-            color: "var(--text-primary, #f4f4f5)",
-            gap: 12,
-            textAlign: "center",
-          }}
-        >
-          <h2 style={{ margin: 0, fontSize: 17 }}>{dict.app.errorTitle}</h2>
-          <p style={{ margin: 0, fontSize: 12.5, opacity: 0.78, maxWidth: 420 }}>
-            {this.state.message}
-          </p>
-          <button
-            type="button"
-            className="kr-btn primary"
-            onClick={() => window.location.reload()}
-          >
-            {dict.app.errorReloadBtn}
-          </button>
-        </div>
+        <main className="grid h-full min-h-0 w-full place-items-center overflow-auto bg-background p-5 text-foreground">
+          <Card role="alert" className="flex w-full max-w-md flex-col items-start gap-4 p-6">
+            <CircleAlert className="size-5 text-destructive" aria-hidden="true" />
+            <h2 className="text-base font-semibold">{dict.app.errorTitle}</h2>
+            <p className="w-full break-words text-sm leading-6 text-muted-foreground">{this.state.message}</p>
+            <Button type="button" onClick={() => window.location.reload()}>
+              <RotateCw aria-hidden="true" />{dict.app.errorReloadBtn}
+            </Button>
+          </Card>
+        </main>
       );
     }
     return this.props.children;

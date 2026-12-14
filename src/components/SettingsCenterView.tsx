@@ -1,3 +1,14 @@
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Slider } from "@/components/ui/slider";
+import { ChevronDown, Cloud, Network, Route, type LucideIcon } from "lucide-react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Switch } from "@/components/ui/switch";
+import type { ReactNode } from "react";
+import { ArrowLeft, Bell, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import {
   useCallback,
   useEffect,
@@ -14,7 +25,7 @@ import {
   remoteApi,
   triggerHapticSafe,
 } from "../api/remote";
-import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
+import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePalettePopover";
@@ -243,6 +254,30 @@ function formatDynamicTokenDisplay(raw: string): string {
   return clean;
 }
 
+function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen }: {
+  icon: LucideIcon;
+  title: string;
+  hint: string;
+  children: ReactNode;
+  defaultOpen?: boolean;
+}) {
+  return <Collapsible defaultOpen={defaultOpen} className="rounded-xl border border-border">
+    <CollapsibleTrigger asChild>
+      <Button type="button" variant="ghost" className="group h-auto w-full justify-start gap-4 rounded-xl px-5 py-5 text-left whitespace-normal">
+        <Icon className="size-5 text-muted-foreground" />
+        <span className="grid min-w-0 flex-1 gap-1">
+          <span className="text-sm font-semibold">{title}</span>
+          <span className="text-[13px] font-normal text-muted-foreground">{hint}</span>
+        </span>
+        <ChevronDown className="text-muted-foreground group-data-[state=open]:rotate-180" />
+      </Button>
+    </CollapsibleTrigger>
+    <CollapsibleContent forceMount className="border-t border-border data-[state=closed]:hidden">
+      {children}
+    </CollapsibleContent>
+  </Collapsible>;
+}
+
 export function SettingsCenterView(props: SettingsCenterViewProps) {
   const {
     t,
@@ -388,7 +423,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     exportRelayModalOpen,
   ]);
 
+  const mobileHubRef = useRef<HTMLElement>(null);
+  const mobileBackRef = useRef<HTMLButtonElement>(null);
+  const lastMobilePage = useRef<SettingsMenuSection | null>(null);
+  useEffect(() => {
+    if (!isMobile || !lastMobilePage.current) return;
+    if (mobileSubpage) {
+      mobileBackRef.current?.focus({ preventScroll: true });
+    } else {
+      mobileHubRef.current?.querySelector<HTMLButtonElement>(
+        '[data-mobile-setting="' + lastMobilePage.current + '"]'
+      )?.focus();
+      lastMobilePage.current = null;
+    }
+  }, [isMobile, mobileSubpage]);
+
   const openMobileSubpage = (sec: SettingsMenuSection) => {
+    lastMobilePage.current = sec;
     triggerHapticSafe("light");
     setActiveMenu(sec);
     setMobileSubpage(sec);
@@ -778,6 +829,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     },
   ];
 
+  const navLabels: Record<SettingsMenuSection, string> = {
+    account: t("desk.acct"),
+    announcements: t("desk.ann"),
+    private_net: t("desk.net"),
+    security: t("desk.sec"),
+    general: t("desk.gen"),
+    about: t("desk.about"),
+  };
+
   const handleCopyLocalPeer = (code: string) => {
     if (onCopyPeerId) {
       onCopyPeerId(code);
@@ -878,298 +938,132 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const effectiveAvatar = resolveEffectiveAvatar(account, localAvatar);
     const avatarSeed = account?.email || account?.device_id || "kuku";
 
+    const openProfile = () => {
+      if (account?.signed_in) {
+        openMobileSubpage("account");
+      } else {
+        triggerHapticSafe("light");
+        onOpenAuthModal("login");
+      }
+    };
+    const scan = () => {
+      triggerHapticSafe("light");
+      onOpenQrScanner();
+    };
+    const entries: Array<{
+      key: SettingsMenuSection | "feedback";
+      icon: LucideIcon;
+      title: string;
+      detail: ReactNode;
+    }> = [
+      { key: "account", icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
+        <>
+          {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
+          {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
+        </>
+      ) },
+      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
+        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
+          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
+      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
+        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
+          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
+      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
+        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
+      { key: "announcements", icon: Bell, title: t("proHome.menuAnnouncements"),
+        detail: unreadAnnouncementCount > 0
+          ? <Badge>{unreadAnnouncementCount}</Badge> : t("me.latestUpdates") },
+      { key: "feedback", icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
+        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
+    ];
+
     return (
-      <section className="kr-me-hub kr-scroll">
-        {/* Native Mobile Top Title Bar */}
-        <div className="kr-me-topbar">
-          <h1 className="kr-me-topbar-title">{t("mobile.tabMe")}</h1>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
-              aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-              onClick={() => {
-                triggerHapticSafe("light");
-                setTheme(theme === "dark" ? "light" : "dark");
-              }}
-            >
-              {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
-            </button>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
-              aria-label={t("mobile.qrDirectBtn")}
-              onClick={() => {
-                triggerHapticSafe("light");
-                onOpenQrScanner();
-              }}
-            >
-              <ScanConnectIcon size={16} />
-            </button>
-          </div>
-        </div>
-
-        {/* Hero Account Profile Card */}
-        <div className="kr-me-hero-card">
-          <button
-            type="button"
-            className="kr-me-hero-main"
-            onClick={() => {
-              if (account?.signed_in) {
-                openMobileSubpage("account");
-              } else {
-                triggerHapticSafe("light");
-                onOpenAuthModal("login");
-              }
-            }}
-          >
-            <span
-              role="button"
-              tabIndex={0}
-              onClick={(e) => {
-                if (onOpenAvatarPicker) {
-                  e.stopPropagation();
-                  triggerHapticSafe("light");
-                  onOpenAvatarPicker();
-                }
-              }}
-              onKeyDown={(e) => {
-                if ((e.key === "Enter" || e.key === " ") && onOpenAvatarPicker) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onOpenAvatarPicker();
-                }
-              }}
-              style={{ flexShrink: 0, cursor: "pointer" }}
-            >
-              <UserAvatar
-                avatar={effectiveAvatar}
-                seed={avatarSeed}
-                size={52}
-                signedIn={Boolean(account?.signed_in || effectiveAvatar)}
-                online={Boolean(account?.cloud_online)}
-                showOnlineDot={Boolean(account?.signed_in)}
-              />
-            </span>
-            <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
-              <div className="kr-me-hero-name">{userTitle}</div>
-              <div className="kr-me-hero-sub">
-                {account?.signed_in
-                  ? t("me.boundDevicesStat", {
-                      total: totalBoundCount,
-                      online: onlineBoundCount,
-                    })
-                  : t("me.loginDesc")}
-              </div>
-            </div>
-            <span className="kr-me-chevron">›</span>
-          </button>
-
-          <div className="kr-me-hero-actions">
-            <button
-              type="button"
-              className="kr-me-hero-action-btn"
-              onClick={() => {
-                triggerHapticSafe("light");
-                onOpenQrScanner();
-              }}
-            >
-              <span>⌁</span>
-              <span>{t("me.scanBtn")}</span>
-            </button>
-            <span className="kr-me-hero-divider" />
-            <button
-              type="button"
-              className="kr-me-hero-action-btn"
-              onClick={() => {
-                triggerHapticSafe("light");
-                (onOpenAddPeerModal ?? onOpenAddModal)();
-              }}
-            >
-              <span>＋</span>
-              <span>{t("me.addDeviceBtn")}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Local Peer ID & Hosting Quick Strip */}
-        <div className="kr-me-local-card">
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-              {t("proHome.assistLocalIdLabel")}
-            </div>
-            <div className="kr-me-local-id">{formattedLocalCode}</div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className={`kr-status-pill ${agentHostStatus?.listening ? "online" : "offline"}`}
-              style={{ border: "none", cursor: "pointer", height: 26, padding: "0 9px" }}
-              onClick={() => openMobileSubpage("security")}
-            >
-              {agentHostStatus?.listening ? t("me.hostingOn") : t("me.hostingOff")}
-            </button>
-            {localCodeRaw && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-                onClick={() => {
-                  triggerHapticSafe("light");
-                  handleCopyLocalPeer(localCodeRaw);
-                }}
-              >
-                {t("hosts.copyBtn")}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Group 1: Account, Security & Private Network */}
-        <div className="kr-me-group-card">
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("account")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(59, 130, 246, 0.16)", color: "#3b82f6" }}>
-              👤
-            </span>
-            <span className="kr-me-cell-title">{t("mobile.settingsMenuAccount")}</span>
-            <span className="kr-me-cell-right">
-              {account?.signed_in && account?.cloud_online && (
-                <span className="kr-me-dot online" />
-              )}
-              <span className="kr-me-cell-val">
-                {account?.signed_in
-                  ? account.email || account.display_name || ""
-                  : t("me.notSignedIn")}
-              </span>
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("security")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(16, 185, 129, 0.16)", color: "#10b981" }}>
-              🛡️
-            </span>
-            <span className="kr-me-cell-title">{t("mobile.settingsMenuSecurity")}</span>
-            <span className="kr-me-cell-right">
-              <span className="kr-me-cell-val">
-                {appLockConfig.enabled
-                  ? t("me.appLockEnabled")
-                  : agentHostStatus?.listening
-                  ? t("me.hostingOn")
-                  : t("me.tapToConfigure")}
-              </span>
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("private_net")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
-              🌐
-            </span>
-            <span className="kr-me-cell-title">{t("mobile.settingsMenuPrivateNet")}</span>
-            <span className="kr-me-cell-right">
-              <span className="kr-me-cell-val">
-                {privateCloud?.enabled
-                  ? t("me.privateNetOn")
-                  : selfHostedNodes.length > 0
-                  ? t("me.relayCount", { count: selfHostedNodes.length })
-                  : t("me.officialNet")}
-              </span>
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-        </div>
-
-        {/* Group 2: Announcements & General Preferences */}
-        <div className="kr-me-group-card">
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("announcements")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" }}>
-              📢
-            </span>
-            <span className="kr-me-cell-title">{t("proHome.menuAnnouncements")}</span>
-            <span className="kr-me-cell-right">
-              {unreadAnnouncementCount > 0 ? (
-                <span className="kr-me-unread-badge">{unreadAnnouncementCount}</span>
-              ) : (
-                <span className="kr-me-cell-val">{t("me.latestUpdates")}</span>
-              )}
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("general")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
-              ⚙️
-            </span>
-            <span className="kr-me-cell-title">{t("mobile.settingsMenuGeneral")}</span>
-            <span className="kr-me-cell-right">
-              <span className="kr-me-cell-val">
-                {theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}
-              </span>
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-        </div>
-
-        {/* Group 3: Feedback & About */}
-        <div className="kr-me-group-card">
-          <button
-            type="button"
-            className="kr-me-cell"
+      <section ref={mobileHubRef} className="kr-me-hub kr-scroll ku-mobile-profile">
+        <header className="flex items-center justify-between">
+          <h1 className="text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
+          <Button type="button" size="icon" variant="ghost" className="size-10"
+            aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
             onClick={() => {
               triggerHapticSafe("light");
-              onOpenAboutFeedback?.("feedback");
-            }}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(236, 72, 153, 0.16)", color: "#ec4899" }}>
-              💬
-            </span>
-            <span className="kr-me-cell-title">{t("me.menuFeedback")}</span>
-            <span className="kr-me-cell-right">
-              <span className="kr-me-cell-val">{t("me.feedbackSub")}</span>
-              <span className="kr-me-chevron">›</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="kr-me-cell"
-            onClick={() => openMobileSubpage("about")}
-          >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(14, 165, 233, 0.16)", color: "#0ea5e9" }}>
-              ℹ️
-            </span>
-            <span className="kr-me-cell-title">{t("mobile.settingsMenuAbout")}</span>
-            <span className="kr-me-cell-right">
-              <span className="kr-me-cell-val">
-                v{flavorInfo?.app_version ?? "0.1.8"}
+              setTheme(theme === "dark" ? "light" : "dark");
+            }}>
+            {theme === "dark" ? <SunIcon size={18} /> : <MoonIcon size={18} />}
+          </Button>
+        </header>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="ghost" size="icon" className="size-[52px] shrink-0 rounded-full"
+            aria-label={onOpenAvatarPicker ? t("avatar.editEntryBtn") : userTitle}
+            onClick={() => {
+              if (!onOpenAvatarPicker) return openProfile();
+              triggerHapticSafe("light");
+              onOpenAvatarPicker();
+            }}>
+            <UserAvatar avatar={effectiveAvatar} seed={avatarSeed} size={52}
+              signedIn={Boolean(account?.signed_in || effectiveAvatar)}
+              online={Boolean(account?.cloud_online)} showOnlineDot={Boolean(account?.signed_in)} />
+          </Button>
+          <Button type="button" variant="ghost" className="h-auto min-w-0 flex-1 justify-start px-2 py-2 text-left"
+            data-mobile-profile="" onClick={openProfile}>
+            <span className="grid min-w-0 flex-1 gap-1">
+              <span className="truncate text-lg font-semibold">{userTitle}</span>
+              <span className="text-xs leading-5 font-normal whitespace-normal text-muted-foreground">
+                {account?.signed_in
+                  ? t("me.boundDevicesStat", { total: totalBoundCount, online: onlineBoundCount })
+                  : t("me.loginDesc")}
               </span>
-              <span className="kr-me-chevron">›</span>
             </span>
-          </button>
+            <ChevronRight className="text-muted-foreground" />
+          </Button>
         </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Button type="button" variant="outline" className="h-auto min-h-11 whitespace-normal"
+            title={t("mobile.qrDirectBtn")} data-mobile-scan="" onClick={scan}>
+            <ScanLine />{t("me.scanBtn")}
+          </Button>
+          <Button type="button" variant="outline" className="h-auto min-h-11 whitespace-normal"
+            data-mobile-add="" onClick={() => {
+              triggerHapticSafe("light");
+              (onOpenAddPeerModal ?? onOpenAddModal)();
+            }}>
+            <Plus />{t("me.addDeviceBtn")}
+          </Button>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 rounded-xl bg-muted/55 p-3">
+          <div className="min-w-0">
+            <div className="text-xs text-muted-foreground">{t("proHome.assistLocalIdLabel")}</div>
+            <div className="mt-1 text-base font-semibold tracking-wide break-words tabular-nums">{formattedLocalCode}</div>
+          </div>
+          {localCodeRaw && (
+            <Button type="button" size="icon" variant="ghost" className="size-10 shrink-0"
+              aria-label={t("hosts.copyBtn")} onClick={() => {
+                triggerHapticSafe("light");
+                handleCopyLocalPeer(localCodeRaw);
+              }}><Copy /></Button>
+          )}
+          <Button type="button" variant="ghost" className="ml-auto h-10 px-1 text-xs text-muted-foreground"
+            onClick={() => openMobileSubpage("security")}>
+            <span className={agentHostStatus?.listening ? "size-1.5 rounded-full bg-emerald-600" : "size-1.5 rounded-full bg-muted-foreground/50"} />
+            {t(agentHostStatus?.listening ? "me.hostingOn" : "me.hostingOff")}
+            <ChevronRight />
+          </Button>
+        </div>
+        <nav className="grid min-w-0 divide-y" aria-label={t("mobile.tabMe")}>
+          {entries.map(({ key, icon: Icon, title, detail }) => (
+            <Button type="button" variant="ghost" key={key} data-mobile-setting={key}
+              className="h-auto min-h-[54px] min-w-0 justify-start gap-3 rounded-none px-1 py-2 text-left"
+              onClick={() => {
+                if (key !== "feedback") return openMobileSubpage(key);
+                triggerHapticSafe("light");
+                onOpenAboutFeedback?.("feedback");
+              }}>
+              <Icon className="size-[18px]" />
+              <span className="min-w-0 flex-1 whitespace-normal">{title}</span>
+              <span className="max-w-[45%] truncate text-right text-xs font-normal text-muted-foreground">{detail}</span>
+              <ChevronRight className="text-muted-foreground" />
+            </Button>
+          ))}
+        </nav>
       </section>
     );
   }
@@ -1197,153 +1091,55 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   return (
     <div
+      className={isMobile ? undefined : "ku-settings"}
       style={{
         flex: 1,
         minHeight: 0,
         display: "flex",
-        flexDirection: isMobile ? "column" : "row",
+        flexDirection: "column",
         overflow: "hidden",
       }}
     >
-      {/* Left Sidebar Menu on Desktop / Native Level-2 Sticky Sub-Header on Mobile */}
+      {/* Section navigation on desktop / Native Level-2 Sticky Sub-Header on Mobile */}
       {isMobile ? (
-        <header className="kr-me-subbar">
-          <button
-            type="button"
-            className="kr-me-subbar-back"
-            onClick={() => {
+        <header className="kr-me-subbar ku-me-subbar">
+          <Button ref={mobileBackRef} type="button" variant="ghost" size="icon" className="size-10 shrink-0"
+            aria-label={t("mobile.tabMe")} onClick={() => {
               triggerHapticSafe("light");
               setMobileSubpage(null);
-            }}
-          >
-            <span style={{ fontSize: 18, lineHeight: 1 }}>‹</span>
-            <span>{t("mobile.tabMe")}</span>
-          </button>
-          <div className="kr-me-subbar-title">{activeMobileTitle}</div>
-          <div style={{ width: 64, flexShrink: 0 }} />
+            }}>
+            <ArrowLeft />
+          </Button>
+          <h2 className="min-w-0 flex-1 truncate text-center text-base font-semibold">{activeMobileTitle}</h2>
+          <span aria-hidden="true" className="size-10 shrink-0" />
         </header>
       ) : (
-        <aside
-          style={{
-            width: 248,
-            flexShrink: 0,
-            background: "var(--bg-sidebar)",
-            borderRight: "1px solid var(--border-subtle)",
-            padding: "16px 12px",
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "space-between",
-            gap: 12,
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {onCloseSettings && (
-              <button
-                type="button"
-                className="kr-pro-tb-backhome"
-                style={{
-                  width: "100%",
-                  height: 32,
-                  padding: "0 10px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "flex-start",
-                  gap: 6,
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  marginBottom: 8,
-                }}
-                onClick={onCloseSettings}
-              >
-                <span aria-hidden="true">←</span>
-                <span>{t("proHome.toolbarBackHome")}</span>
-              </button>
-            )}
-            <div
-              style={{
-                padding: "2px 10px 8px",
-                fontSize: 13,
-                fontWeight: 700,
-                color: "var(--text-muted)",
-              }}
-            >
-              {t("mobile.aboutAndSecurity")}
-            </div>
+        <nav className="ku-settings-nav" aria-label={t("mobile.aboutAndSecurity")}>
+          {onCloseSettings && <Button type="button" variant="ghost" size="icon-sm"
+            aria-label={t("proHome.toolbarBackHome")} title={t("proHome.toolbarBackHome")}
+            onClick={onCloseSettings}><ArrowLeft /></Button>}
+          <div className="flex min-w-0 flex-wrap gap-1">
             {menuItems.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className={`kr-nav-item ${activeMenu === item.key ? "active" : ""}`}
-                style={{ height: 38, fontSize: 13, justifyContent: "space-between" }}
-                onClick={() => setActiveMenu(item.key)}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {item.label}
-                </span>
-                {(item.unreadBadge ?? 0) > 0 ? (
-                  <span
-                    style={{
-                      minWidth: 18,
-                      height: 18,
-                      padding: "0 5px",
-                      borderRadius: 999,
-                      background: "#ef4444",
-                      color: "#ffffff",
-                      fontSize: 11,
-                      fontWeight: 700,
-                      lineHeight: "18px",
-                      textAlign: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {item.unreadBadge}
-                  </span>
-                ) : (
-                  item.badge && (
-                    <span
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: 999,
-                        background: activeMenu === item.key ? "#ffffff" : "var(--online)",
-                        flexShrink: 0,
-                      }}
-                    />
-                  )
-                )}
-              </button>
+              <Button type="button" key={item.key} title={item.label} data-section={item.key}
+                variant={activeMenu === item.key ? "secondary" : "ghost"} size="sm"
+                aria-current={activeMenu === item.key ? "page" : undefined}
+                onClick={() => setActiveMenu(item.key)}>
+                {navLabels[item.key]}
+                {(item.unreadBadge ?? 0) > 0 ?
+                  <Badge variant="destructive">{item.unreadBadge}</Badge> :
+                  item.badge && <span className="size-1.5 rounded-full bg-[var(--online)]" />}
+              </Button>
             ))}
           </div>
-
-          <div
-            style={{
-              borderTop: "1px solid var(--border-subtle)",
-              paddingTop: 10,
-              paddingLeft: 6,
-              paddingRight: 6,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-            }}
-          >
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              v{flavorInfo?.app_version ?? "0.1.8.0010"}
-            </span>
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
-              onClick={() => onOpenAboutFeedback?.("feedback")}
-            >
-              {t("app.feedbackShortMini")}
-            </button>
-          </div>
-        </aside>
+          <Button type="button" variant="ghost" size="icon-sm" className="ml-auto"
+            title={t("app.feedbackShortMini")} aria-label={t("app.feedbackShortMini")}
+            onClick={() => onOpenAboutFeedback?.("feedback")}><MessageSquare /></Button>
+        </nav>
       )}
 
       {/* Right Focused Content Panel */}
       <div
+        key={activeMenu}
         className={`kr-scroll${isMobile ? " kr-me-subpage-body" : ""}`}
         style={{
           flex: 1,
@@ -1384,6 +1180,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         <div
           style={{
             maxWidth: isMobile ? 680 : 880,
+            marginInline: isMobile ? undefined : "auto",
             display: "flex",
             flexDirection: "column",
             gap: 14,
@@ -1392,7 +1189,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
           {activeMenu === "account" && (
             <>
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <Card className="ku-account-card overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meAccountSection")}</span>
                   <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
@@ -1423,9 +1220,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       </div>
                       {onOpenAvatarPicker && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn"
+                          variant="outline" size="sm"
                           style={{ height: 32, minHeight: 32, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
                           onClick={() => {
                             triggerHapticSafe("light");
@@ -1433,7 +1230,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           }}
                         >
                           {t("avatar.editEntryBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                     {account.cloud_url && (
@@ -1499,30 +1296,30 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                     {isMobile ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
-                        <button className="kr-btn primary" onClick={onOpenQrScanner}>
+                        <Button size="sm" onClick={onOpenQrScanner}>
                           {t("kuku.qrScanDesktopBtn")}
-                        </button>
+                        </Button>
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                           {account.cloud_url && (
-                            <button className="kr-btn" style={{ flex: 1 }} onClick={onOpenAccountManage}>
+                            <Button variant="outline" size="sm" style={{ flex: 1 }} onClick={onOpenAccountManage}>
                               {t("app.accountManageBtn")}
-                            </button>
+                            </Button>
                           )}
-                          <button className="kr-btn danger" style={{ flex: 1 }} onClick={onSignOut}>
+                          <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" style={{ flex: 1 }} onClick={onSignOut}>
                             {t("app.signOutBtn")}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     ) : (
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
                         {account.cloud_url && (
-                          <button className="kr-btn" onClick={onOpenAccountManage}>
+                          <Button size="sm" onClick={onOpenAccountManage}>
                             {t("app.accountManageBtn")}
-                          </button>
+                          </Button>
                         )}
-                        <button className="kr-btn danger" onClick={onSignOut}>
+                        <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={onSignOut}>
                           {t("app.signOutBtn")}
-                        </button>
+                        </Button>
                       </div>
                     )}
                   </>
@@ -1534,43 +1331,43 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ display: "flex", gap: 8 }}>
                       {isMobile ? (
                         <>
-                          <button
-                            className="kr-btn primary"
+                          <Button
+                            size="sm"
                             style={{ flex: 1 }}
                             onClick={() => onOpenAuthModal("login")}
                           >
                             {t("app.modeLogin")}
-                          </button>
-                          <button
-                            className="kr-btn"
+                          </Button>
+                          <Button
+                            variant="outline" size="sm"
                             style={{ flex: 1 }}
                             onClick={() => onOpenAuthModal("register")}
                           >
                             {t("app.modeRegister")}
-                          </button>
+                          </Button>
                         </>
                       ) : (
                         <>
-                          <button
-                            className="kr-btn primary"
+                          <Button
+                            size="sm"
                             style={{ flex: 1 }}
                             onClick={() => onOpenAuthModal("qr")}
                           >
                             {t("kuku.modeQrTab")}
-                          </button>
-                          <button
-                            className="kr-btn"
+                          </Button>
+                          <Button
+                            variant="outline" size="sm"
                             style={{ flex: 1 }}
                             onClick={() => onOpenAuthModal("login")}
                           >
                             {t("app.modeLogin")}
-                          </button>
+                          </Button>
                         </>
                       )}
                     </div>
                   </>
                 )}
-              </div>
+              </Card>
 
               {account?.signed_in &&
                 (() => {
@@ -1588,18 +1385,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     "KuKu Device";
 
                   return (
-                    <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <Card className="ku-signed-devices overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.myDevicesCardTitle")}</span>
                         {onRefreshMyDevices && (
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn"
+                            variant="outline" size="sm"
                             style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
                             onClick={onRefreshMyDevices}
                           >
                             {t("kuku.myDevicesRefreshBtn")}
-                          </button>
+                          </Button>
                         )}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
@@ -1608,6 +1405,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                         <div
+                          className="ku-signed-device"
                           style={{
                             display: "flex",
                             alignItems: "center",
@@ -1641,14 +1439,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </div>
                           </div>
                           {isMobile && (
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn danger"
+                              variant="outline" size="sm" className="text-destructive hover:text-destructive"
                               style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
                               onClick={onSignOut}
                             >
                               {t("app.signOutBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
 
@@ -1666,6 +1464,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           return (
                             <div
                               key={dev.device_id}
+                              className="ku-signed-device"
                               style={{
                                 display: "flex",
                                 alignItems: "center",
@@ -1705,9 +1504,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {onRemoteSignOutDevice ? (
                                 isConfirming ? (
                                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                                    <button
+                                    <Button
                                       type="button"
-                                      className="kr-btn danger"
+                                      variant="destructive" size="sm"
                                       style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
                                       onClick={() => {
                                         setConfirmSignOutDeviceId(null);
@@ -1717,27 +1516,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       {isOnline
                                         ? t("kuku.myDevicesConfirmSignOutBtn")
                                         : t("hosts.confirmDeleteBtn")}
-                                    </button>
-                                    <button
+                                    </Button>
+                                    <Button
                                       type="button"
-                                      className="kr-btn"
+                                      variant="outline" size="sm"
                                       style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
                                       onClick={() => setConfirmSignOutDeviceId(null)}
                                     >
                                       {t("app.cancel")}
-                                    </button>
+                                    </Button>
                                   </div>
                                 ) : (
-                                  <button
+                                  <Button
                                     type="button"
-                                    className="kr-btn danger"
+                                    variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive"
                                     style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
                                     onClick={() => setConfirmSignOutDeviceId(dev.device_id)}
                                   >
                                     {isOnline
                                       ? t("kuku.myDevicesSignOutBtn")
                                       : t("hosts.deleteDeviceBtn")}
-                                  </button>
+                                  </Button>
                                 )
                               ) : null}
                             </div>
@@ -1750,7 +1549,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                         )}
                       </div>
-                    </div>
+                    </Card>
                   );
                 })()}
               <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
@@ -1760,7 +1559,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 2. PRIVATE CLOUD & NETWORK RELAY ================= */}
           {activeMenu === "private_net" && (
             <>
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <SettingsDisclosure icon={Cloud} title={t("desk.privateHead")} hint={t("desk.privateIntro")} defaultOpen={Boolean(privateCloud?.enabled)}>
+                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
                     display: "flex",
@@ -1793,14 +1593,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       >
                         ID {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
                       </span>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
                         onClick={() => handleCopyLocalPeer(privateCloud.peer_code)}
                       >
                         {t("hosts.copyPeerIdBtn")}
-                      </button>
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -1824,24 +1624,24 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       {onOpenAddPeerModal && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn primary"
+                          size="sm"
                           style={{ flex: 1 }}
                           onClick={onOpenAddPeerModal}
                         >
                           {t("hosts.openAddPeerBtn")}
-                        </button>
+                        </Button>
                       )}
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn danger"
+                        variant="outline" size="sm" className="text-destructive hover:text-destructive"
                         style={{ flex: onOpenAddPeerModal ? undefined : 1 }}
                         disabled={privateBusy}
                         onClick={onClearPrivateCloud}
                       >
                         {t("hosts.privateCloudDisableBtn")}
-                      </button>
+                      </Button>
                     </div>
                   </>
                 ) : (
@@ -1849,8 +1649,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
                       {t("hosts.privateCloudDesc")}
                     </div>
-                    <input
-                      className="kr-input"
+                    <Input
                       value={privateNodeInput}
                       onChange={(e) => {
                         const nextVal = e.target.value;
@@ -1871,31 +1670,30 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }}
                       placeholder={t("hosts.privateNodePlaceholder")}
                     />
-                    <input
-                      className="kr-input"
+                    <Input
                       type="password"
                       value={privateKeyInput}
                       onChange={(e) => setPrivateKeyInput(e.target.value)}
                       placeholder={t("hosts.privateKeyPlaceholder")}
                     />
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn primary"
+                        size="sm"
                         style={{ flex: 1 }}
                         disabled={privateBusy || !privateNodeInput.trim()}
                         onClick={onSavePrivateCloud}
                       >
                         {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                      </button>
+                      </Button>
                       {onOpenAddPeerModal && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn"
+                          variant="outline" size="sm"
                           onClick={onOpenAddPeerModal}
                         >
                           {t("hosts.openAddPeerBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                     <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
@@ -1917,9 +1715,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </details>
                   </>
                 )}
-              </div>
+              </Card>
+              </SettingsDisclosure>
 
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <SettingsDisclosure icon={Route} title={t("desk.nodeHead")} hint={t("desk.nodeIntro")}>
+                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
                     display: "flex",
@@ -1931,16 +1731,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 >
                   <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meRelaySection")}</span>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       onClick={() => setImportRelayModalOpen(true)}
                     >
                       {t("relaySync.importCodeBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       disabled={selfHostedNodes.length === 0}
                       onClick={() => {
                         setExportSelectedNodeIds(null);
@@ -1948,14 +1748,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }}
                     >
                       {t("relaySync.exportCodeBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn primary"
+                      size="sm"
                       onClick={() => setAddSelfHostedModalOpen(true)}
                     >
                       + {t("hosts.addSelfHostedBtn")}
-                    </button>
+                    </Button>
                   </div>
                 </div>
 
@@ -2002,8 +1802,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("relaySync.unlockBannerTitle")}
                         </div>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          <input
-                            className="kr-input"
+                          <Input
                             type="password"
                             style={{ flex: 1, minWidth: 160, height: 32, minHeight: 32, fontSize: 12 }}
                             value={unlockPassphraseDraft}
@@ -2025,9 +1824,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               }
                             }}
                           />
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn primary"
+                            size="sm"
                             style={{ height: 32, minHeight: 32, fontSize: 12 }}
                             disabled={unlockBusy || !unlockPassphraseDraft.trim()}
                             onClick={() => {
@@ -2041,7 +1840,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           >
                             {t("relaySync.unlockBtn")}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     )}
@@ -2064,134 +1863,116 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("relaySync.enableDesc")}
                         </span>
                       </span>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={relaySyncEnabled}
-                        onChange={(e) => {
-                          void onUpdateRelaySyncSettings?.({ enabled: e.target.checked });
+                        onCheckedChange={(checked) => {
+                          void onUpdateRelaySyncSettings?.({ enabled: checked });
                         }}
-                        style={{ marginTop: 2, width: 16, height: 16, flexShrink: 0 }}
                       />
                     </label>
 
                     {relaySyncEnabled && (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                          paddingTop: 6,
-                          borderTop: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "flex-start",
-                            gap: 8,
-                            cursor: "pointer",
-                            userSelect: "none",
+                      <>
+                        <RadioGroup
+                          name="kuku-relay-sync-mode"
+                          aria-label={t("desk.syncContent")}
+                          value={relaySyncIncludeKeys ? "keys" : "metadata"}
+                          onValueChange={next => {
+                            void onUpdateRelaySyncSettings?.({ includeKeys: next === "keys" });
                           }}
+                          className="gap-2 border-t border-border pt-2"
                         >
-                          <input
-                            type="radio"
-                            name="kuku-relay-sync-mode"
-                            checked={relaySyncIncludeKeys}
-                            onChange={() => {
-                              void onUpdateRelaySyncSettings?.({ includeKeys: true });
-                            }}
-                            style={{ marginTop: 3 }}
-                          />
-                          <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
-                              {t("relaySync.modeE2eeTitle")}
-                            </span>
-                            <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
-                              {t("relaySync.modeE2eeDesc")}
-                            </span>
-                          </span>
-                        </label>
-
-                        {relaySyncIncludeKeys && (
-                          <div
+                          <label
                             style={{
-                              marginLeft: 20,
                               display: "flex",
-                              flexDirection: "column",
-                              gap: 6,
+                              alignItems: "flex-start",
+                              gap: 8,
+                              cursor: "pointer",
+                              userSelect: "none",
                             }}
                           >
-                            <div style={{ fontSize: 11, color: hasRelaySyncPassphrase ? "var(--online-text)" : "var(--text-secondary)" }}>
-                              {hasRelaySyncPassphrase
-                                ? t("relaySync.passphraseReadyHint")
-                                : t("relaySync.passphraseMissingHint")}
-                            </div>
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                              <input
-                                className="kr-input"
-                                type="password"
-                                style={{ flex: 1, minWidth: 160, height: 30, minHeight: 30, fontSize: 12 }}
-                                value={syncPassphraseDraft}
-                                onChange={(e) => setSyncPassphraseDraft(e.target.value)}
-                                placeholder={t("relaySync.passphrasePlaceholder")}
-                              />
-                              <button
-                                type="button"
-                                className="kr-btn primary"
-                                style={{ height: 30, minHeight: 30, fontSize: 11.5 }}
-                                disabled={!syncPassphraseDraft.trim()}
-                                onClick={() => {
-                                  const clean = syncPassphraseDraft.trim();
-                                  if (!clean) return;
-                                  void Promise.resolve(
-                                    onUpdateRelaySyncSettings?.({
-                                      enabled: true,
-                                      includeKeys: true,
-                                      passphrase: clean,
-                                    })
-                                  ).then(() => {
-                                    setSyncPassphraseDraft("");
-                                  });
-                                }}
-                              >
-                                {t("relaySync.savePassphraseBtn")}
-                              </button>
-                            </div>
-                          </div>
-                        )}
+                            <RadioGroupItem value="keys" className="mt-0.5" />
+                            <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                {t("relaySync.modeE2eeTitle")}
+                              </span>
+                              <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                                {t("relaySync.modeE2eeDesc")}
+                              </span>
+                            </span>
+                          </label>
 
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "flex-start",
-                            gap: 8,
-                            cursor: "pointer",
-                            userSelect: "none",
-                          }}
-                        >
-                          <input
-                            type="radio"
-                            name="kuku-relay-sync-mode"
-                            checked={!relaySyncIncludeKeys}
-                            onChange={() => {
-                              void onUpdateRelaySyncSettings?.({ includeKeys: false });
+                          {relaySyncIncludeKeys && (
+                            <div
+                              style={{
+                                marginLeft: 20,
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 6,
+                              }}
+                            >
+                              <div style={{ fontSize: 11, color: hasRelaySyncPassphrase ? "var(--online-text)" : "var(--text-secondary)" }}>
+                                {hasRelaySyncPassphrase
+                                  ? t("relaySync.passphraseReadyHint")
+                                  : t("relaySync.passphraseMissingHint")}
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <Input
+                                  type="password"
+                                  style={{ flex: 1, minWidth: 160, height: 30, minHeight: 30, fontSize: 12 }}
+                                  value={syncPassphraseDraft}
+                                  onChange={(e) => setSyncPassphraseDraft(e.target.value)}
+                                  placeholder={t("relaySync.passphrasePlaceholder")}
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  style={{ height: 30, minHeight: 30, fontSize: 11.5 }}
+                                  disabled={!syncPassphraseDraft.trim()}
+                                  onClick={() => {
+                                    const clean = syncPassphraseDraft.trim();
+                                    if (!clean) return;
+                                    void Promise.resolve(
+                                      onUpdateRelaySyncSettings?.({
+                                        enabled: true,
+                                        includeKeys: true,
+                                        passphrase: clean,
+                                      })
+                                    ).then(() => {
+                                      setSyncPassphraseDraft("");
+                                    });
+                                  }}
+                                >
+                                  {t("relaySync.savePassphraseBtn")}
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "flex-start",
+                              gap: 8,
+                              cursor: "pointer",
+                              userSelect: "none",
                             }}
-                            style={{ marginTop: 3 }}
-                          />
-                          <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
-                              {t("relaySync.modeMetadataOnlyTitle")}
+                          >
+                            <RadioGroupItem value="metadata" className="mt-0.5" />
+                            <span style={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}>
+                              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                {t("relaySync.modeMetadataOnlyTitle")}
+                              </span>
+                              <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                                {t("relaySync.modeMetadataOnlyDesc")}
+                              </span>
                             </span>
-                            <span style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.4 }}>
-                              {t("relaySync.modeMetadataOnlyDesc")}
-                            </span>
-                          </span>
-                        </label>
-
+                          </label>
+                        </RadioGroup>
                         <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn danger"
+                            variant="outline" size="sm" className="text-destructive hover:text-destructive"
                             style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11 }}
                             onClick={() => {
                               void onUpdateRelaySyncSettings?.({
@@ -2201,16 +1982,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           >
                             {t("relaySync.disableAndWipeCloudBtn")}
-                          </button>
+                          </Button>
                         </div>
-                      </div>
+                      </>
                     )}
 
                     {!relaySyncEnabled && hasCloudRelaySyncEnvelope && (
                       <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn danger"
+                          variant="outline" size="sm" className="text-destructive hover:text-destructive"
                           style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11 }}
                           onClick={() => {
                             void onUpdateRelaySyncSettings?.({
@@ -2220,7 +2001,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           }}
                         >
                           {t("relaySync.wipeCloudOnlyBtn")}
-                        </button>
+                        </Button>
                       </div>
                     )}
                   </div>
@@ -2387,14 +2168,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </span>
                               </div>
 
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn danger"
+                                variant="outline" size="sm" className="text-destructive hover:text-destructive"
                                 style={{ height: 24, minHeight: 24, padding: "0 8px", flexShrink: 0 }}
                                 onClick={() => onRemoveSelfHostedRelay(sh.id)}
                               >
                                 ×
-                              </button>
+                              </Button>
                             </div>
 
                             <div
@@ -2427,6 +2208,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     padding: "0 6px",
                                     width: "auto",
                                   }}
+                                  ariaLabel={t("desk.relayConnectionMode")}
                                   value={connModeVal}
                                   onChange={(val) =>
                                     handleUpdateNodeField({
@@ -2450,6 +2232,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       padding: "0 6px",
                                       width: "auto",
                                     }}
+                                    ariaLabel={t("hosts.relayLinkModeLabel")}
                                     value={modeVal}
                                     onChange={(val) =>
                                       handleUpdateNodeField({
@@ -2468,18 +2251,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                               <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                                 {!isDeviceDefault && (
-                                  <button
+                                  <Button
                                     type="button"
-                                    className="kr-btn"
+                                    variant="outline" size="sm"
                                     style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                     onClick={() => setSelectedSelfHostedId(sh.id)}
                                   >
                                     {t("relaySync.setAsDeviceDefaultBtn")}
-                                  </button>
+                                  </Button>
                                 )}
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                   onClick={() => {
                                     if (isEditingKey) {
@@ -2494,10 +2277,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {hasKey
                                     ? t("relaySync.editKeyBtn")
                                     : t("relaySync.fillLocalKeyBtn")}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                   onClick={() => {
                                     try {
@@ -2513,10 +2296,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }}
                                 >
                                   {t("relaySync.copyNodeCodeBtn")}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                   onClick={() => {
                                     setExportSelectedNodeIds([sh.id]);
@@ -2524,7 +2307,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }}
                                 >
                                   {t("relaySync.exportCodeBtn")}
-                                </button>
+                                </Button>
                               </div>
                             </div>
 
@@ -2537,17 +2320,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   borderTop: "1px solid var(--border-subtle)",
                                 }}
                               >
-                                <input
-                                  className="kr-input"
+                                <Input
                                   type="password"
                                   style={{ flex: 1, height: 28, minHeight: 28, fontSize: 11.5 }}
                                   value={editingKeyDraft}
                                   onChange={(e) => setEditingKeyDraft(e.target.value)}
                                   placeholder={t("relayDeploy.accessKeyPlaceholder")}
                                 />
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn primary"
+                                  size="sm"
                                   style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
                                   onClick={() => {
                                     const clean = editingKeyDraft.trim();
@@ -2561,10 +2343,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }}
                                 >
                                   {t("relaySync.saveLocalKeyBtn")}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
                                   onClick={() => {
                                     setEditingKeyNodeId(null);
@@ -2572,7 +2354,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }}
                                 >
                                   {t("app.cancel")}
-                                </button>
+                                </Button>
                               </div>
                             )}
                           </div>
@@ -2669,17 +2451,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {t("hosts.preferOfficialRelayDesc")}
                     </span>
                   </span>
-                  <input
-                    type="checkbox"
+                  <Switch
                     checked={preferOfficialRelayOnly}
-                    onChange={(e) => handleTogglePreferOfficialRelayOnly(e.target.checked)}
-                    style={{ marginTop: 3, width: 16, height: 16, flexShrink: 0 }}
+                    onCheckedChange={(checked) => handleTogglePreferOfficialRelayOnly(checked)}
                   />
                 </label>
-              </div>
+              </Card>
+              </SettingsDisclosure>
 
               {/* Network Proxy Settings Card */}
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <SettingsDisclosure icon={Network} title={t("desk.proxyHead")} hint={t("desk.proxyIntro")}>
+                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
                     display: "flex",
@@ -2744,10 +2526,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       ).map((opt) => {
                         const active = proxyMode === opt.id;
                         return (
-                          <button
+                          <Button
                             key={opt.id}
                             type="button"
-                            className="kr-btn"
+                            variant="outline" size="sm"
                             style={{
                               flex: "1 1 130px",
                               minHeight: 34,
@@ -2765,7 +2547,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           >
                             {opt.label}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -2828,14 +2610,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </span>
                           )}
                         </div>
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn"
+                          variant="outline" size="sm"
                           style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
                           onClick={() => refreshNetworkProxySettings(false)}
                         >
                           {t("networkProxy.refreshSystemBtn")}
-                        </button>
+                        </Button>
                       </div>
                     )}
 
@@ -2851,8 +2633,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         >
                           {t("networkProxy.customUrlLabel")}
                         </span>
-                        <input
-                          className="kr-input"
+                        <Input
                           value={proxyCustomUrl}
                           onChange={(e) => {
                             setProxyCustomUrl(e.target.value);
@@ -2904,15 +2685,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {t("networkProxy.controlPlaneOnlyDesc")}
                             </span>
                           </span>
-                          <input
-                            type="checkbox"
+                          <Switch
                             checked={proxyControlPlaneOnly}
-                            onChange={(e) => {
-                              setProxyControlPlaneOnly(e.target.checked);
+                            onCheckedChange={(checked) => {
+                              setProxyControlPlaneOnly(checked);
                               setProxyDirty(true);
                               setProxySavedNotice(false);
                             }}
-                            style={{ marginTop: 3, width: 16, height: 16, flexShrink: 0 }}
                           />
                         </label>
 
@@ -2926,8 +2705,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           >
                             {t("networkProxy.bypassHostsLabel")}
                           </span>
-                          <input
-                            className="kr-input"
+                          <Input
                             value={proxyBypassHosts}
                             onChange={(e) => {
                               setProxyBypassHosts(e.target.value);
@@ -2961,9 +2739,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         paddingTop: 2,
                       }}
                     >
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         disabled={
                           proxyTesting ||
                           proxySaving ||
@@ -2974,10 +2752,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {proxyTesting
                           ? t("networkProxy.testingBtn")
                           : t("networkProxy.testBtn")}
-                      </button>
-                      <button
+                      </Button>
+                      <Button
                         type="button"
-                        className="kr-btn primary"
+                        size="sm"
                         style={{ flex: 1 }}
                         disabled={
                           proxySaving ||
@@ -2988,7 +2766,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {proxySaving
                           ? t("networkProxy.savingBtn")
                           : t("networkProxy.saveBtn")}
-                      </button>
+                      </Button>
                     </div>
 
                     {/* Inline Test Result / Error / Saved Status Badge */}
@@ -3107,7 +2885,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     )}
                   </>
                 )}
-              </div>
+              </Card>
+              </SettingsDisclosure>
             </>
           )}
 
@@ -3115,7 +2894,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {activeMenu === "security" && (
             <>
               {isMobile && (
-                <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
                     {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
@@ -3130,21 +2909,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      type="button"
-                      className={`kr-btn ${appLockConfig.enabled ? "" : "primary"}`}
-                      style={{ flex: 1 }}
-                      onClick={onOpenAppLockSetup}
-                    >
+                    <Button type="button" variant={appLockConfig.enabled ? "outline" : "default"}
+                      className="h-10 flex-1" onClick={onOpenAppLockSetup}>
                       {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
-                    </button>
+                    </Button>
                     {appLockConfig.enabled && (
-                      <button type="button" className="kr-btn" style={{ flex: 1 }} onClick={onLockNow}>
+                      <Button type="button" variant="outline" size="sm" style={{ flex: 1 }} onClick={onLockNow}>
                         {t("kuku.appLockNowBtn")}
-                      </button>
+                      </Button>
                     )}
                   </div>
-                </div>
+                </Card>
               )}
 
               {agentHostStatus?.supported &&
@@ -3177,8 +2952,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
 
                   return (
-                    <div
-                      className="kr-card"
+                    <Card
+                      className="overflow-visible p-5 shadow-none"
                       style={{
                         display: "flex",
                         flexDirection: "column",
@@ -3221,21 +2996,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {t("kuku.deviceNameLabel")}
                           </div>
                           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                            <input
-                              className="kr-input"
+                            <Input
                               style={{ flex: 1, minWidth: 0 }}
                               value={deviceNameDraft}
                               onChange={(e) => setDeviceNameDraft(e.target.value)}
                               placeholder={agentHostStatus.host_name || t("kuku.deviceNamePlaceholder")}
                             />
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn primary"
+                              size="sm"
                               style={{ flexShrink: 0 }}
                               onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
                             >
                               {t("kuku.deviceNameSaveBtn")}
-                            </button>
+                            </Button>
                           </div>
                         </div>
                       )}
@@ -3321,9 +3095,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               )}
                             </div>
                             {copyTarget && (
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn"
+                                variant="outline" size="sm"
                                 style={{ flexShrink: 0 }}
                                 onClick={() => {
                                   void copyTextSafe(copyTarget);
@@ -3331,7 +3105,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 }}
                               >
                                 {t("kuku.lanDirectCopyBtn")}
-                              </button>
+                              </Button>
                             )}
                           </div>
                         );
@@ -3351,22 +3125,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
 
                       {agentHostStatus.listening ? (
-                        <button className="kr-btn danger" onClick={onEmergencyStopAgent}>
+                        <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={onEmergencyStopAgent}>
                           {t("agentShield.emergencyStopBtn")}
-                        </button>
+                        </Button>
                       ) : (
-                        <button
-                          className="kr-btn primary"
+                        <Button
+                          size="sm"
                           disabled={!permissionsReady}
                           onClick={onResumeAgentHost}
                         >
                           {t("agentShield.resumeHostBtn")}
-                        </button>
+                        </Button>
                       )}
 
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <button
-                          className="kr-btn"
+                      <div className="ku-permission-actions">
+                        <Button
+                          variant="outline" size="sm"
                           disabled={screenGranted}
                           style={{
                             flex: 1,
@@ -3382,10 +3156,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {`${screenPermLabel} · ${t(
                             screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
                           )}`}
-                        </button>
+                        </Button>
                         {!isIosMobile ? (
-                          <button
-                            className="kr-btn"
+                          <Button
+                            variant="outline" size="sm"
                             disabled={inputGranted}
                             style={{
                               flex: 1,
@@ -3401,7 +3175,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {`${inputPermLabel} · ${t(
                               inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
                             )}`}
-                          </button>
+                          </Button>
                         ) : (
                           <div
                             style={{
@@ -3454,9 +3228,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 {t("kuku.winFirewallDesc")}
                               </div>
                             </div>
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               disabled={Boolean(desktopPermissions.firewall_ready)}
                               style={{
                                 flexShrink: 0,
@@ -3477,7 +3251,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {desktopPermissions.firewall_ready
                                 ? t("kuku.winFirewallReady")
                                 : t("kuku.winFirewallBtn")}
-                            </button>
+                            </Button>
                           </div>
 
                           <div
@@ -3498,9 +3272,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 {t("kuku.winAdminDesc")}
                               </div>
                             </div>
-                            <button
+                            <Button
                               type="button"
-                              className={desktopPermissions.is_elevated ? "kr-btn" : "kr-btn primary"}
+                              variant={desktopPermissions.is_elevated ? "outline" : "default"} size="sm"
                               disabled={Boolean(desktopPermissions.is_elevated)}
                               style={{
                                 flexShrink: 0,
@@ -3521,7 +3295,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {desktopPermissions.is_elevated
                                 ? t("kuku.winAdminReady")
                                 : t("kuku.winAdminBtn")}
-                            </button>
+                            </Button>
                           </div>
                         </div>
                       )}
@@ -3541,9 +3315,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
                             {t("kuku.restrictedSettingsHint")}
                           </div>
-                          <button type="button" className="kr-btn" onClick={onOpenRestrictedSettings}>
+                          <Button type="button" variant="outline" size="sm" onClick={onOpenRestrictedSettings}>
                             {t("kuku.restrictedSettingsBtn")}
-                          </button>
+                          </Button>
                         </div>
                       )}
 
@@ -3566,18 +3340,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                             {onOpenHarmonyPureMode && (
-                              <button type="button" className="kr-btn" onClick={onOpenHarmonyPureMode}>
+                              <Button type="button" variant="outline" size="sm" onClick={onOpenHarmonyPureMode}>
                                 {t("kuku.harmonyPureModeBtn")}
-                              </button>
+                              </Button>
                             )}
                             {onOpenMobileAutostartWizard && (
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn"
+                                variant="outline" size="sm"
                                 onClick={onOpenMobileAutostartWizard}
                               >
                                 {t("kuku.harmonyStartupGuardBtn")}
-                              </button>
+                              </Button>
                             )}
                           </div>
                         </div>
@@ -3633,12 +3407,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               {t("kuku.secDynCardDesc")}
                             </div>
                           </div>
-                          <input
-                            type="checkbox"
+                          <Switch
                             checked={Boolean(agentHostStatus.dynamic_token_enabled)}
-                            onChange={(e) =>
+                            onCheckedChange={(checked) =>
                               onUpdateSecurityOptions({
-                                dynamicTokenEnabled: e.target.checked,
+                                dynamicTokenEnabled: checked,
                                 manualApprovalEnabled: true,
                                 requireVerifyForSameAccount: false,
                               })
@@ -3680,23 +3453,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </div>
                             <div style={{ display: "flex", gap: 6 }}>
                               {agentHostStatus.dynamic_token && (
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
                                   onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
                                 >
                                   {t("kuku.secDynamicTokenCopy")}
-                                </button>
+                                </Button>
                               )}
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn"
+                                variant="outline" size="sm"
                                 style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
                                 onClick={onRotateDynamicToken}
                               >
                                 {t("kuku.secDynamicTokenRotate")}
-                              </button>
+                              </Button>
                             </div>
                           </div>
                         )}
@@ -3758,8 +3531,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 flexWrap: "wrap",
                               }}
                             >
-                              <input
-                                className="kr-input"
+                              <Input
                                 type="password"
                                 style={{ flex: "1 1 180px", minWidth: 0 }}
                                 value={agentPinDraft}
@@ -3770,9 +3542,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     : t("agentShield.pinSectionLabel")
                                 }
                               />
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn primary"
+                                size="sm"
                                 disabled={agentPinDraft.trim().length < 4}
                                 onClick={() => {
                                   onSaveAgentPin(agentPinDraft.trim());
@@ -3781,17 +3553,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 {hasCustomPwd
                                   ? t("kuku.secModifyCustomPwdBtn")
                                   : t("kuku.secSetCustomPwdBtn")}
-                              </button>
+                              </Button>
                               {hasCustomPwd && (
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   onClick={() => {
                                     onSaveAgentPin("");
                                   }}
                                 >
                                   {t("agentShield.pinClearBtn")}
-                                </button>
+                                </Button>
                               )}
                             </div>
                           </div>
@@ -3825,9 +3597,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </div>
                           </div>
                           {trustedControllers.length > 0 && (
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
                               onClick={() => {
                                 void remoteApi
@@ -3840,7 +3612,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               }}
                             >
                               {t("zeroTrust.clearAllBtn")}
-                            </button>
+                            </Button>
                           )}
                         </div>
 
@@ -3886,9 +3658,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("zeroTrust.fingerprintLabel", { fp: tc.pubkey_fingerprint })}
                                   </div>
                                 </div>
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
                                   onClick={() => {
                                     void remoteApi
@@ -3901,7 +3673,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   }}
                                 >
                                   {t("zeroTrust.revokeBtn")}
-                                </button>
+                                </Button>
                               </div>
                             ))}
                           </div>
@@ -3921,18 +3693,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </span>
                           <div style={{ display: "flex", gap: 6 }}>
                             {secAuditExpanded && (
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn"
+                                variant="outline" size="sm"
                                 style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                 onClick={refreshSecurityAuditLogs}
                               >
                                 {t("zeroTrust.auditRefreshBtn")}
-                              </button>
+                              </Button>
                             )}
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                               onClick={() => {
                                 const next = !secAuditExpanded;
@@ -3943,7 +3715,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               }}
                             >
                               {t(secAuditExpanded ? "zeroTrust.auditHideBtn" : "zeroTrust.auditShowBtn")}
-                            </button>
+                            </Button>
                           </div>
                         </div>
 
@@ -4011,12 +3783,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("mcpHost.allowRemoteTerminalDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={agentHostStatus.allow_remote_terminal !== false}
-                                onChange={(e) =>
+                                onCheckedChange={(checked) =>
                                   props.onUpdateTerminalAndMcpOptions?.({
-                                    allowRemoteTerminal: e.target.checked,
+                                    allowRemoteTerminal: checked,
                                   })
                                 }
                               />
@@ -4031,12 +3802,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("bento.allowGuestPowerDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={Boolean(agentHostStatus.allow_guest_power_control)}
-                                onChange={(e) =>
+                                onCheckedChange={(checked) =>
                                   props.onUpdateTerminalAndMcpOptions?.({
-                                    allowGuestPowerControl: e.target.checked,
+                                    allowGuestPowerControl: checked,
                                   })
                                 }
                               />
@@ -4051,12 +3821,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("mcpHost.allowMcpDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={Boolean(agentHostStatus.mcp_allowed)}
-                                onChange={(e) =>
+                                onCheckedChange={(checked) =>
                                   props.onUpdateTerminalAndMcpOptions?.({
-                                    mcpAllowed: e.target.checked,
+                                    mcpAllowed: checked,
                                   })
                                 }
                               />
@@ -4078,60 +3847,55 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               }}
                             >
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={agentHostStatus.mcp_allow_terminal_exec !== false}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowTerminalExec: e.target.checked,
+                                      mcpAllowTerminalExec: checked,
                                     })
                                   }
                                 />
                                 <span>{t("mcpHost.scopeTerminal")}</span>
                               </label>
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={agentHostStatus.mcp_allow_file_read !== false}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowFileRead: e.target.checked,
+                                      mcpAllowFileRead: checked,
                                     })
                                   }
                                 />
                                 <span>{t("mcpHost.scopeFileRead")}</span>
                               </label>
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={Boolean(agentHostStatus.mcp_allow_file_write)}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowFileWrite: e.target.checked,
+                                      mcpAllowFileWrite: checked,
                                     })
                                   }
                                 />
                                 <span>{t("mcpHost.scopeFileWrite")}</span>
                               </label>
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={Boolean(agentHostStatus.mcp_allow_screen_capture)}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowScreenCapture: e.target.checked,
+                                      mcpAllowScreenCapture: checked,
                                     })
                                   }
                                 />
                                 <span>{t("mcpHost.scopeScreenObserve")}</span>
                               </label>
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={Boolean(agentHostStatus.mcp_allow_gui_input)}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowGuiInput: e.target.checked,
+                                      mcpAllowGuiInput: checked,
                                     })
                                   }
                                 />
@@ -4195,12 +3959,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("portMapping.policyAllowDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={agentHostStatus.allow_port_mapping !== false}
-                                onChange={(e) =>
+                                onCheckedChange={(checked) =>
                                   void props.onUpdatePortMappingOptions?.({
-                                    allowPortMapping: e.target.checked,
+                                    allowPortMapping: checked,
                                   })
                                 }
                               />
@@ -4235,10 +3998,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   const active = currentScope === scope;
                                   const disabled = agentHostStatus.allow_port_mapping === false;
                                   return (
-                                    <button
+                                    <Button
                                       key={scope}
                                       type="button"
-                                      className={`kr-btn${active ? " active" : ""}`}
+                                      aria-pressed={active} variant={active ? "default" : "outline"} size="sm"
                                       disabled={disabled}
                                       style={{ height: 28, fontSize: 11.5, padding: "0 10px" }}
                                       onClick={() => {
@@ -4252,7 +4015,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       {scope === "routable"
                                         ? t("portMapping.policyScopeRoutable")
                                         : t("portMapping.policyScopeLoopback")}
-                                    </button>
+                                    </Button>
                                   );
                                 })}
                               </div>
@@ -4307,14 +4070,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   );
                                 })()}
                               </span>
-                              <button
+                              <Button
                                 type="button"
-                                className="kr-btn danger"
+                                variant="outline" size="sm" className="text-destructive hover:text-destructive"
                                 style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11 }}
                                 onClick={onDisconnectActiveAgent}
                               >
                                 {t("kuku.guardDisconnectBtn")}
-                              </button>
+                              </Button>
                             </div>
                           )}
 
@@ -4330,12 +4093,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("kuku.rememberHostStateDesc")}
                                   </div>
                                 </div>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={agentHostStatus.remember_hosting_state ?? true}
-                                  onChange={(e) =>
+                                  onCheckedChange={(checked) =>
                                     onUpdateHostPreferences?.({
-                                      rememberHostingState: e.target.checked,
+                                      rememberHostingState: checked,
                                     })
                                   }
                                 />
@@ -4350,11 +4112,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("kuku.lanOnlyModeDesc")}
                                   </div>
                                 </div>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={Boolean(agentHostStatus.lan_only_mode)}
-                                  onChange={(e) => {
-                                    const next = e.target.checked;
+                                  onCheckedChange={(checked) => {
+                                    const next = checked;
                                     if (onUpdateHostPreferences) {
                                       onUpdateHostPreferences({ lanOnlyMode: next });
                                     } else {
@@ -4375,11 +4136,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("kuku.launchAtLoginDesc")}
                                   </div>
                                 </div>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={Boolean(agentHostStatus.launch_at_login)}
-                                  onChange={(e) =>
-                                    onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ launchAtLogin: checked })
                                   }
                                 />
                               </label>
@@ -4393,11 +4153,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("kuku.closeToTrayDesc")}
                                   </div>
                                 </div>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={agentHostStatus.close_to_tray ?? true}
-                                  onChange={(e) =>
-                                    onUpdateHostPreferences?.({ closeToTray: e.target.checked })
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ closeToTray: checked })
                                   }
                                 />
                               </label>
@@ -4411,11 +4170,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {t("kuku.silentAutostartDesc")}
                                   </div>
                                 </div>
-                                <input
-                                  type="checkbox"
+                                <Switch
                                   checked={agentHostStatus.silent_autostart ?? true}
-                                  onChange={(e) =>
-                                    onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ silentAutostart: checked })
                                   }
                                 />
                               </label>
@@ -4504,9 +4262,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("kuku.macPreLoginDesc")}
                                 </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  <button
+                                  <Button
                                     type="button"
-                                    className="kr-btn primary"
+                                    size="sm"
                                     disabled={macPreloginBusy}
                                     onClick={() => {
                                       setMacPreloginBusy(true);
@@ -4525,11 +4283,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   >
                                     {t("kuku.macPreLoginInstallBtn")}
-                                  </button>
+                                  </Button>
                                   {macPrelogin.service_installed && (
-                                    <button
+                                    <Button
                                       type="button"
-                                      className="kr-btn"
+                                      variant="outline" size="sm"
                                       disabled={macPreloginBusy}
                                       onClick={() => {
                                         setMacPreloginBusy(true);
@@ -4547,7 +4305,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       }}
                                     >
                                       {t("kuku.macPreLoginRemoveBtn")}
-                                    </button>
+                                    </Button>
                                   )}
                                 </div>
 
@@ -4579,9 +4337,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   </div>
                                   {macPrelogin.filevault_active && (
                                     <div>
-                                      <button
+                                      <Button
                                         type="button"
-                                        className="kr-btn"
+                                        variant="outline" size="sm"
                                         onClick={() => {
                                           if (
                                             typeof window !== "undefined" &&
@@ -4597,7 +4355,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                         }}
                                       >
                                         {t("kuku.macFileVaultRestartBtn")}
-                                      </button>
+                                      </Button>
                                     </div>
                                   )}
                                 </div>
@@ -4658,9 +4416,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("kuku.winPreLoginDesc")}
                                 </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  <button
+                                  <Button
                                     type="button"
-                                    className="kr-btn primary"
+                                    size="sm"
                                     disabled={winPreloginBusy}
                                     onClick={() => {
                                       setWinPreloginBusy(true);
@@ -4679,11 +4437,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   >
                                     {t("kuku.winPreLoginInstallBtn")}
-                                  </button>
+                                  </Button>
                                   {winPrelogin.service_installed && (
-                                    <button
+                                    <Button
                                       type="button"
-                                      className="kr-btn"
+                                      variant="outline" size="sm"
                                       disabled={winPreloginBusy}
                                       onClick={() => {
                                         setWinPreloginBusy(true);
@@ -4701,7 +4459,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       }}
                                     >
                                       {t("kuku.winPreLoginRemoveBtn")}
-                                    </button>
+                                    </Button>
                                   )}
                                 </div>
                                 {winPrelogin.service_installed && (
@@ -4804,12 +4562,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       {t("kuku.headlessVddAutoToggleDesc")}
                                     </div>
                                   </div>
-                                  <input
-                                    type="checkbox"
+                                  <Switch
                                     disabled={vddBusy}
                                     checked={vddStatus.headless_auto_enabled}
-                                    onChange={(e) => {
-                                      const next = e.target.checked;
+                                    onCheckedChange={(checked) => {
+                                      const next = checked;
                                       setVddBusy(true);
                                       setVddMsg(null);
                                       void remoteApi
@@ -4827,9 +4584,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </label>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                   {isWinDesktop && vddStatus.status_code !== "ready" && (
-                                    <button
+                                    <Button
                                       type="button"
-                                      className="kr-btn primary"
+                                      size="sm"
                                       disabled={vddBusy || !vddStatus.os_compatible}
                                       onClick={() => {
                                         setVddBusy(true);
@@ -4848,15 +4605,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       }}
                                     >
                                       {t("kuku.headlessVddInstallDriverBtn")}
-                                    </button>
+                                    </Button>
                                   )}
-                                  <button
+                                  <Button
                                     type="button"
-                                    className={
-                                      vddStatus.virtual_display_count > 0
-                                        ? "kr-btn"
-                                        : "kr-btn primary"
-                                    }
+                                    variant={vddStatus.virtual_display_count > 0 ? "outline" : "default"} size="sm"
                                     disabled={vddBusy || !vddStatus.os_compatible}
                                     onClick={() => {
                                       const wantActive = vddStatus.virtual_display_count === 0;
@@ -4882,10 +4635,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {vddStatus.virtual_display_count > 0
                                       ? t("kuku.headlessVddDeactivateBtn")
                                       : t("kuku.headlessVddActivateBtn")}
-                                  </button>
-                                  <button
+                                  </Button>
+                                  <Button
                                     type="button"
-                                    className="kr-btn"
+                                    variant="outline" size="sm"
                                     disabled={vddBusy}
                                     onClick={() => {
                                       setVddBusy(true);
@@ -4898,7 +4651,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   >
                                     {t("kuku.headlessVddRefreshBtn")}
-                                  </button>
+                                  </Button>
                                 </div>
                                 {vddMsg && (
                                   <div
@@ -4933,12 +4686,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("kuku.rememberHostStateDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={agentHostStatus.remember_hosting_state ?? true}
-                                onChange={(e) =>
+                                onCheckedChange={(checked) =>
                                   onUpdateHostPreferences?.({
-                                    rememberHostingState: e.target.checked,
+                                    rememberHostingState: checked,
                                   })
                                 }
                               />
@@ -4961,11 +4713,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   {t("kuku.lanOnlyModeDesc")}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
+                              <Switch
                                 checked={Boolean(agentHostStatus.lan_only_mode)}
-                                onChange={(e) => {
-                                  const next = e.target.checked;
+                                onCheckedChange={(checked) => {
+                                  const next = checked;
                                   if (onUpdateHostPreferences) {
                                     onUpdateHostPreferences({ lanOnlyMode: next });
                                   } else {
@@ -4980,23 +4731,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {!isDesktopPerms &&
                               !isIosMobile &&
                               onOpenMobileAutostartWizard && (
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   onClick={onOpenMobileAutostartWizard}
                                 >
                                   {t("kuku.mobileAutostartBtn")}
-                                </button>
+                                </Button>
                               )}
                           </>
                         )}
                       </div>
-                    </div>
+                    </Card>
                   );
                 })()}
 
               {!isMobile && mcpGateway && (
-                <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>
                       {t("mcpHost.gatewayCardTitle")}
@@ -5034,12 +4785,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("mcpHost.gatewayEnableDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={mcpGateway.running}
-                        onChange={(e) => {
+                        onCheckedChange={(checked) => {
                           void remoteApi
-                            .setMcpGatewayEnabled(e.target.checked)
+                            .setMcpGatewayEnabled(checked)
                             .then((next) => setMcpGateway(next))
                             .catch(() => {});
                         }}
@@ -5054,12 +4804,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("mcpHost.gatewayAllowOperateDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={mcpGateway.allow_agent_operate}
-                        onChange={(e) => {
+                        onCheckedChange={(checked) => {
                           void remoteApi
-                            .setMcpAllowOperate(e.target.checked)
+                            .setMcpAllowOperate(checked)
                             .then((next) => setMcpGateway(next))
                             .catch(() => {});
                         }}
@@ -5090,9 +4839,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {t("mcpHost.humanPauseDesc")} (Ctrl+Alt+Shift+P)
                       </div>
                     </div>
-                    <button
+                    <Button
                       type="button"
-                      className={mcpEmergencyPaused ? "kr-btn primary" : "kr-btn"}
+                      variant={mcpEmergencyPaused ? "destructive" : "outline"} size="sm"
                       style={
                         mcpEmergencyPaused
                           ? { background: "#dc2626", borderColor: "#ef4444", color: "#fff" }
@@ -5103,12 +4852,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {mcpEmergencyPaused
                         ? t("mcpHost.humanPauseResumeBtn")
                         : t("mcpHost.humanPauseBtn")}
-                    </button>
+                    </Button>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn primary"
+                      size="sm"
                       style={{ flex: 1 }}
                       onClick={() => {
                         void navigator.clipboard
@@ -5121,10 +4870,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }}
                     >
                       {t("mcpHost.gatewayCopyStdio")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ flex: 1 }}
                       onClick={() => {
                         void navigator.clipboard
@@ -5137,7 +4886,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }}
                     >
                       {t("mcpHost.gatewayCopyHttp")}
-                    </button>
+                    </Button>
                   </div>
                   {mcpCopiedNotice && (
                     <div style={{ fontSize: 11.5, color: "var(--online-text)" }}>
@@ -5153,9 +4902,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         gap: 8,
                       }}
                     >
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         style={{ fontSize: 12 }}
                         onClick={() => {
                           const next = !mcpAuditExpanded;
@@ -5166,17 +4915,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {mcpAuditExpanded
                           ? t("mcpHost.auditHideBtn")
                           : t("mcpHost.auditShowBtn")}
-                      </button>
+                      </Button>
                       {mcpAuditExpanded && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn"
+                          variant="outline" size="sm"
                           style={{ fontSize: 11.5 }}
                           disabled={mcpAuditLoading}
                           onClick={() => void loadMcpAuditLogs()}
                         >
                           {t("mcpHost.auditRefreshBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                     {mcpAuditExpanded && (
@@ -5218,14 +4967,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     )}
                   </div>
-                </div>
+                </Card>
               )}
             </>
           )}
 
           {/* ================= 4. GENERAL & APPEARANCE ================= */}
           {activeMenu === "general" && (
-            <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <>
+            <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
               {onSaveDeviceName && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -5233,20 +4983,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     {t("kuku.deviceNameLabel")}
                   </span>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="kr-input"
+                    <Input
                       style={{ flex: 1, minWidth: 0 }}
                       value={deviceNameDraft}
                       onChange={(e) => setDeviceNameDraft(e.target.value)}
                       placeholder={agentHostStatus?.host_name || t("kuku.deviceNamePlaceholder")}
                     />
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn primary"
+                      size="sm"
                       onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
                     >
                       {t("kuku.deviceNameSaveBtn")}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -5286,25 +5035,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
                     {t("mobile.meThemeLabel")}
                   </span>
-                  <button
-                    className="kr-btn"
+                  <Button
+                    variant="outline" size="sm"
                     style={{ minWidth: 110 }}
                     onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
                   >
                     {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-                  </button>
+                  </Button>
                 </div>
               )}
-              <div
-                style={{
-                  marginTop: 4,
-                  paddingTop: 12,
-                  borderTop: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  flexWrap: "wrap",
+            </Card>
+            <Card className="overflow-visible p-5 shadow-none" style={{ gap: 15 }}>
+              <h3 className="text-sm font-semibold">{t("desk.sessions")}</h3>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap",
                 }}
               >
                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -5322,14 +5065,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       : t("kuku.dynNetDescFallback")}
                   </div>
                 </div>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn primary"
+                    size="sm"
                     disabled={syncingNetProfile}
                     onClick={() => void handleSyncDynamicNetworkProfile()}
                   >
                     {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                  </button>
+                  </Button>
                 </div>
 
                 <div
@@ -5368,11 +5111,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {t("stage.prefKeepConnOnExitDesc")}
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
+                    <Switch
                       checked={stagePrefs.keepConnectionOnStageExit}
-                      onChange={(e) =>
-                        updateStagePrefs({ keepConnectionOnStageExit: e.target.checked })
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ keepConnectionOnStageExit: checked })
                       }
                     />
                   </label>
@@ -5394,11 +5136,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {t("stage.smartClipPrefDesc")}
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
+                    <Switch
                       checked={stagePrefs.smartClipboardEnabled ?? true}
-                      onChange={(e) =>
-                        updateStagePrefs({ smartClipboardEnabled: e.target.checked })
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ smartClipboardEnabled: checked })
                       }
                     />
                   </label>
@@ -5447,38 +5188,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {clipWinOptions.map((opt) => {
                             const active = currentClipWin === opt.minutes;
                             return (
-                              <button
+                              <Button
                                 key={opt.minutes}
                                 type="button"
-                                aria-pressed={active}
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
                                 onClick={() => {
                                   triggerHapticSafe("light");
                                   updateStagePrefs({
                                     smartClipboardWindowMinutes: opt.minutes,
                                   });
                                 }}
-                                style={{
-                                  flex: "1 0 0px",
-                                  minWidth: 0,
-                                  height: 30,
-                                  borderRadius: 6,
-                                  border: active
-                                    ? "1px solid var(--border-subtle)"
-                                    : "1px solid transparent",
-                                  background: active ? "var(--bg-surface)" : "transparent",
-                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
-                                  fontSize: 12,
-                                  fontWeight: active ? 600 : 500,
-                                  cursor: "pointer",
-                                  boxShadow: active ? "var(--shadow-sm)" : "none",
-                                  whiteSpace: "nowrap",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  padding: "0 6px",
-                                }}
                               >
                                 {opt.label}
-                              </button>
+                              </Button>
                             );
                           })}
                         </div>
@@ -5504,11 +5226,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("stage.prefMobileAutoPipDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={stagePrefs.mobileAutoPipOnBackground}
-                        onChange={(e) =>
-                          updateStagePrefs({ mobileAutoPipOnBackground: e.target.checked })
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ mobileAutoPipOnBackground: checked })
                         }
                       />
                     </label>
@@ -5557,38 +5278,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {orientOptions.map((opt) => {
                             const active = currentOrientMode === opt.mode;
                             return (
-                              <button
+                              <Button
                                 key={opt.mode}
                                 type="button"
-                                aria-pressed={active}
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
                                 onClick={() => {
                                   triggerHapticSafe("light");
                                   updateStagePrefs({
                                     mobileDefaultOrientation: opt.mode,
                                   });
                                 }}
-                                style={{
-                                  flex: "1 0 0px",
-                                  minWidth: 0,
-                                  height: 30,
-                                  borderRadius: 6,
-                                  border: active
-                                    ? "1px solid var(--border-subtle)"
-                                    : "1px solid transparent",
-                                  background: active ? "var(--bg-surface)" : "transparent",
-                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
-                                  fontSize: 12,
-                                  fontWeight: active ? 600 : 500,
-                                  cursor: "pointer",
-                                  boxShadow: active ? "var(--shadow-sm)" : "none",
-                                  whiteSpace: "nowrap",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  padding: "0 6px",
-                                }}
                               >
                                 {opt.label}
-                              </button>
+                              </Button>
                             );
                           })}
                         </div>
@@ -5643,38 +5345,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {imeBarOptions.map((opt) => {
                             const active = currentImeBarMode === opt.mode;
                             return (
-                              <button
+                              <Button
                                 key={opt.mode}
                                 type="button"
-                                aria-pressed={active}
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
                                 onClick={() => {
                                   triggerHapticSafe("light");
                                   updateStagePrefs({
                                     mobileImeShortcutBarMode: opt.mode,
                                   } as Partial<StageShortcutPreferences>);
                                 }}
-                                style={{
-                                  flex: "1 0 0px",
-                                  minWidth: 0,
-                                  height: 30,
-                                  borderRadius: 6,
-                                  border: active
-                                    ? "1px solid var(--border-subtle)"
-                                    : "1px solid transparent",
-                                  background: active ? "var(--bg-surface)" : "transparent",
-                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
-                                  fontSize: 12,
-                                  fontWeight: active ? 600 : 500,
-                                  cursor: "pointer",
-                                  boxShadow: active ? "var(--shadow-sm)" : "none",
-                                  whiteSpace: "nowrap",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  padding: "0 6px",
-                                }}
                               >
                                 {opt.label}
-                              </button>
+                              </Button>
                             );
                           })}
                         </div>
@@ -5742,10 +5425,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {topBarOptions.map((opt) => {
                             const active = currentTopBarMode === opt.mode;
                             return (
-                              <button
+                              <Button
                                 key={opt.mode}
                                 type="button"
-                                aria-pressed={active}
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
                                 onClick={() => {
                                   triggerHapticSafe("light");
                                   if (opt.mode === "locked_hidden") {
@@ -5758,28 +5441,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     updateStagePrefs({ stageTopBarMode: opt.mode });
                                   }
                                 }}
-                                style={{
-                                  flex: "1 0 0px",
-                                  minWidth: 0,
-                                  height: 30,
-                                  borderRadius: 6,
-                                  border: active
-                                    ? "1px solid var(--border-subtle)"
-                                    : "1px solid transparent",
-                                  background: active ? "var(--bg-surface)" : "transparent",
-                                  color: active ? "var(--text-strong)" : "var(--text-secondary)",
-                                  fontSize: 12,
-                                  fontWeight: active ? 600 : 500,
-                                  cursor: "pointer",
-                                  boxShadow: active ? "var(--shadow-sm)" : "none",
-                                  whiteSpace: "nowrap",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  padding: "0 6px",
-                                }}
                               >
                                 {opt.label}
-                              </button>
+                              </Button>
                             );
                           })}
                         </div>
@@ -5854,36 +5518,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       ).map((opt) => {
                         const active = stagePrefs.macWinKeymapMode === opt.mode;
                         return (
-                          <button
+                          <Button
                             key={opt.mode}
                             type="button"
-                            aria-pressed={active}
+                            aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
                             onClick={() => {
                               triggerHapticSafe("light");
                               updateStagePrefs({ macWinKeymapMode: opt.mode });
                             }}
-                            style={{
-                              flex: "1 0 0px",
-                              minWidth: 0,
-                              height: 30,
-                              borderRadius: 6,
-                              border: active
-                                ? "1px solid var(--border-subtle)"
-                                : "1px solid transparent",
-                              background: active ? "var(--bg-surface)" : "transparent",
-                              color: active ? "var(--text-strong)" : "var(--text-secondary)",
-                              fontSize: 12,
-                              fontWeight: active ? 600 : 500,
-                              cursor: "pointer",
-                              boxShadow: active ? "var(--shadow-sm)" : "none",
-                              whiteSpace: "nowrap",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              padding: "0 8px",
-                            }}
                           >
                             {opt.label}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -5909,11 +5554,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {t("stage.prefSystemKeyGrabDesc")}
                           </div>
                         </div>
-                        <input
-                          type="checkbox"
+                        <Switch
                           checked={stagePrefs.captureSystemShortcuts}
-                          onChange={(e) =>
-                            updateStagePrefs({ captureSystemShortcuts: e.target.checked })
+                          onCheckedChange={(checked) =>
+                            updateStagePrefs({ captureSystemShortcuts: checked })
                           }
                         />
                       </label>
@@ -5928,11 +5572,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("stage.prefTrackpadPassthroughDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={stagePrefs.trackpadGesturePassthrough}
-                        onChange={(e) =>
-                          updateStagePrefs({ trackpadGesturePassthrough: e.target.checked })
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ trackpadGesturePassthrough: checked })
                         }
                       />
                     </label>
@@ -5946,10 +5589,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("stage.prefDoubleTapCtrlDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={stagePrefs.doubleTapCtrlUnlock}
-                        onChange={(e) => updateStagePrefs({ doubleTapCtrlUnlock: e.target.checked })}
+                        onCheckedChange={(checked) => updateStagePrefs({ doubleTapCtrlUnlock: checked })}
                       />
                     </label>
 
@@ -5962,10 +5604,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("stage.prefDoubleTapEscDesc")}
                         </div>
                       </div>
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={stagePrefs.doubleTapEscExit}
-                        onChange={(e) => updateStagePrefs({ doubleTapEscExit: e.target.checked })}
+                        onCheckedChange={(checked) => updateStagePrefs({ doubleTapEscExit: checked })}
                       />
                     </label>
                   </div>
@@ -5989,19 +5630,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {stagePrefs.doubleTapIntervalMs} ms
                       </span>
                     </div>
-                    <input
-                      type="range"
+                    <Slider
+                      aria-label={t("stage.prefDoubleTapIntervalLabel")}
                       min={200}
                       max={500}
                       step={10}
-                      value={stagePrefs.doubleTapIntervalMs}
-                      onChange={(e) =>
+                      value={[stagePrefs.doubleTapIntervalMs]}
+                      onValueChange={([next]) =>
                         updateStagePrefs({
-                          doubleTapIntervalMs: Number(e.target.value),
+                          doubleTapIntervalMs: next,
                           customIntervalAdjusted: true,
                         })
                       }
-                      style={{ width: "100%", accentColor: "var(--accent)" }}
+                      style={{ width: "100%" }}
                     />
                   </div>
 
@@ -6022,16 +5663,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {t("stage.prefSpaceHandPanDesc")}
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
+                    <Switch
                       checked={stagePrefs.spacebarHandPan}
-                      onChange={(e) => updateStagePrefs({ spacebarHandPan: e.target.checked })}
+                      onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
                     />
                   </label>
                 </div>
               )}
               <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
-            </div>
+            </Card>
+            </>
           )}
 
           {/* ================= 1B. OFFICIAL ANNOUNCEMENTS CENTER ================= */}
@@ -6049,7 +5690,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
               />
 
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div
                   style={{
                     display: "flex",
@@ -6068,44 +5709,44 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                     </div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
                         onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-remote")}
                       >
                         GitHub · kuku-remote (AGPL-3.0) ↗
-                      </button>
-                      <button
+                      </Button>
+                      <Button
                         type="button"
-                        className="kr-btn"
+                        variant="outline" size="sm"
                         style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
                         onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
                       >
                         GitHub · kuku-relay (MIT) ↗
-                      </button>
+                      </Button>
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn primary"
+                      size="sm"
                       onClick={() => onOpenAboutFeedback?.("feedback")}
                     >
                       {t("app.aboutFeedbackEntryBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       onClick={() => onOpenAboutFeedback?.("history")}
                     >
                       {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
-                    </button>
+                    </Button>
                   </div>
                 </div>
-              </div>
+              </Card>
 
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
                 {changelogPreview.map((cl) => (
                   <div
@@ -6138,7 +5779,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </ul>
                   </div>
                 ))}
-              </div>
+              </Card>
             </>
           )}
         </div>

@@ -1,3 +1,4 @@
+import tailwindcss from "@tailwindcss/vite";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +54,8 @@ export default defineConfig({
   define: {
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
   },
-  plugins: [react(), kukuWebRemotePlugin()],
+  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  plugins: [react(), tailwindcss(), kukuWebRemotePlugin()],
   clearScreen: false,
   worker: {
     format: "es",
@@ -66,6 +68,11 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes("node_modules/react-dom") || id.includes("node_modules/react/")) {
             return "vendor-react";
+          }
+          // A shared control may be used by both a dialog and the workspace.
+          // Avoid assigning UI primitives to the first feature that imports them.
+          if (id.includes("/src/components/ui/") || id.includes("/src/lib/utils")) {
+            return "ui-primitives";
           }
           if (id.includes("/src/i18n/")) {
             return "i18n-catalog";

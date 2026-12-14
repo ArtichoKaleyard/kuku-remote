@@ -1,3 +1,11 @@
+import { ChevronDown } from "lucide-react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Textarea } from "@/components/ui/textarea";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -294,29 +302,16 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   }, [onShowToast, onSyncAccessKey, t]);
 
   return (
-    <div
-      style={{
-        padding: compact ? "10px 11px" : "12px 13px",
-        borderRadius: 10,
-        background: "var(--bg-elevated)",
-        border: "1px solid var(--border-subtle)",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ fontSize: compact ? 12.5 : 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+    <Collapsible className="ku-node-advanced">
+      <CollapsibleTrigger asChild>
+        <Button type="button" variant="outline" size={compact ? "sm" : "default"}
+          className="group h-auto min-h-9 w-full justify-between gap-2 whitespace-normal py-2 text-left">
           {t("relayDeploy.cardTitle")}
-        </div>
+          <ChevronDown className="group-data-[state=open]:rotate-180" />
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent forceMount className="ku-node-tools">
+        <div className="flex min-w-0 flex-wrap items-center justify-between">
         <a
           href="https://github.com/kukuvm/kuku-relay"
           target="_blank"
@@ -347,59 +342,59 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             ["uninstall", "relayDeploy.modeUninstall"],
           ] as const
         ).map(([mKey, labelKey]) => (
-          <button
+          <Button variant={deployMode === mKey ? "default" : "outline"} size="sm"
             key={mKey}
             type="button"
-            className={`kr-btn ${deployMode === mKey ? "primary" : ""}`}
+            aria-pressed={deployMode === mKey}
             style={{ fontSize: 11.5, padding: "0 6px", height: 30, minHeight: 30 }}
             onClick={() => setDeployMode(mKey)}
           >
             {t(labelKey)}
-          </button>
+          </Button>
         ))}
       </div>
 
       {/* Docker Flavor Toggle: docker-start.sh vs docker-compose.yml */}
       {deployMode === "docker" && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-          <button
+          <Button variant={dockerFlavor === "script" ? "default" : "outline"} size="sm"
             type="button"
-            className={`kr-btn ${dockerFlavor === "script" ? "primary" : ""}`}
+            aria-pressed={dockerFlavor === "script"}
             style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
             onClick={() => setDockerFlavor("script")}
           >
             {t("relayDeploy.dockerFlavorScript")}
-          </button>
-          <button
+          </Button>
+          <Button variant={dockerFlavor === "compose" ? "default" : "outline"} size="sm"
             type="button"
-            className={`kr-btn ${dockerFlavor === "compose" ? "primary" : ""}`}
+            aria-pressed={dockerFlavor === "compose"}
             style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
             onClick={() => setDockerFlavor("compose")}
           >
             {t("relayDeploy.dockerFlavorCompose")}
-          </button>
+          </Button>
         </div>
       )}
 
       {/* Script Mirror Toggle */}
       {!(deployMode === "docker" && dockerFlavor === "compose") && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-          <button
+          <Button variant={mirror === "cn" ? "default" : "outline"} size="sm"
             type="button"
-            className={`kr-btn ${mirror === "cn" ? "primary" : ""}`}
+            aria-pressed={mirror === "cn"}
             style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
             onClick={() => setMirror("cn")}
           >
             {t("relayDeploy.mirrorCn")}
-          </button>
-          <button
+          </Button>
+          <Button variant={mirror === "github" ? "default" : "outline"} size="sm"
             type="button"
-            className={`kr-btn ${mirror === "github" ? "primary" : ""}`}
+            aria-pressed={mirror === "github"}
             style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
             onClick={() => setMirror("github")}
           >
             {t("relayDeploy.mirrorGithub")}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -415,10 +410,9 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             userSelect: "none",
           }}
         >
-          <input
-            type="checkbox"
+          <Checkbox
             checked={keepConfigOnUninstall}
-            onChange={(e) => setKeepConfigOnUninstall(e.target.checked)}
+            onCheckedChange={(checked) => setKeepConfigOnUninstall(checked === true)}
           />
           <span>{t("relayDeploy.keepConfigToggle")}</span>
         </label>
@@ -430,8 +424,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
               {t("relayDeploy.serverHostLabel")}
             </span>
-            <input
-              className="kr-input"
+            <Input
               style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
               value={hostInput}
               onChange={(e) => {
@@ -451,8 +444,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
               <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
                 {t("relayDeploy.portLabel")}
               </span>
-              <input
-                className="kr-input"
+              <Input
                 style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
                 inputMode="numeric"
                 value={portInput}
@@ -472,8 +464,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
               <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>
                 {t("relayDeploy.publicPortLabel")}
               </span>
-              <input
-                className="kr-input"
+              <Input
                 style={{ height: 32, minHeight: 32, fontSize: 12.5 }}
                 inputMode="numeric"
                 value={publicPortInput}
@@ -512,11 +503,10 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                   userSelect: "none",
                 }}
               >
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={embedKey && keyValidForScript}
-                  onChange={(e) => {
-                    const want = e.target.checked;
+                  onCheckedChange={checked => {
+                    const want = checked === true;
                     if (want && !keyValidForScript) {
                       handleGenerateAndSyncKey();
                     } else {
@@ -526,14 +516,14 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                 />
                 <span>{t("relayDeploy.embedKeyToggle")}</span>
               </label>
-              <button
+              <Button
                 type="button"
-                className="kr-btn"
+                variant="outline" size="sm"
                 style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11 }}
                 onClick={handleGenerateAndSyncKey}
               >
                 {t("relayDeploy.generateKeyBtn")}
-              </button>
+              </Button>
             </div>
           )}
 
@@ -574,9 +564,9 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
                 ? t("relayDeploy.composeHint", { port: dialPort })
                 : t("relayDeploy.firewallHint", { port: dialPort })}
         </span>
-        <button
+        <Button
           type="button"
-          className="kr-btn primary"
+          size="sm"
           style={{ flexShrink: 0 }}
           onClick={handleCopyCommand}
         >
@@ -587,7 +577,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
               : deployMode === "docker" && dockerFlavor === "compose"
                 ? t("relayDeploy.copyComposeBtn")
                 : t("relayDeploy.copyCmdBtn")}
-        </button>
+        </Button>
       </div>
 
       {deployMode !== "upgrade" && deployMode !== "uninstall" && liveQuickCode && (
@@ -615,16 +605,16 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
             <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-strong)" }}>
               {t("relayDeploy.liveQuickCodeTitle")}
             </span>
-            <button
+            <Button
               type="button"
-              className="kr-btn primary"
+              size="sm"
               style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
               onClick={handleCopyLiveQuickCode}
             >
               {copiedQuickCode
                 ? `✓ ${t("relayDeploy.copiedBtn")}`
                 : t("relayDeploy.copyQuickCodeBtn")}
-            </button>
+            </Button>
           </div>
           <div
             style={{
@@ -641,7 +631,8 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
           </div>
         </div>
       )}
-    </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -827,8 +818,8 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
         if (!submitting && !quickCodeBusy) onClose();
       }}
     >
-      <div
-        className="kr-card"
+      <Card
+        className="ku-node-modal p-5" role="dialog" aria-modal="true" aria-label={createdNode ? t("relayDeploy.createdSuccessTitle") : t("relayDeploy.modalTitle")}
         style={{
           width: "100%",
           maxWidth: 540,
@@ -854,14 +845,14 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
               ? t("relayDeploy.createdSuccessTitle")
               : t("relayDeploy.modalTitle")}
           </div>
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={submitting || quickCodeBusy}
             onClick={onClose}
           >
             {createdNode ? t("relayDeploy.doneBtn") : t("app.cancel")}
-          </button>
+          </Button>
         </div>
 
         {createdNode ? (
@@ -927,9 +918,9 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
               >
                 {createdQuickCode}
               </div>
-              <button
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 onClick={() => {
                   void copyTextSafe(createdQuickCode).then((ok) => {
                     if (ok) {
@@ -942,7 +933,7 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                 {postCopiedKind === "v1"
                   ? `✓ ${t("relayDeploy.copiedBtn")}`
                   : t("relayDeploy.copyQuickV1Btn")}
-              </button>
+              </Button>
             </div>
 
             {/* Option B: Passphrase-Protected Encrypted Import Code (`kuku-relay://enc1/...`) */}
@@ -964,17 +955,16 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                 {t("relayDeploy.postEncCodeHint")}
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  className="kr-input"
+                <Input
                   type="password"
                   style={{ flex: 1, minWidth: 180 }}
                   value={postCreatePassphrase}
                   onChange={(e) => setPostCreatePassphrase(e.target.value)}
                   placeholder={t("relaySync.passphrasePlaceholder")}
                 />
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   disabled={!postCreatePassphrase.trim()}
                   onClick={() => {
                     const pass = postCreatePassphrase.trim();
@@ -993,25 +983,25 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                   {postCopiedKind === "enc1"
                     ? `✓ ${t("relayDeploy.copiedBtn")}`
                     : t("relayDeploy.copyEncryptedEnc1Btn")}
-                </button>
+                </Button>
               </div>
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
+              <Button
                 type="button"
-                className="kr-btn"
+                variant="outline" size="sm"
                 onClick={resetFormState}
               >
                 + {t("relayDeploy.addAnotherBtn")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="kr-btn primary"
+                size="sm"
                 onClick={onClose}
               >
                 {t("relayDeploy.doneBtn")}
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
@@ -1039,9 +1029,9 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                 <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
                   {t("relayDeploy.quickImportBarTitle")}
                 </span>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                   onClick={() => {
                     void pasteTextSafe().then((clip) => {
@@ -1052,11 +1042,10 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                   }}
                 >
                   {t("relaySync.pasteClipboardBtn")}
-                </button>
+                </Button>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <input
-                  className="kr-input"
+                <Input
                   style={{
                     flex: 1,
                     minWidth: 200,
@@ -1067,9 +1056,9 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                   onChange={(e) => setQuickCodeInput(e.target.value)}
                   placeholder={t("relayDeploy.quickImportBarPlaceholder")}
                 />
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   disabled={
                     quickCodeBusy ||
                     !isRelayBundleCode(quickCodeInput) ||
@@ -1078,11 +1067,11 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                   onClick={() => void handleParseOrImportQuickBar(false)}
                 >
                   {t("relayDeploy.quickImportFillBtn")}
-                </button>
+                </Button>
                 {onImportCode && (
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn primary"
+                    size="sm"
                     disabled={
                       quickCodeBusy ||
                       !isRelayBundleCode(quickCodeInput) ||
@@ -1091,12 +1080,11 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                     onClick={() => void handleParseOrImportQuickBar(true)}
                   >
                     {t("relayDeploy.quickImportDirectBtn")}
-                  </button>
+                  </Button>
                 )}
               </div>
               {isQuickEncrypted && (
-                <input
-                  className="kr-input"
+                <Input
                   type="password"
                   value={quickCodePassphrase}
                   onChange={(e) => setQuickCodePassphrase(e.target.value)}
@@ -1139,15 +1127,13 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                 {t("relayDeploy.addFormTitle")}
               </div>
 
-              <input
-                className="kr-input"
+              <Input
                 value={nameInput}
                 onChange={(e) => setNameInput(e.target.value)}
                 placeholder={t("hosts.selfHostedNamePlaceholder")}
               />
 
-              <input
-                className="kr-input"
+              <Input
                 value={urlInput}
                 onChange={(e) => {
                   const nextVal = e.target.value;
@@ -1175,50 +1161,44 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
                 placeholder={t("hosts.selfHostedUrlPlaceholder")}
               />
 
-              <select
-                className="kr-input"
-                value={connectionModeInput}
-                onChange={(e) =>
-                  setConnectionModeInput(e.target.value as RelayConnectionMode)
-                }
-              >
-                <option value="auto">{t("hosts.relayConnModeAuto")}</option>
-                <option value="relay_only">{t("hosts.relayConnModeRelayOnly")}</option>
-              </select>
+              <Select value={connectionModeInput} onValueChange={value => setConnectionModeInput(value as RelayConnectionMode)}>
+                <SelectTrigger className="w-full" aria-label={t("desk.routePreference")}><SelectValue /></SelectTrigger>
+                <SelectContent className="z-[104]">
+                  <SelectItem value="auto">{t("hosts.relayConnModeAuto")}</SelectItem>
+                  <SelectItem value="relay_only">{t("hosts.relayConnModeRelayOnly")}</SelectItem>
+                </SelectContent>
+              </Select>
 
               {isWebControllerRuntime() && (
-                <select
-                  className="kr-input"
-                  value={linkModeInput}
-                  onChange={(e) => setLinkModeInput(e.target.value as RelayLinkMode)}
-                >
-                  <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
-                  <option value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</option>
-                  <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
-                </select>
+                <Select value={linkModeInput} onValueChange={value => setLinkModeInput(value as RelayLinkMode)}>
+                  <SelectTrigger className="w-full" aria-label={t("hosts.relayLinkModeLabel")}><SelectValue /></SelectTrigger>
+                  <SelectContent className="z-[104]">
+                    <SelectItem value="auto">{t("hosts.relayLinkModeAuto")}</SelectItem>
+                    <SelectItem value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</SelectItem>
+                    <SelectItem value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</SelectItem>
+                  </SelectContent>
+                </Select>
               )}
 
               <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  className="kr-input"
+                <Input
                   style={{ flex: 1 }}
                   type={showKey ? "text" : "password"}
                   value={keyInput}
                   onChange={(e) => setKeyInput(e.target.value)}
                   placeholder={t("relayDeploy.accessKeyPlaceholder")}
                 />
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   style={{ flexShrink: 0, padding: "0 10px", fontSize: 12 }}
                   onClick={() => setShowKey((prev) => !prev)}
                 >
                   {showKey ? t("relayDeploy.hideKeyBtn") : t("relayDeploy.showKeyBtn")}
-                </button>
+                </Button>
               </div>
 
-              <input
-                className="kr-input"
+              <Input
                 value={pubkeyInput}
                 onChange={(e) => setPubkeyInput(e.target.value)}
                 placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
@@ -1229,27 +1209,27 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   disabled={submitting}
                   onClick={onClose}
                 >
                   {t("app.cancel")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  className="kr-btn primary"
+                  size="sm"
                   disabled={submitting || !urlInput.trim()}
                   onClick={() => void handleSave()}
                 >
                   + {t("hosts.addSelfHostedBtn")}
-                </button>
+                </Button>
               </div>
             </div>
           </>
         )}
-      </div>
+      </Card>
     </div>
   );
 
@@ -1315,8 +1295,8 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
         if (!busy) onClose();
       }}
     >
-      <div
-        className="kr-card"
+      <Card
+        className="ku-node-modal p-5" role="dialog" aria-modal="true" aria-label={t("relaySync.importModalTitle")}
         style={{
           width: "100%",
           maxWidth: 480,
@@ -1338,9 +1318,9 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
           <div style={{ fontSize: 15, fontWeight: 700 }}>
             {t("relaySync.importModalTitle")}
           </div>
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             style={{ height: 27, minHeight: 27, padding: "0 9px", fontSize: 11.5 }}
             disabled={busy}
             onClick={() => {
@@ -1353,15 +1333,14 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
             }}
           >
             {t("relaySync.pasteClipboardBtn")}
-          </button>
+          </Button>
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
           {t("relaySync.importModalDesc")}
         </div>
 
-        <textarea
-          className="kr-input"
+        <Textarea
           rows={4}
           style={{
             height: "auto",
@@ -1381,8 +1360,7 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
         />
 
         {isEncrypted && (
-          <input
-            className="kr-input"
+          <Input
             type="password"
             autoFocus
             value={passphrase}
@@ -1415,17 +1393,17 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
         )}
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={busy}
             onClick={onClose}
           >
             {t("app.cancel")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className="kr-btn primary"
+            size="sm"
             disabled={
               busy ||
               !isRelayBundleCode(codeInput) ||
@@ -1434,9 +1412,9 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
             onClick={() => void handleImport()}
           >
             {t("relaySync.importConfirmBtn")}
-          </button>
+          </Button>
         </div>
-      </div>
+      </Card>
     </div>
   );
 
@@ -1530,8 +1508,8 @@ export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
         if (!busy) onClose();
       }}
     >
-      <div
-        className="kr-card"
+      <Card
+        className="ku-node-modal p-5" role="dialog" aria-modal="true" aria-label={t("relaySync.exportModalTitle")}
         style={{
           width: "100%",
           maxWidth: 490,
@@ -1555,14 +1533,14 @@ export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
           <div style={{ fontSize: 15, fontWeight: 700 }}>
             {t("relaySync.exportModalTitle")}
           </div>
-          <button
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={busy}
             onClick={onClose}
           >
             {t("relayDeploy.doneBtn")}
-          </button>
+          </Button>
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
@@ -1594,10 +1572,9 @@ export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
                 userSelect: "none",
               }}
             >
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={selectedIds.includes(node.id)}
-                onChange={() => toggleId(node.id)}
+                onCheckedChange={() => toggleId(node.id)}
               />
               <span style={{ fontWeight: 600, color: "var(--text-strong)" }}>
                 {node.name}
@@ -1622,8 +1599,7 @@ export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
           <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
             {t("relaySync.exportPassphraseLabel")}
           </span>
-          <input
-            className="kr-input"
+          <Input
             type="password"
             value={passphrase}
             onChange={(e) => {
@@ -1655,24 +1631,24 @@ export function RelayBundleExportModal(props: RelayBundleExportModalProps) {
         )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <button
+          <Button
             type="button"
-            className="kr-btn primary"
+            size="sm"
             disabled={busy || selectedIds.length === 0 || !passphrase.trim()}
             onClick={() => void handleCopyExport(true)}
           >
             {t("relayDeploy.copyEncryptedEnc1Btn")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className="kr-btn"
+            variant="outline" size="sm"
             disabled={busy || selectedIds.length === 0}
             onClick={() => void handleCopyExport(false)}
           >
             {t("relayDeploy.copyQuickV1Btn")}
-          </button>
+          </Button>
         </div>
-      </div>
+      </Card>
     </div>
   );
 

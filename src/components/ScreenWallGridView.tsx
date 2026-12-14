@@ -30,7 +30,18 @@ import {
   type WallPlatformKind,
   type WallRefreshIntervalMs,
 } from "../utils/screenWallEngine";
-import { KukuLogo, OfflineScreenArt, SearchIcon } from "./Icons";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Monitor, Plus, RefreshCw, Search, SlidersHorizontal, Smartphone, SquareTerminal } from "lucide-react";
+import { KukuLogo, OfflineScreenArt } from "./Icons";
 import { isHostOnLan } from "../utils/lanTransport";
 
 export interface ScreenWallGridViewProps {
@@ -424,20 +435,6 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
     }
   }, [config.autoConnectOnline, tiles, connectingHostIds, onConnectWallTile]);
 
-  // Close Device Picker modal on Escape key.
-  useEffect(() => {
-    if (!pickerOpen) {
-      return;
-    }
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setPickerOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pickerOpen]);
-
   const liveCount = useMemo(
     () => tiles.filter((tl) => tl.state === "live").length,
     [tiles]
@@ -641,345 +638,95 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
   };
 
   return (
-    <div className="kr-wall-root">
-      {/* Command Matrix Header */}
-      <header className="kr-wall-header">
-        <div className="kr-wall-header-left">
-          <div className="kr-wall-title-group">
-            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-              <h2 className="kr-wall-title">{t("wall.title")}</h2>
-              <div className="kr-wall-stat-pills">
-                <span className="kr-wall-stat-pill is-live">
-                  {t("wall.badgeLive", { count: liveCount })}
-                </span>
-                <span className="kr-wall-stat-pill is-ready">
-                  {t("wall.badgeReady", { count: readyStatCount })}
-                </span>
-                <span className="kr-wall-stat-pill is-offline">
-                  {t("wall.badgeOffline", { count: offlineCount })}
-                </span>
-              </div>
-            </div>
-            <p className="kr-wall-subtitle">{t("wall.subtitle")}</p>
-          </div>
+    <div className="kr-wall-root ku-wall">
+      <header className="ku-wall-head">
+        <div className="mr-auto flex flex-wrap items-center gap-4 text-[13px] text-muted-foreground">
+          {tiles.length > 0 && <>
+            <span className="ku-status">
+              <span className={liveCount ? "bg-emerald-600" : "bg-muted-foreground"} />{t("wall.badgeLive", { count: liveCount })}
+            </span>
+            <span>{t("wall.badgeReady", { count: readyStatCount })}</span>
+            <span>{t("wall.badgeOffline", { count: offlineCount })}</span>
+          </>}
+          {config.autoConnectOnline && <span title={t("wall.autoConnectHint")}>{t("desk.wallAutomatic")}</span>}
         </div>
-
-        <div className="kr-wall-toolbar">
-          {/* Layout Preset Segmented Control */}
-          <div className="kr-wall-seg" role="group">
-            {GRID_PRESET_OPTIONS.map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                className={`kr-wall-seg-btn${config.gridPreset === preset ? " active" : ""}`}
-                onClick={() =>
-                  onChangeConfig((prev) =>
-                    prev.gridPreset === preset ? prev : { ...prev, gridPreset: preset }
-                  )
-                }
-              >
-                {presetLabel(preset)}
-              </button>
-            ))}
-          </div>
-
-          {/* Aspect Fit Segmented Control */}
-          <div className="kr-wall-seg" role="group">
-            {ASPECT_FIT_OPTIONS.map((fit) => (
-              <button
-                key={fit}
-                type="button"
-                className={`kr-wall-seg-btn${config.aspectFit === fit ? " active" : ""}`}
-                title={fit === "contain" ? t("wall.fitContainHint") : t("wall.fitCoverHint")}
-                onClick={() =>
-                  onChangeConfig((prev) =>
-                    prev.aspectFit === fit ? prev : { ...prev, aspectFit: fit }
-                  )
-                }
-              >
-                {fit === "contain" ? t("wall.fitContain") : t("wall.fitCover")}
-              </button>
-            ))}
-          </div>
-
-          <span className="kr-wall-divider" aria-hidden="true" />
-
-          {/* Snapshot Refresh Cadence + Manual Sweep */}
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <div className="kr-wall-seg" role="group">
-              {REFRESH_CADENCE_OPTIONS.map((ms) => (
-                <button
-                  key={ms}
-                  type="button"
-                  className={`kr-wall-seg-btn${
-                    config.refreshIntervalMs === ms ? " active" : ""
-                  }`}
-                  onClick={() =>
-                    onChangeConfig((prev) =>
-                      prev.refreshIntervalMs === ms
-                        ? prev
-                        : { ...prev, refreshIntervalMs: ms }
-                    )
-                  }
-                >
+        {amoledLiveTiles.length > 0 && <>
+          <Button variant="outline" onClick={() => handleBatchAmoled("blackout_on")}>{t("wall.batchBlackoutBtn")}</Button>
+          <Button variant="outline" onClick={() => handleBatchAmoled("blackout_off")}>{t("wall.batchWakeBtn")}</Button>
+        </>}
+        {tiles.length > 0 && <Button variant="ghost" size="icon" aria-label={t("wall.refreshNowBtn")}
+          title={t("wall.refreshNowBtn")} onClick={() => void sweepLiveTiles()}
+          disabled={liveScreenTargets.length === 0 || refreshingKeys.size > 0}>
+          <RefreshCw className={refreshingKeys.size ? "animate-spin" : ""} />
+        </Button>}
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button variant="outline"><SlidersHorizontal />{t("desk.wallPreferences")}</Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="grid max-h-[var(--radix-popover-content-available-height)] w-80 gap-5 overflow-y-auto">
+            <div className="grid gap-2">
+              <Label>{t("desk.wallGrid")}</Label>
+              <ToggleGroup type="single" spacing={0} variant="outline" className="w-full" value={config.gridPreset} aria-label={t("desk.wallGrid")}>
+                {GRID_PRESET_OPTIONS.map(preset => <ToggleGroupItem key={preset} value={preset} className="flex-1 text-xs"
+                  onClick={() => onChangeConfig(prev => prev.gridPreset === preset ? prev : {...prev, gridPreset:preset})}>
+                  {presetLabel(preset)}
+                </ToggleGroupItem>)}
+              </ToggleGroup>
+            </div>
+            <div className="grid gap-2">
+              <Label>{t("desk.wallDisplay")}</Label>
+              <ToggleGroup type="single" spacing={0} variant="outline" className="w-full" value={config.aspectFit} aria-label={t("desk.wallDisplay")}>
+                {ASPECT_FIT_OPTIONS.map(fit => <ToggleGroupItem key={fit} value={fit} className="flex-1 text-xs"
+                  title={fit === "contain" ? t("wall.fitContainHint") : t("wall.fitCoverHint")}
+                  onClick={() => onChangeConfig(prev => prev.aspectFit === fit ? prev : {...prev, aspectFit:fit})}>
+                  {fit === "contain" ? t("wall.fitContain") : t("wall.fitCover")}
+                </ToggleGroupItem>)}
+              </ToggleGroup>
+            </div>
+            <div className="grid gap-2">
+              <Label>{t("desk.wallInterval")}</Label>
+              <ToggleGroup type="single" spacing={0} variant="outline" className="w-full" value={String(config.refreshIntervalMs)}
+                aria-label={t("desk.wallInterval")}>
+                {REFRESH_CADENCE_OPTIONS.map(ms => <ToggleGroupItem key={ms} value={String(ms)} className="flex-1 text-xs"
+                  onClick={() => onChangeConfig(prev => prev.refreshIntervalMs === ms ? prev : {...prev, refreshIntervalMs:ms})}>
                   {refreshCadenceLabel(ms)}
-                </button>
-              ))}
+                </ToggleGroupItem>)}
+              </ToggleGroup>
             </div>
-
-            <button
-              type="button"
-              className="kr-btn"
-              disabled={liveScreenTargets.length === 0 || refreshingKeys.size > 0}
-              onClick={() => void sweepLiveTiles()}
-              title={t("wall.refreshNowBtn")}
-            >
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <polyline points="21 3 21 9 15 9" />
-              </svg>
-              <span>{t("wall.refreshNowBtn")}</span>
-            </button>
-          </div>
-
-          <span className="kr-wall-divider" aria-hidden="true" />
-
-          {/* Auto-Connect Standby Toggle */}
-          <button
-            type="button"
-            className={`kr-btn${config.autoConnectOnline ? " active" : ""}`}
-            aria-pressed={config.autoConnectOnline}
-            title={t("wall.autoConnectHint")}
-            onClick={() =>
-              onChangeConfig((prev) => ({
-                ...prev,
-                autoConnectOnline: !prev.autoConnectOnline,
-              }))
-            }
-          >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-            </svg>
-            <span>{t("wall.autoConnectToggle")}</span>
-          </button>
-
-          {/* Conditional Batch Actions */}
-          {readyTiles.length > 0 && (
-            <button
-              type="button"
-              className="kr-btn primary"
-              onClick={handleConnectAllReady}
-            >
-              <span>{t("wall.connectAllBtn", { count: readyTiles.length })}</span>
-            </button>
-          )}
-
-          {amoledLiveTiles.length > 0 && (
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => handleBatchAmoled("blackout_on")}
-              >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.95"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                </svg>
-                <span>{t("wall.batchBlackoutBtn")}</span>
-              </button>
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => handleBatchAmoled("blackout_off")}
-              >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.95"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                </svg>
-                <span>{t("wall.batchWakeBtn")}</span>
-              </button>
+            <Separator />
+            <div>
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="ku-wall-auto">{t("desk.wallAuto")}</Label>
+                <Switch id="ku-wall-auto" checked={config.autoConnectOnline} aria-describedby="ku-wall-auto-hint"
+                  onCheckedChange={() => onChangeConfig(prev => ({...prev,autoConnectOnline:!prev.autoConnectOnline}))}/>
+              </div>
+              <p id="ku-wall-auto-hint" className="mt-1.5 text-xs text-muted-foreground">{t("wall.autoConnectHint")}</p>
             </div>
-          )}
-
-          {/* + Manage Wall Picker Button */}
-          <button
-            type="button"
-            className={`kr-btn${readyTiles.length === 0 ? " primary" : ""}`}
-            onClick={() => setPickerOpen(true)}
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            <span>{t("wall.addDevicesBtn")}</span>
-          </button>
-        </div>
+          </PopoverContent>
+        </Popover>
+        {tiles.length > 0 && <Button variant={readyTiles.length ? "outline" : "default"}
+          onClick={() => setPickerOpen(true)}><Plus />{t("desk.wallManage")}</Button>}
+        {readyTiles.length > 0 && <Button onClick={handleConnectAllReady}>
+          {t("desk.wallReady",{n:readyTiles.length})}
+        </Button>}
       </header>
-
-      {/* Empty Blueprint State vs Monitor Tile Matrix */}
       <div className="kr-wall-body kr-scroll">
         {tiles.length === 0 ? (
-          <div className="kr-wall-empty">
-          <div className="kr-wall-empty-blueprint" aria-hidden="true">
-            {[0, 1, 2, 3].map((slotIdx) => (
-              <div key={slotIdx} className="kr-wall-empty-cell">
-                {slotIdx === 0 ? (
-                  <svg
-                    width="28"
-                    height="28"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect x="2.5" y="4" width="19" height="13" rx="2" />
-                    <line x1="8" y1="20" x2="16" y2="20" />
-                    <line x1="12" y1="17" x2="12" y2="20" />
-                  </svg>
-                ) : slotIdx === 1 ? (
-                  <svg
-                    width="26"
-                    height="26"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect x="6" y="2.5" width="12" height="19" rx="2.4" />
-                    <line x1="10" y1="18.5" x2="14" y2="18.5" />
-                  </svg>
-                ) : slotIdx === 2 ? (
-                  <svg
-                    width="26"
-                    height="26"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-                    <polyline points="7.5 10 10.5 12.5 7.5 15" />
-                    <line x1="12.5" y1="15" x2="16.5" y2="15" />
-                  </svg>
-                ) : (
-                  <svg
-                    width="26"
-                    height="26"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <line x1="12" y1="6" x2="12" y2="18" />
-                    <line x1="6" y1="12" x2="18" y2="12" />
-                  </svg>
-                )}
-              </div>
-            ))}
-          </div>
-          <h3
-            style={{
-              margin: "6px 0 0",
-              fontSize: 16,
-              fontWeight: 700,
-              color: "var(--text-strong)",
-            }}
-          >
-            {t("wall.emptyTitle")}
-          </h3>
-          <p
-            style={{
-              margin: 0,
-              maxWidth: 460,
-              fontSize: 13,
-              lineHeight: 1.6,
-              color: "var(--text-secondary)",
-              textAlign: "center",
-            }}
-          >
-            {t("wall.emptyDesc")}
-          </p>
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ marginTop: 6, height: 36, padding: "0 18px" }}
-            onClick={() => setPickerOpen(true)}
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            <span>{t("wall.emptyAddBtn")}</span>
-          </button>
-        </div>
-      ) : (
+          <Empty className="ku-wall-empty gap-6">
+            <div aria-hidden className="grid grid-cols-2 gap-2 rounded-xl border bg-sidebar p-2 shadow-xs">
+              {[Monitor, Smartphone, SquareTerminal, Plus].map((Icon, index) => (
+                <span key={index} className="flex h-11 w-[68px] items-center justify-center rounded-md border bg-card">
+                  <Icon className="size-5" strokeWidth={1.65} />
+                </span>
+              ))}
+            </div>
+            <EmptyHeader>
+              <EmptyTitle className="text-xl font-semibold">{t("desk.wallEmpty")}</EmptyTitle>
+              <EmptyDescription className="max-w-sm leading-relaxed">{t("desk.wallEmptyDesc")}</EmptyDescription>
+            </EmptyHeader>
+            <Button size="lg" className="px-6" onClick={() => setPickerOpen(true)}><Plus />{t("desk.wallAdd")}</Button>
+          </Empty>
+        ) : (
         <div
           className={`kr-wall-grid cols-${effectiveCols}`}
           data-cols={effectiveCols}
@@ -1169,15 +916,15 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                           <line x1="12" y1="19" x2="20" y2="19" />
                         </svg>
                         <span>{t("wall.headlessTileHint")}</span>
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn primary"
+                          size="sm"
                           onClick={() =>
                             onOpenTerminal(tile.host!.host_id, tile.target!.id)
                           }
                         >
                           <span>{t("wall.openTerminalBtn")}</span>
-                        </button>
+                        </Button>
                       </div>
                     )}
 
@@ -1193,9 +940,9 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                           </div>
                         )}
                         <div className="kr-wall-tile-hover-cta">
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn primary"
+                            size="sm"
                             onClick={() =>
                               onOpenDedicatedWindow(
                                 tile.host!.host_id,
@@ -1205,10 +952,10 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                             }
                           >
                             {t("wall.openWindowBtn")}
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="kr-btn"
+                            size="sm" variant="outline"
                             onClick={() =>
                               onOpenDedicatedWindow(
                                 tile.host!.host_id,
@@ -1218,7 +965,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                             }
                           >
                             {t("wall.viewOnlyBtn")}
-                          </button>
+                          </Button>
                         </div>
                       </>
                     )}
@@ -1229,9 +976,9 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                       <OfflineScreenArt size={38} />
                       <span>{t("wall.stateStopped")}</span>
                       {tile.host && tile.target && supportsVmLifecycle && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-btn primary"
+                          size="sm"
                           onClick={() =>
                             onControlTarget(
                               tile.host!.host_id,
@@ -1241,7 +988,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                           }
                         >
                           {t("wall.bootVmBtn")}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   )}
@@ -1279,13 +1026,13 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                   {tile.state === "ready_unconnected" && (
                     <div className="kr-wall-tile-placeholder">
                       <span>{t("wall.standbyTileHint")}</span>
-                      <button
+                      <Button
                         type="button"
-                        className="kr-btn primary"
+                        size="sm"
                         onClick={() => handleManualConnectTile(tile)}
                       >
                         {t("wall.connectTileBtn")}
-                      </button>
+                      </Button>
                       {tile.requiresPin && (
                         <span style={{ fontSize: 11 }}>{t("wall.connectWithPinHint")}</span>
                       )}
@@ -1305,9 +1052,9 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                 <div className="kr-wall-tile-foot">
                   <div className="kr-wall-foot-left">
                     {supportsTerminal && (
-                      <button
+                      <Button
                         type="button"
-                        className="kr-wall-icon-btn"
+                        size="icon-sm" variant="ghost"
                         disabled={tile.state !== "live" || !tile.host || !tile.target}
                         title={t("wall.openTerminalBtn")}
                         aria-label={t("wall.openTerminalBtn")}
@@ -1332,13 +1079,13 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                           <line x1="12" y1="19" x2="20" y2="19" />
                         </svg>
                         <span>{t("wall.openTerminalBtn")}</span>
-                      </button>
+                      </Button>
                     )}
 
                     {tile.state === "live" && tile.host && tile.target && (
-                      <button
+                      <Button
                         type="button"
-                        className="kr-wall-icon-btn"
+                        size="icon-sm" variant="ghost"
                         title={t("wall.openTransferBtn")}
                         aria-label={t("wall.openTransferBtn")}
                         onClick={() =>
@@ -1359,13 +1106,13 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
                         </svg>
                         <span>{t("wall.openTransferBtn")}</span>
-                      </button>
+                      </Button>
                     )}
 
                     {supportsVmLifecycle && tile.host && tile.target && (
-                      <button
+                      <Button
                         type="button"
-                        className="kr-wall-icon-btn"
+                        size="icon-sm" variant="ghost"
                         title={
                           tile.state === "live"
                             ? t("wall.stopVmBtn")
@@ -1403,7 +1150,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                             ? t("wall.stopVmBtn")
                             : t("wall.bootVmBtn")}
                         </span>
-                      </button>
+                      </Button>
                     )}
 
                     {supportsAmoledBlackout &&
@@ -1411,9 +1158,9 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                       tile.host &&
                       tile.target && (
                         <>
-                          <button
+                          <Button
                             type="button"
-                            className="kr-wall-icon-btn"
+                            size="icon-sm" variant="ghost"
                             title={t("wall.blackoutBtn")}
                             aria-label={t("wall.blackoutBtn")}
                             onClick={() =>
@@ -1438,11 +1185,11 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
                             </svg>
                             <span>{t("wall.blackoutBtn")}</span>
-                          </button>
+                          </Button>
 
-                          <button
+                          <Button
                             type="button"
-                            className="kr-wall-icon-btn"
+                            size="icon-sm" variant="ghost"
                             title={t("wall.wakeBtn")}
                             aria-label={t("wall.wakeBtn")}
                             onClick={() =>
@@ -1468,7 +1215,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
                             </svg>
                             <span>{t("wall.wakeBtn")}</span>
-                          </button>
+                          </Button>
                         </>
                       )}
 
@@ -1476,9 +1223,9 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                       !tile.isHeadlessServer &&
                       tile.host &&
                       tile.target && (
-                        <button
+                        <Button
                           type="button"
-                          className="kr-wall-icon-btn"
+                          size="icon-sm" variant="ghost"
                           disabled={isTileRefreshing}
                           title={t("wall.refreshTileBtn")}
                           aria-label={t("wall.refreshTileBtn")}
@@ -1504,14 +1251,14 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
                             <polyline points="21 3 21 9 15 9" />
                           </svg>
-                        </button>
+                        </Button>
                       )}
                   </div>
 
                   <div className="kr-wall-foot-right">
-                    <button
+                    <Button
                       type="button"
-                      className="kr-wall-icon-btn danger"
+                      size="icon-sm" variant="destructive"
                       title={t("wall.removeTileBtn")}
                       aria-label={t("wall.removeTileBtn")}
                       onClick={() => {
@@ -1537,7 +1284,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                         <line x1="18" y1="6" x2="6" y2="18" />
                         <line x1="6" y1="6" x2="18" y2="18" />
                       </svg>
-                    </button>
+                    </Button>
                   </div>
                 </div>
               </article>
@@ -1547,158 +1294,53 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
         )}
       </div>
 
-      {/* Device Picker Modal */}
-      {pickerOpen && (
-        <div
-          className="kr-wall-modal-backdrop"
-          onClick={(ev) => {
-            if (ev.target === ev.currentTarget) {
-              setPickerOpen(false);
-            }
-          }}
-        >
-          <div
-            className="kr-wall-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t("wall.pickerTitle")}
-          >
-            {/* Modal Header */}
-            <div className="kr-wall-modal-head">
-              <div style={{ minWidth: 0 }}>
-                <h3 className="kr-wall-modal-title">{t("wall.pickerTitle")}</h3>
-                <div className="kr-wall-modal-sub">
-                  {t("wall.pickerSubtitle", { count: config.items.length })}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="kr-wall-modal-close"
-                aria-label={t("wall.pickerDoneBtn")}
-                onClick={() => setPickerOpen(false)}
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.1"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
+      <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
+        <DialogContent showCloseButton={false} className="ku-wall-picker flex max-h-[88vh] flex-col gap-5 sm:max-w-xl">
+          <DialogHeader className="shrink-0">
+            <DialogTitle>{t("desk.wallManage")}</DialogTitle>
+            <DialogDescription>
+              {t("desk.wallSelection",{n:config.items.length})} · {t("desk.wallReadyHint")}
+              {config.autoConnectOnline && <span className="mt-1 block">{t("wall.autoConnectHint")}</span>}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex shrink-0 items-center gap-3">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input type="search" autoFocus className="pl-9" value={pickerQuery} onChange={e => setPickerQuery(e.target.value)}
+                placeholder={t("wall.pickerSearchPlaceholder")} aria-label={t("wall.pickerSearchPlaceholder")} />
             </div>
-
-            {/* Search & Batch Pin Bar */}
-            <div className="kr-wall-modal-search">
-              <div className="kr-wall-search-box">
-                <span className="kr-wall-search-icon" aria-hidden="true">
-                  <SearchIcon size={15} />
-                </span>
-                <input
-                  className="kr-input kr-wall-search-input"
-                  value={pickerQuery}
-                  onChange={(ev) => setPickerQuery(ev.target.value)}
-                  placeholder={t("wall.pickerSearchPlaceholder")}
-                />
-              </div>
-
-              <button
-                type="button"
-                className="kr-btn kr-wall-batch-pin-btn"
-                disabled={unpinnedOnlineCandidates.length === 0}
-                onClick={handlePinAllOnline}
-              >
-                {t("wall.pickerSelectAllOnline")}
-              </button>
-            </div>
-
-            {/* Scrollable Candidate List */}
-            <div className="kr-wall-modal-list">
-              {filteredCandidates.length === 0 ? (
-                <div className="kr-wall-modal-empty">
-                  {t("wall.pickerNoDevices")}
-                </div>
-              ) : (
-                filteredCandidates.map((cand) => {
-                  const statusTone = cand.connected
-                    ? "is-connected"
-                    : cand.online
-                    ? "is-online"
-                    : "is-offline";
-                  const statusLabel = cand.connected || cand.online
-                    ? t("proHome.statusOnline")
-                    : t("proHome.statusOffline");
-                  return (
-                    <div
-                      key={cand.key}
-                      className={`kr-wall-picker-row${cand.pinned ? " is-pinned" : ""}`}
-                      onClick={() => handleToggleCandidate(cand)}
-                    >
-                      <div className="kr-wall-picker-main">
-                        <WallPlatformBadge kind={cand.platformKind} size={36} />
-                        <div className="kr-wall-picker-info">
-                          <div className="kr-wall-picker-title-row">
-                            <span className="kr-wall-picker-name">{cand.label}</span>
-                            <span className={`kr-wall-picker-status ${statusTone}`}>
-                              <span className="kr-wall-picker-status-dot" />
-                              <span>{statusLabel}</span>
-                            </span>
-                          </div>
-                          <div className="kr-wall-picker-sub">{cand.subtitle}</div>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        className={`kr-btn kr-wall-pin-btn${cand.pinned ? " active" : ""}`}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          handleToggleCandidate(cand);
-                        }}
-                      >
-                        {cand.pinned
-                          ? t("wall.pickerPinnedBadge")
-                          : t("wall.pickerPinBtn")}
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Modal Footer */}
-            <div className="kr-wall-modal-foot">
-              <button
-                type="button"
-                className="kr-btn danger kr-wall-foot-btn"
-                disabled={config.items.length === 0}
-                onClick={() =>
-                  onChangeConfig((prev) =>
-                    prev.items.length === 0 ? prev : { ...prev, items: [] }
-                  )
-                }
-              >
-                {t("wall.clearAllBtn")}
-              </button>
-
-              <button
-                type="button"
-                className="kr-btn primary kr-wall-foot-btn is-done"
-                onClick={() => setPickerOpen(false)}
-              >
-                {t("wall.pickerDoneBtn")}
-              </button>
-            </div>
+            <Button variant="outline" disabled={!unpinnedOnlineCandidates.length} onClick={handlePinAllOnline}>
+              {t("wall.pickerSelectAllOnline")}
+            </Button>
           </div>
-        </div>
-      )}
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {!filteredCandidates.length && <p className="py-8 text-center text-muted-foreground" role="status">
+              {pickerQuery.trim() ? t("desk.wallNoSearch") : t("desk.wallEmptySource")}
+            </p>}
+            {filteredCandidates.map(cand => (
+              <label key={cand.key} className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-3 hover:bg-muted">
+                <WallPlatformBadge kind={cand.platformKind} size={34} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{cand.label}</span>
+                  <span className="block truncate text-[13px] text-muted-foreground">{cand.subtitle}</span>
+                </span>
+                <span className="ku-status">
+                  <span className={cand.connected || cand.online ? "bg-emerald-600" : "bg-muted-foreground/60"} />
+                  {cand.connected || cand.online ? t("proHome.statusOnline") : t("desk.offline")}
+                </span>
+                <Checkbox checked={cand.pinned} onCheckedChange={() => handleToggleCandidate(cand)} aria-label={cand.label} />
+              </label>
+            ))}
+          </div>
+          <DialogFooter className="shrink-0">
+            <Button variant="ghost" className="mr-auto text-destructive" disabled={!config.items.length}
+              onClick={() => onChangeConfig(prev => prev.items.length === 0 ? prev : {...prev,items:[]})}>
+              {t("wall.clearAllBtn")}
+            </Button>
+            <Button className="min-w-20" onClick={() => setPickerOpen(false)}>{t("wall.pickerDoneBtn")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

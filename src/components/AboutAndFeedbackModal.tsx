@@ -1,3 +1,10 @@
+import { LoaderCircle, MessagesSquare, X } from "lucide-react";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
@@ -136,6 +143,7 @@ interface AboutAndFeedbackModalProps {
 }
 
 export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
+  const feedbackFormId = React.useId();
   const {
     open,
     initialTab = "about",
@@ -519,60 +527,21 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   return (
     <div className="kr-modal-backdrop" onClick={onClose}>
-      <div
-        className="kr-card"
-        style={{
-          width: "100%",
-          maxWidth: 560,
-          maxHeight: "88vh",
-          padding: "clamp(12px, 4vw, 18px)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-          overflow: "hidden",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.aboutModalTitle")}</div>
-          <button
-            type="button"
-            className="kr-btn"
-            style={{ height: 28, minHeight: 28, padding: "0 8px" }}
-            onClick={onClose}
-          >
-            ✕
-          </button>
+      <Card className="ku-feedback" role="dialog" aria-modal="true" aria-labelledby="ku-feedback-title"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="flex shrink-0 items-center justify-between gap-2">
+          <h2 className="text-base font-semibold" id="ku-feedback-title">{t("proHome.toolbarHelp")}</h2>
+          <Button type="button" variant="ghost" size="icon-sm" onClick={onClose} aria-label={t("desk.close")}>
+            <X />
+          </Button>
         </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "about" ? "primary" : ""}`}
-            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
-            onClick={() => setTab("about")}
-          >
-            {t("app.aboutTabInfo")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "feedback" ? "primary" : ""}`}
-            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
-            onClick={() => setTab("feedback")}
-          >
-            {t("app.aboutTabFeedback")}
-          </button>
-          <button
-            type="button"
-            className={`kr-btn ${tab === "history" ? "primary" : ""}`}
-            style={{ flex: "1 1 auto", minWidth: 0, padding: "0 8px", fontSize: 12 }}
-            onClick={() => setTab("history")}
-          >
-            {t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}
-          </button>
-        </div>
-
-        <div className="kr-modal-scroll kr-scroll">
+        <Tabs className="min-h-0 flex-1 gap-4" value={tab} onValueChange={v => setTab(v as typeof tab)}>
+          <TabsList className="w-full shrink-0" aria-label={t("app.aboutModalTitle")}>
+            <TabsTrigger value="about">{t("app.aboutTabInfo")}</TabsTrigger>
+            <TabsTrigger value="feedback">{t("app.aboutTabFeedback")}</TabsTrigger>
+            <TabsTrigger value="history">{t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}</TabsTrigger>
+          </TabsList>
+          <TabsContent value={tab} key={tab} className="kr-modal-scroll kr-scroll">
           {tab === "about" && (
             <>
               <AppUpdateCard
@@ -603,31 +572,31 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
                       onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-remote")}
                     >
                       GitHub · kuku-remote (AGPL-3.0) ↗
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
                       onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
                     >
                       GitHub · kuku-relay (MIT) ↗
-                    </button>
+                    </Button>
                   </div>
                 </div>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn primary"
+                  size="sm"
                   onClick={() => setTab("feedback")}
                 >
                   {t("app.aboutFeedbackEntryBtn")}
-                </button>
+                </Button>
               </div>
 
               <div
@@ -661,37 +630,36 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   </code>
                 )}
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <button
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
                     onClick={() => setShowLogPreview((v) => !v)}
                   >
                     {showLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
                     disabled={!logSnapshot?.log_text}
                     onClick={() => void handleCopyDiagLogs()}
                   >
                     {t("app.fbCopyLogsBtn")}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
-                    className="kr-btn"
+                    variant="outline" size="sm"
                     style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
                     onClick={() => void handleClearDiagLogs()}
                   >
                     {t("app.fbClearLogsBtn")}
-                  </button>
+                  </Button>
                   {showLogPreview && (
                     <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-secondary)", cursor: "pointer", marginLeft: "auto" }}>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={logWarnOnly}
-                        onChange={(e) => setLogWarnOnly(e.target.checked)}
+                        onCheckedChange={(checked) => setLogWarnOnly(checked === true)}
                       />
                       <span>{t("app.fbLogsWarnOnly")}</span>
                     </label>
@@ -756,7 +724,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           )}
 
           {tab === "feedback" && (
-            <form onSubmit={handleSubmit} onPaste={handlePaste} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <form id={feedbackFormId} onSubmit={handleSubmit} onPaste={handlePaste} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-secondary)", flexShrink: 0 }}>
                   {t("app.fbCategoryLabel")}
@@ -783,8 +751,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 />
               </div>
 
-              <textarea
-                className="kr-input"
+              <Textarea
+                aria-label={t("app.fbDescPlaceholder")}
                 rows={4}
                 required
                 value={description}
@@ -810,14 +778,14 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     {t("app.fbScreenshotsLabel")}
                   </span>
                   {screenshots.length < 3 && (
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
                       onClick={() => fileInputRef.current?.click()}
                     >
                       {t("app.fbAddScreenshotBtn")}
-                    </button>
+                    </Button>
                   )}
                   <input
                     ref={fileInputRef}
@@ -862,25 +830,12 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                           alt={shot.file_name}
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                         />
-                        <button
-                          type="button"
+                        <Button
+                          type="button" aria-label={t("desk.removeScreenshot") + " " + (idx + 1)} size="icon-xs" variant="default" className="absolute top-0.5 right-0.5"
                           onClick={() => setScreenshots((prev) => prev.filter((_, i) => i !== idx))}
-                          style={{
-                            position: "absolute",
-                            top: 2,
-                            right: 2,
-                            width: 18,
-                            height: 18,
-                            borderRadius: 999,
-                            border: "none",
-                            background: "rgba(0,0,0,0.72)",
-                            color: "#fff",
-                            fontSize: 11,
-                            cursor: "pointer",
-                          }}
                         >
                           ×
-                        </button>
+                        </Button>
                       </div>
                     ))}
                   </div>
@@ -905,10 +860,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
                 <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, cursor: "pointer" }}>
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={consentVersion}
-                      onChange={(e) => setConsentVersion(e.target.checked)}
+                      onCheckedChange={(checked) => setConsentVersion(checked === true)}
                     />
                     <span>{t("app.fbConsentVersion")}</span>
                   </span>
@@ -917,10 +871,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
                 <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 12, cursor: "pointer" }}>
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={consentSystem}
-                      onChange={(e) => setConsentSystem(e.target.checked)}
+                      onCheckedChange={(checked) => setConsentSystem(checked === true)}
                     />
                     <span>{t("app.fbConsentSystem")}</span>
                   </span>
@@ -931,11 +884,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
                   <label style={{ display: "flex", alignItems: "flex-start", gap: 6, cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       style={{ marginTop: 2 }}
                       checked={consentLogs}
-                      onChange={(e) => setConsentLogs(e.target.checked)}
+                      onCheckedChange={(checked) => setConsentLogs(checked === true)}
                     />
                     <span style={{ flex: 1, lineHeight: 1.45 }}>{t("app.fbConsentLogs")}</span>
                   </label>
@@ -946,29 +898,28 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                         alerts: logSnapshot?.warn_error_count ?? 0,
                       })}
                     </code>
-                    <button
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
                       onClick={() => setShowLogPreview((v) => !v)}
                     >
                       {showLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
-                      className="kr-btn"
+                      variant="outline" size="sm"
                       style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
                       disabled={!logSnapshot?.log_text}
                       onClick={() => void handleCopyDiagLogs()}
                     >
                       {t("app.fbCopyLogsBtn")}
-                    </button>
+                    </Button>
                     {showLogPreview && (
                       <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10.5, color: "var(--text-secondary)", cursor: "pointer" }}>
-                        <input
-                          type="checkbox"
+                        <Checkbox
                           checked={logWarnOnly}
-                          onChange={(e) => setLogWarnOnly(e.target.checked)}
+                          onCheckedChange={(checked) => setLogWarnOnly(checked === true)}
                         />
                         <span>{t("app.fbLogsWarnOnly")}</span>
                       </label>
@@ -996,18 +947,17 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 </div>
 
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={consentEmail}
-                    onChange={(e) => setConsentEmail(e.target.checked)}
+                    onCheckedChange={(checked) => setConsentEmail(checked === true)}
                   />
                   <span>{t("app.fbConsentEmail")}</span>
                 </label>
 
                 {consentEmail && (
-                  <input
-                    className="kr-input"
+                  <Input
                     type="email"
+                    aria-label={t("app.fbEmailPlaceholder")}
                     value={contactEmail}
                     onChange={(e) => setContactEmail(e.target.value)}
                     placeholder={t("app.fbEmailPlaceholder")}
@@ -1016,11 +966,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
                 {isSignedIn ? (
                   <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       style={{ marginTop: 2 }}
                       checked={consentAccount}
-                      onChange={(e) => setConsentAccount(e.target.checked)}
+                      onCheckedChange={(checked) => setConsentAccount(checked === true)}
                     />
                     <span style={{ lineHeight: 1.45 }}>
                       {t("app.fbConsentAccount", { email: accountEmail || "KuKu" })}
@@ -1031,19 +980,6 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     {t("app.fbGuestSyncHint")}
                   </div>
                 )}
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <button type="button" className="kr-btn" onClick={onClose}>
-                  {t("app.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  className="kr-btn primary"
-                  disabled={submitting || description.trim().length < 4}
-                >
-                  {submitting ? t("app.fbSubmittingBtn") : t("app.fbSubmitBtn")}
-                </button>
               </div>
             </form>
           )}
@@ -1066,20 +1002,27 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 <span style={{ fontSize: 11.5, color: isSignedIn ? "var(--accent-text)" : "var(--text-muted)" }}>
                   {isSignedIn ? t("app.fbSyncedAccountBadge") : t("app.fbLocalOnlyBadge")}
                 </span>
-                <button
+                <Button
                   type="button"
-                  className="kr-btn"
+                  variant="outline" size="sm"
                   style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                   disabled={historyLoading}
                   onClick={() => void refreshHistory()}
                 >
                   {t("app.fbHistoryRefreshBtn")}
-                </button>
+                </Button>
               </div>
 
-              {historyItems.length === 0 && !historyLoading ? (
-                <div style={{ padding: "24px 12px", textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}>
-                  {t("app.fbHistoryEmpty")}
+              {historyItems.length === 0 ? (
+                <div className="flex min-h-[min(40dvh,360px)] flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground" role="status">
+                  {historyLoading ? (
+                    <LoaderCircle className="size-6 motion-safe:animate-spin" aria-label={t("app.fbHistoryRefreshBtn")} />
+                  ) : (
+                    <>
+                      <MessagesSquare className="size-7" aria-hidden="true" />
+                      {t("app.fbHistoryEmpty")}
+                    </>
+                  )}
                 </div>
               ) : (
                 historyItems.map((item) => {
@@ -1228,32 +1171,32 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
                         {isClosed ? (
                           <>
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                               onClick={() => openFollowupComposer(item, "comment")}
                             >
                               {t("app.fbReviewBtn")}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
                               type="button"
-                              className="kr-btn primary"
+                              size="sm"
                               style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                               onClick={() => openFollowupComposer(item, "reopen")}
                             >
                               {t("app.fbReopenWithLogsBtn")}
-                            </button>
+                            </Button>
                           </>
                         ) : (
-                          <button
+                          <Button
                             type="button"
-                            className="kr-btn"
+                            variant="outline" size="sm"
                             style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
                             onClick={() => openFollowupComposer(item, "comment")}
                           >
                             {t("app.fbAddCommentBtn")}
-                          </button>
+                          </Button>
                         )}
                       </div>
 
@@ -1304,21 +1247,19 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                 {t("app.fbComposerRatingLabel")}:
                               </span>
                               {[1, 2, 3, 4, 5].map((star) => (
-                                <button
+                                <Button
                                   key={star}
                                   type="button"
-                                  className={`kr-btn ${fuRating === star ? "primary" : ""}`}
-                                  style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11.5 }}
+                                  aria-pressed={fuRating === star} variant={fuRating === star ? "default" : "outline"} size="sm"
                                   onClick={() => setFuRating((prev) => (prev === star ? null : star))}
                                 >
                                   ★ {star}
-                                </button>
+                                </Button>
                               ))}
                             </div>
                           )}
 
-                          <textarea
-                            className="kr-input"
+                          <Textarea
                             rows={3}
                             required
                             value={fuText}
@@ -1334,10 +1275,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 }}>
                             <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, cursor: "pointer" }}>
                               <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={fuConsentVersion}
-                                  onChange={(e) => setFuConsentVersion(e.target.checked)}
+                                  onCheckedChange={(checked) => setFuConsentVersion(checked === true)}
                                 />
                                 <span>{t("app.fbConsentVersion")}</span>
                               </span>
@@ -1345,20 +1285,18 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                             </label>
 
                             <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 checked={fuConsentSystem}
-                                onChange={(e) => setFuConsentSystem(e.target.checked)}
+                                onCheckedChange={(checked) => setFuConsentSystem(checked === true)}
                               />
                               <span>{t("app.fbConsentSystem")}</span>
                             </label>
 
                             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={fuConsentLogs}
-                                  onChange={(e) => setFuConsentLogs(e.target.checked)}
+                                  onCheckedChange={(checked) => setFuConsentLogs(checked === true)}
                                 />
                                 <span>{t("app.fbConsentLogs")}</span>
                               </label>
@@ -1369,9 +1307,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                     alerts: logSnapshot?.warn_error_count ?? 0,
                                   })}
                                 </code>
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
                                   onClick={() => {
                                     if (!logSnapshot) void refreshDiagSnapshot(false);
@@ -1379,7 +1317,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                   }}
                                 >
                                   {fuShowLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
-                                </button>
+                                </Button>
                               </div>
                               {fuShowLogPreview && (
                                 <pre
@@ -1404,14 +1342,14 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
                             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                               {fuScreenshots.length < 3 && (
-                                <button
+                                <Button
                                   type="button"
-                                  className="kr-btn"
+                                  variant="outline" size="sm"
                                   style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
                                   onClick={() => fuFileInputRef.current?.click()}
                                 >
                                   {t("app.fbAddScreenshotBtn")}
-                                </button>
+                                </Button>
                               )}
                               <input
                                 ref={fuFileInputRef}
@@ -1440,30 +1378,29 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                   }}
                                 >
                                   {shot.file_name}
-                                  <button
-                                    type="button"
-                                    style={{ border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer", padding: 0 }}
+                                  <Button
+                                    type="button" aria-label={t("desk.removeScreenshot") + ": " + shot.file_name} size="icon-xs" variant="ghost"
                                     onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
                                   >
                                     ×
-                                  </button>
+                                  </Button>
                                 </span>
                               ))}
                             </div>
                           </div>
 
                           <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            <button
+                            <Button
                               type="button"
-                              className="kr-btn"
+                              variant="outline" size="sm"
                               style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
                               onClick={() => setActiveFollowup(null)}
                             >
                               {t("app.cancel")}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
                               type="submit"
-                              className="kr-btn primary"
+                              size="sm"
                               style={{ height: 28, minHeight: 28, fontSize: 11.5 }}
                               disabled={fuSubmitting || fuText.trim().length < 2}
                             >
@@ -1472,7 +1409,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                 : activeFollowup.mode === "reopen"
                                 ? t("app.fbComposerSubmitReopen")
                                 : t("app.fbComposerSubmitComment")}
-                            </button>
+                            </Button>
                           </div>
                         </form>
                       )}
@@ -1482,8 +1419,24 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
               )}
             </div>
           )}
-        </div>
-      </div>
+          </TabsContent>
+          {tab === "feedback" && (
+            <div className="ku-feedback-footer shrink-0">
+              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                {t("app.cancel")}
+              </Button>
+              <Button
+                type="submit"
+                form={feedbackFormId}
+                size="sm"
+                disabled={submitting || description.trim().length < 4}
+              >
+                {submitting ? t("app.fbSubmittingBtn") : t("app.fbSubmitBtn")}
+              </Button>
+            </div>
+          )}
+        </Tabs>
+      </Card>
     </div>
   );
 }

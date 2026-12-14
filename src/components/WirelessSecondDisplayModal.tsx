@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ConnectedHostView, MeshNodeSummary, RemoteTargetSummary } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
-import { WirelessSecondDisplayIcon } from "./Icons";
+import { MonitorSmartphone, X } from "lucide-react";
+import { DecisionDialog } from "./DecisionDialog";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 export interface WirelessDesktopHostOption {
   id: string;
@@ -248,434 +254,144 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
   const isNotReady = selectedOption?.virtualDisplayReady === false;
 
   return (
-    <div
-      className="kr-modal-backdrop"
-      style={{ zIndex: 86 }}
-      onClick={() => {
-        if (!busy) onClose();
-      }}
+    <DecisionDialog icon={MonitorSmartphone} title={t("secondDisplay.title")}
+      description={t("secondDisplay.subtitle")} busy={busy} onCancel={onClose}
+      actions={<>
+        <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
+        {selectedOption && (
+          <Button type="button" disabled={busy}
+            onClick={() => {
+              void onEnableAndConnect({
+                option: selectedOption,
+                width: resolvedDims.width,
+                height: resolvedDims.height,
+                refreshRate,
+                hiDpi,
+                touchMode,
+                hidePhysicalCursor,
+              });
+            }}
+          >
+            {busy
+              ? isWindowsHost && isNotReady
+                ? t("secondDisplay.installingConnectingBtn")
+                : t("secondDisplay.connectingBtn")
+              : t("secondDisplay.enableConnectBtn")}
+          </Button>
+        )}
+      </>}
     >
-      <div
-        className="kr-card kr-second-display-modal"
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(460px, calc(100vw - 24px))",
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          padding: "18px 18px 16px",
-          borderRadius: 16,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <span
-              style={{
-                width: 38,
-                height: 38,
-                borderRadius: 11,
-                background: "var(--accent-soft)",
-                border: "1px solid var(--accent-border)",
-                color: "var(--accent-text)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <WirelessSecondDisplayIcon size={20} />
-            </span>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-                {t("secondDisplay.title")}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.45 }}>
-                {t("secondDisplay.subtitle")}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="kr-modal-close-btn"
-            aria-label={t("common.cancel")}
-            disabled={busy}
-            onClick={onClose}
-          >
-            ✕
-          </button>
-        </div>
-
-        {options.length === 0 ? (
-          <div
-            style={{
-              padding: "14px 12px",
-              borderRadius: 12,
-              border: "1px solid var(--border-subtle)",
-              background: "var(--bg-subbox)",
-              fontSize: 12.5,
-              color: "var(--text-secondary)",
-              lineHeight: 1.55,
-            }}
-          >
-            {t("secondDisplay.noDesktopHint")}
-          </div>
-        ) : (
-          <>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                {t("secondDisplay.hostLabel")}
-              </label>
-              <select
-                className="kr-input"
-                aria-label={t("secondDisplay.hostLabel")}
-                value={selectedOption?.id ?? ""}
-                disabled={busy}
-                onChange={(e) => {
-                  setSelectedHostId(e.target.value);
-                  onDismissError?.();
-                }}
-              >
-                {options.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.name} ({opt.osPlatform})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {isNotReady && (
-              <div
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: 11,
-                  border: isWindowsHost
-                    ? "1px solid var(--accent-border)"
-                    : "1px solid rgba(245, 158, 11, 0.45)",
-                  background: isWindowsHost
-                    ? "var(--accent-soft)"
-                    : "rgba(245, 158, 11, 0.12)",
-                  fontSize: 12,
-                  color: "var(--text-primary)",
-                  lineHeight: 1.5,
-                }}
-              >
-                <div
-                  style={{
-                    fontWeight: 700,
-                    color: isWindowsHost ? "var(--accent-text)" : "#f59e0b",
-                    marginBottom: 3,
-                  }}
-                >
-                  {isWindowsHost
-                    ? t("secondDisplay.driverAutoSetupTitle")
-                    : t("secondDisplay.driverNoticeTitle")}
-                </div>
-                <div>
-                  {isWindowsHost
-                    ? t("secondDisplay.driverNoticeWindows")
-                    : t("secondDisplay.driverNoticeGeneric")}
-                </div>
-              </div>
-            )}
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                {t("secondDisplay.resolutionLabel")}
-              </span>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
-                <button
-                  type="button"
-                  className={`kr-btn ${presetKey === "match" ? "primary" : ""}`}
-                  style={{ height: "auto", minHeight: 40, padding: "6px 6px", flexDirection: "column", gap: 2, fontSize: 11.5 }}
-                  onClick={() => setPresetKey("match")}
-                >
-                  <span>{t("secondDisplay.presetMatchDevice")}</span>
-                  <span style={{ fontSize: 10.5, opacity: 0.85 }}>
-                    {matched.width}×{matched.height}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`kr-btn ${presetKey === "1080p" ? "primary" : ""}`}
-                  style={{ height: "auto", minHeight: 40, padding: "6px 6px", flexDirection: "column", gap: 2, fontSize: 11.5 }}
-                  onClick={() => setPresetKey("1080p")}
-                >
-                  <span>1080P</span>
-                  <span style={{ fontSize: 10.5, opacity: 0.85 }}>1920×1080</span>
-                </button>
-                <button
-                  type="button"
-                  className={`kr-btn ${presetKey === "1440p" ? "primary" : ""}`}
-                  style={{ height: "auto", minHeight: 40, padding: "6px 6px", flexDirection: "column", gap: 2, fontSize: 11.5 }}
-                  onClick={() => setPresetKey("1440p")}
-                >
-                  <span>2K</span>
-                  <span style={{ fontSize: 10.5, opacity: 0.85 }}>2560×1440</span>
-                </button>
-              </div>
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                  {t("secondDisplay.refreshRateLabel")}
-                </span>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button
-                    type="button"
-                    className={`kr-btn ${refreshRate === 60 ? "primary" : ""}`}
-                    style={{ height: 34, fontSize: 12 }}
-                    onClick={() => setRefreshRate(60)}
-                  >
-                    60Hz
-                  </button>
-                  <button
-                    type="button"
-                    className={`kr-btn ${refreshRate === 120 ? "primary" : ""}`}
-                    style={{ height: 34, fontSize: 12 }}
-                    onClick={() => setRefreshRate(120)}
-                  >
-                    120Hz
-                  </button>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                  {t("secondDisplay.pointerModeLabel")}
-                </span>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button
-                    type="button"
-                    className={`kr-btn ${touchMode === "touch" ? "primary" : ""}`}
-                    style={{ height: 34, fontSize: 12 }}
-                    onClick={() => setTouchMode("touch")}
-                  >
-                    {t("secondDisplay.modeTouch")}
-                  </button>
-                  <button
-                    type="button"
-                    className={`kr-btn ${touchMode === "trackpad" ? "primary" : ""}`}
-                    style={{ height: 34, fontSize: 12 }}
-                    onClick={() => setTouchMode("trackpad")}
-                  >
-                    {t("secondDisplay.modeAbsolute")}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-                padding: "10px 12px",
-                borderRadius: 11,
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-subbox)",
-              }}
-            >
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                <span>{t("secondDisplay.hiDpiLabel")}</span>
-                <input
-                  type="checkbox"
-                  checked={hiDpi}
-                  onChange={(e) => {
-                    setHiDpiTouched(true);
-                    setHiDpi(e.target.checked);
-                  }}
-                  style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
-                />
-              </label>
-
-              {selectedOption?.supportsHideHostCursor && (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                  }}
-                >
-                  <span>{t("secondDisplay.hideHostCursorLabel")}</span>
-                  <input
-                    type="checkbox"
-                    checked={hidePhysicalCursor}
-                    onChange={(e) => setHidePhysicalCursor(e.target.checked)}
-                    style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
-                  />
-                </label>
-              )}
-            </div>
-          </>
-        )}
-
-        {error && error.trim() && (
-          <div
-            role="alert"
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              padding: "10px 12px",
-              borderRadius: 11,
-              border: "1px solid var(--danger-border, rgba(239, 68, 68, 0.45))",
-              background: "var(--danger-soft, rgba(239, 68, 68, 0.12))",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  minWidth: 0,
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: "var(--danger-text, #ef4444)",
-                }}
-              >
-                <span aria-hidden="true">⚠</span>
-                <span>{t("secondDisplay.errorTitle")}</span>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{
-                    height: 24,
-                    padding: "0 8px",
-                    fontSize: 11,
-                    borderColor: "rgba(239, 68, 68, 0.35)",
-                  }}
-                  onClick={() => {
-                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                      void navigator.clipboard
-                        .writeText(error)
-                        .then(() => setCopiedError(true))
-                        .catch(() => {});
-                    }
-                  }}
-                >
-                  {copiedError ? t("secondDisplay.copiedErrorBtn") : t("secondDisplay.copyErrorBtn")}
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("common.close")}
-                  onClick={() => onDismissError?.()}
-                  style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: 6,
-                    border: "1px solid rgba(239, 68, 68, 0.35)",
-                    background: "transparent",
-                    color: "var(--danger-text, #ef4444)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 12,
-                    lineHeight: 1,
-                    cursor: "pointer",
-                  }}
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-            <div
-              style={{
-                fontSize: 12,
-                lineHeight: 1.5,
-                color: "var(--text-primary)",
-                userSelect: "text",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                maxHeight: 160,
-                overflowY: "auto",
-              }}
-            >
-              {error}
-            </div>
-            {selectedOption && onOpenRemoteDesktop && (
-              <div style={{ display: "flex", justifyContent: "flex-start", paddingTop: 2 }}>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  disabled={busy}
-                  onClick={() => {
-                    void onOpenRemoteDesktop(selectedOption);
-                  }}
-                  style={{
-                    height: 28,
-                    padding: "0 10px",
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    borderColor: "var(--accent-border)",
-                    background: "var(--accent-soft)",
-                    color: "var(--accent-text)",
-                  }}
-                >
-                  {t("secondDisplay.openRemoteToAuthBtn")}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-          <button
-            type="button"
-            className="kr-btn"
-            disabled={busy}
-            onClick={onClose}
-          >
-            {t("common.cancel")}
-          </button>
-          {selectedOption && (
-            <button
-              type="button"
-              className="kr-btn primary"
-              disabled={busy}
+      <Button type="button" variant="ghost" size="icon-sm" className="absolute top-3 right-3"
+        aria-label={t("common.cancel")} disabled={busy} onClick={onClose}>
+        <X />
+      </Button>
+      {error && error.trim() && (
+        <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 p-3 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="mr-auto text-destructive">{t("secondDisplay.errorTitle")}</strong>
+            <Button type="button" size="xs" variant="outline"
               onClick={() => {
-                void onEnableAndConnect({
-                  option: selectedOption,
-                  width: resolvedDims.width,
-                  height: resolvedDims.height,
-                  refreshRate,
-                  hiDpi,
-                  touchMode,
-                  hidePhysicalCursor,
-                });
+                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  void navigator.clipboard
+                    .writeText(error)
+                    .then(() => setCopiedError(true))
+                    .catch(() => {});
+                }
               }}
             >
-              {busy
-                ? isWindowsHost && isNotReady
-                  ? t("secondDisplay.installingConnectingBtn")
-                  : t("secondDisplay.connectingBtn")
-                : t("secondDisplay.enableConnectBtn")}
-            </button>
+              {copiedError ? t("secondDisplay.copiedErrorBtn") : t("secondDisplay.copyErrorBtn")}
+            </Button>
+            <Button type="button" variant="ghost" size="icon-xs"
+              aria-label={t("common.close")} onClick={() => onDismissError?.()}>
+              <X />
+            </Button>
+          </div>
+          <p className="max-h-28 select-text overflow-auto whitespace-pre-wrap leading-relaxed">{error}</p>
+          {selectedOption && onOpenRemoteDesktop && (
+            <Button type="button" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal"
+              disabled={busy} onClick={() => { void onOpenRemoteDesktop(selectedOption); }}>
+              {t("secondDisplay.openRemoteToAuthBtn")}
+            </Button>
           )}
         </div>
-      </div>
-    </div>
+      )}
+      {options.length === 0 ? (
+        <p className="rounded-md border p-4 text-sm">{t("secondDisplay.noDesktopHint")}</p>
+      ) : (
+        <>
+          <div className="grid min-w-0 gap-2">
+            <Label htmlFor="ku-secondary-target">{t("secondDisplay.hostLabel")}</Label>
+            <Select value={selectedOption?.id ?? ""} disabled={busy} onValueChange={value => {
+              setSelectedHostId(value);
+              onDismissError?.();
+            }}>
+              <SelectTrigger id="ku-secondary-target" className="w-full" data-initial-focus="">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="z-[101]">
+                {options.map(opt => (
+                  <SelectItem key={opt.id} value={opt.id}>{opt.name} ({opt.osPlatform})</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          {isNotReady && (
+            <div role="status" className="rounded-lg border bg-muted/60 p-3 text-sm leading-relaxed">
+              <strong>{isWindowsHost ? t("secondDisplay.driverAutoSetupTitle") : t("secondDisplay.driverNoticeTitle")}</strong>
+              <p className="mt-1 text-muted-foreground">{isWindowsHost
+                ? t("secondDisplay.driverNoticeWindows")
+                : t("secondDisplay.driverNoticeGeneric")}</p>
+            </div>
+          )}
+          <div className="grid gap-2">
+            <span className="text-sm font-medium" id="ku-secondary-size">{t("secondDisplay.resolutionLabel")}</span>
+            <ToggleGroup type="single" variant="outline" aria-labelledby="ku-secondary-size" className="ku-display-options"
+              value={presetKey} onValueChange={value => {
+                if (value === "match" || value === "1080p" || value === "1440p") setPresetKey(value);
+              }}>
+              <ToggleGroupItem value="match">
+                <span>{t("secondDisplay.presetMatchDevice")}</span>
+                <span className="text-xs">{matched.width}×{matched.height}</span>
+              </ToggleGroupItem>
+              <ToggleGroupItem value="1080p">1080P<span className="text-xs">1920×1080</span></ToggleGroupItem>
+              <ToggleGroupItem value="1440p">2K<span className="text-xs">2560×1440</span></ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+          <div className="ku-display-choice">
+            <span id="ku-secondary-refresh">{t("secondDisplay.refreshRateLabel")}</span>
+            <ToggleGroup type="single" variant="outline" aria-labelledby="ku-secondary-refresh"
+              value={String(refreshRate)} onValueChange={value => {
+                if (value === "60" || value === "120") setRefreshRate(value === "60" ? 60 : 120);
+              }}>
+              <ToggleGroupItem value="60">60Hz</ToggleGroupItem>
+              <ToggleGroupItem value="120">120Hz</ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+          <div className="ku-display-choice">
+            <span id="ku-secondary-pointer">{t("secondDisplay.pointerModeLabel")}</span>
+            <ToggleGroup type="single" variant="outline" aria-labelledby="ku-secondary-pointer"
+              value={touchMode} onValueChange={value => {
+                if (value === "touch" || value === "trackpad") setTouchMode(value);
+              }}>
+              <ToggleGroupItem value="touch">{t("secondDisplay.modeTouch")}</ToggleGroupItem>
+              <ToggleGroupItem value="trackpad">{t("secondDisplay.modeAbsolute")}</ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+          <Label className="items-start leading-snug">
+            <Checkbox checked={hiDpi} onCheckedChange={checked => {
+              setHiDpiTouched(true);
+              setHiDpi(checked === true);
+            }} />
+            {t("secondDisplay.hiDpiLabel")}
+          </Label>
+          {selectedOption?.supportsHideHostCursor && (
+            <Label className="items-start leading-snug">
+              <Checkbox checked={hidePhysicalCursor} onCheckedChange={checked => setHidePhysicalCursor(checked === true)} />
+              {t("secondDisplay.hideHostCursorLabel")}
+            </Label>
+          )}
+        </>
+      )}
+    </DecisionDialog>
   );
 }

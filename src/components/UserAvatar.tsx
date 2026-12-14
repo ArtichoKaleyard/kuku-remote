@@ -1,3 +1,8 @@
+import { Check, ImagePlus, UserRound, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { DecisionDialog } from "./DecisionDialog";
 import { useEffect, useId, useRef, useState } from "react";
 import { remoteApi, triggerHapticSafe } from "../api/remote";
 import type { AccountSessionView } from "../types/remote";
@@ -504,164 +509,77 @@ export function AvatarPickerModal({
   };
 
   return (
-    <div className="kr-modal-backdrop" onClick={onClose}>
-      <div
-        className="kr-card"
-        style={{
-          width: "100%",
-          maxWidth: 420,
-          padding: 18,
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          maxHeight: typeof CSS !== "undefined" && CSS.supports?.("height", "100dvh") ? "90dvh" : "90vh",
-          overflowY: "auto",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ fontSize: 15.5, fontWeight: 700, color: "var(--text-strong)" }}>
-            {t("avatar.modalTitle")}
-          </div>
-          <button type="button" className="kr-btn" style={{ height: 30, minHeight: 30 }} onClick={onClose}>
-            {t("common.cancel")}
-          </button>
-        </div>
-
-        {/* Live Circular Preview + Upload Button */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 14,
-            padding: 12,
-            borderRadius: 12,
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-subtle)",
-          }}
-        >
-          <UserAvatar
-            avatar={draftAvatar}
-            seed={seed}
-            size={64}
-            signedIn={Boolean(account?.signed_in || draftAvatar)}
-          />
-          <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {draftName.trim() || account?.email || t("avatar.guestLabel")}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-              {compressedBytes !== null
-                ? t("avatar.compressedInfo", {
-                    kb: (compressedBytes / 1024).toFixed(1),
-                  })
-                : t("avatar.uploadHint")}
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                style={{ display: "none" }}
-                onChange={(e) => void handleFileChange(e)}
-              />
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 30, minHeight: 30, fontSize: 12 }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {t("avatar.uploadBtn")}
-              </button>
-              {draftAvatar && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 30, minHeight: 30, fontSize: 12 }}
-                  onClick={() => {
-                    setDraftAvatar("");
-                    setCompressedBytes(null);
-                  }}
-                >
-                  {t("avatar.resetBtn")}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* 8 Handcrafted SVG Default Avatars */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-            {t("avatar.presetsTitle")}
-          </span>
-          <div className="kr-avatar-preset-grid">
-            {AVATAR_PRESETS.map((preset) => {
-              const selected = draftAvatar === preset.key;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`kr-avatar-preset-btn${selected ? " active" : ""}`}
-                  onClick={() => {
-                    triggerHapticSafe("light");
-                    setDraftAvatar(preset.key);
-                    setCompressedBytes(null);
-                  }}
-                >
-                  <span style={{ width: 44, height: 44, display: "block" }}>
-                    <PresetAvatarSvg presetId={preset.id} size={44} />
-                  </span>
-                  <span className="kr-avatar-preset-label">
-                    {t(preset.labelKey)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Optional Nickname Input */}
-        {account?.signed_in && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              {t("avatar.nicknameLabel")}
-            </span>
-            <input
-              className="kr-input"
-              maxLength={48}
-              value={draftName}
-              placeholder={account.email ?? ""}
-              onChange={(e) => setDraftName(e.target.value)}
-            />
-          </div>
+    <DecisionDialog
+      icon={UserRound}
+      title={t("avatar.modalTitle")}
+      description={compressedBytes !== null
+        ? t("avatar.compressedInfo", { kb: (compressedBytes / 1024).toFixed(1) })
+        : t("avatar.uploadHint")}
+      onCancel={onClose}
+      actions={<>
+        {onOpenMePage && (
+          <Button type="button" variant="outline" className="mr-auto"
+            onClick={() => { onClose(); onOpenMePage(); }}>
+            {t("avatar.openMeCenterBtn")}
+          </Button>
         )}
-
-        <div style={{ display: "flex", gap: 8, marginTop: 2 }}>
-          {onOpenMePage && (
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ flex: 1, height: 38 }}
-              onClick={() => {
-                onClose();
-                onOpenMePage();
-              }}
-            >
-              {t("avatar.openMeCenterBtn")}
-            </button>
-          )}
-          <button
-            type="button"
-            className="kr-btn primary"
-            style={{ flex: 1.4, height: 38, fontWeight: 700 }}
-            disabled={saving}
-            onClick={() => void handleSave()}
-          >
-            {saving ? t("avatar.savingBtn") : t("avatar.saveBtn")}
-          </button>
+        <Button type="button" disabled={saving} onClick={() => void handleSave()}>
+          {saving ? t("avatar.savingBtn") : t("avatar.saveBtn")}
+        </Button>
+      </>}
+    >
+      <Button type="button" variant="ghost" size="icon-sm" className="absolute right-3 top-3"
+        aria-label={t("common.cancel")} data-initial-focus="" onClick={onClose}>
+        <X />
+      </Button>
+      <div className="flex min-w-0 items-center gap-4 border-b pb-4">
+        <UserAvatar avatar={draftAvatar} seed={seed} size={64} signedIn={Boolean(account?.signed_in || draftAvatar)} />
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="truncate text-sm font-semibold">{draftName.trim() || account?.email || t("avatar.guestLabel")}</p>
+          <div className="flex flex-wrap gap-2">
+            <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={e => void handleFileChange(e)} />
+            <Button type="button" size="sm" variant="outline" onClick={() => fileInputRef.current?.click()}>
+              <ImagePlus />{t("avatar.uploadBtn")}
+            </Button>
+            {draftAvatar && (
+              <Button type="button" size="sm" variant="ghost"
+                onClick={() => { setDraftAvatar(""); setCompressedBytes(null); }}>
+                {t("avatar.resetBtn")}
+              </Button>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+      <div className="space-y-2">
+        <p className="text-sm font-medium" id="ku-avatar-title">{t("avatar.presetsTitle")}</p>
+        <div className="ku-avatar-grid" role="group" aria-labelledby="ku-avatar-title">
+          {AVATAR_PRESETS.map(preset => {
+            const selected = draftAvatar === preset.key;
+            return (
+              <Button key={preset.id} type="button" variant={selected ? "secondary" : "ghost"}
+                aria-pressed={selected} className="relative h-auto min-w-0 flex-col gap-1.5 px-1 py-2 text-xs"
+                onClick={() => {
+                  triggerHapticSafe("light");
+                  setDraftAvatar(preset.key);
+                  setCompressedBytes(null);
+                }}>
+                <span aria-hidden="true" className="flex size-11">
+                  <PresetAvatarSvg presetId={preset.id} size={44} />
+                </span>
+                <span className="w-full truncate" title={t(preset.labelKey)}>{t(preset.labelKey)}</span>
+                {selected && <Check className="absolute right-0.5 top-1 size-3 rounded-full bg-primary p-0.5 text-primary-foreground" />}
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+      {account?.signed_in && (
+        <div className="grid gap-2">
+          <Label htmlFor="ku-avatar-name">{t("avatar.nicknameLabel")}</Label>
+          <Input id="ku-avatar-name" maxLength={48} value={draftName} placeholder={account.email ?? ""}
+            onChange={e => setDraftName(e.target.value)} />
+        </div>
+      )}
+    </DecisionDialog>
   );
 }

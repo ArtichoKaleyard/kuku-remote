@@ -207,7 +207,7 @@ export function createDefaultThemePreferences(): ThemePreferencesV2 {
   return {
     version: 2,
     mode: defaultMode,
-    presetId: "slate-navy",
+    presetId: "obsidian-mono",
     customAccentHex: "#2563eb",
     buttonStyle: "solid",
     homeLayout: "bento",
@@ -366,9 +366,9 @@ export function deriveThemeCssTokens(
     case "obsidian-mono": {
       primaryBtnHex = resolvedMode === "light" ? "#18181b" : "#e4e4e7";
       vividAccentHex = resolvedMode === "light" ? "#27272a" : "#d4d4d8";
-      logoStart = "#a1a1aa";
-      logoMid = "#71717a";
-      logoEnd = "#38bdf8";
+      logoStart = "#ffffff";
+      logoMid = "#e5e5e5";
+      logoEnd = "#d4d4d4";
       break;
     }
     case "teal-cyan": {

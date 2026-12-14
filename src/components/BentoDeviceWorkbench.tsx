@@ -1,5 +1,33 @@
+import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { ArrowUpRight, FolderCog, List, Plus, Search } from "lucide-react";
+import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@/components/ui/table";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
+import {
+  BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
+  FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
+  MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw, Smartphone,
+  SquareTerminal, Star, Trash2, Unplug, Upload, Video,
+} from "lucide-react";
+import { DevicePicture } from "./DevicePicture";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Progress } from "@/components/ui/progress";
+import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
+  DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader,
+  DialogTitle } from "@/components/ui/dialog";
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import type {
   ConnectedHostView,
   MeshNodeSummary,
@@ -15,7 +43,7 @@ import {
   formatRelativeOfflineAgo,
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
-import { KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
+import { KukuLogo } from "./Icons";
 import {
   formatCleanPeerAddr,
   isHostOnLan,
@@ -83,20 +111,7 @@ export function WorkbenchPlatformTile({
     return <KukuLogo size={size} />;
   }
 
-  const palette: Record<
-    Exclude<WorkbenchPlatformKind, "vm">,
-    { bg: string; fg: string; solidBg?: string }
-  > = {
-    windows: { bg: "rgba(37, 99, 235, 0.13)", fg: "#2563eb", solidBg: "#2563eb" },
-    macos: { bg: "rgba(15, 23, 42, 0.08)", fg: "var(--text-strong)" },
-    ios: { bg: "rgba(37, 99, 235, 0.11)", fg: "#2563eb" },
-    android: { bg: "rgba(22, 163, 74, 0.12)", fg: "#16a34a" },
-    harmony: { bg: "rgba(2, 132, 199, 0.12)", fg: "#0284c7" },
-    linux: { bg: "rgba(13, 148, 136, 0.12)", fg: "#0d9488" },
-    web: { bg: "rgba(14, 165, 233, 0.12)", fg: "#0284c7" },
-  };
-
-  const p = palette[kind];
+  const p = { bg: "var(--muted)", fg: "var(--foreground)", solidBg: "#262626" };
   const isHeroWindows = kind === "windows" && size >= 44;
 
   return (
@@ -328,16 +343,13 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [quickBusyLabel, setQuickBusyLabel] = useState<string | null>(null);
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [maskIp, setMaskIp] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [latestChangelog, setLatestChangelog] = useState<PublicChangelogEntry | null>(null);
-  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const quickSendFileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setSelectedMonitorIdx(0);
     setTelemetry(telemetryMemoryCache.get(selectedItem.deviceId) ?? null);
     setRemarkDraft(selectedItem.remark ?? "");
-    setMoreMenuOpen(false);
   }, [selectedItem.deviceId, selectedItem.remark]);
 
   useEffect(() => {
@@ -355,16 +367,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [moreMenuOpen]);
 
   // Low-overhead 3s on-demand telemetry polling ONLY while connected & visible on Home
   useEffect(() => {
@@ -735,1358 +737,317 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       }`
     : `v${displayVersion} ${t("bento.changelogDefaultSub")}`;
 
+  const requestReboot = () => {
+    if (isVm && selectedItem.kind === "connected") {
+      onControlTarget(selectedItem.host.host_id, selectedItem.target.id, "stop");
+      window.setTimeout(
+        () =>
+          onControlTarget(
+            selectedItem.host.host_id,
+            selectedItem.target.id,
+            "start"
+          ),
+        1200
+      );
+      return;
+    }
+    if (selectedItem.kind === "connected" && !supportsPowerControl) {
+      onShowToast(t("bento.powerUpgradeHostHint"));
+      return;
+    }
+    setPowerConfirmAction("reboot");
+  };
+  const requestShutdown = () => {
+    if (isVm && selectedItem.kind === "connected") {
+      onControlTarget(
+        selectedItem.host.host_id,
+        selectedItem.target.id,
+        selectedItem.online ? "stop" : "start"
+      );
+      return;
+    }
+    if (selectedItem.kind === "connected" && !supportsPowerControl) {
+      onShowToast(t("bento.powerUpgradeHostHint"));
+      return;
+    }
+    setPowerConfirmAction("shutdown");
+  };
+  const paused = selectedItem.kind === "cloud" && selectedItem.hostDisabled;
+  const unavailable = !selectedItem.online || paused;
+  const disabled = (!selectedItem.online && !isVm) || paused || connecting;
+  const hasAddress = selectedItem.kind === "connected" ||
+    Boolean(selectedItem.node.lan_addrs.length || selectedItem.node.wan_addrs?.length);
+  const transport = selectedItem.kind === "connected"
+    ? resolveHostTransportSummary(t,selectedItem.host,{compact:false,includeRtt:false}).label : null;
+  const morePorts = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
+  const favoriteLabel = selectedItem.favorite ? t("desk.unstar") : t("bento.setFavoriteBtn");
+  const title = isVm && !selectedItem.online ? t("proHome.bootVmBtn") : isHeadless
+    ? t("terminal.enterTerminalBtn") : isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn");
+  const editRemark = () => { setRemarkDraft(selectedItem.remark || ""); setRemarkModalOpen(true); };
+  const saveRemark = (value:string) => { onSetDeviceRemark(selectedItem.deviceId, value); setRemarkModalOpen(false); };
+  const status = paused ? t("desk.hostPaused") : !selectedItem.online ? t("proHome.statusOffline") :
+    isDeviceConnected ? t("bento.deviceConnectedTag") : t("proHome.statusOnline");
+  const wallpaperLabel = t("desk.display", {index:effectiveMonitorIdx+1});
+  const sendDisabled = !selectedItem.online || Boolean(quickBusyLabel);
+
   return (
-    <div className="kr-bento-canvas">
+    <div className="ku-device ku-page">
       <input
         ref={quickSendFileRef}
         type="file"
-        style={{ display: "none" }}
+        hidden
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = "";
           if (f) void handleQuickSendFilePicked(f);
         }}
       />
-
-      {/* ROW 1: Device Hero & Primary Action Strip */}
-      <section className="kr-bento-hero">
-        <div className="kr-bento-hero-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 15, minWidth: 0 }}>
-            <WorkbenchPlatformTile kind={selectedItem.platformKind} size={50} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap" }}>
-                <span
-                  style={{
-                    fontSize: 19,
-                    fontWeight: 700,
-                    color: "var(--text-strong)",
-                    letterSpacing: "-0.01em",
-                  }}
-                >
-                  {selectedItem.displayTitle}
-                </span>
-                {selectedItem.remark && (
-                  <span
-                    style={{
-                      fontSize: 12,
-                      color: "var(--text-muted)",
-                      fontWeight: 500,
-                    }}
-                  >
-                    ({selectedItem.rawTitle})
-                  </span>
-                )}
-                <span
-                  className={`kr-pro-hero-pill ${selectedItem.online ? "online" : "offline"}`}
-                >
-                  <span
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 999,
-                      background: "currentColor",
-                      display: "inline-block",
-                      marginRight: 5,
-                    }}
-                  />
-                  {selectedItem.online
-                    ? t("proHome.statusOnline")
-                    : offlineAgoText
-                    ? `${t("proHome.statusOffline")} · ${offlineAgoText}`
-                    : t("proHome.statusOffline")}
-                </span>
-                {selectedItem.kind === "connected" && (() => {
-                  const chip = resolveHostTransportSummary(t, selectedItem.host, {
-                    compact: false,
-                    includeRtt: false,
-                  });
-                  return (
-                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                      {chip.label}
-                    </span>
-                  );
-                })()}
-              </div>
-
-              <div className="kr-bento-specs-line">
-                <span>{osBaseLabel}</span>
-                {!isHeadless && (
-                  <>
-                    <span className="kr-bento-specs-sep">|</span>
-                    <span>
-                      {resTuple[0]} × {resTuple[1]}
-                    </span>
-                    <span className="kr-bento-specs-sep">|</span>
-                    <span>{fpsVal}Hz</span>
-                  </>
-                )}
-                <span className="kr-bento-specs-sep">|</span>
-                <span
-                  style={{ cursor: "pointer" }}
-                  title={t("bento.toggleIpMaskTitle")}
-                  onClick={() => setMaskIp((v) => !v)}
-                >
-                  IP: {displayIpAddr}
-                </span>
-                {selectedItem.kind === "connected" && selectedItem.host.rtt_ms > 0 && (
-                  <>
-                    <span className="kr-bento-specs-sep">|</span>
-                    <span style={{ color: "var(--online-text)" }}>
-                      {selectedItem.host.rtt_ms} ms
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="kr-bento-hero-meta-actions">
-            <button
-              type="button"
-              className="kr-bento-ghost-btn"
-              onClick={() => {
-                setRemarkDraft(selectedItem.remark ?? "");
-                setRemarkModalOpen(true);
-              }}
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 20h9" />
-                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-              </svg>
-              <span>{t("bento.remarkBtn")}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`kr-bento-ghost-btn${selectedItem.favorite ? " starred" : ""}`}
-              onClick={() => onToggleDeviceFavorite(selectedItem.deviceId)}
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill={selectedItem.favorite ? "currentColor" : "none"}
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-              </svg>
-              <span>
-                {selectedItem.favorite ? t("bento.favoritedBtn") : t("bento.setFavoriteBtn")}
-              </span>
-            </button>
-
-            <div ref={moreMenuRef} style={{ position: "relative" }}>
-              <button
-                type="button"
-                className="kr-bento-ghost-btn"
-                style={{ padding: "0 7px" }}
-                onClick={() => setMoreMenuOpen((v) => !v)}
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                  <circle cx="12" cy="5" r="1.8" />
-                  <circle cx="12" cy="12" r="1.8" />
-                  <circle cx="12" cy="19" r="1.8" />
-                </svg>
-              </button>
-              {moreMenuOpen && (
-                <div
-                  className="kr-pro-dropdown"
-                  style={{ right: 0, top: 34, minWidth: 184, zIndex: 55 }}
-                >
-                  <button
-                    type="button"
-                    className="kr-pro-dropdown-item"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void navigator.clipboard?.writeText(rawIpAddr).catch(() => {});
-                      onShowToast(t("proHome.assistCopiedToast"));
-                    }}
-                  >
-                    {t("bento.copyDeviceAddr")}
-                  </button>
-                  {supportsSecondDisplay && onOpenWirelessSecondDisplay && (
-                    <button
-                      type="button"
-                      className="kr-pro-dropdown-item"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        onOpenWirelessSecondDisplay(selectedItem.deviceId);
-                      }}
-                    >
-                      {t("secondDisplay.shortBtn")}
-                    </button>
-                  )}
-                  {selectedItem.kind === "connected" && (
-                    <button
-                      type="button"
-                      className="kr-pro-dropdown-item danger"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        onDisconnectHost(selectedItem.host.host_id);
-                      }}
-                    >
-                      {t("proHome.moreDisconnect")}
-                    </button>
-                  )}
-                  {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(selectedItem)) && (
-                    <button
-                      type="button"
-                      className="kr-pro-dropdown-item danger"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        onRequestDeleteDevice(selectedItem);
-                      }}
-                    >
-                      {t("hosts.deleteDeviceBtn")}
-                    </button>
-                  )}
-                </div>
+      <header className="ku-device-title">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+          <h2 className="truncate" title={selectedItem.displayTitle}>{selectedItem.displayTitle}</h2>
+          <span role="status" className="ku-status">
+            <span className={unavailable ? "bg-muted-foreground/65" : "bg-emerald-600 dark:bg-emerald-400"} />
+            {status}{!selectedItem.online && offlineAgoText && " · " + offlineAgoText}
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" size="icon-sm" title={favoriteLabel} aria-label={favoriteLabel}
+            aria-pressed={selectedItem.favorite} onClick={() => onToggleDeviceFavorite(selectedItem.deviceId)}>
+            <Star fill={selectedItem.favorite?"currentColor":"none"} />
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label={t("desk.more")} title={t("desk.more")}><Ellipsis /></Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuItem onSelect={editRemark}><Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</DropdownMenuItem>
+              {hasAddress && <DropdownMenuItem onSelect={() => {
+                if (!navigator.clipboard) return onShowToast(t("desk.copyFailed"));
+                void navigator.clipboard.writeText(rawIpAddr).then(() => onShowToast(t("desk.copied")), () => onShowToast(t("desk.copyFailed")));
+              }}><Copy />{t("bento.copyDeviceAddr")}</DropdownMenuItem>}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setGuideModalOpen(true)}><BookOpen />{t("desk.helpFirst")}</DropdownMenuItem>
+              <DropdownMenuItem title={changelogSubText} onSelect={onOpenChangelogModal}><History />{t("bento.changelogCardTitle")}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={onOpenFaqFeedbackModal}><CircleHelp />{t("bento.faqCardTitle")}</DropdownMenuItem>
+              {supportsSecondDisplay && onOpenWirelessSecondDisplay && (
+                <DropdownMenuItem onSelect={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}>
+                  <MonitorUp />{t("secondDisplay.shortBtn")}
+                </DropdownMenuItem>
               )}
-            </div>
-          </div>
-        </div>
-
-        {/* Action Strip */}
-        <div className="kr-bento-action-strip">
-          <button
-            type="button"
-            className="kr-bento-cta-primary"
-            disabled={
-              (!selectedItem.online && !isVm) ||
-              (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-              connecting
-            }
-            onClick={() => handleHeroEnter(false)}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="2" y="3" width="20" height="14" rx="2" />
-              <line x1="8" y1="21" x2="16" y2="21" />
-              <line x1="12" y1="17" x2="12" y2="21" />
-            </svg>
-            <span>
-              {isVm && !selectedItem.online
-                ? t("proHome.bootVmBtn")
-                : isHeadless
-                ? t("terminal.enterTerminalBtn")
-                : isDesktop
-                ? t("proHome.enterDesktopBtn")
-                : t("proHome.enterPhoneBtn")}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className={`kr-bento-action-pill${isDeviceConnected ? " danger" : ""}`}
-            disabled={!isDeviceConnected}
-            onClick={() => {
-              if (selectedItem.kind === "connected") {
-                onDisconnectHost(selectedItem.host.host_id);
-              }
-            }}
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-              <line x1="12" y1="2" x2="12" y2="12" />
-            </svg>
-            <span>{t("kuku.disconnectNow")}</span>
-          </button>
-
-          {!isHeadless && (
-            <button
-              type="button"
-              className="kr-bento-action-pill"
-              disabled={
-                !selectedItem.online ||
-                (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-                connecting
-              }
-              onClick={() => handleHeroEnter(false)}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="7" y="2" width="10" height="20" rx="5" />
-                <line x1="12" y1="6" x2="12" y2="10" />
-              </svg>
-              <span>{t("bento.remoteControlBtn")}</span>
-            </button>
-          )}
-
-          {!isHeadless && (
-            <button
-              type="button"
-              className="kr-bento-action-pill"
-              disabled={
-                !selectedItem.online ||
-                (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-                connecting
-              }
-              onClick={() => handleHeroEnter(true)}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-              <span>{t("proHome.toolViewMode")}</span>
-            </button>
-          )}
-
-          {!isHeadless && (
-            <button
-              type="button"
-              className={`kr-bento-action-pill${onWall ? " selected" : ""}`}
-              onClick={onToggleWallPin}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="8" height="8" rx="1.5" />
-                <rect x="13" y="3" width="8" height="8" rx="1.5" />
-                <rect x="3" y="13" width="8" height="8" rx="1.5" />
-                <rect x="13" y="13" width="8" height="8" rx="1.5" />
-              </svg>
-              <span>
-                {onWall ? t("proHome.toolOnScreenWall") : t("proHome.toolMultiScreen")}
-              </span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="kr-bento-action-pill"
-            onClick={() => onRefreshDevice(selectedItem)}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <polyline points="21 3 21 9 15 9" />
-            </svg>
-            <span>{t("bento.refreshStateBtn")}</span>
-          </button>
-
-          {supportsSecondDisplay && onOpenWirelessSecondDisplay && (
-            <button
-              type="button"
-              className="kr-bento-action-pill"
-              disabled={!selectedItem.online}
-              onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
-            >
-              <WirelessSecondDisplayIcon size={15} />
-              <span>{t("secondDisplay.shortBtn")}</span>
-            </button>
-          )}
-
-          {onOpenPortMapping && (() => {
-            const activePortCount = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
-            return (
-              <button
-                type="button"
-                className={`kr-bento-action-pill${activePortCount > 0 ? " selected" : ""}`}
-                onClick={() => onOpenPortMapping(selectedItem.deviceId)}
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <polyline points="17 2 21 6 17 10" />
-                  <path d="M3 6h18" />
-                  <polyline points="7 14 3 18 7 22" />
-                  <path d="M21 18H3" />
-                </svg>
-                <span>{t("portMapping.entryBtn")}</span>
-                {activePortCount > 0 && (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      minWidth: 18,
-                      height: 18,
-                      padding: "0 5px",
-                      borderRadius: 999,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      lineHeight: 1,
-                      background: "var(--online-soft)",
-                      color: "var(--online-text)",
-                      border: "1px solid var(--online-border)",
-                    }}
-                  >
-                    {activePortCount}
-                  </span>
-                )}
-              </button>
-            );
-          })()}
-        </div>
-      </section>
-
-      {/* ROW 2: 3-Column Bento (Device Info | Quick Tools 2x4 | Live Telemetry) */}
-      <section className="kr-bento-row-3col">
-        {/* Card 2A: Device Info */}
-        <div className="kr-bento-card">
-          <div className="kr-bento-card-head">
-            <span className="kr-bento-card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="2" y="3" width="20" height="14" rx="2" />
-                <line x1="8" y1="21" x2="16" y2="21" />
-                <line x1="12" y1="17" x2="12" y2="21" />
-              </svg>
-              <span>{t("bento.deviceInfoTitle")}</span>
-            </span>
-          </div>
-
-          <div className="kr-bento-kv-list">
-            <div className="kr-bento-kv-row">
-              <span className="kr-bento-kv-label">{t("bento.specOsVersion")}</span>
-              <span className="kr-bento-kv-val" title={osBaseLabel}>
-                {osBaseLabel}
-              </span>
-            </div>
-            <div className="kr-bento-kv-row">
-              <span className="kr-bento-kv-label">{t("bento.specResolution")}</span>
-              <span className="kr-bento-kv-val">
-                {isHeadless ? t("bento.headlessPty") : `${resTuple[0]} × ${resTuple[1]}`}
-              </span>
-            </div>
-            <div className="kr-bento-kv-row">
-              <span className="kr-bento-kv-label">{t("bento.specRefreshRate")}</span>
-              <span className="kr-bento-kv-val">{isHeadless ? "—" : `${fpsVal} Hz`}</span>
-            </div>
-            <div className="kr-bento-kv-row">
-              <span className="kr-bento-kv-label">{t("bento.specNetworkAddr")}</span>
-              <span className="kr-bento-kv-val" title={displayIpAddr}>
-                {displayIpAddr}
-              </span>
-            </div>
-            <div className="kr-bento-kv-row">
-              <span className="kr-bento-kv-label">{t("bento.specStatus")}</span>
-              <span
-                className="kr-bento-kv-val"
-                style={{
-                  color: selectedItem.online ? "var(--online-text)" : "var(--text-muted)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                }}
-              >
-                <span
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: 999,
-                    background: selectedItem.online ? "var(--online)" : "var(--text-muted)",
-                  }}
-                />
-                <span>
-                  {selectedItem.online
-                    ? t("proHome.statusOnline")
-                    : offlineAgoText || t("proHome.statusOffline")}
-                </span>
-                {selectedItem.kind === "connected" && (() => {
-                  const chip = resolveHostTransportSummary(t, selectedItem.host, {
-                    compact: false,
-                    includeRtt: false,
-                  });
-                  return (
-                    <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                      {chip.label}
-                    </span>
-                  );
-                })()}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Card 2B: Quick Tools 2x4 Matrix */}
-        <div className="kr-bento-card">
-          <div className="kr-bento-card-head">
-            <span className="kr-bento-card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
-              </svg>
-              <span>{t("bento.quickToolsTitle")}</span>
-            </span>
-          </div>
-
-          <div className="kr-bento-tools-grid">
-            {/* Slot 1: Remote Reboot / Install APK */}
-            {isAndroidOrVm && !isVm ? (
-              <button
-                type="button"
-                className="kr-bento-tool-tile"
-                disabled={selectedItem.kind !== "connected" || apkInstalling}
-                onClick={onInstallApkQuick}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-                <span className="kr-bento-tool-tile-label">{t("proHome.toolInstallApk")}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="kr-bento-tool-tile"
-                disabled={!selectedItem.online || Boolean(quickBusyLabel)}
-                title={
-                  !supportsPowerControl && !isVm
-                    ? t("bento.powerUpgradeHostHint")
-                    : t("bento.toolReboot")
-                }
-                onClick={() => {
-                  if (isVm && selectedItem.kind === "connected") {
-                    onControlTarget(selectedItem.host.host_id, selectedItem.target.id, "stop");
-                    window.setTimeout(
-                      () =>
-                        onControlTarget(
-                          selectedItem.host.host_id,
-                          selectedItem.target.id,
-                          "start"
-                        ),
-                      1200
-                    );
-                    return;
-                  }
-                  if (selectedItem.kind === "connected" && !supportsPowerControl) {
-                    onShowToast(t("bento.powerUpgradeHostHint"));
-                    return;
-                  }
-                  setPowerConfirmAction("reboot");
-                }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 12a9 9 0 1 1-3-6.7" />
-                  <polyline points="21 3 21 9 15 9" />
-                </svg>
-                <span className="kr-bento-tool-tile-label">{t("bento.toolReboot")}</span>
-              </button>
-            )}
-
-            {/* Slot 2: Shutdown / AMOLED Blackout */}
-            {selectedItem.platformKind === "android" ? (
-              <button
-                type="button"
-                className="kr-bento-tool-tile"
-                disabled={selectedItem.kind !== "connected" || !selectedItem.online}
-                onClick={() => {
-                  if (selectedItem.kind === "connected") {
-                    onControlTarget(
-                      selectedItem.host.host_id,
-                      selectedItem.target.id,
-                      "blackout_on"
-                    );
-                  }
-                }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                </svg>
-                <span className="kr-bento-tool-tile-label">{t("bento.toolBlackout")}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="kr-bento-tool-tile"
-                disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)}
-                onClick={() => {
-                  if (isVm && selectedItem.kind === "connected") {
-                    onControlTarget(
-                      selectedItem.host.host_id,
-                      selectedItem.target.id,
-                      selectedItem.online ? "stop" : "start"
-                    );
-                    return;
-                  }
-                  if (selectedItem.kind === "connected" && !supportsPowerControl) {
-                    onShowToast(t("bento.powerUpgradeHostHint"));
-                    return;
-                  }
-                  setPowerConfirmAction("shutdown");
-                }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-                  <line x1="12" y1="2" x2="12" y2="12" />
-                </svg>
-                <span className="kr-bento-tool-tile-label">{t("bento.toolShutdown")}</span>
-              </button>
-            )}
-
-            {/* Slot 3: Lock Screen */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || isHeadless || Boolean(quickBusyLabel)}
-              onClick={() => void handleQuickLockScreen()}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="11" width="18" height="11" rx="2" />
-                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">{t("bento.toolLockScreen")}</span>
-            </button>
-
-            {/* Slot 4: Open Terminal (or Enter Phone on Android) */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || connecting}
-              onClick={() => {
-                if (supportsTerminal) {
-                  onOpenTerminal(selectedItem);
-                } else {
-                  handleHeroEnter(false);
-                }
-              }}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <polyline points="7 10 10 12.5 7 15" />
-                <line x1="12" y1="15" x2="16.5" y2="15" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">
-                {supportsTerminal ? t("bento.toolOpenTerminal") : t("proHome.enterPhoneBtn")}
-              </span>
-            </button>
-
-            {/* Slot 5: Screen Record */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || isHeadless || connecting}
-              onClick={() => {
-                if (onStartControlWithRecording) {
-                  onStartControlWithRecording(selectedItem, preferredMonitorTarget);
-                } else {
-                  handleHeroEnter(false);
-                }
-              }}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <polygon points="23 7 16 12 23 17 23 7" />
-                <rect x="1" y="5" width="15" height="14" rx="2.5" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">{t("bento.toolRecordScreen")}</span>
-            </button>
-
-            {/* Slot 6: Instant Screenshot */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || isHeadless || Boolean(quickBusyLabel)}
-              onClick={() => void handleQuickScreenshot()}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="6" cy="6" r="3" />
-                <circle cx="6" cy="18" r="3" />
-                <line x1="20" y1="4" x2="8.12" y2="15.88" />
-                <line x1="14.47" y1="14.48" x2="20" y2="20" />
-                <line x1="8.12" y1="8.12" x2="12" y2="12" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">
-                {quickBusyLabel === "screenshot" ? "…" : t("bento.toolScreenshot")}
-              </span>
-            </button>
-
-            {/* Slot 7: Send File */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || Boolean(quickBusyLabel)}
-              onClick={() => quickSendFileRef.current?.click()}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">{t("bento.toolSendFile")}</span>
-            </button>
-
-            {/* Slot 8: Receive File */}
-            <button
-              type="button"
-              className="kr-bento-tool-tile"
-              disabled={!selectedItem.online || connecting}
-              onClick={() => onOpenTransfer(selectedItem)}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-              <span className="kr-bento-tool-tile-label">{t("bento.toolReceiveFile")}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Card 2C: Live Resource Status */}
-        <div className="kr-bento-card">
-          <div className="kr-bento-card-head">
-            <span className="kr-bento-card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <line x1="18" y1="20" x2="18" y2="10" />
-                <line x1="12" y1="20" x2="12" y2="4" />
-                <line x1="6" y1="20" x2="6" y2="14" />
-              </svg>
-              <span>{t("bento.liveStatusTitle")}</span>
-            </span>
-            {selectedItem.online && selectedItem.kind === "cloud" && (
-              <button
-                type="button"
-                className="kr-btn"
-                style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-                disabled={telemetryLoading}
-                onClick={() => void handleProbeTelemetryNow()}
-              >
-                {telemetryLoading ? "…" : t("bento.probeStatusBtn")}
-              </button>
-            )}
-          </div>
-
-          <div className="kr-bento-meter-list">
-            {/* CPU */}
-            <div className="kr-bento-meter-item">
-              <div className="kr-bento-meter-top">
-                <span style={{ color: "var(--text-secondary)" }}>CPU</span>
-                <span style={{ fontWeight: 700, color: "var(--text-strong)", fontVariantNumeric: "tabular-nums" }}>
-                  {cpuPct !== null ? `${cpuPct}%` : "—"}
-                </span>
-              </div>
-              <div className="kr-bento-meter-track">
-                <div
-                  className={`kr-bento-meter-fill${
-                    (cpuPct ?? 0) >= 88 ? " crit" : (cpuPct ?? 0) >= 72 ? " warn" : ""
-                  }`}
-                  style={{ width: `${cpuPct ?? 0}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Memory */}
-            <div className="kr-bento-meter-item">
-              <div className="kr-bento-meter-top">
-                <span style={{ color: "var(--text-secondary)" }}>{t("bento.metricMemory")}</span>
-                <span style={{ color: "var(--text-strong)", fontVariantNumeric: "tabular-nums" }}>
-                  {memPct !== null && telemetry ? (
-                    <>
-                      <strong>{memPct}%</strong>{" "}
-                      <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
-                        ({formatBytesHuman(telemetry.mem_used_bytes)} /{" "}
-                        {formatBytesHuman(telemetry.mem_total_bytes)})
-                      </span>
-                    </>
-                  ) : (
-                    "—"
-                  )}
-                </span>
-              </div>
-              <div className="kr-bento-meter-track">
-                <div
-                  className={`kr-bento-meter-fill${
-                    (memPct ?? 0) >= 90 ? " crit" : (memPct ?? 0) >= 75 ? " warn" : ""
-                  }`}
-                  style={{ width: `${memPct ?? 0}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Disk */}
-            <div className="kr-bento-meter-item">
-              <div className="kr-bento-meter-top">
-                <span style={{ color: "var(--text-secondary)" }}>
-                  {telemetry?.disk_label
-                    ? `${t("bento.metricDisk")} (${telemetry.disk_label})`
-                    : t("bento.metricDisk")}
-                </span>
-                <span style={{ color: "var(--text-strong)", fontVariantNumeric: "tabular-nums" }}>
-                  {diskPct !== null && telemetry ? (
-                    <>
-                      <strong>{diskPct}%</strong>{" "}
-                      <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
-                        ({formatBytesHuman(diskUsedBytes)} /{" "}
-                        {formatBytesHuman(telemetry.disk_total_bytes)})
-                      </span>
-                    </>
-                  ) : (
-                    "—"
-                  )}
-                </span>
-              </div>
-              <div className="kr-bento-meter-track">
-                <div
-                  className={`kr-bento-meter-fill${
-                    (diskPct ?? 0) >= 92 ? " crit" : (diskPct ?? 0) >= 80 ? " warn" : ""
-                  }`}
-                  style={{ width: `${diskPct ?? 0}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Network TX / RX */}
-            <div className="kr-bento-kv-row" style={{ marginTop: 2 }}>
-              <span className="kr-bento-kv-label">{t("bento.metricNetwork")}</span>
-              <span
-                className="kr-bento-kv-val"
-                style={{ fontSize: 12, color: "var(--text-secondary)" }}
-              >
-                ↑ {formatRateBytesPerSec(telemetry?.net_tx_bps)}{" "}
-                <span style={{ margin: "0 4px" }} />
-                ↓ {formatRateBytesPerSec(telemetry?.net_rx_bps)}
-              </span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* ROW 3: 2-Column Bento (Display & Quick Entry | Favorite Devices) */}
-      <section className="kr-bento-row-2col">
-        {/* Card 3A: Display Preview & Quick Entry */}
-        <div className="kr-bento-card">
-          <div className="kr-bento-card-head">
-            <span className="kr-bento-card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="2" y="3" width="20" height="14" rx="2" />
-                <line x1="8" y1="21" x2="16" y2="21" />
-                <line x1="12" y1="17" x2="12" y2="21" />
-              </svg>
-              <span>
-                {isAndroidOrVm
-                  ? t("proHome.quickLaunchTitle")
-                  : t("bento.displayEntryTitle")}
-              </span>
-            </span>
-
-            {!isAndroidOrVm && displays.length > 1 && (
-              <div style={{ display: "inline-flex", gap: 4 }}>
-                {displays.map((d, idx) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    className={`kr-btn${idx === effectiveMonitorIdx ? " active" : ""}`}
-                    style={{ height: 25, padding: "0 8px", fontSize: 11.5 }}
-                    onClick={() => setSelectedMonitorIdx(idx)}
-                  >
-                    #{idx + 1}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {isAndroidOrVm && selectedItem.kind === "connected" && remoteApps.length > 0 ? (
-            <div className="kr-pro-app-grid" style={{ maxHeight: 112, overflowY: "auto" }}>
-              {remoteApps.slice(0, 8).map((app) => (
-                <div
-                  key={app.package_name}
-                  className="kr-pro-app-tile"
-                  onClick={() =>
-                    onLaunchAndroidApp(
-                      selectedItem.host.host_id,
-                      selectedItem.target,
-                      app.package_name
-                    )
-                  }
-                >
-                  {app.icon_data_url ? (
-                    <img
-                      src={app.icon_data_url}
-                      alt={app.label}
-                      style={{ width: 34, height: 34, borderRadius: 8 }}
-                    />
-                  ) : (
-                    <KukuLogo size={34} />
-                  )}
-                  <span className="kr-pro-app-name">{app.label}</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="kr-bento-display-body">
-              <div
-                className="kr-bento-display-preview"
-                onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay, false)}
-                title={t("proHome.enterDesktopBtn")}
-              >
-                {thumbUrl ? (
-                  <img src={thumbUrl} alt={activeDisplay.name} />
-                ) : (
-                  <svg
-                    width="100%"
-                    height="100%"
-                    viewBox="0 0 320 186"
-                    preserveAspectRatio="xMidYMid slice"
-                    aria-hidden="true"
-                  >
-                    <defs>
-                      <linearGradient id="kr_wp_sky" x1="0" y1="0" x2="1" y2="1">
-                        <stop offset="0%" stopColor="#dbeafe" />
-                        <stop offset="52%" stopColor="#93c5fd" />
-                        <stop offset="100%" stopColor="#3b82f6" />
-                      </linearGradient>
-                      <linearGradient id="kr_wp_petal" x1="0" y1="0" x2="1" y2="1">
-                        <stop offset="0%" stopColor="#2563eb" />
-                        <stop offset="100%" stopColor="#1e40af" />
-                      </linearGradient>
-                    </defs>
-                    <rect width="320" height="186" fill="url(#kr_wp_sky)" />
-                    <circle cx="160" cy="108" r="64" fill="url(#kr_wp_petal)" fillOpacity="0.82" />
-                    <circle cx="192" cy="86" r="46" fill="#60a5fa" fillOpacity="0.72" />
-                    <circle cx="132" cy="84" r="42" fill="#1d4ed8" fillOpacity="0.76" />
-                    <rect
-                      x="54"
-                      y="164"
-                      width="212"
-                      height="10"
-                      rx="5"
-                      fill="#ffffff"
-                      fillOpacity="0.65"
-                    />
-                  </svg>
-                )}
-              </div>
-
-              <div style={{ flex: "1 1 140px", minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-                <div
-                  style={{
-                    fontSize: 14,
-                    fontWeight: 700,
-                    color: "var(--text-strong)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {isHeadless
-                    ? t("bento.headlessPty")
-                    : loadingApps && isAndroidOrVm
-                    ? t("drawer.loadingApps")
-                    : t("bento.displayPrimaryLabel", { index: effectiveMonitorIdx + 1 })}
-                </div>
-                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", fontVariantNumeric: "tabular-nums" }}>
-                  {isHeadless
-                    ? osBaseLabel
-                    : `${resTuple[0]} × ${resTuple[1]}  |  ${fpsVal}Hz`}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="kr-btn primary"
-                    style={{ height: 32, padding: "0 14px", fontSize: 12.5 }}
-                    disabled={
-                      (!selectedItem.online && !isVm) ||
-                      (selectedItem.kind === "cloud" && selectedItem.hostDisabled) ||
-                      connecting
-                    }
-                    onClick={() => onEnterDisplayTarget(selectedItem, activeDisplay, false)}
-                  >
-                    {isHeadless
-                      ? t("terminal.enterTerminalBtn")
-                      : isDesktop
-                      ? t("proHome.enterDesktopBtn")
-                      : t("proHome.enterPhoneBtn")}
-                  </button>
-                  {supportsSecondDisplay && onOpenWirelessSecondDisplay ? (
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 32, padding: "0 12px", fontSize: 12.5 }}
-                      disabled={!selectedItem.online}
-                      onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
-                    >
-                      {t("bento.displayExtendSettings")}
-                    </button>
-                  ) : isAndroidOrVm ? (
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 32, padding: "0 12px", fontSize: 12.5 }}
-                      disabled={selectedItem.kind !== "connected" || apkInstalling}
-                      onClick={onInstallApkQuick}
-                    >
-                      + {t("proHome.quickLaunchAddApk")}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Card 3B: Pinned Favorite Devices */}
-        <div className="kr-bento-card">
-          <div className="kr-bento-card-head">
-            <span className="kr-bento-card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-              </svg>
-              <span>{t("bento.favoriteDevicesTitle")}</span>
-            </span>
-            <button
-              type="button"
-              onClick={onJumpToDeviceManager}
-              style={{
-                border: "none",
-                background: "transparent",
-                color: "var(--text-secondary)",
-                fontSize: 12,
-                cursor: "pointer",
-                padding: 0,
-              }}
-            >
-              {t("bento.viewMoreBtn")} ›
-            </button>
-          </div>
-
-          {favoriteCards.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", padding: "14px 0" }}>
-              {t("bento.favoriteEmptyHint")}
-            </div>
-          ) : (
-            <div className="kr-bento-fav-grid">
-              {favoriteCards.map((fav) => (
-                <div
-                  key={fav.key}
-                  className="kr-bento-fav-card"
-                  onClick={() => onSelectDevice(fav.key)}
-                  onDoubleClick={() => onPrimaryEnter(fav, false)}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <WorkbenchPlatformTile kind={fav.platformKind} size={30} />
-                    <button
-                      type="button"
-                      title={
-                        fav.favorite ? t("bento.favoritedBtn") : t("bento.setFavoriteBtn")
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleDeviceFavorite(fav.deviceId);
-                      }}
-                      style={{
-                        border: "none",
-                        background: "transparent",
-                        color: fav.favorite ? "#f59e0b" : "var(--text-muted)",
-                        cursor: "pointer",
-                        padding: 2,
-                        fontSize: 13,
-                        lineHeight: 1,
-                      }}
-                    >
-                      {fav.favorite ? "★" : "☆"}
-                    </button>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: 600,
-                      color: "var(--text-strong)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                    title={fav.displayTitle}
-                  >
-                    {fav.displayTitle}
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 5,
-                      fontSize: 11.5,
-                      color: fav.online ? "var(--online-text)" : "var(--text-muted)",
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        background: fav.online ? "var(--online)" : "var(--text-muted)",
-                        flexShrink: 0,
-                      }}
-                    />
-                    <span>
-                      {fav.online ? t("proHome.statusOnline") : t("proHome.statusOffline")}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* ROW 4: 3-Column Bottom Knowledge, Changelog & FAQ Strip */}
-      <section className="kr-bento-row-footer">
-        <button
-          type="button"
-          className="kr-bento-footer-card"
-          onClick={() => setGuideModalOpen(true)}
-        >
-          <span className="kr-bento-footer-ico">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
-              <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
-            </svg>
-          </span>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("bento.guideCardTitle")}
-            </div>
-            <div
-              style={{
-                fontSize: 11.5,
-                color: "var(--text-secondary)",
-                marginTop: 2,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {t("bento.guideCardSub")}
-            </div>
-          </div>
-          <span style={{ color: "var(--text-muted)", fontSize: 15 }}>›</span>
-        </button>
-
-        <button
-          type="button"
-          className="kr-bento-footer-card"
-          onClick={onOpenChangelogModal}
-        >
-          <span className="kr-bento-footer-ico">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 3l1.9 5.8L20 10.7l-6.1 1.9L12 18.5l-1.9-5.9L4 10.7l6.1-1.9L12 3z" />
-            </svg>
-          </span>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("bento.changelogCardTitle")}
-            </div>
-            <div
-              style={{
-                fontSize: 11.5,
-                color: "var(--text-secondary)",
-                marginTop: 2,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-              title={changelogSubText}
-            >
-              {changelogSubText}
-            </div>
-          </div>
-          <span style={{ color: "var(--text-muted)", fontSize: 15 }}>›</span>
-        </button>
-
-        <button
-          type="button"
-          className="kr-bento-footer-card"
-          onClick={onOpenFaqFeedbackModal}
-        >
-          <span className="kr-bento-footer-ico">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="9.5" />
-              <path d="M9.3 9a2.8 2.8 0 0 1 5.3 1c0 1.8-2.6 2.3-2.6 3.8" />
-              <circle cx="12" cy="17.3" r="0.8" fill="currentColor" />
-            </svg>
-          </span>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("bento.faqCardTitle")}
-            </div>
-            <div
-              style={{
-                fontSize: 11.5,
-                color: "var(--text-secondary)",
-                marginTop: 2,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {t("bento.faqCardSub")}
-            </div>
-          </div>
-          <span style={{ color: "var(--text-muted)", fontSize: 15 }}>›</span>
-        </button>
-      </section>
-
-      {/* Device Remark Edit Modal */}
-      {remarkModalOpen && (
-        <div
-          className="kr-modal-backdrop"
-          onClick={() => setRemarkModalOpen(false)}
-          style={{ zIndex: 120 }}
-        >
-          <div
-            className="kr-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 380, maxWidth: "92vw", padding: "18px 20px" }}
-          >
-            <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("bento.remarkModalTitle")}
-            </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
-              {selectedItem.rawTitle}
-            </div>
-            <input
-              className="kr-input"
-              autoFocus
-              maxLength={48}
-              value={remarkDraft}
-              placeholder={t("bento.remarkPlaceholder")}
-              style={{ marginTop: 12 }}
-              onChange={(e) => setRemarkDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  onSetDeviceRemark(selectedItem.deviceId, remarkDraft);
-                  setRemarkModalOpen(false);
-                }
-              }}
-            />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-              {selectedItem.remark && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ marginRight: "auto" }}
-                  onClick={() => {
-                    onSetDeviceRemark(selectedItem.deviceId, "");
-                    setRemarkModalOpen(false);
-                  }}
-                >
-                  {t("bento.remarkClearBtn")}
-                </button>
+              {selectedItem.kind === "connected" && (
+                <DropdownMenuItem variant="destructive" onSelect={() => onDisconnectHost(selectedItem.host.host_id)}>
+                  <Unplug />{t("proHome.moreDisconnect")}
+                </DropdownMenuItem>
               )}
-              <button
-                type="button"
-                className="kr-btn"
-                onClick={() => setRemarkModalOpen(false)}
-              >
-                {t("bento.cancelBtn")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn primary"
-                onClick={() => {
-                  onSetDeviceRemark(selectedItem.deviceId, remarkDraft);
-                  setRemarkModalOpen(false);
-                }}
-              >
-                {t("bento.saveBtn")}
-              </button>
-            </div>
-          </div>
+              {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(selectedItem)) && <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" onSelect={() => onRequestDeleteDevice(selectedItem)}>
+                  <Trash2 />{t("desk.removeDevice")}
+                </DropdownMenuItem>
+              </>}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
-      )}
-
-      {/* 2-Step Host Power Confirmation Modal */}
-      {powerConfirmAction && (
-        <div
-          className="kr-modal-backdrop"
-          onClick={() => !powerBusy && setPowerConfirmAction(null)}
-          style={{ zIndex: 125 }}
-        >
-          <div
-            className="kr-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 400, maxWidth: "92vw", padding: "18px 20px" }}
-          >
-            <div style={{ fontSize: 15.5, fontWeight: 700, color: "var(--text-strong)" }}>
-              {powerConfirmAction === "reboot"
-                ? t("bento.confirmRebootTitle")
-                : t("bento.confirmShutdownTitle")}
-            </div>
-            <div
-              style={{
-                fontSize: 12.5,
-                color: "var(--text-secondary)",
-                lineHeight: 1.6,
-                marginTop: 8,
-              }}
-            >
-              {powerConfirmAction === "reboot"
-                ? t("bento.confirmRebootDesc", { name: selectedItem.displayTitle })
-                : t("bento.confirmShutdownDesc", { name: selectedItem.displayTitle })}
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
-              <button
-                type="button"
-                className="kr-btn"
-                disabled={powerBusy}
-                onClick={() => setPowerConfirmAction(null)}
-              >
-                {t("bento.cancelBtn")}
-              </button>
-              <button
-                type="button"
-                className="kr-btn danger"
-                disabled={powerBusy}
-                onClick={() => void handleConfirmPowerControl()}
-              >
-                {powerBusy
-                  ? "…"
-                  : powerConfirmAction === "reboot"
-                  ? t("bento.toolReboot")
-                  : t("bento.toolShutdown")}
-              </button>
-            </div>
-          </div>
+      </header>
+      {unavailable && !isVm && <Alert>
+        <Info/><AlertDescription className="flex flex-row items-center justify-between gap-3">
+          <span>{paused?t("desk.pausedHint"):t("desk.offlineHint")}</span>
+          <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+        </AlertDescription>
+      </Alert>}
+      <Card className="ku-device-card">
+        <div className="ku-screen">
+          <Button className="ku-preview-action" variant="ghost" aria-label={title} disabled={disabled}
+            onClick={() => { if (activeDisplay) onEnterDisplayTarget(selectedItem,activeDisplay,false); else handleHeroEnter(false); }}>
+            <DevicePicture image={thumbUrl} phone={!isDesktop && !isHeadless} terminal={isHeadless}
+              label={thumbUrl ? wallpaperLabel : t("desk.preview")} />
+          </Button>
+          {displays.length > 1 && !isAndroidOrVm && !isHeadless && (
+            <Select value={String(effectiveMonitorIdx)} onValueChange={(val)=>setSelectedMonitorIdx(Number(val))}>
+              <SelectTrigger className="absolute bottom-4 left-4 bg-background" size="sm" aria-label={t("desk.displayInfo")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>{displays.map((d,idx) =>
+                <SelectItem key={d.id} value={String(idx)}>{t("desk.display", {index:idx+1})}</SelectItem>)}</SelectContent>
+            </Select>
+          )}
         </div>
-      )}
-
-      {/* Built-in 3-Minute Quick Start Guide Modal */}
-      {guideModalOpen && (
-        <div
-          className="kr-modal-backdrop"
-          onClick={() => setGuideModalOpen(false)}
-          style={{ zIndex: 120 }}
-        >
-          <div
-            className="kr-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 480, maxWidth: "92vw", padding: "20px 22px" }}
-          >
-            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
-              {t("bento.guideModalTitle")}
-            </div>
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-                marginTop: 14,
-                fontSize: 13,
-                color: "var(--text-secondary)",
-                lineHeight: 1.6,
-              }}
-            >
-              <div>1. {t("bento.guideStep1")}</div>
-              <div>2. {t("bento.guideStep2")}</div>
-              <div>3. {t("bento.guideStep3")}</div>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
-              <button
-                type="button"
-                className="kr-btn primary"
-                onClick={() => setGuideModalOpen(false)}
-              >
-                {t("bento.gotItBtn")}
-              </button>
-            </div>
-          </div>
+        <div className="ku-device-actions">
+          <Button className="h-11 w-full" size="lg" disabled={disabled} onClick={() => handleHeroEnter(false)}>
+            {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : isDesktop ? <Monitor /> : <Smartphone />}
+            {connecting?t("desk.connecting"):title}
+          </Button>
+          {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
+            onClick={()=>onDisconnectHost(selectedItem.host.host_id)}><Unplug />{t("kuku.disconnectNow")}</Button>}
+          <Separator className="my-2.5" />
+          {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting} onClick={() => handleHeroEnter(true)}>
+            <Eye />{t("desk.homeView")}<ChevronRight />
+          </Button>}
+          <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
+            <FolderOpen />{t("proHome.toolbarTransfer")}<ChevronRight />
+          </Button>
+          {supportsTerminal && !isHeadless && <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
+            <SquareTerminal />{t("bento.toolOpenTerminal")}<ChevronRight />
+          </Button>}
+          {isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
+            <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
+          </Button>}
+          {!isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
+            <LayoutGrid />{onWall?t("desk.removeWall"):t("proHome.toolMultiScreen")}<ChevronRight />
+          </Button>}
         </div>
-      )}
+      </Card>
+      {isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
+        <h3 className="font-medium">{t("desk.moreApps")}</h3>
+        <div className="flex flex-wrap gap-3">
+          {loadingApps && <span role="status">{t("drawer.loadingApps")}</span>}
+          {selectedItem.kind === "connected" && remoteApps.slice(0,8).map(app =>
+            <Button key={app.package_name} variant="outline" className="max-w-48"
+              onClick={()=>onLaunchAndroidApp(selectedItem.host.host_id, selectedItem.target, app.package_name)}>
+              {app.icon_data_url ? <img src={app.icon_data_url} alt="" className="size-5"/>:<KukuLogo size={21}/>}
+              <span className="truncate">{app.label}</span>
+            </Button>)}
+        </div>
+      </>}
+      <Tabs defaultValue="info" className="ku-device-tabs">
+        <TabsList variant="line" className="ku-tabbar">
+          <TabsTrigger value="info">{t("bento.deviceInfoTitle")}</TabsTrigger>
+          <TabsTrigger value="tools">{t("desk.tools")}</TabsTrigger>
+          <TabsTrigger value="stats">{t("desk.readerStatus")}</TabsTrigger>
+          <TabsTrigger value="favorites">{t("bento.favoriteDevicesTitle")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="info">
+          <dl className="ku-specs">
+            <div><dt>{t("desk.os")}</dt><dd>{osBaseLabel || "—"}</dd></div>
+            {selectedItem.remark && <div><dt>{t("kuku.deviceNameLabel")}</dt><dd>{selectedItem.rawTitle}</dd></div>}
+            {isHeadless ? <div><dt>{t("desk.displayInfo")}</dt><dd>{t("bento.headlessPty")}</dd></div> : <>
+              <div><dt>{t("bento.specResolution")}</dt><dd>{activeDisplay && selectedItem.target
+                ? resTuple[0]+" × "+resTuple[1] : "—"}</dd></div>
+              <div><dt>{t("bento.specRefreshRate")}</dt><dd>{activeDisplay && selectedItem.target && fpsVal ? fpsVal+" Hz" : "—"}</dd></div>
+            </>}
+            {hasAddress ? <div><dt>{t("bento.specNetworkAddr")}</dt><dd>
+              <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
+                aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
+            </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
+            {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
+              {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
+          </dl>
+        </TabsContent>
+        <TabsContent value="tools">
+          <div className="ku-tool-actions">
+            {isHeadless && <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
+              <SquareTerminal />{t("bento.toolOpenTerminal")}</Button>}
+            <Button variant="outline" disabled={sendDisabled} onClick={() => quickSendFileRef.current?.click()}>
+              <Upload />{t("bento.toolSendFile")}</Button>
+            <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
+              <Download />{t("bento.toolReceiveFile")}</Button>
+            {!isHeadless && <>
+              <Button variant="outline" disabled={sendDisabled} onClick={() => void handleQuickScreenshot()}>
+                <Camera />{quickBusyLabel==="screenshot"?"…":t("bento.toolScreenshot")}</Button>
+              <Button variant="outline" disabled={!selectedItem.online || connecting}
+                onClick={() => onStartControlWithRecording ? onStartControlWithRecording(selectedItem,preferredMonitorTarget) : handleHeroEnter(false)}>
+                <Video />{t("bento.toolRecordScreen")}</Button>
+            </>}
+            {supportsSecondDisplay && onOpenWirelessSecondDisplay && <Button variant="outline" disabled={!selectedItem.online}
+              onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}><MonitorUp />{t("secondDisplay.shortBtn")}</Button>}
+            {onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId)}>
+              <Network />{t("portMapping.entryBtn")}{morePorts>0 && <Badge variant="secondary">{morePorts}</Badge>}</Button>}
+          </div>
+          <Separator className="my-4" />
+          <div className="ku-tool-actions">
+            {!isHeadless && <Button variant="outline" disabled={sendDisabled} onClick={() => void handleQuickLockScreen()}>
+              <Lock />{t("bento.toolLockScreen")}</Button>}
+            {selectedItem.platformKind==="android" ?
+              <Button variant="outline" disabled={selectedItem.kind!=="connected" || !selectedItem.online}
+                onClick={() => {if (selectedItem.kind==="connected") onControlTarget(selectedItem.host.host_id,selectedItem.target.id,"blackout_on");}}>
+                <MonitorOff />{t("bento.toolBlackout")}</Button>
+            : <>
+              <Button variant="destructive" disabled={sendDisabled} title={!supportsPowerControl && !isVm ? t("bento.powerUpgradeHostHint") : t("bento.toolReboot")} onClick={requestReboot}><RotateCcw />{t("bento.toolReboot")}</Button>
+              <Button variant="destructive" disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)} onClick={requestShutdown}>
+                <Power />{t("bento.toolShutdown")}</Button>
+            </>}
+          </div>
+        </TabsContent>
+        <TabsContent value="stats">
+          {telemetry ? <div className="grid gap-5 md:grid-cols-2">
+            {[
+              {label:"CPU",pct:cpuPct,detail:""},
+              {label:t("bento.metricMemory"),pct:memPct,detail:formatBytesHuman(telemetry.mem_used_bytes)+" / "+formatBytesHuman(telemetry.mem_total_bytes)},
+              {label:t("bento.metricDisk")+" "+(telemetry.disk_label||""),pct:diskPct,detail:formatBytesHuman(diskUsedBytes)+" / "+formatBytesHuman(telemetry.disk_total_bytes)},
+            ].map(m=><div key={m.label} className="grid gap-1.5">
+              <div className="flex items-center justify-between text-sm"><span>{m.label}</span><span className="text-muted-foreground">
+                {m.detail} {m.pct===null?"—":m.pct+"%"}</span></div>
+              <Progress value={m.pct??0} aria-label={m.label} />
+            </div>)}
+            <div className="flex justify-between text-sm"><span>{t("bento.metricNetwork")}</span>
+              <span>↑ {formatRateBytesPerSec(telemetry.net_tx_bps)}　↓ {formatRateBytesPerSec(telemetry.net_rx_bps)}</span></div>
+          </div> : <p className="text-sm text-muted-foreground" role="status">
+            {telemetryLoading ? t("desk.loading") : isDeviceConnected ? t("desk.noTelemetry") : t("desk.telemetryHint")}
+          </p>}
+          {selectedItem.online && selectedItem.kind==="cloud" && <Button className="mt-4" size="sm" variant="outline"
+            disabled={telemetryLoading} onClick={() => void handleProbeTelemetryNow()}>
+            <RefreshCw className={telemetryLoading?"animate-spin":""}/>{t("desk.statusCheck")}</Button>}
+        </TabsContent>
+        <TabsContent value="favorites">
+          <div className="flex flex-wrap gap-3">
+            {!favoriteCards.length && <p className="self-center text-muted-foreground">{t("bento.favoriteEmptyHint")}</p>}
+            {favoriteCards.map(fav=><div key={fav.key} className="inline-flex max-w-full items-center rounded-lg border">
+              <Button variant="ghost" className="min-w-0" onClick={() => onSelectDevice(fav.key)}
+                onDoubleClick={() => onPrimaryEnter(fav, false)}>
+                <span className={fav.online ? "size-1.5 rounded-full bg-emerald-600" : "size-1.5 rounded-full bg-muted-foreground"}
+                  role="img" aria-label={fav.online ? t("proHome.statusOnline") : t("desk.offline")} />
+                <WorkbenchPlatformTile kind={fav.platformKind} size={22} /><span className="truncate">{fav.displayTitle}</span></Button>
+              <Button variant="ghost" size="icon-sm" aria-pressed={fav.favorite} aria-label={fav.favorite?t("desk.unstar"):t("bento.setFavoriteBtn")}
+                onClick={() => onToggleDeviceFavorite(fav.deviceId)}><Star fill={fav.favorite?"currentColor":"none"} /></Button>
+            </div>)}
+            <Button variant="link" onClick={onJumpToDeviceManager}>{t("bento.viewMoreBtn")}<ChevronRight/></Button>
+          </div>
+        </TabsContent>
+      </Tabs>
+      <Dialog open={remarkModalOpen} onOpenChange={setRemarkModalOpen}>
+        <DialogContent showCloseButton={false}>
+          <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
+            <DialogDescription>{selectedItem.rawTitle}</DialogDescription></DialogHeader>
+          <form onSubmit={e=>{e.preventDefault();saveRemark(remarkDraft)}} className="grid gap-5">
+            <Input autoFocus maxLength={48} value={remarkDraft} aria-label={t("bento.remarkModalTitle")}
+              placeholder={t("bento.remarkPlaceholder")} onChange={e => setRemarkDraft(e.target.value)} />
+            <DialogFooter>
+              {selectedItem.remark && <Button type="button" variant="ghost" className="mr-auto" onClick={()=>saveRemark("")}>{t("bento.remarkClearBtn")}</Button>}
+              <Button type="button" variant="outline" onClick={()=>setRemarkModalOpen(false)}>{t("bento.cancelBtn")}</Button>
+              <Button type="submit">{t("bento.saveBtn")}</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <AlertDialog open={Boolean(powerConfirmAction)} onOpenChange={v=>{if (!v && !powerBusy) setPowerConfirmAction(null)}}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{powerConfirmAction==="reboot"?t("bento.confirmRebootTitle"):t("bento.confirmShutdownTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{powerConfirmAction==="reboot"
+              ? t("bento.confirmRebootDesc",{name:selectedItem.displayTitle})
+              : t("bento.confirmShutdownDesc",{name:selectedItem.displayTitle})}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={powerBusy}>{t("bento.cancelBtn")}</AlertDialogCancel>
+            <Button variant="destructive" disabled={powerBusy} onClick={()=>void handleConfirmPowerControl()}>
+              {powerBusy?"…":powerConfirmAction==="reboot"?t("bento.toolReboot"):t("bento.toolShutdown")}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <Dialog open={guideModalOpen} onOpenChange={setGuideModalOpen}>
+        <DialogContent showCloseButton={false}>
+          <DialogHeader><DialogTitle>{t("bento.guideModalTitle")}</DialogTitle>
+            <DialogDescription asChild>
+              <ol className="grid list-decimal gap-3 pl-4">
+                <li>{t("bento.guideStep1")}</li><li>{t("bento.guideStep2")}</li><li>{t("bento.guideStep3")}</li>
+              </ol>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -2094,6 +1055,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 export function WorkbenchDeviceManagerView({
   t,
   items,
+  layout, setLayout,
+  searchQuery, setSearchQuery, loading,
   nowMs,
   onSelectAndGoHome,
   onPrimaryEnter,
@@ -2107,6 +1070,8 @@ export function WorkbenchDeviceManagerView({
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
+  layout: "list" | "cards"; setLayout: (layout: "list" | "cards") => void;
+  searchQuery: string; setSearchQuery:(value:string)=>void; loading:boolean;
   nowMs: number;
   onSelectAndGoHome: (key: string) => void;
   onPrimaryEnter: (item: WorkbenchDeviceItem) => void;
@@ -2120,185 +1085,156 @@ export function WorkbenchDeviceManagerView({
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
 }) {
-  const [filter, setFilter] = useState<"all" | "online" | "fav" | "offline">("all");
-
-  const visible = useMemo(() => {
-    return items.filter((item) => {
-      if (filter === "online") return item.online;
-      if (filter === "fav") return item.favorite;
-      if (filter === "offline") return !item.online;
-      return true;
-    });
-  }, [items, filter]);
+  const [filter, setFilter] = useState("all");
+  const visible = items.filter(item => filter === "online" ? item.online :
+    filter === "offline" ? !item.online : filter === "fav" ? item.favorite : true);
+  const filters = [
+    ["all", t("desk.all"), items.length],
+    ["online", t("proHome.statusOnline"), items.filter(i=>i.online).length],
+    ["offline", t("desk.offline"), items.filter(i=>!i.online).length],
+    ["fav", t("desk.stars"), items.filter(i=>i.favorite).length],
+  ] as const;
+  const noDevices = !items.length && !searchQuery.trim();
+  // Both layouts project the same device state and actions. Switching layouts cannot
+  // alter filters, change the selected device, or grant additional permissions.
+  function renderDevice(item: WorkbenchDeviceItem) {
+    const ago = !item.online ? formatRelativeOfflineAgo(item.lastSeenMs,nowMs,t):"";
+    const paused = item.kind==="cloud" && item.hostDisabled;
+    const os = item.kind==="connected" ? item.host.host_platform : item.node.os_platform;
+    const canEnter = (item.online || item.platformKind==="vm") && !paused;
+    const primary = item.platformKind==="vm" && !item.online ? t("proHome.bootVmBtn") : t("desk.connectNow");
+    const status = paused ? t("desk.hostPaused") : item.kind==="connected" && item.online ?
+      t("bento.deviceConnectedTag") : item.online ? t("proHome.statusOnline") : t("desk.offline");
+    const help = paused ? t("desk.pausedHint") : !item.online ? t("desk.offlineHint") :
+      item.kind==="connected" ? resolveHostTransportSummary(t,item.host,{compact:true,includeRtt:true}).label : undefined;
+    const favorite = (
+      <Button variant="ghost" size="icon-sm" aria-pressed={item.favorite}
+        aria-label={(item.favorite?t("desk.unstar"):t("bento.setFavoriteBtn"))+" · "+item.displayTitle}
+        onClick={()=>onToggleFavorite(item.deviceId)}>
+        <Star className={item.favorite?"fill-foreground":"text-muted-foreground/65"}/>
+      </Button>
+    );
+    const name = (
+      <Button variant="ghost" className="h-auto min-w-0 shrink justify-start gap-2.5 px-1.5 py-0.5"
+        title={item.displayTitle} onClick={()=>onSelectAndGoHome(item.key)}>
+        <WorkbenchPlatformTile kind={item.platformKind} size={32}/>
+        <span className="truncate">{item.displayTitle}</span>
+      </Button>
+    );
+    const state = (
+      <div className="flex min-w-0 flex-col gap-0.5" title={help}>
+        <span className="ku-status">
+          <span className={item.online&&!paused?"bg-emerald-600 dark:bg-emerald-400":"bg-muted-foreground/65"} />{status}
+        </span>
+        {ago && <span className="pl-3.5 text-xs text-muted-foreground">{ago}</span>}
+        {item.kind === "connected" && help && <span className="truncate pl-3.5 text-xs text-muted-foreground">{help}</span>}
+      </div>
+    );
+    const action = (
+      <Button size="sm" variant="outline" aria-label={(canEnter?primary:t("bento.detailBtn"))+" · "+item.displayTitle}
+        onClick={()=>canEnter?onPrimaryEnter(item):onSelectAndGoHome(item.key)}>
+        {canEnter?primary:t("bento.detailBtn")}
+        {canEnter && <ArrowUpRight className="size-3.5" />}
+      </Button>
+    );
+    const menu = (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button size="icon-sm" variant="ghost" aria-label={t("desk.hiddenMenu",{device:item.displayTitle})}><Ellipsis /></Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuItem onSelect={()=>onSelectAndGoHome(item.key)}><Monitor />{t("desk.deviceHelp")}</DropdownMenuItem>
+          <DropdownMenuItem onSelect={()=>onSetRemark(item.deviceId,item.remark??"",item.rawTitle)}>
+            <Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
+          <DropdownMenuItem disabled={!item.online} onSelect={()=>onOpenTransfer(item)}>
+            <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
+          {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(item)) && <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={()=>onRequestDeleteDevice(item)}>
+              <Trash2 />{t("desk.removeDevice")}
+            </DropdownMenuItem>
+          </>}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+    if (layout === "cards") return (
+      <Card key={item.key} size="sm" className="ku-manager-card min-w-0 gap-4 p-4" role="listitem">
+        <div className="-mx-1.5 flex min-w-0 items-center justify-between gap-1">{name}{favorite}</div>
+        <div className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground" title={os}>{os || "—"}</div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+          {state}
+          <div className="-mr-1 flex items-center gap-1">{action}{menu}</div>
+        </div>
+      </Card>
+    );
+    return (
+      <TableRow key={item.key}>
+        <TableCell><div className="flex min-w-0 items-center gap-1">{favorite}{name}</div></TableCell>
+        <TableCell><span className="block truncate text-muted-foreground" title={os}>{os || "—"}</span></TableCell>
+        <TableCell>{state}</TableCell>
+        <TableCell><div className="flex items-center justify-end gap-2">{action}{menu}</div></TableCell>
+      </TableRow>
+    );
+  }
 
   return (
-    <div className="kr-bento-canvas">
-      <div
-        className="kr-bento-card"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          {(["all", "online", "fav", "offline"] as const).map((f) => (
-            <button
-              key={f}
-              type="button"
-              className={`kr-btn${filter === f ? " active" : ""}`}
-              onClick={() => setFilter(f)}
-            >
-              {f === "all"
-                ? `${t("bento.filterAll")} (${items.length})`
-                : f === "online"
-                ? `${t("proHome.statusOnline")} (${items.filter((i) => i.online).length})`
-                : f === "fav"
-                ? `${t("bento.favoriteDevicesTitle")} (${items.filter((i) => i.favorite).length})`
-                : `${t("proHome.statusOffline")} (${items.filter((i) => !i.online).length})`}
-            </button>
-          ))}
+    <section className="ku-page ku-manager">
+      <div className="ku-manager-head">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input type="search" className="h-10 w-full max-w-sm pl-9" value={searchQuery}
+            placeholder={t("desk.searchHint")} aria-label={t("proHome.sidebarSearch")}
+            onChange={e=>setSearchQuery(e.target.value)} />
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button type="button" className="kr-btn" onClick={onOpenGroupModal}>
-            {t("mobile.groupModalTitle")}
-          </button>
-          <button type="button" className="kr-btn primary" onClick={onOpenAddModal}>
-            + {t("mobile.addDeviceBtn")}
-          </button>
-        </div>
+        <Button variant="outline" onClick={onOpenGroupModal}><FolderCog />{t("desk.groups")}</Button>
+        <Button onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>
+        <Separator orientation="vertical" className="mx-1 data-vertical:h-6" />
+        <ToggleGroup type="single" variant="outline" spacing={0} aria-label={t("desk.viewMode")} value={layout}
+          onValueChange={value => { if (value === "list" || value === "cards") setLayout(value); }}>
+          <ToggleGroupItem value="list" aria-label={t("desk.listMode")} title={t("desk.listMode")}><List /></ToggleGroupItem>
+          <ToggleGroupItem value="cards" aria-label={t("desk.cardsMode")} title={t("desk.cardsMode")}><LayoutGrid /></ToggleGroupItem>
+        </ToggleGroup>
       </div>
-
-      <div className="kr-wb-mgr-grid">
-        {visible.map((item) => {
-          const ago = !item.online ? formatRelativeOfflineAgo(item.lastSeenMs, nowMs, t) : "";
-          return (
-            <div
-              key={item.key}
-              className="kr-bento-card"
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "space-between",
-                gap: 12,
-                height: "100%",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
-                <WorkbenchPlatformTile kind={item.platformKind} size={38} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: 700,
-                      color: "var(--text-strong)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {item.displayTitle}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: item.online ? "var(--online-text)" : "var(--text-muted)",
-                      marginTop: 2,
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span>
-                      ●{" "}
-                      {item.online
-                        ? t("proHome.statusOnline")
-                        : ago
-                        ? `${t("proHome.statusOffline")} · ${ago}`
-                        : t("proHome.statusOffline")}
-                    </span>
-                    {item.kind === "connected" && (() => {
-                      const chip = resolveHostTransportSummary(t, item.host, {
-                        compact: true,
-                        includeRtt: true,
-                      });
-                      return (
-                        <span className={`kr-pro-transport-chip ${chip.tone}`}>
-                          {chip.label}
-                        </span>
-                      );
-                    })()}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onToggleFavorite(item.deviceId)}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: item.favorite ? "#f59e0b" : "var(--text-muted)",
-                    fontSize: 16,
-                    cursor: "pointer",
-                  }}
-                >
-                  {item.favorite ? "★" : "☆"}
-                </button>
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="kr-btn primary"
-                  style={{ flex: 1, height: 30, fontSize: 12 }}
-                  disabled={!item.online && item.platformKind !== "vm"}
-                  onClick={() => onPrimaryEnter(item)}
-                >
-                  {t("bento.remoteControlBtn")}
-                </button>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 30, fontSize: 12 }}
-                  disabled={!item.online}
-                  onClick={() => onOpenTransfer(item)}
-                >
-                  {t("proHome.toolFileTransfer")}
-                </button>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 30, fontSize: 12 }}
-                  onClick={() => onSetRemark(item.deviceId, item.remark ?? "", item.rawTitle)}
-                >
-                  {t("bento.remarkBtn")}
-                </button>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 30, fontSize: 12 }}
-                  onClick={() => onSelectAndGoHome(item.key)}
-                >
-                  {t("bento.detailBtn")}
-                </button>
-                {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(item)) && (
-                  <button
-                    type="button"
-                    className="kr-btn danger"
-                    style={{ height: 30, fontSize: 12 }}
-                    onClick={() => onRequestDeleteDevice(item)}
-                  >
-                    {t("hosts.deleteAction")}
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
+      <Tabs value={filter} onValueChange={setFilter}>
+        <TabsList className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
+          {filters.map(([key,label,n]) => <TabsTrigger key={key} value={key}>{label}
+            <span className="ml-0.5 text-xs font-normal tabular-nums text-muted-foreground">{n}</span>
+          </TabsTrigger>)}
+        </TabsList>
+        <TabsContent value={filter} key={filter} className="pt-3">
+          {loading && !items.length ? <div role="status">
+            <span className="sr-only">{t("desk.loading")}</span>
+            {[0,1,2].map(i=><Skeleton key={i} className="my-3 h-12" />)}
+          </div> : !visible.length ?
+            <Empty className="my-8 min-h-60">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">{filter==="fav" ? <Star/> : <Monitor/>}</EmptyMedia>
+                <EmptyTitle>{noDevices ? t("desk.empty") : t("desk.noFilter")}</EmptyTitle>
+                {noDevices ? <EmptyDescription>{t("desk.emptyHint")}</EmptyDescription>
+                  : filter==="fav" && !searchQuery.trim() && <EmptyDescription>{t("desk.noFav")}</EmptyDescription>}
+              </EmptyHeader>
+              {!noDevices && <Button variant="outline" onClick={()=>{setSearchQuery("");setFilter("all")}}>
+                {t("desk.clearFilter")}
+              </Button>}
+            </Empty>
+            : layout === "cards" ? (
+              <div className="ku-manager-cards" role="list" aria-label={t("desk.devices")}>{visible.map(renderDevice)}</div>
+            ) : <Table className="ku-devices">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t("desk.devices")}</TableHead>
+                  <TableHead>{t("desk.os")}</TableHead>
+                  <TableHead>{t("desk.status")}</TableHead>
+                  <TableHead className="text-right">{t("desk.actions")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visible.map(renderDevice)}
+              </TableBody>
+            </Table>}
+        </TabsContent>
+      </Tabs>
+    </section>
   );
 }
 
@@ -2328,323 +1264,73 @@ export function WorkbenchToolboxView({
   portMappingTotalActiveCount?: number;
   portMappingActiveCountByDevice?: Record<string, number>;
 }) {
-  const cards = [
+  const apkReady = selectedItem?.kind === "connected"
+    && (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm");
+  const groups = [
     {
-      id: "terminal",
-      title: t("terminal.toolRemoteTerminal"),
-      desc: t("bento.toolboxTerminalDesc"),
-      disabled: !selectedItem || !selectedItem.online,
-      badge: !selectedItem || !selectedItem.online ? t("proHome.statusOffline") : "Zero-SSH",
-      badgeTone: !selectedItem || !selectedItem.online ? ("offline" as const) : ("online" as const),
-      targetLabel: selectedItem && selectedItem.online ? selectedItem.displayTitle : null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="3" y="4" width="18" height="16" rx="2.2" />
-          <polyline points="7 10 10 12.5 7 15" />
-          <line x1="12.5" y1="15" x2="17" y2="15" />
-        </svg>
-      ),
-      onClick: onOpenTerminal,
+      label: t("desk.deviceTools"),
+      target: selectedItem?.displayTitle,
+      tools: [
+        { id: "transfer", title: t("proHome.toolFileTransfer"), desc: t("desk.sendFile"),
+          icon: FolderOpen, onClick: onOpenTransfer, disabled: false },
+        { id: "terminal", title: t("terminal.toolRemoteTerminal"),
+          desc: selectedItem?.online ? t("desk.terminalIntro") : t("desk.needOnline"),
+          icon: SquareTerminal, onClick: onOpenTerminal, disabled: !selectedItem?.online },
+        { id: "apk", title: t("proHome.toolInstallApk"), desc: apkReady ? t("desk.apkIntro") : t("desk.apkSupport"),
+          icon: PackagePlus, onClick: onInstallApk, disabled: !apkReady },
+      ],
     },
     {
-      id: "second_display",
-      title: t("secondDisplay.title"),
-      desc: t("bento.toolboxSecondDisplayDesc"),
-      disabled: !hasSecondDisplay,
-      badge: hasSecondDisplay ? t("proHome.statusOnline") : t("proHome.statusOffline"),
-      badgeTone: hasSecondDisplay ? ("online" as const) : ("offline" as const),
-      targetLabel: null,
-      icon: <WirelessSecondDisplayIcon size={18} />,
-      onClick: onOpenSecondDisplay,
+      label: t("desk.displayTools"),
+      tools: [
+        { id: "wall", title: t("proHome.toolbarWall"), desc: t("desk.viewWall"),
+          icon: LayoutGrid, onClick: onOpenWall, disabled: false },
+        { id: "second-display", title: t("secondDisplay.title"),
+          desc: hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen"),
+          icon: MonitorUp, onClick: onOpenSecondDisplay, disabled: !hasSecondDisplay },
+      ],
     },
     {
-      id: "transfer",
-      title: t("proHome.toolFileTransfer"),
-      desc: t("bento.toolboxTransferDesc"),
-      disabled: false,
-      badge: "E2EE",
-      badgeTone: "accent" as const,
-      targetLabel: selectedItem && selectedItem.online ? selectedItem.displayTitle : null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-        </svg>
-      ),
-      onClick: onOpenTransfer,
-    },
-    {
-      id: "wall",
-      title: t("proHome.toolbarWall"),
-      desc: t("bento.toolboxWallDesc"),
-      disabled: false,
-      badge: "2x2 - 4x4",
-      badgeTone: "accent" as const,
-      targetLabel: null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
-          <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
-          <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
-          <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
-        </svg>
-      ),
-      onClick: onOpenWall,
-    },
-    {
-      id: "apk",
-      title: t("proHome.toolInstallApk"),
-      desc: t("bento.toolboxApkDesc"),
-      disabled:
-        !selectedItem ||
-        selectedItem.kind !== "connected" ||
-        (selectedItem.platformKind !== "android" && selectedItem.platformKind !== "vm"),
-      badge:
-        selectedItem &&
-        selectedItem.kind === "connected" &&
-        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
-          ? t("proHome.statusOnline")
-          : "Android",
-      badgeTone:
-        selectedItem &&
-        selectedItem.kind === "connected" &&
-        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
-          ? ("online" as const)
-          : ("offline" as const),
-      targetLabel:
-        selectedItem &&
-        selectedItem.kind === "connected" &&
-        (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm")
-          ? selectedItem.displayTitle
-          : null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-          <polyline points="7 10 12 15 17 10" />
-          <line x1="12" y1="15" x2="12" y2="3" />
-        </svg>
-      ),
-      onClick: onInstallApk,
-    },
-    {
-      id: "port_mapping",
-      title: t("portMapping.entryBtn"),
-      desc: t("portMapping.toolboxDesc"),
-      disabled: false,
-      badge: portMappingTotalActiveCount > 0 ? String(portMappingTotalActiveCount) : "TCP / SOCKS5",
-      badgeTone: portMappingTotalActiveCount > 0 ? ("online" as const) : ("accent" as const),
-      targetLabel: selectedItem?.displayTitle ?? null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <polyline points="17 2 21 6 17 10" />
-          <path d="M3 6h18" />
-          <polyline points="7 14 3 18 7 22" />
-          <path d="M21 18H3" />
-        </svg>
-      ),
-      onClick: () => onOpenPortMapping?.(selectedItem?.deviceId),
-    },
-    {
-      id: "settings_mcp",
-      title: t("bento.toolboxMcpSecurityTitle"),
-      desc: t("bento.toolboxMcpSecurityDesc"),
-      disabled: false,
-      badge: "MCP",
-      badgeTone: "accent" as const,
-      targetLabel: null,
-      icon: (
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          <polyline points="9 12 11 14 15 10" />
-        </svg>
-      ),
-      onClick: onOpenSettings,
+      label: t("desk.moreTools"),
+      tools: [
+        { id: "security", title: t("desk.securityTools"), desc: t("desk.manageAccess"),
+          icon: ShieldCheck, onClick: onOpenSettings, disabled: false },
+        { id: "ports", title: t("portMapping.entryBtn"), desc: t("desk.mapPorts"),
+          icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId), disabled: false },
+      ],
     },
   ];
 
   return (
-    <div className="kr-bento-canvas">
-      <div className="kr-wb-toolbox-grid">
-        {cards.map((c) => (
-          <div
-            key={c.id}
-            className="kr-bento-card"
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              justifyContent: "space-between",
-              gap: 14,
-              height: "100%",
-            }}
-          >
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  <span
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 9,
-                      background: c.disabled ? "var(--bg-subbox)" : "var(--accent-soft)",
-                      color: c.disabled ? "var(--text-muted)" : "var(--accent-text)",
-                      border: `1px solid ${
-                        c.disabled ? "var(--border-subtle)" : "var(--accent-border)"
-                      }`,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {c.icon}
-                  </span>
-                  <div
-                    style={{
-                      fontSize: 14.5,
-                      fontWeight: 700,
-                      color: "var(--text-strong)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                    title={c.title}
-                  >
-                    {c.title}
-                  </div>
-                </div>
-                <span
-                  className={
-                    c.badgeTone === "online"
-                      ? "kr-pro-hero-pill online"
-                      : c.badgeTone === "offline"
-                      ? "kr-pro-hero-pill offline"
-                      : undefined
-                  }
-                  style={
-                    c.badgeTone === "accent"
-                      ? {
-                          padding: "2px 8px",
-                          borderRadius: 999,
-                          fontSize: 11,
-                          fontWeight: 600,
-                          background: "var(--accent-soft)",
-                          color: "var(--accent-text)",
-                          border: "1px solid var(--accent-border)",
-                          flexShrink: 0,
-                          whiteSpace: "nowrap",
-                        }
-                      : { flexShrink: 0, whiteSpace: "nowrap" }
-                  }
-                >
-                  {c.badge}
-                </span>
-              </div>
-              <div
-                style={{
-                  fontSize: 12.5,
-                  color: "var(--text-secondary)",
-                  lineHeight: 1.55,
-                }}
-              >
-                {c.desc}
-              </div>
-            </div>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-              }}
-            >
-              <button
-                type="button"
-                className="kr-btn primary"
-                style={{ height: 32, padding: "0 14px", flexShrink: 0 }}
-                disabled={c.disabled}
-                onClick={c.onClick}
-              >
-                {t("bento.openToolBtn")}
-              </button>
-              {c.targetLabel && (
-                <span
-                  style={{
-                    fontSize: 11.5,
-                    color: "var(--text-muted)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    minWidth: 0,
-                  }}
-                  title={c.targetLabel}
-                >
-                  {c.targetLabel}
-                </span>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
+    <section className="ku-page ku-toolbox">
+      {groups.map(group => (
+        <section key={group.label}>
+          <header className="mb-2 flex items-center justify-between gap-3">
+            <h3 className="shrink-0 text-sm font-semibold">{group.label}</h3>
+            {group.target && <span className="truncate text-[13px] text-muted-foreground">
+              {t("desk.onDevice", {device:group.target})}
+            </span>}
+          </header>
+          <ItemGroup className="gap-0 rounded-xl border">
+            {group.tools.map(({id, title, desc, icon: Icon, onClick, disabled}) => (
+              <Item key={id} role="listitem" className="ku-tool" data-tool={id}>
+                <ItemMedia className="ku-tool-icon"><Icon className="size-[19px]" /></ItemMedia>
+                <ItemContent>
+                  <ItemTitle>{title}</ItemTitle>
+                  <ItemDescription id={"ku-tool-" + id} className="text-[13px]">{desc}</ItemDescription>
+                </ItemContent>
+                <ItemActions>
+                  {id === "ports" && portMappingTotalActiveCount > 0 &&
+                    <Badge variant="secondary">{t("desk.activeMaps", {count: portMappingTotalActiveCount})}</Badge>}
+                  {!disabled && <ChevronRight className="size-4 text-muted-foreground" />}
+                </ItemActions>
+                <Button type="button" variant="ghost" className="absolute inset-0 size-full hover:bg-transparent"
+                  aria-label={title} aria-describedby={"ku-tool-" + id} disabled={disabled} onClick={onClick} />
+              </Item>
+            ))}
+          </ItemGroup>
+        </section>
+      ))}
+    </section>
   );
 }
