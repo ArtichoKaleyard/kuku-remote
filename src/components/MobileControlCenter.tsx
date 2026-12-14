@@ -8,7 +8,7 @@ import {
   Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, PictureInPicture2,
   Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Unplug, Volume2, VolumeX, X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { KrSelect } from "./KrSelect";
 import type {
@@ -38,6 +38,12 @@ import type {
   SavedDisplayResolutionPolicy,
 } from "../utils/displayResolutionPolicy";
 import {
+  clearSavedDisplaySystemScale,
+  getSavedDisplaySystemScale,
+  saveDisplaySystemScale,
+  subscribeDisplaySystemScaleChanges,
+} from "../utils/displaySystemScalePolicy";
+import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
@@ -46,6 +52,12 @@ import {
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
 } from "../utils/remoteHostOta";
+import {
+  DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDeviceRouteModeOverride,
+  setDeviceRouteModeOverride,
+  type DeviceRouteModeOverride,
+} from "../utils/deviceRouteOverride";
 import {
   computeToggleLockHideTopBarPatch,
   loadStageShortcutPreferences,
@@ -143,6 +155,7 @@ interface MobileControlCenterProps {
   onToggleEdgeShortcuts: () => void;
   forceSafeRelay: boolean;
   onToggleForceSafeRelay: () => void;
+  onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
   presets: BuiltinKeymapSummary[];
   activeKeymap: KeymapProfile | null;
   onToggleKeymapMaster: () => void;
@@ -448,6 +461,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleEdgeShortcuts,
     forceSafeRelay: _forceSafeRelay,
     onToggleForceSafeRelay: _onToggleForceSafeRelay,
+    onReconnectWithRouteMode,
     presets,
     activeKeymap,
     onToggleKeymapMaster,
@@ -496,9 +510,40 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     shouldAutoEnableHiDpi(isMacTarget)
   );
   const [virtualDispHiDpiTouched, setVirtualDispHiDpiTouched] = useState(false);
+  const [systemScalePolicyRev, setSystemScalePolicyRev] = useState(0);
+  const [systemScalePersistEnabled, setSystemScalePersistEnabled] = useState(true);
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
+  const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
+    activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
+  );
+
+  useEffect(() => {
+    const hid = activeHost?.host_id ?? "";
+    setRouteModeOverride(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    const onRouteChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
+        .detail;
+      if (hid && detail?.deviceId === hid && detail.mode) {
+        setRouteModeOverride(detail.mode);
+      }
+    };
+    window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+  }, [activeHost?.host_id]);
+
+  const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
+    const hid = activeHost?.host_id;
+    if (!hid) return;
+    setDeviceRouteModeOverride(hid, nextMode);
+    setRouteModeOverride(nextMode);
+    if (onReconnectWithRouteMode) {
+      onReconnectWithRouteMode(hid, nextMode);
+    } else {
+      onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+    }
+  };
 
   useEffect(() => {
     const syncPrefs = () => setStagePrefs(loadStageShortcutPreferences());
@@ -524,6 +569,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   useEffect(() => {
     setDisplayModesInfo(null);
   }, [activeHost?.host_id, activeTarget?.id]);
+
+  useEffect(() => {
+    return subscribeDisplaySystemScaleChanges(() => {
+      setSystemScalePolicyRev((n) => n + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!activeHost || !activeTarget) {
+      setSystemScalePersistEnabled(true);
+      return;
+    }
+    const saved = getSavedDisplaySystemScale(
+      activeHost.host_id,
+      activeTarget.id,
+      Boolean(activeTarget.capabilities.desktop?.is_virtual)
+    );
+    setSystemScalePersistEnabled(saved ? saved.applyOnConnect : true);
+  }, [activeHost?.host_id, activeTarget?.id, activeTarget?.capabilities.desktop?.is_virtual]);
 
   useEffect(() => {
     if (
@@ -561,6 +625,22 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     displayModesInfo && activeTarget && displayModesInfo.target_id === activeTarget.id
       ? displayModesInfo
       : null;
+  const isVirtualTargetMob = Boolean(activeTarget?.capabilities.desktop?.is_virtual);
+  const savedSystemScale = useMemo(() => {
+    void systemScalePolicyRev;
+    if (
+      !activeHost ||
+      !activeTarget ||
+      activeTarget.id === "all" ||
+      isAllDisplaysTarget(activeTarget)
+    ) {
+      return null;
+    }
+    return getSavedDisplaySystemScale(activeHost.host_id, activeTarget.id, isVirtualTargetMob);
+  }, [systemScalePolicyRev, activeHost, activeTarget, isVirtualTargetMob]);
+  const systemScaleOptions = matchedModes?.scale_options ?? [];
+  const currentSystemScale = matchedModes?.current_scale_percent ?? null;
+  const recommendedSystemScale = matchedModes?.recommended_scale_percent ?? null;
 
   // Keep the panel inside the transformed stage (and its pointer/wheel boundary).
   // A document-level portal would lose stage rotation and system PiP visibility.
@@ -648,6 +728,51 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       ? "720P"
       : t("kuku.qAuto");
 
+  const routeModeOptions: Array<{ mode: DeviceRouteModeOverride; label: string }> = [
+    { mode: "inherit", label: t("bento.routeModeInherit") },
+    { mode: "p2p_first", label: t("bento.routeModeP2p") },
+    { mode: "force_relay", label: t("bento.routeModeForceRelay") },
+  ];
+
+  const renderRouteModeCard = () =>
+    activeHost?.host_id ? (
+      <div className="kr-kuku-card-group" style={{ padding: "8px 10px", gap: 6 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 12,
+            fontWeight: 600,
+            color: "var(--muted-foreground)",
+            padding: "0 2px",
+          }}
+        >
+          <span>{t("bento.routeModeLabel")}</span>
+        </div>
+        <div className="kr-kuku-segmented" role="group" aria-label={t("bento.routeModeLabel")}>
+          {routeModeOptions.map((opt) => {
+            const active = routeModeOverride === opt.mode;
+            return (
+              <Button
+                variant="ghost"
+                size="sm"
+                key={opt.mode}
+                type="button"
+                aria-pressed={active}
+                className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                style={{ height: 32, fontSize: 11.5 }}
+                onClick={() => handleSelectRouteMode(opt.mode)}
+              >
+                <span>{opt.label}</span>
+                {active && <span className="kr-kuku-seg-indicator" aria-hidden="true" />}
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
   const renderBackHeader = (title: string, backTo: ControlCenterPage = "main") => (
     <div className="kr-kuku-subhead">
       {page !== "main" && (
@@ -710,6 +835,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <ChevronRight />
               </Button>
             </div>
+
+            {renderRouteModeCard()}
 
             {!isDesktopTarget && (
               <div className="kr-android-mobile-quick-row">
@@ -1037,14 +1164,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
             {(() => {
               const currentOrientMode: MobileStageOrientationMode =
-                stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
+                stagePrefs.mobileDefaultOrientation ?? "keep_portrait";
               const orientOptions: Array<{
                 mode: MobileStageOrientationMode;
                 label: string;
               }> = [
+                { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                 { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
                 { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
-                { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
               ];
               return (
                 <>
@@ -1287,6 +1414,95 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     })
                     .finally(() => setSwitchingDisplayRes(false));
                 };
+                const handleMobileSelectHostSystemScale = (pct: number) => {
+                  if (switchingDisplayRes) return;
+                  const cur = matchedModes?.current ?? activeTarget.resolution;
+                  const reqW = cur[0] || activeTarget.resolution[0] || 0;
+                  const reqH = cur[1] || activeTarget.resolution[1] || 0;
+                  const keepPerm = savedDisplayResPolicy?.scope === "permanent";
+                  setSwitchingDisplayRes(true);
+                  void remoteApi
+                    .setRemoteDisplayResolution(
+                      activeHost.host_id,
+                      activeTarget.id,
+                      reqW,
+                      reqH,
+                      pct > 100,
+                      keepPerm,
+                      pct
+                    )
+                    .then((detail) =>
+                      remoteApi
+                        .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                        .catch(() => null)
+                        .then((fresh) => ({ detail, fresh }))
+                    )
+                    .then(({ detail, fresh }) => {
+                      if (fresh) setDisplayModesInfo(fresh);
+                      const actualHiDpi =
+                        fresh?.current_hi_dpi !== undefined
+                          ? Boolean(fresh.current_hi_dpi)
+                          : typeof detail === "string" && detail.includes("(HiDPI)");
+                      const applied = fresh?.current ?? [reqW, reqH];
+                      const appliedPct = fresh?.current_scale_percent ?? pct;
+                      onChangeHiDpiOverride?.(actualHiDpi);
+                      onSyncAppliedDisplayState?.({
+                        width: applied[0],
+                        height: applied[1],
+                        hiDpi: actualHiDpi,
+                        supportsHiDpi: fresh?.supports_hi_dpi,
+                      });
+                      if (systemScalePersistEnabled) {
+                        saveDisplaySystemScale(
+                          activeHost.host_id,
+                          activeTarget.id,
+                          appliedPct,
+                          true,
+                          isVirtualTarget
+                        );
+                        onShowToast?.(
+                          t("stage.systemScaleAppliedPersistToast", { pct: appliedPct })
+                        );
+                      } else {
+                        onShowToast?.(t("stage.systemScaleAppliedToast", { pct: appliedPct }));
+                      }
+                      void remoteApi
+                        .refreshHostTargets(activeHost.host_id)
+                        .then(() => onRefreshHosts?.())
+                        .catch(() => {});
+                      void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+                    })
+                    .catch((err) => {
+                      onShowToast?.(localizeRemoteError(err, t));
+                    })
+                    .finally(() => setSwitchingDisplayRes(false));
+                };
+                const handleMobileToggleSystemScalePersist = () => {
+                  const currentlyActive =
+                    Boolean(savedSystemScale?.applyOnConnect) || systemScalePersistEnabled;
+                  if (currentlyActive) {
+                    setSystemScalePersistEnabled(false);
+                    clearSavedDisplaySystemScale(
+                      activeHost.host_id,
+                      activeTarget.id,
+                      isVirtualTarget
+                    );
+                    onShowToast?.(t("stage.systemScalePersistClearedToast"));
+                    return;
+                  }
+                  setSystemScalePersistEnabled(true);
+                  const pctToSave = currentSystemScale ?? recommendedSystemScale;
+                  if (pctToSave != null) {
+                    saveDisplaySystemScale(
+                      activeHost.host_id,
+                      activeTarget.id,
+                      pctToSave,
+                      true,
+                      isVirtualTarget
+                    );
+                    onShowToast?.(t("stage.systemScalePersistEnabledToast", { pct: pctToSave }));
+                  }
+                };
                 return (
                   <>
                     <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
@@ -1449,6 +1665,67 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             </Button>
                           )}
                         </div>
+                      )}
+
+                      {systemScaleOptions.length > 1 && (
+                        <>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <span style={{ fontSize: 13, color: "var(--foreground)" }}>
+                              {t("stage.systemScaleSectionTitle")}
+                            </span>
+                            <KrSelect
+                              ariaLabel={t("stage.systemScaleSectionTitle")}
+                              className="kr-input"
+                              disabled={switchingDisplayRes}
+                              value={
+                                currentSystemScale != null
+                                  ? String(currentSystemScale)
+                                  : String(systemScaleOptions[0])
+                              }
+                              options={systemScaleOptions.map((pct) => ({
+                                value: String(pct),
+                                label:
+                                  recommendedSystemScale === pct
+                                    ? `${pct}% (${t("stage.systemScaleRecommendedTag")})`
+                                    : `${pct}%`,
+                              }))}
+                              style={{ width: 156, height: 32, fontSize: 12.5 }}
+                              onChange={(raw) => {
+                                const nextPct = Number(raw);
+                                if (Number.isFinite(nextPct) && nextPct >= 100) {
+                                  handleMobileSelectHostSystemScale(nextPct);
+                                }
+                              }}
+                            />
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <span style={{ fontSize: 12.5, color: "var(--muted-foreground)" }}>
+                              {t("stage.systemScalePersistToggle")}
+                            </span>
+                            <ToggleSwitch
+                              label={t("stage.systemScalePersistToggle")}
+                              checked={
+                                Boolean(savedSystemScale?.applyOnConnect) ||
+                                systemScalePersistEnabled
+                              }
+                              onChange={handleMobileToggleSystemScalePersist}
+                            />
+                          </div>
+                        </>
                       )}
 
                       {showHostHiDpiRow && (
@@ -1799,14 +2076,20 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       }
                       const matched = computeMatchedSecondDisplayResolution(isMacTarget);
                       const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
+                      const savedVirtScale =
+                        getSavedDisplaySystemScale(activeHost.host_id, "", true)?.scalePercent ??
+                        null;
+                      const effVirtHiDpi =
+                        savedVirtScale != null ? savedVirtScale > 100 : virtualDispHiDpi;
                       void remoteApi
                         .createRemoteVirtualDisplay(
                           activeHost.host_id,
                           matched.width,
                           matched.height,
                           60,
-                          virtualDispHiDpi,
-                          null
+                          effVirtHiDpi,
+                          null,
+                          savedVirtScale
                         )
                         .then(async (updated) => {
                           await onRefreshHosts?.();
@@ -1849,6 +2132,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         style={{ height: 32, minHeight: 32, fontSize: 11.5 }}
                         onClick={() => {
                           const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
+                          const savedVirtScale =
+                            getSavedDisplaySystemScale(activeHost.host_id, "", true)
+                              ?.scalePercent ?? null;
+                          const effVirtHiDpi =
+                            savedVirtScale != null ? savedVirtScale > 100 : virtualDispHiDpi;
                           setVirtualDispBusy(true);
                           void remoteApi
                             .createRemoteVirtualDisplay(
@@ -1856,8 +2144,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                               preset.w,
                               preset.h,
                               preset.hz,
-                              virtualDispHiDpi,
-                              null
+                              effVirtHiDpi,
+                              null,
+                              savedVirtScale
                             )
                             .then(async (updated) => {
                               await onRefreshHosts?.();
@@ -2605,6 +2894,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         {page === "network" && (
           <>
             {renderBackHeader(t("kuku.moreNetworkStatus"), "more")}
+            {renderRouteModeCard()}
             <div className="kr-kuku-card-group">
               {onToggleShowHudStats && (
                 <div className="kr-kuku-row-item">

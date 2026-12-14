@@ -47,6 +47,18 @@ interface PcKeyDef {
   action?: "combo" | "fn";
 }
 
+interface PendingKeyGesture {
+  pointerId: number;
+  usage: number;
+  repeatable: boolean;
+  startX: number;
+  startY: number;
+  originRect: DOMRect;
+  cancelled: boolean;
+  repeated: boolean;
+  holdTimerId: number;
+}
+
 const MOD_BIT_CTRL = 0x01;
 const MOD_BIT_SHIFT = 0x02;
 const MOD_BIT_ALT = 0x04;
@@ -436,6 +448,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const repeatTickTimerRef = useRef<number>(0);
   const activeRepeatPointerIdRef = useRef<number | null>(null);
   const repeatOriginRectRef = useRef<DOMRect | null>(null);
+  const pendingKeyGesturesRef = useRef<Map<number, PendingKeyGesture>>(new Map());
+  const modPointerMetaRef = useRef<
+    Map<number, { bit: number; startX: number; startY: number; swiped: boolean }>
+  >(new Map());
 
   // Multi-touch held modifier state refs
   const heldModMaskRef = useRef(0);
@@ -465,6 +481,17 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     repeatOriginRectRef.current = null;
   }, []);
 
+  const cancelAllPendingKeyGestures = useCallback(() => {
+    for (const g of pendingKeyGesturesRef.current.values()) {
+      if (g.holdTimerId) {
+        window.clearTimeout(g.holdTimerId);
+      }
+      g.cancelled = true;
+    }
+    pendingKeyGesturesRef.current.clear();
+    modPointerMetaRef.current.clear();
+  }, []);
+
   const releaseAllHeldModifiers = useCallback(() => {
     const prev = heldModMaskRef.current;
     if (prev === 0) return;
@@ -486,6 +513,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   useEffect(() => {
     const handleGlobalInterrupt = () => {
       stopKeyRepeat();
+      cancelAllPendingKeyGestures();
       releaseAllHeldModifiers();
     };
     const handleVisibility = () => {
@@ -497,11 +525,12 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       stopKeyRepeat();
+      cancelAllPendingKeyGestures();
       releaseAllHeldModifiers();
       window.removeEventListener("blur", handleGlobalInterrupt);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [stopKeyRepeat, releaseAllHeldModifiers]);
+  }, [stopKeyRepeat, cancelAllPendingKeyGestures, releaseAllHeldModifiers]);
 
   const resetImeSentinel = useCallback(() => {
     const el = imeRef.current;
@@ -531,17 +560,15 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   }, []);
 
   useEffect(() => {
-    if (showInlineImeShortcuts && tab === "shortcuts") {
-      setTab("ime");
-    }
     if (!showInlineImeShortcuts && imeFnExpanded) {
       setImeFnExpanded(false);
     }
-  }, [showInlineImeShortcuts, tab, imeFnExpanded]);
+  }, [showInlineImeShortcuts, imeFnExpanded]);
 
   useEffect(() => {
     if (!open) {
       stopKeyRepeat();
+      cancelAllPendingKeyGestures();
       releaseAllHeldModifiers();
       setComboMode(false);
       setImeFnExpanded(false);
@@ -562,7 +589,15 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     }
     imeRef.current?.blur();
     return undefined;
-  }, [open, tab, focusHiddenIme, onObstaclePxChange, releaseAllHeldModifiers, stopKeyRepeat]);
+  }, [
+    open,
+    tab,
+    focusHiddenIme,
+    onObstaclePxChange,
+    releaseAllHeldModifiers,
+    stopKeyRepeat,
+    cancelAllPendingKeyGestures,
+  ]);
 
   // Real-time `visualViewport` keyboard/QuickType height & iPad wide-layout observer
   useEffect(() => {
@@ -733,7 +768,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     }
   };
 
-  const startAutoRepeat = (usage: number) => {
+  const startAutoRepeat = (usage: number, initialDelayMs = 280) => {
     stopKeyRepeat();
     let repeatCount = 0;
     const scheduleNextTick = () => {
@@ -745,7 +780,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         scheduleNextTick();
       }, intervalMs);
     };
-    repeatDelayTimerRef.current = window.setTimeout(scheduleNextTick, 280);
+    repeatDelayTimerRef.current = window.setTimeout(scheduleNextTick, initialDelayMs);
   };
 
   const triggerKeyPress = (usage: number) => {
@@ -765,6 +800,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       }
     }
   };
+  const triggerKeyPressRef = useRef(triggerKeyPress);
+  triggerKeyPressRef.current = triggerKeyPress;
 
   const toggleImeQuickModifier = (bit: number) => {
     triggerHapticSafe("medium");
@@ -779,15 +816,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   ) => {
     e.stopPropagation();
     e.preventDefault();
-    triggerHapticSafe("medium");
+    modPointerMetaRef.current.set(e.pointerId, {
+      bit,
+      startX: e.clientX,
+      startY: e.clientY,
+      swiped: false,
+    });
+    capturePointerSafe(e.currentTarget, e.pointerId);
 
     if (comboMode) {
-      const next = stickyModifiers ^ bit;
-      onSetModifiers(next);
       return;
     }
 
-    capturePointerSafe(e.currentTarget, e.pointerId);
+    triggerHapticSafe("medium");
     if ((heldModMaskRef.current & bit) === 0) {
       chordConsumedWhileModHeldRef.current = false;
       const nextHeld = heldModMaskRef.current | bit;
@@ -798,13 +839,30 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     }
   };
 
+  const handlePcModifierPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const meta = modPointerMetaRef.current.get(e.pointerId);
+    if (!meta || meta.swiped) return;
+    if (Math.abs(e.clientX - meta.startX) >= 10 || Math.abs(e.clientY - meta.startY) >= 10) {
+      meta.swiped = true;
+    }
+  };
+
   const handlePcModifierPointerUp = (
     e: React.PointerEvent<HTMLButtonElement>,
     bit: number,
     standaloneUsage: number
   ) => {
     e.stopPropagation();
-    if (comboMode) return;
+    const meta = modPointerMetaRef.current.get(e.pointerId);
+    modPointerMetaRef.current.delete(e.pointerId);
+    if (comboMode) {
+      if (!meta?.swiped) {
+        triggerHapticSafe("medium");
+        const next = stickyModifiers ^ bit;
+        onSetModifiers(next);
+      }
+      return;
+    }
     if ((heldModMaskRef.current & bit) === 0) return;
 
     const wasChordUsed = chordConsumedWhileModHeldRef.current;
@@ -817,13 +875,20 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     onHoldHidKey?.(standaloneUsage, false, nextHeld);
     onSetModifiers(nextHeld);
 
-    // Quick standalone tap without chord (e.g. Win opens Start Menu, Shift switches remote IME)
-    if (!wasChordUsed) {
+    // Quick standalone tap without chord or swipe (e.g. Win opens Start Menu, Shift switches remote IME)
+    if (!wasChordUsed && !meta?.swiped) {
       onTapHidKey(standaloneUsage, 0);
     }
   };
 
-  const handlePcModifierPointerCancel = (bit: number, standaloneUsage: number) => {
+  const handlePcModifierPointerCancel = (
+    bit: number,
+    standaloneUsage: number,
+    pointerId?: number
+  ) => {
+    if (pointerId !== undefined) {
+      modPointerMetaRef.current.delete(pointerId);
+    }
     if ((heldModMaskRef.current & bit) === 0) return;
     const nextHeld = heldModMaskRef.current & ~bit;
     heldModMaskRef.current = nextHeld;
@@ -842,15 +907,53 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       e.stopPropagation();
       e.preventDefault();
       stopKeyRepeat();
-      triggerKeyPress(key.usage);
-      if (key.repeatable) {
-        activeRepeatPointerIdRef.current = e.pointerId;
-        repeatOriginRectRef.current = e.currentTarget.getBoundingClientRect();
-        capturePointerSafe(e.currentTarget, e.pointerId);
-        startAutoRepeat(key.usage);
+      const existing = pendingKeyGesturesRef.current.get(e.pointerId);
+      if (existing?.holdTimerId) {
+        window.clearTimeout(existing.holdTimerId);
       }
+      const originRect = e.currentTarget.getBoundingClientRect();
+      const gesture: PendingKeyGesture = {
+        pointerId: e.pointerId,
+        usage: key.usage,
+        repeatable: Boolean(key.repeatable),
+        startX: e.clientX,
+        startY: e.clientY,
+        originRect,
+        cancelled: false,
+        repeated: false,
+        holdTimerId: 0,
+      };
+      pendingKeyGesturesRef.current.set(e.pointerId, gesture);
+      capturePointerSafe(e.currentTarget, e.pointerId);
+
+      gesture.holdTimerId = window.setTimeout(() => {
+        gesture.holdTimerId = 0;
+        const current = pendingKeyGesturesRef.current.get(gesture.pointerId);
+        if (!current || current !== gesture || current.cancelled) return;
+        if (current.repeatable) {
+          current.repeated = true;
+          activeRepeatPointerIdRef.current = current.pointerId;
+          repeatOriginRectRef.current = current.originRect;
+          triggerKeyPressRef.current(current.usage);
+          startAutoRepeat(current.usage, 60);
+        }
+      }, 260);
     },
     onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
+      const g = pendingKeyGesturesRef.current.get(e.pointerId);
+      if (g && !g.cancelled) {
+        if (Math.abs(e.clientX - g.startX) >= 10 || Math.abs(e.clientY - g.startY) >= 10) {
+          g.cancelled = true;
+          if (g.holdTimerId) {
+            window.clearTimeout(g.holdTimerId);
+            g.holdTimerId = 0;
+          }
+          if (activeRepeatPointerIdRef.current === e.pointerId) {
+            stopKeyRepeat();
+          }
+          return;
+        }
+      }
       if (activeRepeatPointerIdRef.current !== e.pointerId) return;
       const rect = repeatOriginRectRef.current;
       if (!rect) return;
@@ -866,10 +969,49 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     },
     onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      stopKeyRepeat();
+      const g = pendingKeyGesturesRef.current.get(e.pointerId);
+      if (g) {
+        pendingKeyGesturesRef.current.delete(e.pointerId);
+        if (g.holdTimerId) {
+          window.clearTimeout(g.holdTimerId);
+          g.holdTimerId = 0;
+        }
+      }
+      if (activeRepeatPointerIdRef.current === e.pointerId) {
+        stopKeyRepeat();
+      }
+      if (g && !g.cancelled && !g.repeated) {
+        triggerKeyPress(g.usage);
+      }
     },
-    onPointerCancel: () => stopKeyRepeat(),
-    onLostPointerCapture: () => stopKeyRepeat(),
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      const g = pendingKeyGesturesRef.current.get(e.pointerId);
+      if (g) {
+        g.cancelled = true;
+        if (g.holdTimerId) {
+          window.clearTimeout(g.holdTimerId);
+          g.holdTimerId = 0;
+        }
+        pendingKeyGesturesRef.current.delete(e.pointerId);
+      }
+      if (activeRepeatPointerIdRef.current === e.pointerId) {
+        stopKeyRepeat();
+      }
+    },
+    onLostPointerCapture: (e: React.PointerEvent<HTMLButtonElement>) => {
+      const g = pendingKeyGesturesRef.current.get(e.pointerId);
+      if (g) {
+        g.cancelled = true;
+        if (g.holdTimerId) {
+          window.clearTimeout(g.holdTimerId);
+          g.holdTimerId = 0;
+        }
+        pendingKeyGesturesRef.current.delete(e.pointerId);
+      }
+      if (activeRepeatPointerIdRef.current === e.pointerId) {
+        stopKeyRepeat();
+      }
+    },
   });
 
   const renderPcKey = (key: PcKeyDef, extraStyle?: React.CSSProperties) => (
@@ -1007,9 +1149,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           className={`kr-kuku-pckey kr-kuku-fullpc-mod ${isActive ? "active" : ""}`}
           style={keyStyle}
           onPointerDown={(e) => handlePcModifierPointerDown(e, modBit, key.usage)}
+          onPointerMove={handlePcModifierPointerMove}
           onPointerUp={(e) => handlePcModifierPointerUp(e, modBit, key.usage)}
-          onPointerCancel={() => handlePcModifierPointerCancel(modBit, key.usage)}
-          onLostPointerCapture={() => handlePcModifierPointerCancel(modBit, key.usage)}
+          onPointerCancel={(e) => handlePcModifierPointerCancel(modBit, key.usage, e.pointerId)}
+          onLostPointerCapture={(e) => handlePcModifierPointerCancel(modBit, key.usage, e.pointerId)}
         >
           <span className="kr-kuku-pckey-main">{key.main}</span>
         </Button>
@@ -1078,6 +1221,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       {/* Hidden Direct-Streaming OS IME Capture Surface (anchored near top so iOS WKWebView never scrolls) */}
       <textarea
         ref={imeRef}
+        data-kuku-remote-ime="1"
         rows={1}
         aria-label={t("desk.remoteIme")}
         inputMode="text"
@@ -1227,7 +1371,6 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               className="kr-kuku-kbd-tabs"
               role="group"
               aria-label={t("stage.mobileKeyboard")}
-              style={!showInlineImeShortcuts ? { gap: 14 } : undefined}
             >
               <Button
                 variant="ghost"
@@ -1246,23 +1389,21 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               >
                 {t("kuku.imeTab")}
               </Button>
-              {!showInlineImeShortcuts && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  type="button"
-                  aria-pressed={tab === "shortcuts"}
-                  className={`kr-kuku-kbd-tab ${tab === "shortcuts" ? "active" : ""}`}
-                  style={compactTabStyle}
-                  onClick={() => {
-                    stopKeyRepeat();
-                    setTab("shortcuts");
-                    imeRef.current?.blur();
-                  }}
-                >
-                  {t("kuku.shortcutsTab")}
-                </Button>
-              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                aria-pressed={tab === "shortcuts"}
+                className={`kr-kuku-kbd-tab ${tab === "shortcuts" ? "active" : ""}`}
+                style={compactTabStyle}
+                onClick={() => {
+                  stopKeyRepeat();
+                  setTab("shortcuts");
+                  imeRef.current?.blur();
+                }}
+              >
+                {t("kuku.shortcutsTab")}
+              </Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -1645,8 +1786,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         </>
       )}
 
-      {/* Mode 1B: Dedicated Compact Shortcuts Panel when Inline IME Shortcut Bar is Hidden */}
-      {tab === "shortcuts" && !showInlineImeShortcuts && (() => {
+      {/* Mode 1B: Dedicated Compact Shortcuts Panel (Always Accessible Across All Orientations) */}
+      {tab === "shortcuts" && (() => {
         const primaryModBit = isMacTarget ? MOD_BIT_META : MOD_BIT_CTRL;
         const primaryPrefix = isMacTarget ? "⌘+" : "Ctrl+";
         const scBtnStyle: React.CSSProperties = {
@@ -1861,6 +2002,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             swipeStartXRef.current = e.touches[0]?.clientX ?? null;
             swipeStartYRef.current = e.touches[0]?.clientY ?? null;
           }}
+          onTouchCancel={() => {
+            swipeStartXRef.current = null;
+            swipeStartYRef.current = null;
+          }}
           onTouchEnd={(e) => {
             const sx = swipeStartXRef.current;
             const sy = swipeStartYRef.current;
@@ -1869,14 +2014,18 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             if (sx === null || sy === null) return;
             const endX = e.changedTouches[0]?.clientX ?? sx;
             const endY = e.changedTouches[0]?.clientY ?? sy;
-            const dx = endX - sx;
-            const dy = endY - sy;
+            const rawDx = endX - sx;
+            const rawDy = endY - sy;
+            const dx = cssRotDeg === 90 ? rawDy : cssRotDeg === -90 ? -rawDy : rawDx;
+            const dy = cssRotDeg === 90 ? -rawDx : cssRotDeg === -90 ? rawDx : rawDy;
             if (Math.abs(dx) <= Math.abs(dy) * 1.2) return;
             if (dx < -38 && pcPage === 0) {
               stopKeyRepeat();
+              cancelAllPendingKeyGestures();
               setPcPage(1);
             } else if (dx > 38 && pcPage === 1) {
               stopKeyRepeat();
+              cancelAllPendingKeyGestures();
               setPcPage(0);
             }
           }}
@@ -1942,9 +2091,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                   aria-pressed={isActive}
                   className={`kr-kuku-mod-btn ${isActive ? "active" : ""}`}
                   onPointerDown={(e) => handlePcModifierPointerDown(e, mod.bit, mod.usage)}
+                  onPointerMove={handlePcModifierPointerMove}
                   onPointerUp={(e) => handlePcModifierPointerUp(e, mod.bit, mod.usage)}
-                  onPointerCancel={() => handlePcModifierPointerCancel(mod.bit, mod.usage)}
-                  onLostPointerCapture={() => handlePcModifierPointerCancel(mod.bit, mod.usage)}
+                  onPointerCancel={(e) => handlePcModifierPointerCancel(mod.bit, mod.usage, e.pointerId)}
+                  onLostPointerCapture={(e) => handlePcModifierPointerCancel(mod.bit, mod.usage, e.pointerId)}
                 >
                   {mod.label}
                 </Button>
@@ -2011,9 +2161,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               type="button"
               aria-label={t("desk.remoteLetterKeys")}
               aria-pressed={pcPage === 0}
-              className={`kr-kuku-page-dot ${pcPage === 0 ? "active" : ""}`}
+              className={`kr-kuku-page-dot kr-kuku-page-tab ${pcPage === 0 ? "active" : ""}`}
               onClick={() => {
                 stopKeyRepeat();
+                cancelAllPendingKeyGestures();
                 setPcPage(0);
               }}
             >
@@ -2025,9 +2176,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               type="button"
               aria-label={t("desk.remoteNavigationKeys")}
               aria-pressed={pcPage === 1}
-              className={`kr-kuku-page-dot ${pcPage === 1 ? "active" : ""}`}
+              className={`kr-kuku-page-dot kr-kuku-page-tab ${pcPage === 1 ? "active" : ""}`}
               onClick={() => {
                 stopKeyRepeat();
+                cancelAllPendingKeyGestures();
                 setPcPage(1);
               }}
             >

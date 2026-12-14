@@ -141,6 +141,74 @@ function downloadDataUrlScreenshot(dataUrl: string, fileName: string): boolean {
   }
 }
 
+const WOL_MAC_REGEX = /^([0-9A-Fa-f]{2}[:-]?){5}[0-9A-Fa-f]{2}$/;
+
+export function parseAndNormalizeWolMacInput(raw: string): { valid: string[]; invalid: string[] } {
+  const tokens = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (!WOL_MAC_REGEX.test(tok)) {
+      invalid.push(tok);
+      continue;
+    }
+    const hex = tok.replace(/[:-]/g, "").toUpperCase();
+    const formatted = hex.match(/.{2}/g)?.join(":") ?? "";
+    if (
+      formatted.length !== 17 ||
+      formatted === "00:00:00:00:00:00" ||
+      formatted === "FF:FF:FF:FF:FF:FF"
+    ) {
+      invalid.push(tok);
+      continue;
+    }
+    if (!seen.has(formatted)) {
+      seen.add(formatted);
+      valid.push(formatted);
+    }
+  }
+  return { valid, invalid };
+}
+
+export async function dispatchWakeOnLanWithFeedback(params: {
+  t: (key: string, params?: Record<string, string | number>) => string;
+  deviceId: string;
+  macs?: string[];
+  broadcastAddrs?: string[];
+  onShowToast: (msg: string) => void;
+  onWakeSuccess?: (deviceId: string) => void;
+}): Promise<boolean> {
+  const { t, deviceId, macs, broadcastAddrs, onShowToast, onWakeSuccess } = params;
+  const res = await remoteApi.wakeRemoteDevice(deviceId, {
+    macs: macs?.length ? macs : undefined,
+    broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : undefined,
+  });
+  const wokenMacs = res.normalized_macs.length > 0 ? res.normalized_macs : (macs ?? []);
+  const macsText = wokenMacs.join(", ");
+  if (wokenMacs.length === 0) {
+    onShowToast(t("bento.wolMissingMacToast"));
+    return false;
+  }
+  if (res.local_packets_sent === 0 && res.peer_forwarded_count === 0) {
+    const errSuffix = res.cloud_error ? ` (${res.cloud_error})` : "";
+    onShowToast(t("bento.wolNoRelayPeerToast", { macs: macsText, err: errSuffix }));
+    return false;
+  }
+  onShowToast(
+    t("bento.wolSentSummaryToast", {
+      macs: macsText,
+      local: res.local_packets_sent,
+      peers: res.peer_forwarded_count,
+    })
+  );
+  onWakeSuccess?.(deviceId);
+  return true;
+}
+
 const telemetryMemoryCache = new Map<string, RemoteSystemTelemetry>();
 
 export interface BentoDeviceHomeViewProps {
@@ -195,6 +263,9 @@ export interface BentoDeviceHomeViewProps {
   ) => void;
   canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
+  matchedCloudNode?: MeshNodeSummary | null;
+  onWakeSuccess?: (deviceId: string) => void;
+  onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
 }
@@ -236,6 +307,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onStartControlWithRecording,
     canDeleteDevice,
     onRequestDeleteDevice,
+    matchedCloudNode = null,
+    onWakeSuccess,
+    onReconnectWithRouteMode,
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
   } = props;
@@ -272,6 +346,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [quickBusyLabel, setQuickBusyLabel] = useState<string | null>(null);
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [maskIp, setMaskIp] = useState(false);
+  const [wolBusy, setWolBusy] = useState(false);
+  const [wolModalOpen, setWolModalOpen] = useState(false);
+  const [wolMacInput, setWolMacInput] = useState("");
+  const [wolMacError, setWolMacError] = useState<string | null>(null);
   const [latestChangelog, setLatestChangelog] = useState<PublicChangelogEntry | null>(null);
   const quickSendFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -279,6 +357,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     setSelectedMonitorIdx(0);
     setTelemetry(telemetryMemoryCache.get(selectedItem.deviceId) ?? null);
     setRemarkDraft(selectedItem.remark ?? "");
+    setWolModalOpen(false);
+    setWolMacError(null);
   }, [selectedItem.deviceId, selectedItem.remark]);
 
   useEffect(() => {
@@ -423,6 +503,67 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   };
 
   const marker = markerForDevice(selectedItem);
+  const canWakeOnLan =
+    !selectedItem.online &&
+    selectedItem.kind === "cloud" &&
+    !isVm &&
+    !isHandheldMarker(marker) &&
+    !isBrowserMarker(marker);
+  const knownWolMacs =
+    selectedItem.kind === "cloud"
+      ? selectedItem.node.wol_macs ?? []
+      : matchedCloudNode?.wol_macs ?? [];
+  const knownWolBroadcasts =
+    selectedItem.kind === "cloud"
+      ? selectedItem.node.wol_broadcast_addrs ?? []
+      : matchedCloudNode?.wol_broadcast_addrs ?? [];
+
+  const openCustomWolDialog = () => {
+    setWolMacInput(knownWolMacs.join(", "));
+    setWolMacError(null);
+    setWolModalOpen(true);
+  };
+
+  const triggerWolSend = async (customMacs?: string[]) => {
+    if (wolBusy || selectedItem.kind !== "cloud") return;
+    const macsToSend = customMacs?.length ? customMacs : knownWolMacs;
+    if (macsToSend.length === 0) {
+      openCustomWolDialog();
+      return;
+    }
+    setWolBusy(true);
+    try {
+      await dispatchWakeOnLanWithFeedback({
+        t,
+        deviceId: selectedItem.node.device_id,
+        macs: macsToSend,
+        broadcastAddrs: knownWolBroadcasts,
+        onShowToast,
+        onWakeSuccess,
+      });
+      setWolModalOpen(false);
+    } catch (e) {
+      const msg = String(e ?? "");
+      if (/wol_macs_required|missing_mac|no_wol_mac/i.test(msg)) {
+        openCustomWolDialog();
+      } else {
+        onShowToast(localizeRemoteError(e, t));
+      }
+    } finally {
+      setWolBusy(false);
+    }
+  };
+
+  const handleSubmitCustomWol = () => {
+    const { valid, invalid } = parseAndNormalizeWolMacInput(wolMacInput);
+    if (invalid.length > 0 || valid.length === 0) {
+      setWolMacError(t("bento.wolInvalidMacHint"));
+      return;
+    }
+    setWolMacError(null);
+    void triggerWolSend(valid);
+  };
+
   const osBaseLabel = telemetry?.os_name || markerCaption(
     marker,
     selectedItem.kind === "connected" ? selectedItem.host.host_platform : selectedItem.node.os_platform,
@@ -782,9 +923,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
       </header>
       {unavailable && !isVm && <Alert>
-        <Info/><AlertDescription className="flex flex-row items-center justify-between gap-3">
+        <Info/><AlertDescription className="flex flex-row flex-wrap items-center justify-between gap-3">
           <span>{paused?t("desk.pausedHint"):t("desk.offlineHint")}</span>
-          <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canWakeOnLan && (
+              <Button size="sm" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
+                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+              </Button>
+            )}
+            <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+          </div>
         </AlertDescription>
       </Alert>}
       <Card className="ku-device-card">
@@ -809,6 +958,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : <DeviceGlyph marker={marker} size={16}/>}
             {connecting?t("desk.connecting"):title}
           </Button>
+          {canWakeOnLan && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button className="flex-1" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
+                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+              </Button>
+              <Button variant="outline" size="sm" disabled={wolBusy} title={t("bento.wolCustomMacBtn")} onClick={openCustomWolDialog}>
+                <Pencil />{t("bento.wolCustomMacBtn")}
+              </Button>
+            </div>
+          )}
           {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
             onClick={()=>onDisconnectHost(selectedItem.host.host_id)}><Unplug />{t("kuku.disconnectNow")}</Button>}
           <Separator className="my-2.5" />
@@ -861,6 +1021,21 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
                 aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
+            {(selectedItem.kind === "cloud" || knownWolMacs.length > 0) && (
+              <div>
+                <dt>{t("bento.specMacAddr")}</dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <span className={knownWolMacs.length > 0 ? "font-mono text-xs" : "text-muted-foreground"}>
+                    {knownWolMacs.length > 0 ? knownWolMacs.join(", ") : t("bento.specMacEmpty")}
+                  </span>
+                  {canWakeOnLan && (
+                    <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={openCustomWolDialog}>
+                      <Pencil className="size-3" />{t("bento.wolCustomMacBtn")}
+                    </Button>
+                  )}
+                </dd>
+              </div>
+            )}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
             <div>
@@ -884,11 +1059,15 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       onClick={() => {
                         setDeviceRouteModeOverride(routeDeviceId, opt.mode);
                         setRouteModeOverride(opt.mode);
-                        onShowToast(
-                          selectedItem.kind === "connected"
-                            ? t("bento.routeModeSavedReconnectToast")
-                            : t("bento.routeModeSavedToast")
-                        );
+                        if (selectedItem.kind === "connected" && onReconnectWithRouteMode) {
+                          onReconnectWithRouteMode(routeDeviceId, opt.mode);
+                        } else {
+                          onShowToast(
+                            selectedItem.kind === "connected"
+                              ? t("bento.routeModeSavedReconnectToast")
+                              : t("bento.routeModeSavedToast")
+                          );
+                        }
                       }}
                     >
                       {opt.label}
@@ -921,6 +1100,17 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </div>
           <Separator className="my-4" />
           <div className="ku-tool-actions">
+            {canWakeOnLan && (
+              <>
+                <Button variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
+                  {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                  {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+                </Button>
+                <Button variant="outline" disabled={wolBusy} onClick={openCustomWolDialog}>
+                  <Pencil />{t("bento.wolCustomMacBtn")}
+                </Button>
+              </>
+            )}
             {!isHeadless && <Button variant="outline" disabled={sendDisabled} onClick={() => void handleQuickLockScreen()}>
               <Lock />{t("bento.toolLockScreen")}</Button>}
             {selectedItem.platformKind==="android" ?
@@ -1013,6 +1203,40 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
+      <Dialog open={wolModalOpen} onOpenChange={(v) => { if (!wolBusy) setWolModalOpen(v); }}>
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>{t("bento.wolModalTitle")}</DialogTitle>
+            <DialogDescription>{t("bento.wolModalDesc", { name: selectedItem.displayTitle })}</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => { e.preventDefault(); handleSubmitCustomWol(); }} className="grid gap-4">
+            <div className="grid gap-1.5">
+              <label htmlFor="ku-wol-mac-input" className="text-sm font-medium">{t("bento.wolMacInputLabel")}</label>
+              <Input
+                id="ku-wol-mac-input"
+                autoFocus
+                value={wolMacInput}
+                placeholder={t("bento.wolMacInputPlaceholder")}
+                onChange={(e) => {
+                  setWolMacInput(e.target.value);
+                  if (wolMacError) setWolMacError(null);
+                }}
+              />
+              <p className="text-xs text-muted-foreground">{t("bento.wolMacInputHint")}</p>
+              {wolMacError && <p className="text-xs text-destructive" role="alert">{wolMacError}</p>}
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={wolBusy} onClick={() => setWolModalOpen(false)}>
+                {t("bento.cancelBtn")}
+              </Button>
+              <Button type="submit" disabled={wolBusy}>
+                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolSendNowBtn")}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -1032,6 +1256,8 @@ export function WorkbenchDeviceManagerView({
   onSetRemark,
   canDeleteDevice,
   onRequestDeleteDevice,
+  onWakeDevice,
+  wakingDeviceId = null,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
@@ -1047,6 +1273,8 @@ export function WorkbenchDeviceManagerView({
   onSetRemark: (deviceId: string, currentRemark: string, rawTitle: string) => void;
   canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
+  onWakeDevice?: (item: WorkbenchDeviceItem) => void;
+  wakingDeviceId?: string | null;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
 }) {
@@ -1069,6 +1297,13 @@ export function WorkbenchDeviceManagerView({
     const platform = item.kind==="connected" ? item.host.host_platform : item.node.os_platform;
     const os = markerCaption(marker, platform);
     const canEnter = (item.online || item.platformKind==="vm") && !paused;
+    const itemCanWake =
+      !item.online &&
+      item.kind === "cloud" &&
+      item.platformKind !== "vm" &&
+      !isHandheldMarker(marker) &&
+      !isBrowserMarker(marker);
+    const isItemWaking = wakingDeviceId === item.deviceId;
     const primary = item.platformKind==="vm" && !item.online ? t("proHome.bootVmBtn") : t("desk.connectNow");
     const status = paused ? t("desk.hostPaused") : item.kind==="connected" && item.online ?
       t("bento.deviceConnectedTag") : item.online ? t("proHome.statusOnline") : t("desk.offline");
@@ -1098,11 +1333,20 @@ export function WorkbenchDeviceManagerView({
       </div>
     );
     const action = (
-      <Button size="sm" variant="outline" aria-label={(canEnter?primary:t("bento.detailBtn"))+" · "+item.displayTitle}
-        onClick={()=>canEnter?onPrimaryEnter(item):onSelectAndGoHome(item.key)}>
-        {canEnter?primary:t("bento.detailBtn")}
-        {canEnter && <ArrowUpRight className="size-3.5" />}
-      </Button>
+      <div className="flex items-center gap-1.5">
+        {itemCanWake && onWakeDevice && (
+          <Button size="sm" variant="outline" disabled={isItemWaking}
+            onClick={() => onWakeDevice(item)}>
+            {isItemWaking ? <LoaderCircle className="size-3.5 animate-spin" /> : <Power className="size-3.5" />}
+            {isItemWaking ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+          </Button>
+        )}
+        <Button size="sm" variant="outline" aria-label={(canEnter?primary:t("bento.detailBtn"))+" · "+item.displayTitle}
+          onClick={()=>canEnter?onPrimaryEnter(item):onSelectAndGoHome(item.key)}>
+          {canEnter?primary:t("bento.detailBtn")}
+          {canEnter && <ArrowUpRight className="size-3.5" />}
+        </Button>
+      </div>
     );
     const menu = (
       <DropdownMenu>
@@ -1111,6 +1355,11 @@ export function WorkbenchDeviceManagerView({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-48">
           <DropdownMenuItem onSelect={()=>onSelectAndGoHome(item.key)}><Monitor />{t("desk.deviceHelp")}</DropdownMenuItem>
+          {itemCanWake && onWakeDevice && (
+            <DropdownMenuItem disabled={isItemWaking} onSelect={() => onWakeDevice(item)}>
+              <Power />{t("bento.wolWakeBtn")}
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onSelect={()=>onSetRemark(item.deviceId,item.remark??"",item.rawTitle)}>
             <Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
           <DropdownMenuItem disabled={!item.online} onSelect={()=>onOpenTransfer(item)}>

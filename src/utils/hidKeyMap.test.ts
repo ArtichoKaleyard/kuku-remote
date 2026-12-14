@@ -22,6 +22,7 @@ import {
   modifierBitForDomCode,
   normalizeModifiersForKeyUp,
   reconcileStaleHeldModifiers,
+  resolveKeyboardEventHid,
   shouldSwapMacWinChords,
   SmartHybridMetaController,
 } from "./hidKeyMap.ts";
@@ -298,5 +299,38 @@ describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
     assert.equal(ctrl.onMetaKeyDown("MetaLeft", false, 0), "defer");
     ctrl.reset();
     assert.equal(ctrl.onMetaKeyUp("MetaLeft", 0), null);
+  });
+
+  it("resolves numeric keyCode fallbacks for arrows, navigation keys, and F1..F12 when code/key are blanked", () => {
+    const cases: Array<[number, string, number]> = [
+      [33, "PageUp", 0x4b],
+      [34, "PageDown", 0x4e],
+      [35, "End", 0x4d],
+      [36, "Home", 0x4a],
+      [37, "ArrowLeft", 0x50],
+      [38, "ArrowUp", 0x52],
+      [39, "ArrowRight", 0x4f],
+      [40, "ArrowDown", 0x51],
+      [45, "Insert", 0x49],
+      [46, "Delete", 0x4c],
+      [112, "F1", 0x3a],
+      [115, "F4", 0x3d],
+      [123, "F12", 0x45],
+    ];
+    for (const [keyCode, expectedCode, expectedUsage] of cases) {
+      assert.deepEqual(resolveKeyboardEventHid({ code: "", key: "", keyCode }), {
+        code: expectedCode,
+        usage: expectedUsage,
+      });
+      assert.deepEqual(
+        resolveKeyboardEventHid({ code: "", key: "Unidentified", keyCode }),
+        { code: expectedCode, usage: expectedUsage }
+      );
+    }
+    // Canonical code/key still takes precedence over keyCode
+    assert.deepEqual(
+      resolveKeyboardEventHid({ code: "ArrowUp", key: "ArrowUp", keyCode: 40 }),
+      { code: "ArrowUp", usage: 0x52 }
+    );
   });
 });

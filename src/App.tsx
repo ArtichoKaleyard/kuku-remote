@@ -92,6 +92,7 @@ import {
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { ScreenWallGridView } from "./components/ScreenWallGridView";
+import { getSavedDisplaySystemScale } from "./utils/displaySystemScalePolicy";
 import {
   loadScreenWallConfig,
   reconcileConnectedWallTargets,
@@ -215,6 +216,13 @@ import {
   saveAppLockConfig,
   type AppLockConfig,
 } from "./components/MobileAppLockOverlay";
+import {
+  DEVICE_ROUTE_MODE_STORAGE_KEY,
+  DEVICE_ROUTE_OVERRIDE_EVENT,
+  resolveDeviceRouteModeOverrideForConnect,
+  setDeviceRouteModeOverride,
+  type DeviceRouteModeOverride,
+} from "./utils/deviceRouteOverride";
 import { useI18n } from "./i18n";
 import type {
   AccountSessionView,
@@ -223,6 +231,7 @@ import type {
   BuildFlavorInfo,
   BuiltinKeymapSummary,
   ConnectedHostView,
+  ConnectionRouteMode,
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
@@ -359,6 +368,22 @@ function isLocalMacClient(): boolean {
   return /Mac|Macintosh/i.test(navigator.platform || navigator.userAgent) && !isIosClient();
 }
 
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const htmlEl = el as HTMLElement;
+  const tag = htmlEl.tagName?.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    Boolean(htmlEl.isContentEditable)
+  );
+}
+
+function isLocalEditableElement(el: Element | null): boolean {
+  return Boolean(el && isEditableElement(el) && !el.hasAttribute("data-kuku-remote-ime"));
+}
+
 function parseQueryWindowView(): QueryWindowView {
   if (typeof window === "undefined") return { kind: "main" };
   const params = new URLSearchParams(window.location.search);
@@ -432,19 +457,6 @@ type SecondDisplaySwitchPayload = {
   updatedAt?: number;
 };
 
-function isNativeMobilePlatform(): boolean {
-  if (typeof window === "undefined") return false;
-  return (
-    isIosClient() ||
-    /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
-  );
-}
-
-function isMobileClient(): boolean {
-  if (typeof window === "undefined") return false;
-  return isNativeMobilePlatform() || window.matchMedia("(max-width: 900px)").matches;
-}
-
 function parseQueryLaunchUri(): RemoteAppLaunchUri | null {
   if (typeof window === "undefined") return null;
   const params = new URLSearchParams(window.location.search);
@@ -490,6 +502,25 @@ export default function App() {
   const [flavorInfo, setFlavorInfo] = useState<BuildFlavorInfo | null>(null);
   const flavorInfoRef = useRef<BuildFlavorInfo | null>(null);
   flavorInfoRef.current = flavorInfo;
+  const isNativeMobilePlatform = useCallback((): boolean => {
+    if (typeof window === "undefined") return false;
+    const os = flavorInfoRef.current?.os_platform;
+    return (
+      os === "android" ||
+      os === "ios" ||
+      isIosClient() ||
+      /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
+    );
+  }, []);
+  const isMobileClient = useCallback((): boolean => {
+    if (typeof window === "undefined") return false;
+    return isNativeMobilePlatform() || window.matchMedia("(max-width: 900px)").matches;
+  }, [isNativeMobilePlatform]);
+  const [connectionRouteMode, setConnectionRouteMode] =
+    useState<ConnectionRouteMode>("p2p_first");
+  const connectionRouteModeRef = useRef<ConnectionRouteMode>("p2p_first");
+  connectionRouteModeRef.current = connectionRouteMode;
+  const [deviceRouteOverrideRev, setDeviceRouteOverrideRev] = useState<number>(0);
   const latestNativeWheelPhaseRef = useRef<{ phaseFlags: number; ts: number }>({
     phaseFlags: 0,
     ts: 0,
@@ -1124,7 +1155,8 @@ export default function App() {
   const inSystemPipRef = useRef<boolean>(false);
   const rebindCanvasBridgeRef = useRef<(() => void) | null>(null);
   const isAndroidMobile =
-    typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
+    flavorInfo?.os_platform === "android" ||
+    (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent));
   const isIosMobile = isIosClient();
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
@@ -2399,6 +2431,11 @@ export default function App() {
       if (typeof prefs.relay_sync_include_keys === "boolean") {
         setRelaySyncIncludeKeys(prefs.relay_sync_include_keys);
       }
+      if (prefs.connection_route_mode !== undefined) {
+        setConnectionRouteMode(
+          prefs.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
+        );
+      }
     }).then((fn) => {
       unlistenUiPrefs = fn;
     });
@@ -3465,6 +3502,14 @@ export default function App() {
         .getAccountSession()
         .then(setAccount)
         .catch(() => {});
+      void remoteApi
+        .getUiPreferences()
+        .then((prefs) => {
+          setConnectionRouteMode(
+            prefs?.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
+          );
+        })
+        .catch(() => {});
       void remoteApi.listBuiltinKeymapPresets().then(setPresets).catch(() => {});
       return;
     }
@@ -3524,6 +3569,9 @@ export default function App() {
           }
           setRelaySyncEnabled(Boolean(prefs?.relay_sync_enabled));
           setRelaySyncIncludeKeys(Boolean(prefs?.relay_sync_include_keys));
+          setConnectionRouteMode(
+            prefs?.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
+          );
         })
         .catch(() => {});
       void remoteApi
@@ -3600,6 +3648,9 @@ export default function App() {
         }
         setRelaySyncEnabled(Boolean(prefs?.relay_sync_enabled));
         setRelaySyncIncludeKeys(Boolean(prefs?.relay_sync_include_keys));
+        setConnectionRouteMode(
+          prefs?.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
+        );
       })
       .catch(() => {});
     void remoteApi
@@ -4027,6 +4078,10 @@ export default function App() {
   pinInputLatestRef.current = pinInput;
   const retainedStageLatestRef = useRef(retainedStage);
   retainedStageLatestRef.current = retainedStage;
+  const hostsLatestRef = useRef(hosts);
+  hostsLatestRef.current = hosts;
+  const bookmarksLatestRef = useRef(bookmarks);
+  bookmarksLatestRef.current = bookmarks;
   const stageContextActiveRef = useRef(stageContextActive);
   stageContextActiveRef.current = stageContextActive;
   const triggerSilentDirectUpgradeRef = useRef<((nicChanged: boolean) => void) | null>(null);
@@ -6926,12 +6981,7 @@ export default function App() {
       numLock
     ) => {
       const activeEl = document.activeElement as HTMLElement | null;
-      const activeTag = activeEl?.tagName?.toLowerCase();
-      const isEditableActive =
-        activeTag === "input" ||
-        activeTag === "textarea" ||
-        activeTag === "select" ||
-        Boolean(activeEl?.isContentEditable);
+      const isEditableActive = isLocalEditableElement(activeEl);
       if (isEditableActive) {
         if (!down) {
           // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
@@ -7674,17 +7724,6 @@ export default function App() {
     const winAny = window as unknown as {
       __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
     };
-    const isEditableElement = (el: Element | null): boolean => {
-      if (!el) return false;
-      const htmlEl = el as HTMLElement;
-      const tag = htmlEl.tagName?.toLowerCase();
-      return (
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(htmlEl.isContentEditable)
-      );
-    };
     const stageVisible =
       windowView.kind === "vm" ||
       hasStandaloneReq ||
@@ -7706,7 +7745,9 @@ export default function App() {
           : null;
       const effectiveCapture =
         shouldCaptureNativeHwKeys && !windowBlurredForGrabRef.current && !document.hidden;
-      winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(effectiveCapture);
+      winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(
+        effectiveCapture && !isLocalEditableElement(activeEl)
+      );
 
       const knownOs = flavorInfoRef.current?.os_platform;
       const isDesktopOs = knownOs
@@ -11075,9 +11116,271 @@ export default function App() {
   );
   triggerZeroFrameRelayFailoverRef.current = triggerZeroFrameRelayFailover;
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onRouteOverrideChanged = () => {
+      setDeviceRouteOverrideRev((n) => n + 1);
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === null || ev.key === DEVICE_ROUTE_MODE_STORAGE_KEY) {
+        setDeviceRouteOverrideRev((n) => n + 1);
+      }
+    };
+    window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteOverrideChanged);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteOverrideChanged);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const isForceRelayEnforcedForHost = useCallback((hostId: string | null | undefined): boolean => {
+    const trimmed = hostId?.trim() ?? "";
+    const deviceOverride = trimmed ? resolveDeviceRouteModeOverrideForConnect(trimmed) : null;
+    if (deviceOverride === "force_relay") return true;
+    if (deviceOverride === "p2p_first") return false;
+    return connectionRouteModeRef.current === "force_relay";
+  }, []);
+
+  const activeHostForceRelay = useMemo(() => {
+    void deviceRouteOverrideRev;
+    void connectionRouteMode;
+    return isForceRelayEnforcedForHost(activeHostId);
+  }, [activeHostId, connectionRouteMode, deviceRouteOverrideRev, isForceRelayEnforcedForHost]);
+
+  const routeModeReconnectBusyRef = useRef<boolean>(false);
+  const wolRefreshTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      for (const id of wolRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      wolRefreshTimersRef.current = [];
+    };
+  }, []);
+
+  const handleWolWakeSuccess = useCallback(
+    (_deviceId: string) => {
+      for (const id of wolRefreshTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      wolRefreshTimersRef.current = [];
+      const pollOnce = () => {
+        void refreshHosts();
+        if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
+          void remoteApi
+            .listCloudMeshNodes()
+            .then((nodes) => applyCloudNodeSources({ official: nodes }))
+            .catch(() => {});
+        }
+        if (privateCloudLatestRef.current?.enabled) {
+          void remoteApi
+            .listPrivateCloudPeers()
+            .then((nodes) => applyCloudNodeSources({ private: nodes }))
+            .catch(() => {});
+        }
+      };
+      for (const delayMs of [4000, 10000, 20000]) {
+        wolRefreshTimersRef.current.push(window.setTimeout(pollOnce, delayMs));
+      }
+    },
+    [applyCloudNodeSources, refreshHosts]
+  );
+
+  const handleReconnectWithRouteMode = useCallback(
+    (
+      deviceId: string,
+      nextMode: DeviceRouteModeOverride,
+      allowOfficialFallback = false
+    ) => {
+      const cleanId = deviceId.trim();
+      if (!cleanId) return;
+      setDeviceRouteModeOverride(cleanId, nextMode);
+      const modeLabel =
+        nextMode === "force_relay"
+          ? t("bento.routeModeForceRelay")
+          : nextMode === "p2p_first"
+          ? t("bento.routeModeP2p")
+          : t("bento.routeModeInherit");
+
+      const isCurrentlyConnected = hostsLatestRef.current.some(
+        (h) => h.host_id === cleanId && h.connected
+      );
+      if (!isCurrentlyConnected) {
+        showToast(t("bento.routeModeSavedToast"));
+        return;
+      }
+      if (routeModeReconnectBusyRef.current) {
+        return;
+      }
+
+      const runSwitch = async () => {
+        routeModeReconnectBusyRef.current = true;
+        stageReconnectingBusyRef.current = true;
+        try {
+          let matchedNode = cloudNodesLatestRef.current.find((n) => n.device_id === cleanId);
+          if (!matchedNode) {
+            const [officialNodes, privateNodes] = await Promise.all([
+              accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
+                ? remoteApi.listCloudMeshNodes().catch(() => [])
+                : Promise.resolve([]),
+              privateCloudLatestRef.current?.enabled
+                ? remoteApi.listPrivateCloudPeers().catch(() => [])
+                : Promise.resolve([]),
+            ]);
+            if (officialNodes.length > 0 || privateNodes.length > 0) {
+              applyCloudNodeSources({
+                ...(officialNodes.length > 0 ? { official: officialNodes } : {}),
+                ...(privateNodes.length > 0 ? { private: privateNodes } : {}),
+              });
+            }
+            matchedNode = [...officialNodes, ...privateNodes].find(
+              (n) => n.device_id === cleanId
+            );
+          }
+
+          if (!matchedNode) {
+            showToast(t("bento.routeModeCloudOnlyToast"));
+            return;
+          }
+
+          showToast(t("bento.routeModeSwitchingToast", { mode: modeLabel }));
+
+          const existingHost = hostsLatestRef.current.find((h) => h.host_id === cleanId);
+          const matchedBookmark = bookmarksLatestRef.current.find((b) => b.host_id === cleanId);
+          const savedPin =
+            (existingHost?.addr ? savedAddrPinsRef.current.get(existingHost.addr) : undefined) ??
+            savedAddrPinsRef.current.get(cleanId) ??
+            (matchedBookmark?.addr
+              ? savedAddrPinsRef.current.get(matchedBookmark.addr)
+              : undefined) ??
+            matchedBookmark?.security_pin ??
+            (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
+
+          const effectiveOverride = nextMode === "inherit" ? null : nextMode;
+          const nextView = await remoteApi.smartConnectMeshNode(
+            matchedNode,
+            savedPin,
+            selectedSelfHostedLatestRef.current || null,
+            selectedOfficialLatestRef.current || null,
+            true,
+            false,
+            allowOfficialFallback,
+            effectiveOverride
+          );
+          if (!nextView || !nextView.connected) {
+            return;
+          }
+          if (nextView.transport_kind) {
+            liveTransportKindRef.current = nextView.transport_kind;
+          }
+          setHosts((prev) => {
+            const idx = prev.findIndex((h) => h.host_id === nextView.host_id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = nextView;
+              return next;
+            }
+            return [...prev, nextView];
+          });
+          const curActiveHost = activeHostObjRef.current;
+          if (curActiveHost?.host_id === nextView.host_id) {
+            const resolvedTarget =
+              (activeTargetIdRef.current
+                ? nextView.targets.find((tg) => tg.id === activeTargetIdRef.current)
+                : undefined) ??
+              nextView.targets[0] ??
+              activeTargetObjRef.current;
+            if (resolvedTarget) {
+              setRetainedStage((prev) =>
+                prev && prev.host.host_id === nextView.host_id
+                  ? { host: nextView, target: resolvedTarget }
+                  : prev
+              );
+            }
+            const tid = resolvedTarget?.id ?? activeTargetIdRef.current;
+            if (tid) {
+              const qCfg = latestQualityConfigRef.current;
+              const rawFps = Math.max(
+                15,
+                qCfg.targetStreamFps ||
+                  resolvedTarget?.refresh_rate ||
+                  activeTargetRefreshRef.current ||
+                  60
+              );
+              const reqFps =
+                qCfg.userStreamFps == null
+                  ? Math.min(rawFps, (nextView.rtt_ms ?? 0) >= 150 ? 30 : 60)
+                  : rawFps;
+              const isAndroidOrWin =
+                typeof navigator !== "undefined" &&
+                /(?:Android|Windows)/i.test(navigator.userAgent);
+              const preferH264 = Boolean(
+                h264CodecRef.current && !h264RuntimeFailedRef.current
+              );
+              const preferHevc = Boolean(
+                !isAndroidOrWin &&
+                  preferH264 &&
+                  h264CodecRef.current?.hevcCodec &&
+                  !hevcRuntimeFailedRef.current
+              );
+              subscribedHostInWindowRef.current = nextView.host_id;
+              activeStreamTargetIdInSessionRef.current = tid;
+              lastSeqRef.current = 0;
+              latestBackendFrameSeqRef.current = 0;
+              activeH264DecoderRef.current?.resetForResubscribe();
+              await remoteApi
+                .subscribeRemoteStream(
+                  nextView.host_id,
+                  tid,
+                  reqFps,
+                  preferH264,
+                  preferHevc,
+                  isDedicatedSlotWindowRef.current
+                )
+                .catch(() => {});
+            }
+            setStreamStale(false);
+            setStreamReconnectNonce((n) => n + 1);
+            if (nextMode !== "force_relay" && nextView.transport_kind !== "direct_p2p") {
+              setSilentUpgradeEpoch((n) => n + 1);
+            }
+          }
+          void refreshHosts();
+          showToast(t("bento.routeModeSwitchedToast", { mode: modeLabel }));
+        } catch (err) {
+          const fb = parseFallbackConsentError(err);
+          if (fb && !allowOfficialFallback) {
+            setFallbackConsentPrompt({
+              relayName: fb.relayName,
+              detail: fb.detail,
+              targetLabel: cleanId,
+              onApproveOnce: () => {
+                handleReconnectWithRouteMode(cleanId, nextMode, true);
+              },
+            });
+            return;
+          }
+          showToast(localizeRemoteError(err, t));
+        } finally {
+          routeModeReconnectBusyRef.current = false;
+          stageReconnectingBusyRef.current = false;
+        }
+      };
+
+      void runSwitch();
+    },
+    [applyCloudNodeSources, refreshHosts, showToast, t]
+  );
+
   const triggerSilentDirectUpgrade = useCallback(
     (nicChanged: boolean) => {
       if (!activeHostId || !activeHostConnected || stageReconnectingBusyRef.current) {
+        return;
+      }
+      const forceSafeRelay = isForceRelayEnforcedForHost(activeHostId);
+      if (forceSafeRelay) {
         return;
       }
       if (!nicChanged && isZeroFrameRelayFailoverActive(activeHostId)) {
@@ -11100,7 +11403,7 @@ export default function App() {
       const savedPin =
         (activeHostAddr ? savedAddrPinsRef.current.get(activeHostAddr) : undefined) ?? null;
       void remoteApi
-        .trySilentUpgradeConnection(activeHostId, savedPin, false, nicChanged)
+        .trySilentUpgradeConnection(activeHostId, savedPin, forceSafeRelay, nicChanged)
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
             const prevKind = liveTransportKindRef.current;
@@ -11130,18 +11433,28 @@ export default function App() {
           }
         });
     },
-    [activeHostId, activeHostConnected, activeHostAddr, refreshHosts, showToast, t]
+    [
+      activeHostId,
+      activeHostConnected,
+      activeHostAddr,
+      isForceRelayEnforcedForHost,
+      refreshHosts,
+      showToast,
+      t,
+    ]
   );
   triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
   // Silent Relay -> Direct P2P / LAN background promotion with fast initial probe + progressive backoff (`1.6s -> 6s -> 15s -> 35s -> 90s`).
-  // Skips polling entirely when `transportKind === "direct_p2p"`, and resets immediately when `local_nic_hash` changes.
+  // Skips polling entirely when `transportKind === "direct_p2p"` or when Force-Relay is active (global or per-device),
+  // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
     if (
       !(windowDocVisible || inSystemPip) ||
       !activeHostId ||
       !activeHostConnected ||
-      activeHostTransport === "direct_p2p"
+      activeHostTransport === "direct_p2p" ||
+      activeHostForceRelay
     ) {
       return;
     }
@@ -11151,12 +11464,24 @@ export default function App() {
     let step = 0;
 
     const scheduleNext = () => {
-      if (cancelled || liveTransportKindRef.current === "direct_p2p") return;
+      if (
+        cancelled ||
+        liveTransportKindRef.current === "direct_p2p" ||
+        isForceRelayEnforcedForHost(activeHostId)
+      ) {
+        return;
+      }
       const waitMs =
         SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)];
       step += 1;
       timer = window.setTimeout(() => {
-        if (cancelled || liveTransportKindRef.current === "direct_p2p") return;
+        if (
+          cancelled ||
+          liveTransportKindRef.current === "direct_p2p" ||
+          isForceRelayEnforcedForHost(activeHostId)
+        ) {
+          return;
+        }
         triggerSilentDirectUpgrade(false);
         scheduleNext();
       }, waitMs);
@@ -11173,7 +11498,9 @@ export default function App() {
     activeHostId,
     activeHostConnected,
     activeHostTransport,
+    activeHostForceRelay,
     silentUpgradeEpoch,
+    isForceRelayEnforcedForHost,
     triggerSilentDirectUpgrade,
   ]);
 
@@ -11204,8 +11531,10 @@ export default function App() {
             lastLocalNicHashRef.current = meta.local_nic_hash;
             if (prevHash !== 0 && prevHash !== meta.local_nic_hash) {
               zeroFrameRelayFailoverHostRef.current = null;
-              setSilentUpgradeEpoch((n) => n + 1);
-              triggerSilentDirectUpgradeRef.current?.(true);
+              if (!isForceRelayEnforcedForHost(activeHostId)) {
+                setSilentUpgradeEpoch((n) => n + 1);
+                triggerSilentDirectUpgradeRef.current?.(true);
+              }
             }
           }
           let targetsChanged = false;
@@ -13459,13 +13788,18 @@ export default function App() {
         }
 
         const beforeIds = new Set(hostView.targets.map((tg) => tg.id));
+        const savedVirtScale =
+          getSavedDisplaySystemScale(hostView.host_id, "", true)?.scalePercent ?? null;
+        const effVirtHiDpi =
+          savedVirtScale != null ? savedVirtScale > 100 : params.hiDpi;
         let updatedTargets = await remoteApi.createRemoteVirtualDisplay(
           hostView.host_id,
           params.width,
           params.height,
           params.refreshRate,
-          params.hiDpi,
-          t("secondDisplay.defaultDisplayName")
+          effVirtHiDpi,
+          t("secondDisplay.defaultDisplayName"),
+          savedVirtScale
         );
         if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
         const pickVirtualTarget = (list: RemoteTargetSummary[]) =>
@@ -14289,10 +14623,17 @@ export default function App() {
           .then(() => remoteApi.sendRemoteText(activeHost.host_id, `${pwd}\n`))
           .catch((e) => showToast(String(e)));
       }}
-      forceSafeRelay={false}
+      forceSafeRelay={activeHostForceRelay}
       onToggleForceSafeRelay={() => {
-        // Direct P2P is strictly enforced whenever available; manual switching to Official Relay is disabled.
+        if (!activeHost?.host_id) return;
+        const nextMode: DeviceRouteModeOverride = activeHostForceRelay
+          ? "p2p_first"
+          : "force_relay";
+        handleReconnectWithRouteMode(activeHost.host_id, nextMode);
       }}
+      onReconnectWithRouteMode={(devId, nextMode) =>
+        handleReconnectWithRouteMode(devId, nextMode)
+      }
       onEnterMiniWindow={() => {
         setCssRotated90(0);
         if (isAndroidMobile || isIosMobile) {
@@ -15307,7 +15648,7 @@ export default function App() {
                   },
                 });
               }
-              showToast(String(e));
+              showToast(localizeRemoteError(e, t));
             } finally {
               setConnecting(false);
             }
@@ -15829,7 +16170,7 @@ export default function App() {
             void remoteApi
               .connectPrivateCloudPeerId(digitsOnly, pinVal ?? null)
               .then((view) => activateConnectedHost(view, undefined, "window"))
-              .catch((e) => showToast(String(e)))
+              .catch((e) => showToast(localizeRemoteError(e, t)))
               .finally(() => setConnecting(false));
             return;
           }
@@ -16807,11 +17148,11 @@ export default function App() {
                 void remoteApi
                   .connectPrivateCloudPeerId(digitsOnly, nextPin)
                   .then((v) => activateConnectedHost(v, undefined, "window"))
-                  .catch((err) => showToast(String(err)));
+                  .catch((err) => showToast(localizeRemoteError(err, t)));
               },
             });
           }
-          showToast(String(e));
+          showToast(localizeRemoteError(e, t));
         })
         .finally(() => {
           if (mySeq === connectSeqRef.current) setConnecting(false);
@@ -16887,7 +17228,11 @@ export default function App() {
               >
                 <Copy />{t("desk.copyInvite")}
               </Button>
-              {!localCodeRaw && <p className="w-full text-xs leading-5 text-muted-foreground">{t("proHome.assistNeedPrivateOrLogin")}</p>}
+              {!localCodeRaw ? (
+                <p className="w-full text-xs leading-5 text-muted-foreground">{t("proHome.assistNeedPrivateOrLogin")}</p>
+              ) : !account?.signed_in && !privateCloud?.enabled ? (
+                <p className="w-full text-xs leading-5 text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
+              ) : null}
             </div>
             {agentHostStatus?.supported && (
               <>
@@ -17056,6 +17401,16 @@ export default function App() {
           privateCloud={privateCloud}
           effectiveSelfHostedRelayId={effectiveSelfHostedRelayId}
           selectedOfficialNodeId={selectedOfficialNodeId || null}
+          terminalHostId={
+            activeSection === "terminal"
+              ? (selectedHostObj ?? activeHost)?.host_id ?? pendingStageConnect?.hostId ?? null
+              : null
+          }
+          terminalTargetId={
+            activeSection === "terminal"
+              ? (selectedTargetObj ?? activeTarget)?.id ?? null
+              : null
+          }
           hosts={hosts}
           cloudNodes={cloudNodes}
           cloudNodesLoading={Boolean(
@@ -17256,6 +17611,10 @@ export default function App() {
           onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
           portMappingActiveCountByDevice={portMappingActiveCountByDevice}
           portMappingTotalActiveCount={portMappingTotalActiveCount}
+          onWakeSuccess={handleWolWakeSuccess}
+          onReconnectWithRouteMode={(devId, nextMode) =>
+            handleReconnectWithRouteMode(devId, nextMode)
+          }
         />
         {sharedModals}
       </div>

@@ -34,6 +34,10 @@ pub struct DesktopQrLoginChallengeView {
     pub trust_mode: String,
     pub idle_timeout_mins: u32,
     pub session: Option<AccountSessionView>,
+    #[serde(default)]
+    pub lan_only: bool,
+    #[serde(default)]
+    pub cloud_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +84,7 @@ pub struct ActiveOhosQrChallenge {
     pub trust_mode: DeviceTrustMode,
     pub idle_timeout_mins: u32,
     pub confirmed_login: Option<(CloudLoginResponse, Option<String>)>,
+    pub cloud_error: Option<String>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -252,17 +257,15 @@ pub async fn start_qr_challenge(
         apk_flavor: None,
         public_key_hex: pubkey_hex.clone(),
     };
-    let cloud_created = tokio::time::timeout(
-        Duration::from_millis(4500),
+    let (cloud_qr_id, cloud_secret, cloud_create_err) = match tokio::time::timeout(
+        Duration::from_millis(12_000),
         CloudClient::new(&resolved_cloud).qr_create(&create_req),
     )
     .await
-    .ok()
-    .and_then(|r| r.ok());
-
-    let (cloud_qr_id, cloud_secret) = match cloud_created {
-        Some(c) => (Some(c.qr_id), Some(c.secret)),
-        None => (None, None),
+    {
+        Ok(Ok(c)) => (Some(c.qr_id), Some(c.secret), None),
+        Ok(Err(e)) => (None, None, Some(e)),
+        Err(_) => (None, None, Some("cloud qr_create timed out".to_owned())),
     };
 
     let cloud_tail = if is_official_default_cloud_origin(&resolved_cloud) {
@@ -306,6 +309,13 @@ pub async fn start_qr_challenge(
     let expected_id = qr_id.clone();
     let expected_nonce = nonce.clone();
 
+    let is_lan_only = cloud_qr_id.as_ref().map(|c| c.is_empty()).unwrap_or(true);
+    let initial_cloud_error = if is_lan_only {
+        cloud_create_err.clone()
+    } else {
+        None
+    };
+
     if let Ok(mut slot) = shared_slot.lock() {
         *slot = Some(ActiveOhosQrChallenge {
             qr_id: qr_id.clone(),
@@ -321,6 +331,7 @@ pub async fn start_qr_challenge(
             trust_mode: DeviceTrustMode::Trusted,
             idle_timeout_mins: 30,
             confirmed_login: None,
+            cloud_error: initial_cloud_error.clone(),
             shutdown_tx,
         });
     }
@@ -449,6 +460,8 @@ pub async fn start_qr_challenge(
         trust_mode: "trusted".into(),
         idle_timeout_mins: 30,
         session: None,
+        lan_only: is_lan_only,
+        cloud_error: initial_cloud_error,
     })
 }
 
@@ -467,6 +480,8 @@ pub async fn poll_qr_challenge(
         mut idle_timeout_mins,
         mut ready_login,
         cloud_poll_info,
+        lan_only,
+        cloud_error,
     ) = {
         let Ok(mut g) = rt.qr_challenge.lock() else {
             return Err("qr lock poisoned".into());
@@ -482,6 +497,8 @@ pub async fn poll_qr_challenge(
                 trust_mode: "trusted".into(),
                 idle_timeout_mins: 30,
                 session: None,
+                lan_only: false,
+                cloud_error: None,
             });
         };
         if ch.qr_id != qr_id || ch.expires_at_ms <= now {
@@ -501,6 +518,8 @@ pub async fn poll_qr_challenge(
                 trust_mode: "trusted".into(),
                 idle_timeout_mins: 30,
                 session: None,
+                lan_only: false,
+                cloud_error: None,
             });
         }
         let cp = match (&ch.cloud_qr_id, &ch.cloud_secret) {
@@ -519,6 +538,8 @@ pub async fn poll_qr_challenge(
             ch.idle_timeout_mins,
             ch.confirmed_login.take(),
             cp,
+            ch.cloud_qr_id.is_none(),
+            ch.cloud_error.clone(),
         )
     };
 
@@ -532,7 +553,7 @@ pub async fn poll_qr_challenge(
             idle_timeout_mins: c_idle,
             login: c_login,
         })) = tokio::time::timeout(
-            Duration::from_millis(1500),
+            Duration::from_millis(5_000),
             CloudClient::new(&c_url).qr_status(&cid, &csec),
         )
         .await
@@ -583,6 +604,8 @@ pub async fn poll_qr_challenge(
             trust_mode: tm_str,
             idle_timeout_mins,
             session: Some(session),
+            lan_only: false,
+            cloud_error: None,
         });
     }
 
@@ -596,6 +619,8 @@ pub async fn poll_qr_challenge(
         trust_mode: tm_str,
         idle_timeout_mins,
         session: None,
+        lan_only,
+        cloud_error,
     })
 }
 
@@ -649,7 +674,7 @@ pub async fn scan_qr_login_uri(
             .unwrap_or(&info.cloud_url)
             .to_owned();
         match tokio::time::timeout(
-            Duration::from_millis(2500),
+            Duration::from_millis(8_000),
             CloudClient::new(&c_url).qr_scan(tok, &cid),
         )
         .await
@@ -690,6 +715,7 @@ pub async fn scan_qr_login_uri(
         }
     }
 
+    let mut lan_ok = false;
     if !info.lan_addrs.is_empty() && !nonce.is_empty() {
         let body = LanQrScanBody {
             id: info.qr_id.clone(),
@@ -699,9 +725,14 @@ pub async fn scan_qr_login_uri(
         };
         for addr in &info.lan_addrs {
             if post_lan_json(addr, "/qr/scan", &body, 900).await {
+                lan_ok = true;
                 break;
             }
         }
+    }
+
+    if info.cloud_qr_id.is_none() && !lan_ok {
+        return Err("该二维码为仅局域网模式（远程电脑生成二维码时未能连接云端），当前鸿蒙设备与电脑不在同一局域网无法完成扫码。请检查远程电脑网络并刷新二维码后重试。".into());
     }
 
     Ok(info)
@@ -741,21 +772,31 @@ pub async fn confirm_qr_login_uri(
     let clamped_idle = idle_timeout_mins.clamp(5, 720);
 
     let mut cloud_confirmed = false;
+    let mut cloud_err: Option<String> = None;
     if let (Some(cid), Some(tok)) = (info.cloud_qr_id.as_deref(), acc.access_token.as_deref()) {
         let c_url = acc.cloud_url.as_deref().unwrap_or(&info.cloud_url);
-        if CloudClient::new(c_url)
-            .qr_confirm(
+        match tokio::time::timeout(
+            Duration::from_millis(10_000),
+            CloudClient::new(c_url).qr_confirm(
                 tok,
                 cid,
                 &CloudQrConfirmRequest {
                     trust_mode: mode_enum,
                     idle_timeout_mins: clamped_idle,
                 },
-            )
-            .await
-            .is_ok()
+            ),
+        )
+        .await
         {
-            cloud_confirmed = true;
+            Ok(Ok(())) => {
+                cloud_confirmed = true;
+            }
+            Ok(Err(err)) => {
+                cloud_err = Some(err);
+            }
+            Err(_) => {
+                cloud_err = Some("qr_confirm timed out".to_owned());
+            }
         }
     }
 
@@ -778,6 +819,8 @@ pub async fn confirm_qr_login_uri(
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
+                    wol_macs: Vec::new(),
+                    wol_broadcast_addrs: Vec::new(),
                     requires_pin: false,
                     targets: Vec::new(),
                     ext: kuku_proto::KrpExtBag::new(),
@@ -882,8 +925,13 @@ pub async fn confirm_qr_login_uri(
     }
 
     if !cloud_confirmed && !lan_confirmed {
+        if let Some(ref err) = cloud_err {
+            return Err(format!(
+                "扫码确认失败（{err}），请确保鸿蒙设备与云端连接正常，并在电脑端刷新二维码重试"
+            ));
+        }
         return Err(
-            "扫码确认失败：请确保鸿蒙设备与电脑处于同一局域网或云端连接正常，并在电脑端刷新二维码重试"
+            "该二维码为仅局域网模式（远程电脑生成二维码时未能连接云端），当前鸿蒙设备与电脑不在同一局域网。请检查远程电脑网络并刷新二维码后重试。"
                 .into(),
         );
     }

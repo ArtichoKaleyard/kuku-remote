@@ -479,7 +479,7 @@ pub struct LocalAgentHostBackend {
     desktop_input_state: Mutex<DesktopInputState>,
     desktop_last_poll_ms: AtomicU64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    desktop_active_display: RwLock<Option<String>>,
+    desktop_active_display: RwLock<Option<(String, u64)>>,
     ui_port: RwLock<Option<Arc<dyn crate::ui_port::UiPort>>>,
     self_weak: RwLock<Option<Weak<LocalAgentHostBackend>>>,
     cloud_base_url: RwLock<String>,
@@ -1572,6 +1572,7 @@ impl LocalAgentHostBackend {
                 }
             }
         }
+        self.sync_desktop_power_keepawake();
         self.notify_guard_ui_changed();
         removed_ids.len()
     }
@@ -1606,6 +1607,39 @@ impl LocalAgentHostBackend {
         self.persist_security_settings();
         self.invalidate_desktop_caps_cache();
         self.notify_guard_ui_changed();
+    }
+
+    fn sync_desktop_power_keepawake(&self) {
+        if self.is_desktop_host() {
+            let listening = !self.is_shield_paused() && self.krp_port() > 0;
+            let active_count = self.active_controller_count();
+            desktop_host::sync_host_power_keepawake(listening, active_count);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ensure_desktop_display_capture_started(
+        &self,
+        mon: &DesktopMonitorInfo,
+        require_non_zero_seq: bool,
+    ) {
+        let need_start = self
+            .desktop_active_display
+            .read()
+            .ok()
+            .is_none_or(|g| {
+                g.as_ref()
+                    .is_none_or(|(id, nid)| id != &mon.id || *nid != mon.native_id)
+            })
+            || (require_non_zero_seq
+                && desktop_host::latest_capture_seq() == 0
+                && desktop_host::latest_h264_seq() == 0);
+        if need_start
+            && desktop_host::ensure_capture_started(mon, mon.refresh_rate.clamp(30, 144))
+            && let Ok(mut g) = self.desktop_active_display.write()
+        {
+            *g = Some((mon.id.clone(), mon.native_id));
+        }
     }
 
     pub fn active_controller_count(&self) -> usize {
@@ -2121,6 +2155,7 @@ impl LocalAgentHostBackend {
                 if self.os_platform == "ios" {
                     unsafe { kuku_ios_set_background_host_keepalive(1) };
                 }
+                self.sync_desktop_power_keepawake();
                 return existing_port;
             }
         }
@@ -2186,6 +2221,7 @@ impl LocalAgentHostBackend {
         }
         self.krp_port.store(port, Ordering::SeqCst);
         self.shield_paused.store(false, Ordering::SeqCst);
+        self.sync_desktop_power_keepawake();
         #[cfg(target_os = "ios")]
         if port > 0 && self.os_platform == "ios" {
             unsafe { kuku_ios_set_background_host_keepalive(1) };
@@ -2204,6 +2240,7 @@ impl LocalAgentHostBackend {
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
         }
+        self.sync_desktop_power_keepawake();
         #[cfg(target_os = "ios")]
         if self.os_platform == "ios" {
             unsafe { kuku_ios_set_background_host_keepalive(0) };
@@ -2282,6 +2319,7 @@ impl LocalAgentHostBackend {
                 *g = None;
             }
         }
+        self.sync_desktop_power_keepawake();
         self.notify_guard_ui_changed();
     }
 
@@ -2348,6 +2386,7 @@ impl LocalAgentHostBackend {
             }
         }
         self.stop_lan_listener();
+        self.sync_desktop_power_keepawake();
         self.notify_guard_ui_changed();
     }
 
@@ -3492,6 +3531,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }],
                     current_hi_dpi: false,
                     supports_hi_dpi: false,
+                    current_scale_percent: None,
+                    recommended_scale_percent: None,
+                    scale_options: Vec::new(),
                 });
             }
             return desktop_host::list_monitor_display_modes(&mon);
@@ -3514,6 +3556,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }],
             current_hi_dpi: false,
             supports_hi_dpi: false,
+            current_scale_percent: None,
+            recommended_scale_percent: None,
+            scale_options: Vec::new(),
         })
     }
 
@@ -3524,7 +3569,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         height: u32,
         hi_dpi: Option<bool>,
     ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
-        self.set_display_resolution_with_scope(target_id, width, height, hi_dpi, false)
+        self.set_display_resolution_with_options(target_id, width, height, hi_dpi, false, None)
     }
 
     fn set_display_resolution_with_scope(
@@ -3535,6 +3580,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         hi_dpi: Option<bool>,
         permanent: bool,
     ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+        self.set_display_resolution_with_options(
+            target_id,
+            width,
+            height,
+            hi_dpi,
+            permanent,
+            None,
+        )
+    }
+
+    fn set_display_resolution_with_options(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        permanent: bool,
+        scale_percent: Option<u32>,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         if !self.is_desktop_host() {
             return Err("移动端被控设备不支持修改物理屏幕分辨率，请使用画质档位调节清晰度".into());
         }
@@ -3544,10 +3608,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let mon = self
             .resolve_desktop_monitor(target_id)
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
-        let is_pure_hidpi_toggle =
-            width == 0 || height == 0 || (width == mon.width && height == mon.height);
-        let applied =
-            desktop_host::set_monitor_display_resolution(&mon, width, height, hi_dpi, permanent)?;
+        let is_pure_hidpi_toggle = scale_percent.is_none()
+            && (width == 0 || height == 0 || (width == mon.width && height == mon.height));
+        let applied = desktop_host::set_monitor_display_resolution(
+            &mon,
+            width,
+            height,
+            hi_dpi,
+            permanent,
+            scale_percent,
+        )?;
         // Force fresh capture pipeline re-sync at the newly applied resolution
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -3577,6 +3647,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         hi_dpi: bool,
         name: Option<&str>,
     ) -> Result<String, String> {
+        self.create_virtual_display_with_scale(width, height, refresh_rate, hi_dpi, name, None)
+    }
+
+    fn create_virtual_display_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: bool,
+        name: Option<&str>,
+        scale_percent: Option<u32>,
+    ) -> Result<String, String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
         }
@@ -3589,6 +3671,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             refresh_rate.clamp(30, 144),
             hi_dpi,
             name,
+            scale_percent,
         )?;
         self.invalidate_desktop_caps_cache();
         desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
@@ -3612,7 +3695,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .desktop_active_display
                 .read()
                 .ok()
-                .is_some_and(|g| g.as_deref() == Some(target_id) || target_id == "all");
+                .is_some_and(|g| {
+                    target_id == "all"
+                        || g.as_ref().is_some_and(|(id, _)| id == target_id)
+                });
             if active_matches {
                 desktop_host::stop_capture();
                 if let Ok(mut g) = self.desktop_active_display.write() {
@@ -3687,6 +3773,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             list.retain(|s| s.session_id != session_id);
             list.push(entry.clone());
         }
+        self.sync_desktop_power_keepawake();
         kuku_remote::append_security_audit_record(
             &self.host_data_dir,
             "session_connected",
@@ -3735,6 +3822,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             list.retain(|s| s.session_id != session_id);
             became_empty = list.is_empty();
         }
+        self.sync_desktop_power_keepawake();
         let owned_vds: Vec<String> = if let Ok(mut vd_map) = self.session_virtual_displays.write() {
             let removed = vd_map.remove(session_id).unwrap_or_default();
             if became_empty {
@@ -3785,6 +3873,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let run_cleanup = move || {
                 desktop_host::stop_capture();
                 if became_empty {
+                    if !cfg!(test) {
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                    }
                     let still_empty = self_arc
                         .as_ref()
                         .map(|b| {
@@ -4738,18 +4829,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     // Zero-copy SCStream -> VideoToolbox H.264 is active; avoid falling back to RGBA path.
                     return None;
                 }
-                let need_start = self
-                    .desktop_active_display
-                    .read()
-                    .ok()
-                    .map(|g| g.as_deref() != Some(mon.id.as_str()))
-                    .unwrap_or(true)
-                    || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
-                if need_start
-                    && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-                    && let Ok(mut g) = self.desktop_active_display.write() {
-                        *g = Some(mon.id.clone());
-                    }
+                self.ensure_desktop_display_capture_started(&mon, true);
                 let seq = desktop_host::latest_capture_seq();
                 return if seq > 0 { Some(seq) } else { None };
             }
@@ -4790,18 +4870,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     handle_macos_screen_capture_denied("latest_rgba_frame");
                     return None;
                 }
-                let need_start = self
-                    .desktop_active_display
-                    .read()
-                    .ok()
-                    .map(|g| g.as_deref() != Some(mon.id.as_str()))
-                    .unwrap_or(true)
-                    || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
-                if need_start
-                    && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-                    && let Ok(mut g) = self.desktop_active_display.write() {
-                        *g = Some(mon.id.clone());
-                    }
+                self.ensure_desktop_display_capture_started(&mon, true);
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 if let Some((w, h, seq, rgba)) = desktop_host::take_captured_rgba(cur_seq) {
                     let frame = (w, h, seq, 0u16, Arc::new(rgba));
@@ -4907,17 +4976,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
-            let need_start = self
-                .desktop_active_display
-                .read()
-                .ok()
-                .map(|g| g.as_deref() != Some(mon.id.as_str()))
-                .unwrap_or(true);
-            if need_start
-                && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-                && let Ok(mut g) = self.desktop_active_display.write() {
-                    *g = Some(mon.id.clone());
-                }
+            self.ensure_desktop_display_capture_started(&mon, false);
             if let Some((is_hevc, w, h, seq, is_key, annex_b)) =
                 desktop_host::take_captured_video(after_seq)
             {
@@ -5438,7 +5497,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(not(target_os = "ios"))]
         {
-            crate::ota_updater::is_split_ota_allowed() && !crate::ota_updater::is_community_build()
+            crate::ota_updater::split_ota_enabled() && !crate::ota_updater::is_community_build()
         }
     }
 

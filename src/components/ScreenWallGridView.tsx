@@ -963,7 +963,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                     {supportsTerminal && (
                       <Button
                         type="button"
-                        size="icon-sm" variant="ghost"
+                        size="sm" variant="ghost"
                         disabled={tile.state !== "live" || !tile.host || !tile.target}
                         title={t("wall.openTerminalBtn")}
                         aria-label={t("wall.openTerminalBtn")}
@@ -994,7 +994,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                     {tile.state === "live" && tile.host && tile.target && (
                       <Button
                         type="button"
-                        size="icon-sm" variant="ghost"
+                        size="sm" variant="ghost"
                         title={t("wall.openTransferBtn")}
                         aria-label={t("wall.openTransferBtn")}
                         onClick={() =>
@@ -1021,7 +1021,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                     {supportsVmLifecycle && tile.host && tile.target && (
                       <Button
                         type="button"
-                        size="icon-sm" variant="ghost"
+                        size="sm" variant="ghost"
                         title={
                           tile.state === "live"
                             ? t("wall.stopVmBtn")
@@ -1069,7 +1069,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                         <>
                           <Button
                             type="button"
-                            size="icon-sm" variant="ghost"
+                            size="sm" variant="ghost"
                             title={t("wall.blackoutBtn")}
                             aria-label={t("wall.blackoutBtn")}
                             onClick={() =>
@@ -1098,7 +1098,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
 
                           <Button
                             type="button"
-                            size="icon-sm" variant="ghost"
+                            size="sm" variant="ghost"
                             title={t("wall.wakeBtn")}
                             aria-label={t("wall.wakeBtn")}
                             onClick={() =>

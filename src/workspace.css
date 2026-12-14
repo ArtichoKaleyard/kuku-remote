@@ -922,10 +922,10 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   -webkit-backdrop-filter: none; backdrop-filter: none;
 }
 .kr-kuku-kbd-dock .kr-kuku-kbd-header { padding-inline: 8px; gap: 8px; border-color: var(--border); }
-.kr-kuku-kbd-dock .kr-kuku-kbd-tabs { min-width: 0; padding: 0; gap: 6px; justify-content: flex-start; }
+.kr-kuku-kbd-dock .kr-kuku-kbd-tabs { min-width: 0; padding: 0; gap: 4px; justify-content: flex-start; }
 .kr-kuku-kbd-dock .kr-kuku-kbd-tab {
-  min-width: 0; height: 32px; padding: 0 10px; color: var(--muted-foreground);
-  font-size: 13px; font-weight: 500; border-radius: var(--radius-md);
+  min-width: 0; height: 32px; padding: 0 8px; color: var(--muted-foreground);
+  font-size: 13px; font-weight: 500; border-radius: var(--radius-md); white-space: nowrap;
 }
 .kr-kuku-kbd-dock .kr-kuku-kbd-tab.active {
   color: var(--foreground); background: var(--background); box-shadow: var(--shadow-sm);
@@ -952,12 +952,18 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 .kr-kuku-kbd-dock .kr-kuku-pckey-top { color: var(--muted-foreground); }
 .kr-kuku-kbd-dock .kr-kuku-pckey:active .kr-kuku-pckey-top { color: inherit; }
-.kr-kuku-kbd-dock .kr-kuku-page-dots { padding-top: 0; gap: 4px; }
-.kr-kuku-kbd-dock .kr-kuku-page-dot {
-  padding: 0 10px; width: auto; min-width: 64px; height: 28px; border-radius: var(--radius-md);
-  color: var(--muted-foreground); background: transparent; font-size: 12px;
+.kr-kuku-kbd-dock .kr-kuku-page-dots { padding: 6px 8px 6px; gap: 10px; }
+.kr-kuku-kbd-dock :is(.kr-kuku-page-dot, .kr-kuku-page-tab) {
+  flex: 1 1 0; max-width: 180px; min-width: 96px; min-height: 36px; height: 36px;
+  padding: 0 16px; border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  color: var(--muted-foreground); background: transparent;
+  font-size: 13px; font-weight: 600; white-space: nowrap;
 }
-.kr-kuku-kbd-dock .kr-kuku-page-dot.active { color: var(--foreground); background: var(--background); }
+.kr-kuku-kbd-dock :is(.kr-kuku-page-dot, .kr-kuku-page-tab).active {
+  color: var(--foreground); background: var(--background);
+  border-color: var(--input); box-shadow: var(--shadow-sm);
+}
 .kr-kuku-kbd-dock button:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 
 

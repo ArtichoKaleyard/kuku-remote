@@ -123,7 +123,7 @@ pub fn stash_punched_client_socket_with_token(
     let pool = PUNCHED_CLIENT_SOCKETS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut g) = pool.lock() {
         g.retain(|(p, _, _, ts)| *p != peer && ts.elapsed() < Duration::from_secs(12));
-        if g.len() >= 32 {
+        if g.len() >= 64 {
             g.remove(0);
         }
         g.push((peer, sock, punch_token, Instant::now()));
@@ -137,6 +137,16 @@ pub fn take_punched_client_socket(peer: SocketAddr) -> Option<Arc<UdpSocket>> {
 pub fn take_punched_client_socket_with_token(
     peer: SocketAddr,
 ) -> Option<(Arc<UdpSocket>, Option<u64>)> {
+    let (sock, tok, _) = take_punched_client_socket_with_siblings(peer)?;
+    Some((sock, tok))
+}
+
+/// Takes the pre-punched socket for `peer` along with any distinct simultaneous `punch_ready`
+/// sibling targets sharing the exact same `Arc<UdpSocket>` so the caller probes all sibling
+/// targets over the punched 4-tuple without letting a secondary dialer lose the NAT pinhole.
+pub(crate) fn take_punched_client_socket_with_siblings(
+    peer: SocketAddr,
+) -> Option<(Arc<UdpSocket>, Option<u64>, Vec<SocketAddr>)> {
     let pool = PUNCHED_CLIENT_SOCKETS.get()?;
     let mut g = pool.lock().ok()?;
     g.retain(|(_, _, _, ts)| ts.elapsed() < Duration::from_secs(12));
@@ -145,11 +155,24 @@ pub fn take_punched_client_socket_with_token(
         .position(|(p, _, _, _)| *p == peer)
         .or_else(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))?;
     let (_, taken, tok, _) = g.remove(pos);
-    // Never hand the same underlying kernel UDP socket to two concurrent stream dialers
-    // (e.g. primary STUN port + stride prediction), preventing a secondary task from overwriting
-    // `UdpSocket::connect(peer_addr)` on the primary task's live socket.
+    let mut siblings: Vec<SocketAddr> = Vec::new();
+    // Collect distinct sibling endpoints that share `taken` (prioritizing non-neighbor targets
+    // outside `peer.port() ± 2`) before clearing `taken` entries from the pool so two tasks
+    // never race on `recv_from`/`connect` of the same underlying kernel UDP socket.
+    for (p, s, _, _) in g.iter() {
+        if Arc::ptr_eq(s, &taken)
+            && *p != peer
+            && !(p.ip() == peer.ip() && (i32::from(p.port()) - i32::from(peer.port())).abs() <= 2)
+            && !siblings.contains(p)
+        {
+            siblings.push(*p);
+            if siblings.len() >= 12 {
+                break;
+            }
+        }
+    }
     g.retain(|(_, s, _, _)| !Arc::ptr_eq(s, &taken));
-    Some((taken, tok))
+    Some((taken, tok, siblings))
 }
 
 #[allow(clippy::type_complexity)]
@@ -1096,12 +1119,14 @@ pub async fn connect_udp_reliable_stream(
     if let Some((mux, punch_tok)) = take_punched_mux_client(peer_addr) {
         return connect_udp_reliable_stream_over_mux(mux, peer_addr, punch_tok, timeout).await;
     }
-    let (sock, used_punched_sock, expected_punch_token) =
-        if let Some((punched, punch_tok)) = take_punched_client_socket_with_token(peer_addr) {
+    let (sock, used_punched_sock, expected_punch_token, sibling_peers) =
+        if let Some((punched, punch_tok, siblings)) =
+            take_punched_client_socket_with_siblings(peer_addr)
+        {
             // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
             // never drops incoming `UDP_PKT_HOLE_PUNCH` / `SYN-ACK` packets from port-stride `prflx`
             // NAT ports and `send_to` can probe `+1/-1/+2` neighbor ports from the exact punched port!
-            (punched, true, punch_tok)
+            (punched, true, punch_tok, siblings)
         } else {
         let domain = if peer_addr.is_ipv6() {
             socket2::Domain::IPV6
@@ -1123,7 +1148,7 @@ pub async fn connect_udp_reliable_stream(
         let mut bound_phys = false;
         if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::ws::is_public_unicast_ipv4(v4) {
+                if crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_if_tun_active()
                 } else {
                     None
@@ -1160,7 +1185,7 @@ pub async fn connect_udp_reliable_stream(
         crate::udp_fast::tune_udp_socket_buffers(&std_udp);
         std_udp.set_nonblocking(true)?;
         let tok_udp = UdpSocket::from_std(std_udp)?;
-        (Arc::new(tok_udp), false, None)
+        (Arc::new(tok_udp), false, None, Vec::new())
     };
 
     let mut conn_id = rand::random::<u64>();
@@ -1185,20 +1210,27 @@ pub async fn connect_udp_reliable_stream(
         if sock.send_to(&syn, latched_peer).await.is_err() {
             let _ = sock.send(&syn).await;
         }
-        // Probe immediate port-stride neighbors (`+1, -1, +2`) from the exact same punched socket
-        // until a live `prflx` responder port latches!
-        if allow_stride_probes && !prflx_latched && cookie.is_none() {
+        // Probe immediate port-stride neighbors (`+1, -1, +2`) AND any simultaneous `punch_ready`
+        // sibling candidates sharing the punched socket until a live responder latches!
+        if (allow_stride_probes || !sibling_peers.is_empty()) && !prflx_latched && cookie.is_none()
+        {
             let punch_probe = build_hole_punch_probe_with_token(
                 conn_id,
                 expected_punch_token.unwrap_or(0),
             );
-            for delta in [1i32, -1i32, 2i32, -2i32] {
-                let cand_port = i32::from(peer_addr.port()) + delta;
-                if (1024..=65535).contains(&cand_port) {
-                    let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
-                    let _ = sock.send_to(&punch_probe, neighbor).await;
-                    let _ = sock.send_to(&syn, neighbor).await;
+            if allow_stride_probes {
+                for delta in [1i32, -1i32, 2i32, -2i32] {
+                    let cand_port = i32::from(peer_addr.port()) + delta;
+                    if (1024..=65535).contains(&cand_port) {
+                        let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
+                        let _ = sock.send_to(&punch_probe, neighbor).await;
+                        let _ = sock.send_to(&syn, neighbor).await;
+                    }
                 }
+            }
+            for &sib in &sibling_peers {
+                let _ = sock.send_to(&punch_probe, sib).await;
+                let _ = sock.send_to(&syn, sib).await;
             }
         }
         let step_wait = Duration::from_millis(if cookie.is_some() { 55 } else { 45 })
@@ -1239,8 +1271,9 @@ pub async fn connect_udp_reliable_stream(
                 }
                 continue;
             }
-            let ip_matches =
-                src.ip() == peer_addr.ip() || (prflx_latched && src.ip() == latched_peer.ip());
+            let ip_matches = src.ip() == peer_addr.ip()
+                || (prflx_latched && src.ip() == latched_peer.ip())
+                || sibling_peers.iter().any(|s| s.ip() == src.ip());
             if !ip_matches {
                 continue;
             }
@@ -2006,5 +2039,73 @@ mod tests {
                 "truncated {len}-byte hole punch probe must safely return None without panicking"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn punched_socket_probes_simultaneous_sibling_target_without_losing_pinhole() {
+        let host_sock = Arc::new(
+            UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host sibling socket"),
+        );
+        let real_host_addr = host_sock.local_addr().unwrap();
+        let dead_port = if real_host_addr.port() > 20000 {
+            real_host_addr.port() - 500
+        } else {
+            real_host_addr.port() + 500
+        };
+        let dead_cand = SocketAddr::new(real_host_addr.ip(), dead_port);
+
+        let punch_sock = Arc::new(
+            UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind controller punched socket"),
+        );
+        let punch_local_port = punch_sock.local_addr().unwrap().port();
+        let token = 0x55AA_66BB_77CC_88DDu64;
+        stash_punched_client_socket_with_token(dead_cand, Arc::clone(&punch_sock), Some(token));
+        stash_punched_client_socket_with_token(
+            real_host_addr,
+            Arc::clone(&punch_sock),
+            Some(token),
+        );
+
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let host_sock_rx = Arc::clone(&host_sock);
+        let acceptor_rx = Arc::clone(&acceptor);
+        let rx_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                if let Ok((n, src)) = host_sock_rx.recv_from(&mut buf).await {
+                    acceptor_rx.handle_datagram(&buf[..n], src, &host_sock_rx);
+                }
+            }
+        });
+        let echo_task = tokio::spawn(async move {
+            let (mut h_stream, peer) = accept_rx.recv().await.expect("accept sibling stream");
+            assert_eq!(
+                peer.port(),
+                punch_local_port,
+                "host must observe connection from the exact punched local port"
+            );
+            let mut buf = [0u8; 64];
+            let n = h_stream.read(&mut buf).await.unwrap();
+            h_stream.write_all(&buf[..n]).await.unwrap();
+            h_stream.shutdown().await.unwrap();
+        });
+
+        // Dial the unreachable candidate #1; punched socket must still probe sibling candidate #2!
+        let mut c_stream = connect_udp_reliable_stream(dead_cand, Duration::from_secs(2))
+            .await
+            .expect("sibling target on shared punched socket must complete handshake");
+        assert_eq!(c_stream.peer_addr, real_host_addr);
+        c_stream.write_all(b"sibling-punch-ok").await.unwrap();
+        c_stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        c_stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"sibling-punch-ok");
+
+        echo_task.await.unwrap();
+        rx_task.abort();
     }
 }

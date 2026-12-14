@@ -2791,14 +2791,12 @@ impl KrpRemoteClient {
             });
             match resolved_ip {
                 Some(std::net::IpAddr::V4(v4)) => {
-                    v4.is_loopback()
-                        || crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                    v4.is_loopback() || crate::discovery::is_ipv4_on_local_lan(v4)
                 }
                 Some(std::net::IpAddr::V6(v6)) => {
                     if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                         mapped_v4.is_loopback()
-                            || crate::discovery::find_local_physical_lan_bind_v4(mapped_v4)
-                                .is_some()
+                            || crate::discovery::is_ipv4_on_local_lan(mapped_v4)
                     } else {
                         v6.is_loopback()
                             || crate::discovery::is_endpoint_on_local_lan(host_str, false)
@@ -5438,6 +5436,9 @@ impl KrpRemoteClient {
                 modes,
                 current_hi_dpi,
                 supports_hi_dpi,
+                current_scale_percent,
+                recommended_scale_percent,
+                scale_options,
                 ..
             } => Ok(kuku_proto::DisplayModesSnapshot {
                 current,
@@ -5445,6 +5446,9 @@ impl KrpRemoteClient {
                 modes,
                 current_hi_dpi,
                 supports_hi_dpi,
+                current_scale_percent,
+                recommended_scale_percent,
+                scale_options,
             }),
             KrpRpcMessage::Error { message, .. } => Err(message),
             other => Err(format!("unexpected display modes reply: {other:?}")),
@@ -5460,7 +5464,7 @@ impl KrpRemoteClient {
         height: u32,
         hi_dpi: Option<bool>,
     ) -> Result<String, String> {
-        self.set_display_resolution_with_scope(target_id, width, height, hi_dpi, false)
+        self.set_display_resolution_with_options(target_id, width, height, hi_dpi, false, None)
             .await
     }
 
@@ -5474,6 +5478,21 @@ impl KrpRemoteClient {
         hi_dpi: Option<bool>,
         permanent: bool,
     ) -> Result<String, String> {
+        self.set_display_resolution_with_options(target_id, width, height, hi_dpi, permanent, None)
+            .await
+    }
+
+    /// Switches the controlled host's physical/virtual display resolution and/or OS-level system
+    /// DPI scale percentage (`scale_percent`, e.g. `100`, `125`, `150`, `200`).
+    pub async fn set_display_resolution_with_options(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        permanent: bool,
+        scale_percent: Option<u32>,
+    ) -> Result<String, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::SetDisplayResolution {
@@ -5482,6 +5501,7 @@ impl KrpRemoteClient {
                     height,
                     hi_dpi,
                     permanent,
+                    scale_percent,
                 },
                 10,
             )
@@ -7028,6 +7048,19 @@ impl KrpRemoteClient {
         hi_dpi: bool,
         name: Option<String>,
     ) -> Result<Vec<RemoteTargetSummary>, String> {
+        self.create_virtual_display_with_scale(width, height, refresh_rate, hi_dpi, name, None)
+            .await
+    }
+
+    pub async fn create_virtual_display_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: bool,
+        name: Option<String>,
+        scale_percent: Option<u32>,
+    ) -> Result<Vec<RemoteTargetSummary>, String> {
         let resp = self
             .call_rpc(
                 KrpRpcRequest::CreateVirtualDisplay {
@@ -7036,6 +7069,7 @@ impl KrpRemoteClient {
                     refresh_rate,
                     hi_dpi,
                     name,
+                    scale_percent,
                 },
                 120,
             )
@@ -8767,7 +8801,7 @@ fn bind_connected_client_udp_socket_with_mode(
     let (std_udp, used_phys) = match peer_sock.ip() {
         std::net::IpAddr::V4(v4) if prefer_physical_nic => {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::ws::is_public_unicast_ipv4(v4) {
+                if crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_if_tun_active()
                 } else {
                     None

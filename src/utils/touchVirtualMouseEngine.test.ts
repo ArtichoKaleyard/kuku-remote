@@ -921,19 +921,29 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       assert.equal(loadStageShortcutPreferences().mobileImeShortcutBarMode, "always");
 
       // StageShortcutPreferences mobileDefaultOrientation normalization & persistence
-      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation, "auto_landscape");
+      assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation, "keep_portrait");
       assert.equal(
-        normalizeMobileStageOrientationMode("always_landscape", "auto_landscape"),
+        normalizeMobileStageOrientationMode("auto_landscape", "keep_portrait"),
+        "auto_landscape"
+      );
+      assert.equal(
+        normalizeMobileStageOrientationMode("always_landscape", "keep_portrait"),
         "always_landscape"
       );
       assert.equal(
-        normalizeMobileStageOrientationMode("keep_portrait", "auto_landscape"),
+        normalizeMobileStageOrientationMode("keep_portrait", "keep_portrait"),
         "keep_portrait"
       );
       assert.equal(
-        normalizeMobileStageOrientationMode("invalid", "auto_landscape"),
-        "auto_landscape"
+        normalizeMobileStageOrientationMode("invalid", "keep_portrait"),
+        "keep_portrait"
       );
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
+
+      const savedAutoLandscape = saveStageShortcutPreferences({
+        mobileDefaultOrientation: "auto_landscape",
+      });
+      assert.equal(savedAutoLandscape.mobileDefaultOrientation, "auto_landscape");
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
 
       const savedLandscape = saveStageShortcutPreferences({
@@ -948,9 +958,9 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       assert.equal(savedPortrait.mobileDefaultOrientation, "keep_portrait");
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
 
-      // Legacy / missing mobileDefaultOrientation in localStorage normalizes back to "auto_landscape"
+      // Legacy / missing mobileDefaultOrientation in localStorage normalizes back to "keep_portrait"
       backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
-      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "auto_landscape");
+      assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
     } finally {
       if (prevDescriptor) {
         Object.defineProperty(globalThis, "localStorage", prevDescriptor);

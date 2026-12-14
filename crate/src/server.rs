@@ -1046,6 +1046,9 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
             }],
             current_hi_dpi: false,
             supports_hi_dpi: false,
+            current_scale_percent: None,
+            recommended_scale_percent: None,
+            scale_options: Vec::new(),
         })
     }
     /// Switches the controlled host's display resolution (`0, 0` = restore original resolution)
@@ -1072,6 +1075,19 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
         self.set_display_resolution(target_id, width, height, hi_dpi)
     }
+    /// Switches the controlled host's display resolution and/or OS-level system DPI scale percentage.
+    #[allow(clippy::too_many_arguments)]
+    fn set_display_resolution_with_options(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+        hi_dpi: Option<bool>,
+        permanent: bool,
+        _scale_percent: Option<u32>,
+    ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+        self.set_display_resolution_with_scope(target_id, width, height, hi_dpi, permanent)
+    }
     /// Creates a dynamic extended virtual display on desktop hosts (`macOS CGVirtualDisplay` / Windows IDD / Linux X11).
     fn create_virtual_display(
         &self,
@@ -1082,6 +1098,19 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         _name: Option<&str>,
     ) -> Result<String, String> {
         Err("VIRTUAL_DISPLAY_UNSUPPORTED: controlled host does not support virtual extended displays".into())
+    }
+    /// Creates a dynamic extended virtual display with an optional initial OS system scale percentage.
+    #[allow(clippy::too_many_arguments)]
+    fn create_virtual_display_with_scale(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: bool,
+        name: Option<&str>,
+        _scale_percent: Option<u32>,
+    ) -> Result<String, String> {
+        self.create_virtual_display(width, height, refresh_rate, hi_dpi, name)
     }
     /// Removes a dynamic virtual display (`target_id` or `"all"`).
     fn remove_virtual_display(&self, _target_id: &str) -> Result<(), String> {
@@ -10290,6 +10319,9 @@ async fn handle_rpc_text(
                     modes: snap.modes,
                     current_hi_dpi: snap.current_hi_dpi,
                     supports_hi_dpi: snap.supports_hi_dpi,
+                    current_scale_percent: snap.current_scale_percent,
+                    recommended_scale_percent: snap.recommended_scale_percent,
+                    scale_options: snap.scale_options,
                 }],
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
                     code: "display_modes_failed".into(),
@@ -10307,15 +10339,20 @@ async fn handle_rpc_text(
             height,
             hi_dpi,
             permanent,
+            scale_percent,
         } => {
             let scope_tag = if permanent { ":permanent" } else { "" };
+            let scale_tag = scale_percent
+                .map(|pct| format!("@{pct}%"))
+                .unwrap_or_default();
             let act_detail = if width == 0 || height == 0 {
-                format!("restore_native{scope_tag}")
+                format!("restore_native{scale_tag}{scope_tag}")
             } else {
-                match hi_dpi {
-                    Some(true) => format!("{width}x{height}@hidpi{scope_tag}"),
-                    Some(false) => format!("{width}x{height}@1x{scope_tag}"),
-                    None => format!("{width}x{height}{scope_tag}"),
+                match (scale_percent, hi_dpi) {
+                    (Some(pct), _) => format!("{width}x{height}@{pct}%{scope_tag}"),
+                    (None, Some(true)) => format!("{width}x{height}@hidpi{scope_tag}"),
+                    (None, Some(false)) => format!("{width}x{height}@1x{scope_tag}"),
+                    (None, None) => format!("{width}x{height}{scope_tag}"),
                 }
             };
             backend.on_controller_activity(session_id, "display_resolution", Some(&act_detail));
@@ -10357,8 +10394,13 @@ async fn handle_rpc_text(
                 }
                 let tid = target_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let applied = b.set_display_resolution_with_scope(
-                        &tid, width, height, hi_dpi, permanent,
+                    let applied = b.set_display_resolution_with_options(
+                        &tid,
+                        width,
+                        height,
+                        hi_dpi,
+                        permanent,
+                        scale_percent,
                     )?;
                     let mut targets = b.list_targets();
                     apply_session_port_mapping_policy_to_targets(
@@ -10370,13 +10412,17 @@ async fn handle_rpc_text(
                 .await;
                 let (replies, post_action) = match res {
                     Ok(Ok((applied, targets))) => {
+                        let scale_suffix = applied
+                            .scale_percent
+                            .map(|pct| format!(" @{pct}%"))
+                            .unwrap_or_default();
                         let suffix = if applied.hi_dpi { " (HiDPI)" } else { "" };
                         let perm_suffix = if permanent { " [permanent]" } else { "" };
                         let replies = vec![
                             KrpRpcMessage::ActionOk {
                                 action: "set_display_resolution".into(),
                                 detail: format!(
-                                    "{}x{}{suffix}{perm_suffix}",
+                                    "{}x{}{scale_suffix}{suffix}{perm_suffix}",
                                     applied.logical.0, applied.logical.1
                                 ),
                             },
@@ -10416,6 +10462,7 @@ async fn handle_rpc_text(
             refresh_rate,
             hi_dpi,
             name,
+            scale_percent,
         } => {
             backend.on_controller_activity(
                 session_id,
@@ -10428,12 +10475,13 @@ async fn handle_rpc_text(
             let tx = async_display_tx.clone();
             tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    let created_id = b.create_virtual_display(
+                    let created_id = b.create_virtual_display_with_scale(
                         width,
                         height,
                         refresh_rate,
                         hi_dpi,
                         name.as_deref(),
+                        scale_percent,
                     )?;
                     b.on_session_virtual_display_created(&sid, &created_id);
                     let mut targets = b.list_targets();
@@ -19170,6 +19218,7 @@ mod tests {
             logical: (2560, 1440),
             pixel: (5120, 2880),
             hi_dpi: true,
+            scale_percent: None,
         };
         qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
         assert_eq!(qos.preset, StreamQualityPreset::Ultra);
@@ -19183,6 +19232,7 @@ mod tests {
             logical: (2560, 1440),
             pixel: (2560, 1440),
             hi_dpi: false,
+            scale_percent: None,
         };
         qos.apply_display_resolution_qos(2560, 1440, Some(false), &applied_2k_lo);
         assert_eq!(qos.preset, StreamQualityPreset::Auto);
@@ -19196,6 +19246,7 @@ mod tests {
             logical: (1920, 1080),
             pixel: (1920, 1080),
             hi_dpi: false,
+            scale_percent: None,
         });
         assert_eq!(qos.preset, StreamQualityPreset::Balanced);
         assert_eq!(qos.manual_max_height_px, Some(1080));
@@ -19805,6 +19856,7 @@ mod tests {
             logical: (1920, 1080),
             pixel: (3840, 2160),
             hi_dpi: true,
+            scale_percent: None,
         };
         qos.apply_display_resolution_qos(1920, 1080, Some(true), &applied_2k_hi);
 
@@ -20012,6 +20064,7 @@ mod tests {
             logical: (2560, 1440),
             pixel: (2560, 1440),
             hi_dpi: false,
+            scale_percent: None,
         };
         qos.apply_display_resolution_qos(2560, 1440, None, &applied);
         assert_eq!(qos.preset, StreamQualityPreset::Auto);

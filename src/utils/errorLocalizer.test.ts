@@ -60,6 +60,20 @@ describe("errorLocalizer HiDPI & display topology codes", () => {
       ),
       "stage.errCombinedDesktopFixedTopology"
     );
+    assert.equal(
+      localizeRemoteError(
+        "DISPLAY_SCALE_UNSUPPORTED: display does not support OS scaling",
+        mockT
+      ),
+      "stage.errSystemScaleUnsupported"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "DISPLAY_SCALE_UNAVAILABLE: requested OS scale unavailable",
+        mockT
+      ),
+      "stage.errSystemScaleUnavailable"
+    );
   });
 });
 
@@ -145,6 +159,31 @@ describe("errorLocalizer RPC connection closed & virtual display failure details
     assert.equal(
       localizeRemoteError("create_virtual_display_failed:   ", mockT),
       "stage.errVirtualDisplayFailed"
+    );
+  });
+});
+
+describe("errorLocalizer peer connect & Error prefix normalization", () => {
+  it("maps unauthenticated Web Peer ID errors and legacy Private WSS errors cleanly", () => {
+    assert.equal(
+      localizeRemoteError(new Error("PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED"), mockT),
+      "errors.peerConnectLoginOrRelayRequired"
+    );
+    assert.equal(
+      localizeRemoteError(new Error("Private WSS relay URL is not configured"), mockT),
+      "errors.peerConnectLoginOrRelayRequired"
+    );
+    assert.equal(
+      localizeRemoteError("Error: Private WSS relay URL is not configured", mockT),
+      "errors.peerConnectLoginOrRelayRequired"
+    );
+    assert.equal(
+      localizeRemoteError(new Error("PEER_CODE_NOT_FOUND"), mockT),
+      "errors.peerCodeNotFound"
+    );
+    assert.equal(
+      localizeRemoteError(new Error("PEER_ID_REQUIRED"), mockT),
+      "errors.peerIdRequired"
     );
   });
 });

@@ -428,6 +428,8 @@ fn self_hosted_peer_to_mesh_summary(
         krp_port: p.krp_port,
         lan_addrs: p.lan_addrs,
         wan_addrs: p.wan_addrs,
+        wol_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
         requires_pin: p.requires_pin,
         targets: p.targets,
         last_seen_ms: p.last_seen_ms,
@@ -2855,9 +2857,18 @@ impl CloudClient {
         .await
     }
 
+    fn is_transient_gateway_status(status: reqwest::StatusCode) -> bool {
+        matches!(
+            status,
+            reqwest::StatusCode::BAD_GATEWAY
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
+        )
+    }
+
     /// Executes `build_req(client, base)` with broken-proxy bypass (`send_resilient`) plus
     /// automatic multi-origin cloud domain failover across `self.fallback_base_urls` whenever
-    /// the primary origin fails to connect or times out on mobile/carrier networks.
+    /// the primary origin fails to connect, times out, or returns a transient 502/503/504 gateway error.
     async fn send_resilient_with_base<F>(
         &self,
         build_req: F,
@@ -2867,17 +2878,38 @@ impl CloudClient {
     {
         Box::pin(async move {
             match self.send_resilient(|c| build_req(c, &self.base_url)).await {
+                Ok(resp)
+                    if Self::is_transient_gateway_status(resp.status())
+                        && !self.fallback_base_urls.is_empty() =>
+                {
+                    for fb in &self.fallback_base_urls {
+                        if let Ok(fb_resp) = self.send_resilient(|c| build_req(c, fb)).await
+                            && !Self::is_transient_gateway_status(fb_resp.status())
+                        {
+                            return Ok(fb_resp);
+                        }
+                    }
+                    Ok(resp)
+                }
                 Ok(resp) => Ok(resp),
                 Err(first_err)
                     if (first_err.is_connect() || first_err.is_timeout())
                         && !self.fallback_base_urls.is_empty() =>
                 {
+                    let mut last_gateway_resp: Option<reqwest::Response> = None;
                     for fb in &self.fallback_base_urls {
                         if let Ok(resp) = self.send_resilient(|c| build_req(c, fb)).await {
-                            return Ok(resp);
+                            if !Self::is_transient_gateway_status(resp.status()) {
+                                return Ok(resp);
+                            }
+                            last_gateway_resp = Some(resp);
                         }
                     }
-                    Err(first_err)
+                    if let Some(resp) = last_gateway_resp {
+                        Ok(resp)
+                    } else {
+                        Err(first_err)
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -3377,6 +3409,31 @@ impl CloudClient {
         resp.json::<MeshNodeSummary>()
             .await
             .map_err(|e| format!("invalid peer summary JSON: {e}"))
+    }
+
+    pub async fn wake_mesh_node(
+        &self,
+        access_token: &str,
+        device_id: &str,
+        req: &kuku_proto::cloud::WakeOnLanHttpRequest,
+    ) -> Result<kuku_proto::cloud::WakeOnLanHttpResponse, String> {
+        let encoded_did = percent_encode(device_id.trim());
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/mesh/nodes/{encoded_did}/wake"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("wake mesh node failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::WakeOnLanHttpResponse>()
+            .await
+            .map_err(|e| format!("invalid wake mesh node JSON: {e}"))
     }
 
     pub async fn open_relay_session(
@@ -6055,6 +6112,25 @@ pub async fn probe_direct_p2p_only(
     .await
 }
 
+#[inline]
+fn direct_p2p_probe_block_reason(
+    route_mode: crate::p2p_config::ConnectionRouteMode,
+    force_relay_only: bool,
+    preferred_self_hosted: Option<&SelfHostedRelayNode>,
+) -> Option<&'static str> {
+    if route_mode == crate::p2p_config::ConnectionRouteMode::ForceRelay || force_relay_only {
+        return Some("route mode forces relay");
+    }
+    if preferred_self_hosted.is_some_and(|sh| {
+        sh.connection_mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
+    }) {
+        return Some("self-hosted node enforces relay_only mode");
+    }
+    None
+}
+
 /// Silently probes ONLY Direct P2P paths (`LAN`, `IPv6`, `CGNAT`, and `STUN` + Cloud OR Self-Hosted
 /// `kuku-relay` `/v1/self-hosted/punch` NAT hole-punching) WITHOUT opening any Relay session.
 #[allow(clippy::too_many_arguments)]
@@ -6079,15 +6155,15 @@ pub async fn probe_direct_p2p_only_with_self_hosted(
     let sh_c = preferred_self_hosted.cloned();
 
     Box::pin(async move {
-        if sh_c.as_ref().is_some_and(|sh| {
-            sh.connection_mode
-                .as_deref()
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
-        }) {
-            return Err("self-hosted node enforces relay_only mode".to_owned());
+        if let Some(reason) = direct_p2p_probe_block_reason(
+            crate::p2p_config::active_connection_route_mode(),
+            crate::net_profile::active_network_profile().force_relay_only,
+            sh_c.as_ref(),
+        ) {
+            return Err(reason.to_owned());
         }
         let res = tokio::time::timeout(
-            Duration::from_millis(2800),
+            Duration::from_millis(5200),
             smart_connect_mesh_node_internal(
                 cloud_c.as_ref(),
                 tok_c.as_deref(),
@@ -6120,6 +6196,69 @@ pub async fn probe_direct_p2p_only_with_self_hosted(
         Ok(res.0)
     })
     .await
+}
+
+/// Evaluates whether silently cutting over an active relay session (`prev_kind`) to a newly probed
+/// Direct P2P path should be accepted based on measured RTTs.
+///
+/// - When already on a user's `SelfHostedRelay`, rejects cutover if Direct P2P RTT is noticeably
+///   worse than the relay RTT (`direct_rtt > max(relay_rtt * 1.15, relay_rtt + 15ms)`).
+/// - When on `OfficialRelay`, rejects cutover only if Direct P2P RTT is clearly degraded
+///   (`direct_rtt > max(relay_rtt * 1.50, relay_rtt + 60ms)`).
+/// - If either RTT is missing (`None` or `0`), allows cutover.
+pub fn should_accept_silent_p2p_upgrade(
+    prev_kind: TransportPathKind,
+    relay_rtt_ms: Option<u32>,
+    direct_rtt_ms: Option<u32>,
+) -> bool {
+    let (Some(relay_rtt), Some(direct_rtt)) = (relay_rtt_ms, direct_rtt_ms) else {
+        return true;
+    };
+    if relay_rtt == 0 || direct_rtt == 0 {
+        return true;
+    }
+    match prev_kind {
+        TransportPathKind::SelfHostedRelay => {
+            let max_acceptable =
+                (relay_rtt.saturating_mul(115) / 100).max(relay_rtt.saturating_add(15));
+            direct_rtt <= max_acceptable
+        }
+        TransportPathKind::OfficialRelay => {
+            let max_acceptable =
+                (relay_rtt.saturating_mul(150) / 100).max(relay_rtt.saturating_add(60));
+            direct_rtt <= max_acceptable
+        }
+        TransportPathKind::DirectP2p => true,
+    }
+}
+
+/// Matches an active `/v1/self-relay` session URL back to its configured [`SelfHostedRelayNode::id`]
+/// so silent-upgrade checks honor that exact node's `connection_mode` (`relay_only` vs `p2p_first`).
+pub fn match_self_hosted_relay_id_by_addr(
+    relays: &[SelfHostedRelayNode],
+    standby: Option<&SelfHostedRelayNode>,
+    session_addr: &str,
+) -> Option<String> {
+    let norm_addr = session_addr.trim().to_ascii_lowercase();
+    if norm_addr.is_empty() {
+        return None;
+    }
+    let matches_node = |node: &SelfHostedRelayNode| -> bool {
+        let norm_ws = node.ws_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if norm_ws.is_empty() {
+            return false;
+        }
+        if let Some(rest) = norm_addr.strip_prefix(&norm_ws) {
+            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+        } else {
+            false
+        }
+    };
+    relays
+        .iter()
+        .chain(standby)
+        .find(|n| matches_node(n))
+        .map(|n| n.id.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6514,16 +6653,17 @@ pub(crate) fn classify_peer_lan_locality(
         .filter(|&ip| crate::portmap::is_routable_wan_ipv4(ip))
         .collect();
 
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
     for raw in my_local_addrs {
         let Some(ip) = parse_endpoint_ip(raw) else {
             continue;
         };
         match ip {
             std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
                 if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
                     my_has_cgnat_overlay = true;
-                } else if v4.is_private() {
-                    let o = v4.octets();
+                } else if v4.is_private() && !(o[0] == 172 && o[1] == 19 && tun_active) {
                     my_rfc1918_24.insert([o[0], o[1], o[2]]);
                 } else if crate::portmap::is_routable_wan_ipv4(v4) && !my_wan_v4s.contains(&v4) {
                     my_wan_v4s.push(v4);
@@ -6561,11 +6701,11 @@ pub(crate) fn classify_peer_lan_locality(
         }
         match ip {
             std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
                 if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
                     peer_has_cgnat_overlay = true;
-                } else if v4.is_private() {
+                } else if v4.is_private() && !(o[0] == 172 && o[1] == 19 && tun_active) {
                     peer_has_rfc1918 = true;
-                    let o = v4.octets();
                     if my_rfc1918_24.contains(&[o[0], o[1], o[2]]) {
                         has_same_rfc1918_24 = true;
                     }
@@ -6700,6 +6840,26 @@ fn is_routable_wan_or_overlay_punch_cand<S: AsRef<str>>(cand: S) -> bool {
         })
 }
 
+#[inline]
+fn has_matching_routed_campus_rfc1918(
+    v4: std::net::Ipv4Addr,
+    my_lan_prefixes: &HashSet<[u8; 3]>,
+) -> bool {
+    let Some(peer_class) = crate::discovery::rfc1918_campus_class_id(v4) else {
+        return false;
+    };
+    if crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+        || crate::ws::is_fake_tun_ipv4(std::net::IpAddr::V4(v4))
+        || crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
+    {
+        return false;
+    }
+    my_lan_prefixes.iter().any(|pfx| {
+        let local_v4 = std::net::Ipv4Addr::new(pfx[0], pfx[1], pfx[2], 1);
+        crate::discovery::rfc1918_campus_class_id(local_v4) == Some(peer_class)
+    })
+}
+
 fn should_allow_punch_extra_candidate(
     cand: &str,
     locality: PeerLanLocality,
@@ -6735,6 +6895,9 @@ fn should_allow_punch_extra_candidate(
                     && crate::discovery::is_any_tun_adapter_active()
                 {
                     return false;
+                }
+                if has_matching_routed_campus_rfc1918(v4, my_lan_prefixes) {
+                    return true;
                 }
                 if suppress_unrouted_rfc1918 {
                     return false;
@@ -6902,6 +7065,7 @@ fn partition_smart_connect_direct_candidates(
     let mut lan_udp_direct: Vec<String> = Vec::new();
     let mut wan_direct: Vec<String> = Vec::new();
     let mut has_same_subnet_v4 = false;
+    let mut routed_campus_ips: Vec<std::net::Ipv4Addr> = Vec::new();
     for a in &initial_direct {
         let stripped = a.strip_prefix("udp://").unwrap_or(a.as_str());
         let is_udp_cand = a.starts_with("udp://");
@@ -6928,13 +7092,32 @@ fn partition_smart_connect_direct_candidates(
                         }
                         let has_virtual_route =
                             crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some();
+                        let is_tun_v4 = v4.octets()[0] == 172
+                            && v4.octets()[1] == 19
+                            && crate::discovery::is_any_tun_adapter_active();
+                        let routed_campus = !same_sub
+                            && !has_virtual_route
+                            && !is_tun_v4
+                            && has_matching_routed_campus_rfc1918(v4, &my_lan_prefixes);
                         // CRITICAL: Never suppress a matching local physical-NIC subnet (`same_sub`)
                         // even when `locality == DifferentWan` (e.g. when one peer's `wan_addrs`
                         // previously captured an HTTP/TUN proxy exit IP)! Physical-NIC `IP_BOUND_IF` /
                         // `IP_UNICAST_IF` dials stay strictly on the local Ethernet/Wi-Fi wire.
+                        // Also allow bounded L3-routed campus RFC1918 (`10.x` <-> `10.y` or
+                        // `172.16-31.x` <-> `172.16-31.y`, capped at 2 distinct IPs) to race in
+                        // parallel without stalling WAN/punch.
                         let allow_rfc1918_dial = if same_sub || has_virtual_route {
                             true
-                        } else if suppress_unrouted_rfc1918 {
+                        } else if routed_campus {
+                            if routed_campus_ips.contains(&v4) {
+                                true
+                            } else if routed_campus_ips.len() < 2 {
+                                routed_campus_ips.push(v4);
+                                true
+                            } else {
+                                false
+                            }
+                        } else if is_tun_v4 || suppress_unrouted_rfc1918 {
                             false
                         } else if locality == PeerLanLocality::RemoteWan {
                             node_wan_addrs.is_empty()
@@ -6956,7 +7139,7 @@ fn partition_smart_connect_direct_candidates(
                                         lan_udp_direct.push(udp_lan);
                                     }
                                 }
-                                if port != fallback_port {
+                                if port != fallback_port && (same_sub || has_virtual_route) {
                                     let std_port_cand = std::net::SocketAddr::new(
                                         std::net::IpAddr::V4(v4),
                                         fallback_port,
@@ -7200,6 +7383,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         .then(|| Arc::new(crate::client::ExplicitPinHelloGate::new()));
     let has_local_lan_nic = !my_lan_prefixes.is_empty();
     let my_lan_prefixes_for_p2p = my_lan_prefixes.clone();
+    let my_lan_prefixes_for_probe = my_lan_prefixes.clone();
     let my_lan_prefixes_for_extra = my_lan_prefixes.clone();
     let my_v6_prefixes_for_extra = my_global_v6_prefixes.clone();
 
@@ -7291,19 +7475,32 @@ async fn smart_connect_mesh_node_internal_unboxed(
             let pin_gate_c = explicit_pin_gate.clone();
             let is_udp_addr = addr.starts_with("udp://");
             let stripped = addr.strip_prefix("udp://").unwrap_or(addr.as_str());
-            let is_private_v4 = stripped
+            let (is_same_subnet_v4, is_routed_private_v4) = stripped
                 .parse::<std::net::SocketAddr>()
                 .ok()
-                .is_some_and(|sa| match sa.ip() {
+                .map(|sa| match sa.ip() {
                     std::net::IpAddr::V4(v4) => {
-                        v4.is_loopback()
-                            || (crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
-                                && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4))
+                        if v4.is_loopback()
+                            || crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                            || my_lan_prefixes_for_probe
+                                .contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]])
+                        {
+                            (true, false)
+                        } else if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                            && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                        {
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
                     }
-                    std::net::IpAddr::V6(_) => false,
-                });
-            let probe_timeout = if is_private_v4 {
+                    std::net::IpAddr::V6(_) => (false, false),
+                })
+                .unwrap_or((false, false));
+            let probe_timeout = if is_same_subnet_v4 {
                 lan_probe_timeout
+            } else if is_routed_private_v4 {
+                lan_probe_timeout.min(Duration::from_millis(650))
             } else if is_udp_addr {
                 wan_probe_timeout.max(Duration::from_millis(2200))
             } else {
@@ -7351,7 +7548,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         };
         tokio::pin!(lan_beacon_fut);
 
-        let initial_tier1_hold_ms = if !lan_only_direct.is_empty() {
+        let initial_tier1_hold_ms = if has_same_subnet_v4 && !lan_only_direct.is_empty() {
             320u64
         } else if lan_beacon_pending
             && has_local_lan_nic
@@ -7912,6 +8109,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
                 let mut extra: Vec<String> = Vec::new();
                 let mut ready_ext = kuku_proto::KrpExtBag::new();
+                let mut punch_ready_primary_udp: HashSet<String> = HashSet::new();
                 if let Some((c, tok)) = cloud_auth
                     && let Ok(Ok(payload)) = tokio::time::timeout(
                         Duration::from_millis(850),
@@ -7930,6 +8128,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 {
                     extra = payload.host_addrs;
                     ready_ext = payload.ext;
+                    for a in &extra {
+                        if a.starts_with("udp://") {
+                            punch_ready_primary_udp.insert(a.clone());
+                        }
+                    }
                 }
                 if extra.is_empty()
                     && let Some(ref sh) = sh_p
@@ -7945,6 +8148,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     .await
                 {
                     extra = sh_resp.host_addrs;
+                    for a in &extra {
+                        if a.starts_with("udp://") {
+                            punch_ready_primary_udp.insert(a.clone());
+                        }
+                    }
                     if ready_ext.is_empty() {
                         ready_ext = sh_resp.ext;
                     }
@@ -7985,6 +8193,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 extra.sort_by_key(|a| {
                     let stripped = a.strip_prefix("udp://").unwrap_or(a.as_str());
                     let is_udp_a = a.starts_with("udp://");
+                    let is_punch_ready_udp = is_udp_a && punch_ready_primary_udp.contains(a);
                     stripped
                         .parse::<std::net::SocketAddr>()
                         .ok()
@@ -8011,10 +8220,18 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 if is_udp_a { 1u8 } else { 2u8 }
                             }
                             _ => {
-                                if is_udp_a { 2u8 } else { 3u8 }
+                                if is_punch_ready_udp && sa.port() != kuku_proto::DEFAULT_KRP_PORT {
+                                    2u8
+                                } else if is_punch_ready_udp {
+                                    3u8
+                                } else if is_udp_a {
+                                    4u8
+                                } else {
+                                    5u8
+                                }
                             }
                         })
-                        .unwrap_or(4u8)
+                        .unwrap_or(6u8)
                 });
                 let mut all_host_cands = extra.clone();
                 for w_cand in &wan_direct_for_punch {
@@ -8448,6 +8665,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let has_wan_cands = !wan_direct.is_empty()
                         || extra.iter().any(is_routable_wan_or_overlay_punch_cand);
                     let mut spawned_extra: HashSet<String> = HashSet::new();
+                    let mut routed_rfc1918_punch_spawned = 0usize;
                     for a in extra {
                         if a.is_empty() || a.ends_with(":0") || !spawned_extra.insert(a.clone()) {
                             continue;
@@ -8461,6 +8679,36 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             &my_v6_prefixes_for_extra,
                         ) {
                             continue;
+                        }
+                        let is_routed_campus_cand = a
+                            .trim()
+                            .strip_prefix("udp://")
+                            .unwrap_or(a.trim())
+                            .parse::<std::net::SocketAddr>()
+                            .ok()
+                            .is_some_and(|sa| match sa.ip() {
+                                std::net::IpAddr::V4(v4) => {
+                                    let same_sub =
+                                        crate::discovery::find_local_physical_lan_bind_v4(v4)
+                                            .is_some()
+                                            || my_lan_prefixes_for_extra.contains(&[
+                                                v4.octets()[0],
+                                                v4.octets()[1],
+                                                v4.octets()[2],
+                                            ]);
+                                    !same_sub
+                                        && has_matching_routed_campus_rfc1918(
+                                            v4,
+                                            &my_lan_prefixes_for_extra,
+                                        )
+                                }
+                                std::net::IpAddr::V6(_) => false,
+                            });
+                        if is_routed_campus_cand {
+                            if routed_rfc1918_punch_spawned >= 4 {
+                                continue;
+                            }
+                            routed_rfc1918_punch_spawned += 1;
                         }
                         // Always dial freshly punched `udp://` candidates so stashed `ctrl_punch_udp` /
                         // `ctrl_punch_udp_v6` sockets whose 4-tuple pinholes just opened on the Host
@@ -8942,6 +9190,8 @@ impl CloudMeshHandle {
                 krp_port: 0,
                 lan_addrs: Vec::new(),
                 wan_addrs: Vec::new(),
+                wol_macs: Vec::new(),
+                wol_broadcast_addrs: Vec::new(),
                 requires_pin: requires_pin.unwrap_or(false),
                 targets: targets.unwrap_or_default(),
                 ext: kuku_proto::KrpExtBag::new(),
@@ -9154,6 +9404,8 @@ fn spawn_cloud_mesh_agent_inner(
                         krp_port: 0,
                         lan_addrs: Vec::new(),
                         wan_addrs: initial_wan_addrs.clone(),
+                        wol_macs: Vec::new(),
+                        wol_broadcast_addrs: Vec::new(),
                         requires_pin: false,
                         targets: Vec::new(),
                         ext: kuku_proto::KrpExtBag::new(),
@@ -9208,9 +9460,15 @@ fn spawn_cloud_mesh_agent_inner(
                         reg_now.wan_addrs = wan_list;
                     }
                 }
+                let (wol_macs, wol_broadcast_addrs) =
+                    crate::discovery::collect_physical_wol_macs_and_broadcasts();
+                reg_now.wol_macs = wol_macs;
+                reg_now.wol_broadcast_addrs = wol_broadcast_addrs;
                 if let Ok(mut rg) = registration_task.write() {
                     rg.lan_addrs = reg_now.lan_addrs.clone();
                     rg.wan_addrs = reg_now.wan_addrs.clone();
+                    rg.wol_macs = reg_now.wol_macs.clone();
+                    rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                     rg.requires_pin = reg_now.requires_pin;
                     rg.targets = reg_now.targets.clone();
                     reg_now.display_name = rg.display_name.clone();
@@ -9243,6 +9501,8 @@ fn spawn_cloud_mesh_agent_inner(
                 let mut relay_open_window: std::collections::VecDeque<Instant> =
                     std::collections::VecDeque::with_capacity(8);
                 let mut punch_offer_window: std::collections::VecDeque<Instant> =
+                    std::collections::VecDeque::with_capacity(8);
+                let mut wol_relay_window: std::collections::VecDeque<Instant> =
                     std::collections::VecDeque::with_capacity(8);
                 let relay_dial_slots = Arc::new(tokio::sync::Semaphore::new(32));
                 let broker_key = (
@@ -9809,6 +10069,54 @@ fn spawn_cloud_mesh_agent_inner(
                                                 }
                                             }
                                         }
+                                        SignalEnvelope::WakeOnLanRequest {
+                                            target_device_id,
+                                            controller_device_id,
+                                            macs,
+                                            broadcast_addrs,
+                                            lan_addrs,
+                                        } => {
+                                            let now_inst = Instant::now();
+                                            while wol_relay_window.front().is_some_and(|t| {
+                                                now_inst.duration_since(*t) > Duration::from_secs(10)
+                                            }) {
+                                                wol_relay_window.pop_front();
+                                            }
+                                            if wol_relay_window.len() >= 8 {
+                                                tracing::warn!(
+                                                    target_device_id = %target_device_id,
+                                                    controller_device_id = %controller_device_id,
+                                                    "rate-limited excessive WakeOnLanRequest burst on signaling channel"
+                                                );
+                                            } else {
+                                                wol_relay_window.push_back(now_inst);
+                                                tokio::spawn(async move {
+                                                    if let Ok(report) =
+                                                        tokio::task::spawn_blocking(move || {
+                                                            crate::discovery::send_wol_magic_packets(
+                                                                &macs,
+                                                                &broadcast_addrs,
+                                                                &lan_addrs,
+                                                            )
+                                                        })
+                                                        .await
+                                                    {
+                                                        kuku_proto::record_diag(
+                                                            kuku_proto::DiagLevel::Info,
+                                                            "net.wol",
+                                                            &format!(
+                                                                "relayed WoL magic packets target={} controller={} macs={:?} sent={} destinations={}",
+                                                                target_device_id,
+                                                                controller_device_id,
+                                                                report.normalized_macs,
+                                                                report.packets_sent,
+                                                                report.destinations.len(),
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        }
                                         SignalEnvelope::Error { code, message } => {
                                             if code != "target_offline" {
                                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -9899,6 +10207,14 @@ fn spawn_cloud_mesh_agent_inner(
                             if let Some(ref b) = host_backend {
                                 reg_now.targets = b.list_targets();
                                 reg_now.requires_pin = b.requires_pin();
+                            }
+                            let (wol_macs, wol_broadcast_addrs) =
+                                crate::discovery::collect_physical_wol_macs_and_broadcasts();
+                            reg_now.wol_macs = wol_macs;
+                            reg_now.wol_broadcast_addrs = wol_broadcast_addrs;
+                            if let Ok(mut rg) = registration_task.write() {
+                                rg.wol_macs = reg_now.wol_macs.clone();
+                                rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                             }
                             let reg_msg = SignalEnvelope::RegisterDevice {
                                 access_token: access_token.clone(),
@@ -10355,6 +10671,8 @@ mod tests {
             krp_port: 9,
             lan_addrs: vec!["127.0.0.1:9".into()],
             wan_addrs: vec![],
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
             requires_pin: false,
             targets: vec![],
             last_seen_ms: 0,
@@ -10568,6 +10886,8 @@ mod tests {
             // Include one dead port AND the real local port -> P2P race picks real port
             lan_addrs: vec!["127.0.0.1:9".into(), format!("127.0.0.1:{bound_port}")],
             wan_addrs: vec![],
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
             requires_pin: true,
             targets: vec![],
             last_seen_ms: 0,
@@ -10751,6 +11071,8 @@ mod tests {
             krp_port: 17582,
             lan_addrs: vec!["192.168.1.10:17582".into()],
             wan_addrs: vec!["203.0.113.10:17582".into()],
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
             targets: Vec::new(),
             last_seen_ms: 0,
@@ -11499,6 +11821,8 @@ mod tests {
                                     krp_port: registration.krp_port,
                                     lan_addrs: registration.lan_addrs.clone(),
                                     wan_addrs: registration.wan_addrs.clone(),
+                                    wol_macs: registration.wol_macs.clone(),
+                                    wol_broadcast_addrs: registration.wol_broadcast_addrs.clone(),
                                     requires_pin: registration.requires_pin,
                                     targets: vec![],
                                     last_seen_ms: 1,
@@ -11563,6 +11887,8 @@ mod tests {
             krp_port: 0,
             lan_addrs: vec![],
             wan_addrs: vec!["198.51.100.7:17580".into()],
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
             requires_pin: false,
             targets: vec![],
             ext: kuku_proto::KrpExtBag::new(),
@@ -11672,6 +11998,8 @@ mod tests {
                                         krp_port: registration.krp_port,
                                         lan_addrs: registration.lan_addrs,
                                         wan_addrs: registration.wan_addrs,
+                                        wol_macs: registration.wol_macs,
+                                        wol_broadcast_addrs: registration.wol_broadcast_addrs,
                                         requires_pin: registration.requires_pin,
                                         online: true,
                                         last_seen_ms: now_epoch_ms(),
@@ -11717,6 +12045,8 @@ mod tests {
             krp_port: 17582,
             lan_addrs: vec![],
             wan_addrs: vec![],
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
             requires_pin: false,
             targets: vec![],
             ext: kuku_proto::KrpExtBag::new(),
@@ -12364,6 +12694,8 @@ mod tests {
                 krp_port: 17581,
                 lan_addrs: Vec::new(),
                 wan_addrs: Vec::new(),
+                wol_macs: Vec::new(),
+                wol_broadcast_addrs: Vec::new(),
                 requires_pin: false,
                 targets: Vec::new(),
                 last_seen_ms: 1000,
@@ -12420,6 +12752,8 @@ mod tests {
                     krp_port: 17582,
                     lan_addrs: vec![],
                     wan_addrs: vec![],
+                    wol_macs: vec![],
+                    wol_broadcast_addrs: vec![],
                     requires_pin: false,
                     targets: vec![],
                     last_seen_ms: 100,
@@ -12437,6 +12771,8 @@ mod tests {
                     krp_port: 17582,
                     lan_addrs: vec![],
                     wan_addrs: vec![],
+                    wol_macs: vec![],
+                    wol_broadcast_addrs: vec![],
                     requires_pin: false,
                     targets: vec![],
                     last_seen_ms: 200,
@@ -12466,6 +12802,8 @@ mod tests {
                 krp_port: 0,
                 lan_addrs: vec![],
                 wan_addrs: vec![],
+                wol_macs: vec![],
+                wol_broadcast_addrs: vec![],
                 requires_pin: false,
                 targets: vec![],
                 ext: Default::default(),
@@ -12537,5 +12875,213 @@ mod tests {
         let same_nat = sanitize_punch_hole_candidates_with_options(&raw_cands, false, true, 8);
         assert!(same_nat.contains(&"udp://172.31.251.77:17691".to_owned()));
         assert!(same_nat.contains(&"udp://1.0.0.9:40000".to_owned()));
+    }
+
+    #[test]
+    fn campus_routed_rfc1918_candidates_are_bounded_and_eligible_across_different_wan() {
+        let my_local = vec!["10.129.45.67:0".to_owned()];
+        let peer_lan = vec![
+            "10.200.8.12:17582".to_owned(),
+            "10.201.9.13:17582".to_owned(),
+            "10.202.10.14:17582".to_owned(),
+            "172.19.0.1:17582".to_owned(),
+            "192.168.50.2:17582".to_owned(),
+        ];
+        let peer_wan = vec!["166.111.8.8:17582".to_owned()];
+        let part = partition_smart_connect_direct_candidates(
+            &my_local,
+            &peer_lan,
+            &peer_wan,
+            kuku_proto::DEFAULT_KRP_PORT,
+            PeerLanLocality::DifferentWan,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(
+            !part.has_same_subnet_v4,
+            "cross-/24 routed campus RFC1918 must not trigger the 320ms same-subnet WAN hold"
+        );
+        assert!(part.lan_only_direct.contains(&"10.200.8.12:17582".to_owned()));
+        assert!(part.lan_only_direct.contains(&"udp://10.200.8.12:17582".to_owned()));
+        assert!(part.lan_only_direct.contains(&"10.201.9.13:17582".to_owned()));
+        assert!(part.lan_only_direct.contains(&"udp://10.201.9.13:17582".to_owned()));
+        assert!(
+            !part.lan_only_direct.contains(&"10.202.10.14:17582".to_owned()),
+            "routed RFC1918 probes must be bounded to at most 2 distinct IPs (4 TCP/UDP candidates)"
+        );
+        assert!(!part.lan_only_direct.contains(&"172.19.0.1:17582".to_owned()));
+        assert!(!part.lan_only_direct.contains(&"192.168.50.2:17582".to_owned()));
+
+        let mut my_172_prefixes: HashSet<[u8; 3]> = HashSet::new();
+        my_172_prefixes.insert([172, 20, 14]);
+        let empty_v6: HashSet<[u16; 4]> = HashSet::new();
+        assert!(should_allow_punch_extra_candidate(
+            "udp://172.28.99.10:17582",
+            PeerLanLocality::DifferentWan,
+            true,
+            true,
+            &my_172_prefixes,
+            &empty_v6,
+        ));
+        assert!(!should_allow_punch_extra_candidate(
+            "udp://172.19.0.1:17582",
+            PeerLanLocality::DifferentWan,
+            true,
+            true,
+            &my_172_prefixes,
+            &empty_v6,
+        ));
+        assert!(!should_allow_punch_extra_candidate(
+            "udp://10.200.8.12:17582",
+            PeerLanLocality::DifferentWan,
+            true,
+            true,
+            &my_172_prefixes,
+            &empty_v6,
+        ));
+    }
+
+    #[tokio::test]
+    async fn silent_p2p_upgrade_rtt_quality_gate_and_force_relay_honored() {
+        // SelfHostedRelay strict gate: allow within max(relay*1.15, relay+15ms), reject degraded P2P.
+        assert!(should_accept_silent_p2p_upgrade(
+            TransportPathKind::SelfHostedRelay,
+            Some(20),
+            Some(35)
+        ));
+        assert!(!should_accept_silent_p2p_upgrade(
+            TransportPathKind::SelfHostedRelay,
+            Some(20),
+            Some(36)
+        ));
+        assert!(should_accept_silent_p2p_upgrade(
+            TransportPathKind::SelfHostedRelay,
+            Some(100),
+            Some(115)
+        ));
+        assert!(!should_accept_silent_p2p_upgrade(
+            TransportPathKind::SelfHostedRelay,
+            Some(100),
+            Some(116)
+        ));
+
+        // OfficialRelay gate: allow within max(relay*1.50, relay+60ms), reject clearly worse P2P.
+        assert!(should_accept_silent_p2p_upgrade(
+            TransportPathKind::OfficialRelay,
+            Some(40),
+            Some(100)
+        ));
+        assert!(!should_accept_silent_p2p_upgrade(
+            TransportPathKind::OfficialRelay,
+            Some(40),
+            Some(101)
+        ));
+        assert!(should_accept_silent_p2p_upgrade(
+            TransportPathKind::OfficialRelay,
+            Some(200),
+            Some(300)
+        ));
+        assert!(!should_accept_silent_p2p_upgrade(
+            TransportPathKind::OfficialRelay,
+            Some(200),
+            Some(301)
+        ));
+        assert!(should_accept_silent_p2p_upgrade(
+            TransportPathKind::SelfHostedRelay,
+            None,
+            Some(250)
+        ));
+
+        let sh_relay_only = SelfHostedRelayNode {
+            id: "sh-ro".into(),
+            name: "Relay Only".into(),
+            ws_url: "wss://edge.example.com:17690".into(),
+            access_token: Some("tok".into()),
+            server_pubkey_hex: None,
+            connection_mode: Some("relay_only".into()),
+            link_mode: None,
+            updated_at_ms: 0,
+        };
+        assert_eq!(
+            match_self_hosted_relay_id_by_addr(
+                std::slice::from_ref(&sh_relay_only),
+                None,
+                "wss://edge.example.com:17690/v1/self-relay?room=123",
+            ),
+            Some("sh-ro".to_owned())
+        );
+        assert_eq!(
+            match_self_hosted_relay_id_by_addr(
+                std::slice::from_ref(&sh_relay_only),
+                None,
+                "wss://edge.example.com:176901/v1/self-relay?room=123",
+            ),
+            None
+        );
+
+        assert_eq!(
+            direct_p2p_probe_block_reason(
+                crate::p2p_config::ConnectionRouteMode::ForceRelay,
+                false,
+                None,
+            ),
+            Some("route mode forces relay")
+        );
+        assert_eq!(
+            direct_p2p_probe_block_reason(
+                crate::p2p_config::ConnectionRouteMode::P2pFirst,
+                true,
+                None,
+            ),
+            Some("route mode forces relay")
+        );
+        assert_eq!(
+            direct_p2p_probe_block_reason(
+                crate::p2p_config::ConnectionRouteMode::P2pFirst,
+                false,
+                Some(&sh_relay_only),
+            ),
+            Some("self-hosted node enforces relay_only mode")
+        );
+
+        let dummy_node = MeshNodeSummary {
+            device_id: "host-ro".into(),
+            user_id: "u1".into(),
+            display_name: "Host".into(),
+            os_platform: "windows".into(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: None,
+            online: true,
+            krp_port: 17582,
+            lan_addrs: vec![],
+            wan_addrs: vec![],
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
+            requires_pin: false,
+            targets: vec![],
+            last_seen_ms: 0,
+            ext: Default::default(),
+        };
+        let err = match probe_direct_p2p_only_with_self_hosted(
+            None,
+            None,
+            None,
+            "ctrl-1",
+            "Ctrl",
+            "macos",
+            &dummy_node,
+            None,
+            Some(&sh_relay_only),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("relay_only self-hosted node must skip direct P2P probing"),
+        };
+        assert!(err.contains("relay_only"), "unexpected err: {err}");
     }
 }

@@ -44,9 +44,12 @@ import {
   BentoDeviceHomeView,
   WorkbenchDeviceManagerView,
   WorkbenchToolboxView,
+  dispatchWakeOnLanWithFeedback,
   type WorkbenchDeviceItem,
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
+import { localizeRemoteError } from "../utils/errorLocalizer";
+import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import {
   formatRelativeOfflineAgo,
@@ -168,6 +171,11 @@ export interface DesktopSplitHomeProps {
   portMappingTotalActiveCount?: number;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
+  onWakeSuccess?: (deviceId: string) => void;
+  onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  /** Host currently shown in the inline terminal section (highlights its sidebar device cell). */
+  terminalHostId?: string | null;
+  terminalTargetId?: string | null;
 }
 
 type SidebarItem = WorkbenchDeviceItem;
@@ -273,6 +281,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     portMappingTotalActiveCount = 0,
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
+    onWakeSuccess,
+    onReconnectWithRouteMode,
+    terminalHostId = null,
+    terminalTargetId = null,
   } = props;
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
@@ -306,6 +318,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [remoteApps, setRemoteApps] = useState<RemoteAppEntry[]>([]);
   const [loadingApps, setLoadingApps] = useState(false);
   const [apkInstalling, setApkInstalling] = useState(false);
+  const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
   const apkPickerRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
@@ -567,6 +580,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     [sidebarItems, selectedItemKey]
   );
 
+  // In the inline terminal section, highlight the device whose shell is open instead of a rail link.
+  const isTerminalFocus = (item: SidebarItem): boolean => {
+    if (activeSection !== "terminal" || !terminalHostId) return false;
+    if (item.platformKind === "vm" && item.deviceId.includes(":")) {
+      return item.deviceId === `${terminalHostId}:${terminalTargetId ?? ""}`;
+    }
+    return item.deviceId === terminalHostId;
+  };
+
   const selectedAndroidCapable = Boolean(
     selectedItem &&
       (selectedItem.platformKind === "vm" || selectedItem.platformKind === "android")
@@ -781,9 +803,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     {!collapsedSec[secKey] &&
                       grpItems.map((item) => {
                         const selected =
-                          activeSection === "devices" &&
-                          paneMode === "device" &&
-                          selectedItem?.key === item.key;
+                          (activeSection === "devices" &&
+                            paneMode === "device" &&
+                            selectedItem?.key === item.key) ||
+                          isTerminalFocus(item);
                         return (
                           <Button variant="ghost"
                             key={`${grp.id}:${item.key}`}
@@ -832,9 +855,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               {!collapsedSec.my &&
                 myDevices.map((item) => {
                   const selected =
-                    activeSection === "devices" &&
-                    paneMode === "device" &&
-                    selectedItem?.key === item.key;
+                    (activeSection === "devices" &&
+                      paneMode === "device" &&
+                      selectedItem?.key === item.key) ||
+                    isTerminalFocus(item);
                   const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
                   const offlineAgo = !item.online
                     ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
@@ -936,9 +960,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 {!collapsedSec.vm &&
                   vmDevices.map((item) => {
                     const selected =
-                      activeSection === "devices" &&
-                      paneMode === "device" &&
-                      selectedItem?.key === item.key;
+                      (activeSection === "devices" &&
+                        paneMode === "device" &&
+                        selectedItem?.key === item.key) ||
+                      isTerminalFocus(item);
                     return (
                       <Button variant="ghost"
                         key={item.key}
@@ -1111,6 +1136,28 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onRequestDeleteDevice={(item) => {
                 const target = resolveRemovableDevice(item);
                 if (target) setDeleteConfirmTarget(target);
+              }}
+              wakingDeviceId={wakingDeviceId}
+              onWakeDevice={(item) => {
+                if (item.kind !== "cloud" || wakingDeviceId) return;
+                const macs = item.node.wol_macs ?? [];
+                if (macs.length === 0) {
+                  setSelectedItemKey(item.key);
+                  setPaneMode("device");
+                  onShowToast(t("bento.wolMissingMacToast"));
+                  return;
+                }
+                setWakingDeviceId(item.deviceId);
+                void dispatchWakeOnLanWithFeedback({
+                  t,
+                  deviceId: item.node.device_id,
+                  macs,
+                  broadcastAddrs: item.node.wol_broadcast_addrs ?? [],
+                  onShowToast,
+                  onWakeSuccess,
+                })
+                  .catch((e) => onShowToast(localizeRemoteError(e, t)))
+                  .finally(() => setWakingDeviceId(null));
               }}
             />
           ) : paneMode === "toolbox" ? (
@@ -1360,6 +1407,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         const target = resolveRemovableDevice(item);
                         if (target) setDeleteConfirmTarget(target);
                       }}
+                      matchedCloudNode={
+                        selectedItem.kind === "connected"
+                          ? cloudNodeMap.get(selectedItem.host.host_id) ?? null
+                          : selectedItem.node
+                      }
+                      onWakeSuccess={onWakeSuccess}
+                      onReconnectWithRouteMode={onReconnectWithRouteMode}
                     />
 
                   </div>

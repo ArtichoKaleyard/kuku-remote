@@ -66,6 +66,7 @@ import {
   deriveDeterministicPeerCode,
   isDeterministicBridgeRejectionError,
   resolveActiveWebSelfHostedRelayFromParts,
+  resolveWebPeerConnectPlan,
 } from "./webRelayRouting";
 import { logDiag } from "../utils/diagLogger";
 import {
@@ -1936,6 +1937,8 @@ export async function webInvoke<T>(
         trust_mode: "trusted",
         idle_timeout_mins: 30,
         session: null,
+        lan_only: false,
+        cloud_error: null,
       } satisfies DesktopQrLoginChallengeView as unknown as T;
     }
 
@@ -1952,6 +1955,8 @@ export async function webInvoke<T>(
           trust_mode: "trusted",
           idle_timeout_mins: 30,
           session: null,
+          lan_only: false,
+          cloud_error: null,
         } satisfies DesktopQrLoginChallengeView as unknown as T;
       }
       const st = await cloudFetchJson<{
@@ -1986,6 +1991,8 @@ export async function webInvoke<T>(
         trust_mode: st.trust_mode ?? "trusted",
         idle_timeout_mins: st.idle_timeout_mins ?? 30,
         session,
+        lan_only: false,
+        cloud_error: null,
       } satisfies DesktopQrLoginChallengeView as unknown as T;
     }
 
@@ -2359,14 +2366,68 @@ export async function webInvoke<T>(
     }
 
     case "connect_private_cloud_peer_id": {
-      const cfg = loadPrivateCloudConfig();
-      if (!cfg.ws_url) throw new Error("Private WSS relay URL is not configured");
-      const peerId = String(args.peerId ?? "").trim();
+      const dev = getOrCreateWebDeviceIdentity();
+      const selfPeerCode = await deriveDeterministicPeerCode(dev.device_id);
+      const sess = loadWebAuthSession();
+      const uiPrefs = loadWebUiPreferences();
+      const plan = resolveWebPeerConnectPlan({
+        rawPeerId: String(args.peerId ?? ""),
+        selfDeviceId: dev.device_id,
+        selfPeerCode,
+        signedIn: Boolean(sess?.access_token),
+        privateCloud: loadPrivateCloudConfig(),
+        savedRelays: loadSelfHostedRelays(),
+        preferredSelfHostedRelayId: uiPrefs.preferred_self_hosted_relay_id,
+      });
+      if (plan.kind === "error") {
+        throw new Error(plan.code);
+      }
       const securityPin = typeof args.securityPin === "string" ? args.securityPin : null;
+      if (plan.kind === "official_then_optional_private") {
+        let matched: MeshNodeSummary | null = null;
+        try {
+          matched = await cloudFetchJson<MeshNodeSummary>(
+            `${sess!.cloud_base_url}/v1/mesh/peers/resolve`,
+            {
+              method: "POST",
+              body: JSON.stringify({ peer_code: plan.lookupKey }),
+            },
+            sess!.access_token
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          const isUnauth = /\b401\b|unauthorized|invalid or expired token|token expired/i.test(
+            msg
+          );
+          if (plan.fallbackRelay && !isUnauth) {
+            return webInvoke<T>("connect_self_hosted_room_node", {
+              wsUrl: plan.fallbackRelay.wsUrl,
+              roomId: plan.lookupKey,
+              accessToken: plan.fallbackRelay.accessToken,
+              securityPin,
+            });
+          }
+          if (/\u672a\u627e\u5230|not found|HTTP 404/i.test(msg)) {
+            throw new Error("PEER_CODE_NOT_FOUND");
+          }
+          throw err;
+        }
+        if (matched.device_id === dev.device_id) {
+          throw new Error("SELF_CONNECTION_FORBIDDEN");
+        }
+        return (await openRelayConnectedSession(
+          matched.device_id,
+          securityPin,
+          null,
+          null,
+          false,
+          false
+        )) as unknown as T;
+      }
       return webInvoke<T>("connect_self_hosted_room_node", {
-        wsUrl: cfg.ws_url,
-        roomId: peerId,
-        accessToken: cfg.access_key,
+        wsUrl: plan.wsUrl,
+        roomId: plan.roomId,
+        accessToken: plan.accessToken,
         securityPin,
       });
     }

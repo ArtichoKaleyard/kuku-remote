@@ -10,7 +10,7 @@ Implemented in [`crate/src/e2ee.rs`](./crate/src/e2ee.rs) and enforced unconditi
 
 - **Zero Cleartext Fallback**: Every session — whether Direct LAN/P2P (`UDP 17588` / `KRP-UDP`), Self-Hosted Relay ([`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay)), or Official Striped Relay — **MUST** complete an authenticated **`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`** handshake with **`Ed25519` host identity pinning** before any media frame, terminal byte, file chunk, clipboard item, or `KrpInputPacket` is accepted.
 - **Blind Relays**: Relay nodes (both self-hosted and official) forward opaque AEAD ciphertext frames and cannot decrypt screen video, audio, keystrokes, or PTY streams.
-- **Sealed Local Credentials**: Host security PINs are stored exclusively via [`src-tauri/src/pin_vault.rs`](./src-tauri/src/pin_vault.rs) using AEAD encryption (`ChaCha20-Poly1305`), and in-memory PIN buffers are wiped immediately after handshake via `zeroize`.
+- **Sealed Local Credentials**: Host security PINs are stored exclusively via [`backend/src/pin_vault.rs`](./backend/src/pin_vault.rs) using AEAD encryption (`ChaCha20-Poly1305`), and in-memory PIN buffers are wiped immediately after handshake via `zeroize`.
 
 ---
 

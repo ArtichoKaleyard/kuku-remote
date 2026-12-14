@@ -32,6 +32,10 @@ pub struct DesktopQrLoginChallengeView {
     pub trust_mode: String,
     pub idle_timeout_mins: u32,
     pub session: Option<AccountSessionView>,
+    #[serde(default)]
+    pub lan_only: bool,
+    #[serde(default)]
+    pub cloud_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +82,7 @@ pub struct ActiveDesktopQrChallenge {
     pub trust_mode: DeviceTrustMode,
     pub idle_timeout_mins: u32,
     pub confirmed_login: Option<(CloudLoginResponse, Option<String>)>,
+    pub cloud_error: Option<String>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -241,20 +246,20 @@ pub async fn start_desktop_qr_challenge(
         apk_flavor: Some(active_apk_flavor()),
         public_key_hex: state.device_pubkey_hex.clone(),
     };
-    let (cloud_qr_id, cloud_secret) = match tokio::time::timeout(
-        Duration::from_millis(4500),
+    let (cloud_qr_id, cloud_secret, cloud_create_err) = match tokio::time::timeout(
+        Duration::from_millis(12_000),
         CloudClient::new(&resolved_cloud).qr_create(&create_req),
     )
     .await
     {
-        Ok(Ok(c)) => (Some(c.qr_id), Some(c.secret)),
+        Ok(Ok(c)) => (Some(c.qr_id), Some(c.secret), None),
         Ok(Err(e)) => {
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "qr.login",
                 &format!("start_desktop_qr_challenge cloud qr_create failed, falling back to LAN: {e}"),
             );
-            (None, None)
+            (None, None, Some(e))
         }
         Err(_) => {
             kuku_proto::record_diag(
@@ -262,7 +267,7 @@ pub async fn start_desktop_qr_challenge(
                 "qr.login",
                 "start_desktop_qr_challenge cloud qr_create timed out, falling back to LAN",
             );
-            (None, None)
+            (None, None, Some("cloud qr_create timed out".to_owned()))
         }
     };
 
@@ -298,6 +303,7 @@ pub async fn start_desktop_qr_challenge(
                 trust_mode: DeviceTrustMode::Trusted,
                 idle_timeout_mins: 30,
                 confirmed_login: None,
+                cloud_error: None,
                 shutdown_tx,
             });
         }
@@ -316,6 +322,8 @@ pub async fn start_desktop_qr_challenge(
             trust_mode: "trusted".into(),
             idle_timeout_mins: 30,
             session: None,
+            lan_only: false,
+            cloud_error: None,
         });
     }
 
@@ -366,6 +374,7 @@ pub async fn start_desktop_qr_challenge(
             trust_mode: DeviceTrustMode::Trusted,
             idle_timeout_mins: 30,
             confirmed_login: None,
+            cloud_error: cloud_create_err.clone(),
             shutdown_tx,
         });
     }
@@ -498,6 +507,8 @@ pub async fn start_desktop_qr_challenge(
         trust_mode: "trusted".into(),
         idle_timeout_mins: 30,
         session: None,
+        lan_only: true,
+        cloud_error: cloud_create_err,
     })
 }
 
@@ -516,6 +527,8 @@ pub async fn poll_desktop_qr_challenge(
         mut idle_timeout_mins,
         mut ready_login,
         cloud_poll_info,
+        lan_only,
+        cloud_error,
     ) = {
         let Ok(mut g) = state.qr_challenge.lock() else {
             return Err("qr lock poisoned".into());
@@ -531,6 +544,8 @@ pub async fn poll_desktop_qr_challenge(
                 trust_mode: "trusted".into(),
                 idle_timeout_mins: 30,
                 session: None,
+                lan_only: false,
+                cloud_error: None,
             });
         };
         if ch.qr_id != qr_id || ch.expires_at_ms <= now {
@@ -550,6 +565,8 @@ pub async fn poll_desktop_qr_challenge(
                 trust_mode: "trusted".into(),
                 idle_timeout_mins: 30,
                 session: None,
+                lan_only: false,
+                cloud_error: None,
             });
         }
         let cp = match (&ch.cloud_qr_id, &ch.cloud_secret) {
@@ -568,6 +585,8 @@ pub async fn poll_desktop_qr_challenge(
             ch.idle_timeout_mins,
             ch.confirmed_login.take(),
             cp,
+            ch.cloud_qr_id.is_none(),
+            ch.cloud_error.clone(),
         )
     };
 
@@ -581,7 +600,7 @@ pub async fn poll_desktop_qr_challenge(
                 idle_timeout_mins: c_idle,
                 login: c_login,
             })) = tokio::time::timeout(
-                Duration::from_millis(1500),
+                Duration::from_millis(5_000),
                 CloudClient::new(&c_url).qr_status(&cid, &csec),
             )
             .await
@@ -634,6 +653,8 @@ pub async fn poll_desktop_qr_challenge(
             trust_mode: tm_str,
             idle_timeout_mins,
             session: Some(session),
+            lan_only: false,
+            cloud_error: None,
         });
     }
 
@@ -647,6 +668,8 @@ pub async fn poll_desktop_qr_challenge(
         trust_mode: tm_str,
         idle_timeout_mins,
         session: None,
+        lan_only,
+        cloud_error,
     })
 }
 
@@ -681,6 +704,30 @@ async fn post_lan_json<T: Serialize>(addr: &str, path: &str, body: &T, timeout_m
         .ok()
         .flatten()
         .is_some()
+}
+
+async fn post_lan_json_any<T: Serialize + Clone + Send + Sync + 'static>(
+    addrs: &[String],
+    path: &'static str,
+    body: T,
+    timeout_ms: u64,
+) -> bool {
+    if addrs.is_empty() {
+        return false;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for addr in addrs {
+        let addr_owned = addr.clone();
+        let body_owned = body.clone();
+        set.spawn(async move { post_lan_json(&addr_owned, path, &body_owned, timeout_ms).await });
+    }
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            set.abort_all();
+            return true;
+        }
+    }
+    false
 }
 
 fn is_401_or_unauth_err(err: &str) -> bool {
@@ -862,7 +909,7 @@ pub async fn scan_qr_login_from_mobile(
 
         if let Some(tok) = tok_opt {
             let first_res = tokio::time::timeout(
-                Duration::from_millis(2500),
+                Duration::from_millis(8_000),
                 CloudClient::new(&c_url).qr_scan(&tok, &cid),
             )
             .await;
@@ -877,7 +924,7 @@ pub async fn scan_qr_login_from_mobile(
                         match try_refresh_qr_access_token(state, &c_url, rtok, "scan").await {
                             Ok(new_tok) => {
                                 tokio::time::timeout(
-                                    Duration::from_millis(2500),
+                                    Duration::from_millis(8_000),
                                     CloudClient::new(&c_url).qr_scan(&new_tok, &cid),
                                 )
                                 .await
@@ -946,6 +993,7 @@ pub async fn scan_qr_login_from_mobile(
         }
     }
 
+    let mut lan_ok = false;
     if !info.lan_addrs.is_empty() && !nonce.is_empty() {
         let body = LanQrScanBody {
             id: info.qr_id.clone(),
@@ -953,18 +1001,16 @@ pub async fn scan_qr_login_from_mobile(
             scanner_email: acc.email.clone(),
             scanner_name: acc.display_name.clone(),
         };
-        let mut lan_ok = false;
-        for addr in &info.lan_addrs {
-            if post_lan_json(addr, "/qr/scan", &body, 900).await {
-                lan_ok = true;
-                break;
-            }
-        }
+        lan_ok = post_lan_json_any(&info.lan_addrs, "/qr/scan", body, 900).await;
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
             "qr.login",
             &format!("scan lan /qr/scan finished ok={lan_ok} lan_count={lan_count}"),
         );
+    }
+
+    if info.cloud_qr_id.is_none() && !lan_ok {
+        return Err("该二维码为仅局域网模式（远程电脑生成二维码时未能连接云端），当前手机与电脑不在同一局域网无法完成扫码。请检查远程电脑网络并刷新二维码后重试。".into());
     }
 
     Ok(info)
@@ -1070,9 +1116,12 @@ pub async fn confirm_qr_login_from_mobile(
                 trust_mode: mode_enum,
                 idle_timeout_mins: clamped_idle,
             };
-            let first_res = CloudClient::new(&normalized_c_url)
-                .qr_confirm(&tok, cid, &confirm_req)
-                .await;
+            let first_res = tokio::time::timeout(
+                Duration::from_millis(10_000),
+                CloudClient::new(&normalized_c_url).qr_confirm(&tok, cid, &confirm_req),
+            )
+            .await
+            .unwrap_or_else(|_| Err("qr_confirm timed out".to_owned()));
             let final_res = match first_res {
                 Err(ref err) if is_401_or_unauth_err(err) => {
                     kuku_proto::record_diag(
@@ -1089,9 +1138,13 @@ pub async fn confirm_qr_login_from_mobile(
                                 if let Ok(fresh_acc) = state.account.read() {
                                     acc = fresh_acc.clone();
                                 }
-                                CloudClient::new(&normalized_c_url)
-                                    .qr_confirm(&new_tok, cid, &confirm_req)
-                                    .await
+                                tokio::time::timeout(
+                                    Duration::from_millis(10_000),
+                                    CloudClient::new(&normalized_c_url)
+                                        .qr_confirm(&new_tok, cid, &confirm_req),
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err("qr_confirm timed out".to_owned()))
                             }
                             Err(ref_err) => {
                                 Err(format!("qr_confirm_401: refresh failed: {ref_err}"))
@@ -1158,6 +1211,8 @@ pub async fn confirm_qr_login_from_mobile(
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
+                    wol_macs: Vec::new(),
+                    wol_broadcast_addrs: Vec::new(),
                     requires_pin: false,
                     targets: Vec::new(),
                     ext: kuku_proto::KrpExtBag::new(),
@@ -1275,19 +1330,14 @@ pub async fn confirm_qr_login_from_mobile(
                 login,
                 cloud_url: c_url_opt,
             };
-            for addr in &info.lan_addrs {
-                if post_lan_json(addr, "/qr/confirm", &body, 1500).await {
-                    lan_confirmed = true;
-                    break;
-                }
-            }
+            lan_confirmed = post_lan_json_any(&info.lan_addrs, "/qr/confirm", body, 1500).await;
         }
     }
 
     if !cloud_confirmed && !lan_confirmed {
         let mapped = match cloud_err {
             Some(ref err) => map_qr_confirm_error(err),
-            None => "扫码确认失败：请确保手机与电脑处于同一局域网或云端连接正常，并在电脑端刷新二维码重试".into(),
+            None => "该二维码为仅局域网模式（远程电脑生成二维码时未能连接云端），当前手机与电脑不在同一局域网。请检查远程电脑网络并刷新二维码后重试。".into(),
         };
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Error,
@@ -1297,4 +1347,80 @@ pub async fn confirm_qr_login_from_mobile(
         return Err(mapped);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_qr_login_uri_supports_compact_cloud_and_lan_v1() {
+        let (cloud_info, cloud_nonce, _) =
+            parse_qr_login_uri("kukuremote://qrlogin?id=1&dev=w&os=windows&cid=qr_abc123")
+                .expect("compact cloud QR must parse");
+        assert_eq!(cloud_info.cloud_qr_id.as_deref(), Some("qr_abc123"));
+        assert!(cloud_info.lan_addrs.is_empty());
+        assert!(cloud_nonce.is_empty());
+
+        let (lan_info, lan_nonce, pk) = parse_qr_login_uri(
+            "kukuremote://qrlogin?v=1&id=kqr_123&n=nonce1&dev=dev-1&name=MyPC&os=windows&pk=deadbeef&lan=192.168.1.10:50001",
+        )
+        .expect("lan_v1 QR must parse");
+        assert_eq!(lan_info.cloud_qr_id, None);
+        assert_eq!(lan_info.lan_addrs, vec!["192.168.1.10:50001".to_owned()]);
+        assert_eq!(lan_nonce, "nonce1");
+        assert_eq!(pk, "deadbeef");
+    }
+
+    #[test]
+    fn challenge_view_defaults_lan_only_and_cloud_error_on_legacy_json() {
+        let legacy_json = r#"{
+            "qr_id": "kqr_1",
+            "qr_uri": "kukuremote://qrlogin?id=1&dev=w&os=macos&cid=qr_1",
+            "expires_at_ms": 123456,
+            "status": "pending",
+            "scanner_email": null,
+            "scanner_name": null,
+            "trust_mode": "trusted",
+            "idle_timeout_mins": 30,
+            "session": null
+        }"#;
+        let parsed: DesktopQrLoginChallengeView =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize");
+        assert!(!parsed.lan_only);
+        assert_eq!(parsed.cloud_error, None);
+
+        let lan_view = DesktopQrLoginChallengeView {
+            lan_only: true,
+            cloud_error: Some("cloud qr_create timed out".into()),
+            ..parsed
+        };
+        let serialized = serde_json::to_string(&lan_view).expect("serialize challenge view");
+        assert!(serialized.contains(r#""lan_only":true"#));
+        assert!(serialized.contains("cloud qr_create timed out"));
+    }
+
+    #[tokio::test]
+    async fn scan_lan_only_qr_rejects_unreachable_host_immediately() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let dir = std::env::temp_dir().join(format!("kuku-qr-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let state = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.email = Some("tester@example.com".into());
+        }
+        let qr_uri = format!(
+            "kukuremote://qrlogin?v=1&id=kqr_test&n=nonce1&dev=pc-1&name=OfficePC&os=windows&pk=aa&lan=127.0.0.1:{closed_port}"
+        );
+        let err = scan_qr_login_from_mobile(&qr_uri, &state)
+            .await
+            .expect_err("unreachable LAN-only QR must fail immediately at scan");
+        assert!(err.contains("仅局域网模式"));
+        assert!(err.contains("不在同一局域网"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

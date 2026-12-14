@@ -2,7 +2,7 @@ import { Slider } from "@/components/ui/slider";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   capturePointerSafe,
   copyTextSafe,
@@ -76,6 +76,18 @@ import type {
   DisplayResolutionRequestSpec,
   SavedDisplayResolutionPolicy,
 } from "../utils/displayResolutionPolicy";
+import {
+  DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDeviceRouteModeOverride,
+  setDeviceRouteModeOverride,
+  type DeviceRouteModeOverride,
+} from "../utils/deviceRouteOverride";
+import {
+  clearSavedDisplaySystemScale,
+  getSavedDisplaySystemScale,
+  saveDisplaySystemScale,
+  subscribeDisplaySystemScaleChanges,
+} from "../utils/displaySystemScalePolicy";
 
 export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -223,6 +235,7 @@ export interface DesktopStageBarProps {
   onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onDisconnectSession?: () => void;
+  onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
@@ -483,6 +496,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onTrackVirtualDisplay,
     onUntrackVirtualDisplay,
     onDisconnectSession,
+    onReconnectWithRouteMode,
     onRefreshHosts,
     onShowToast,
     onShowStageHudToast,
@@ -520,6 +534,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }>({ active: false, moved: false, pointerId: -1, startX: 0, startLeftPx: 0 });
   const rttHistoryRef = useRef<number[]>([]);
   const [copiedTelem, setCopiedTelem] = useState(false);
+  const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
+    activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
+  );
+
+  useEffect(() => {
+    const hid = activeHost?.host_id ?? "";
+    setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    const onRouteChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
+        .detail;
+      if (hid && detail?.deviceId === hid && detail.mode) {
+        setDeviceRouteMode(detail.mode);
+      }
+    };
+    window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+  }, [activeHost?.host_id]);
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
@@ -527,6 +558,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     shouldAutoEnableHiDpi(isMacTarget)
   );
   const [virtualDispHiDpiTouched, setVirtualDispHiDpiTouched] = useState(false);
+  const [systemScalePolicyRev, setSystemScalePolicyRev] = useState(0);
+  const [systemScalePersistEnabled, setSystemScalePersistEnabled] = useState(true);
   const [floatingBallExpanded, setFloatingBallExpanded] = useState(false);
   const [fbPos, setFbPos] = useState<{ right: number; top: number }>(() => ({
     right: isDesktopTarget ? 18 : 68,
@@ -634,6 +667,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [activeHost?.host_id, activeTarget?.id]);
 
   useEffect(() => {
+    return subscribeDisplaySystemScaleChanges(() => {
+      setSystemScalePolicyRev((n) => n + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!activeHost || !activeTarget) {
+      setSystemScalePersistEnabled(true);
+      return;
+    }
+    const saved = getSavedDisplaySystemScale(
+      activeHost.host_id,
+      activeTarget.id,
+      Boolean(activeTarget.capabilities.desktop?.is_virtual)
+    );
+    setSystemScalePersistEnabled(saved ? saved.applyOnConnect : true);
+  }, [activeHost?.host_id, activeTarget?.id, activeTarget?.capabilities.desktop?.is_virtual]);
+
+  useEffect(() => {
     if (
       (openMenu !== "control" && openMenu !== "scale" && openMenu !== "switcher") ||
       !isDesktopTarget ||
@@ -701,6 +753,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? displayModesInfo
       : null;
   const isVirtualTarget = Boolean(activeTarget?.capabilities.desktop?.is_virtual);
+  const savedSystemScale = useMemo(() => {
+    void systemScalePolicyRev;
+    if (
+      !activeHost ||
+      !activeTarget ||
+      activeTarget.id === "all" ||
+      isAllDisplaysTarget(activeTarget)
+    ) {
+      return null;
+    }
+    return getSavedDisplaySystemScale(activeHost.host_id, activeTarget.id, isVirtualTarget);
+  }, [systemScalePolicyRev, activeHost, activeTarget, isVirtualTarget]);
+  const systemScaleOptions = matchedModes?.scale_options ?? [];
+  const currentSystemScale = matchedModes?.current_scale_percent ?? null;
+  const recommendedSystemScale = matchedModes?.recommended_scale_percent ?? null;
   const hostSupportsHiDpi = isVirtualTarget
     ? true
     : matchedModes != null
@@ -813,6 +880,92 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         onShowToast?.(localizeRemoteError(err, t));
       })
       .finally(() => setSwitchingDisplayRes(false));
+  };
+
+  const handleSelectHostSystemScale = (pct: number) => {
+    if (!activeHost || !activeTarget || switchingDisplayRes || !isTargetRunning) return;
+    const cur = matchedModes?.current ?? activeTarget.resolution;
+    const reqW = cur[0] || activeTarget.resolution[0] || 0;
+    const reqH = cur[1] || activeTarget.resolution[1] || 0;
+    const keepPerm = savedDisplayResPolicy?.scope === "permanent";
+    setSwitchingDisplayRes(true);
+    void remoteApi
+      .setRemoteDisplayResolution(
+        activeHost.host_id,
+        activeTarget.id,
+        reqW,
+        reqH,
+        pct > 100,
+        keepPerm,
+        pct
+      )
+      .then((detail) =>
+        remoteApi
+          .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+          .catch(() => null)
+          .then((fresh) => ({ detail, fresh }))
+      )
+      .then(({ detail, fresh }) => {
+        if (fresh) setDisplayModesInfo(fresh);
+        const applied = fresh?.current ?? [reqW, reqH];
+        const actualHiDpi =
+          fresh?.current_hi_dpi !== undefined
+            ? Boolean(fresh.current_hi_dpi)
+            : typeof detail === "string" && detail.includes("(HiDPI)");
+        const appliedPct = fresh?.current_scale_percent ?? pct;
+        onChangeHiDpiOverride?.(actualHiDpi);
+        onDisplayResolutionApplied?.();
+        onSyncAppliedDisplayState?.({
+          width: applied[0],
+          height: applied[1],
+          hiDpi: actualHiDpi,
+          supportsHiDpi: fresh?.supports_hi_dpi,
+        });
+        if (systemScalePersistEnabled) {
+          saveDisplaySystemScale(
+            activeHost.host_id,
+            activeTarget.id,
+            appliedPct,
+            true,
+            isVirtualTarget
+          );
+          onShowToast?.(t("stage.systemScaleAppliedPersistToast", { pct: appliedPct }));
+        } else {
+          onShowToast?.(t("stage.systemScaleAppliedToast", { pct: appliedPct }));
+        }
+        void remoteApi
+          .refreshHostTargets(activeHost.host_id)
+          .then(() => onRefreshHosts?.())
+          .catch(() => {});
+        void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+      })
+      .catch((err) => {
+        onShowToast?.(localizeRemoteError(err, t));
+      })
+      .finally(() => setSwitchingDisplayRes(false));
+  };
+
+  const handleToggleSystemScalePersist = () => {
+    if (!activeHost || !activeTarget) return;
+    const currentlyActive = Boolean(savedSystemScale?.applyOnConnect) || systemScalePersistEnabled;
+    if (currentlyActive) {
+      setSystemScalePersistEnabled(false);
+      clearSavedDisplaySystemScale(activeHost.host_id, activeTarget.id, isVirtualTarget);
+      onShowToast?.(t("stage.systemScalePersistClearedToast"));
+      return;
+    }
+    setSystemScalePersistEnabled(true);
+    const pctToSave = currentSystemScale ?? recommendedSystemScale;
+    if (pctToSave != null) {
+      saveDisplaySystemScale(
+        activeHost.host_id,
+        activeTarget.id,
+        pctToSave,
+        true,
+        isVirtualTarget
+      );
+      onShowToast?.(t("stage.systemScalePersistEnabledToast", { pct: pctToSave }));
+    }
   };
 
   const handleToggleFitWindowResolution = () => {
@@ -1350,9 +1503,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const handleCreateVirtualDisplay = (w: number, h: number, hz: number, hiDpi = virtualDispHiDpi) => {
     if (!activeHost || virtualDispBusy) return;
     const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
+    const savedVirtScale =
+      getSavedDisplaySystemScale(activeHost.host_id, "", true)?.scalePercent ?? null;
+    const effHiDpi = savedVirtScale != null ? savedVirtScale > 100 : hiDpi;
     setVirtualDispBusy(true);
     void remoteApi
-      .createRemoteVirtualDisplay(activeHost.host_id, w, h, hz, hiDpi, null)
+      .createRemoteVirtualDisplay(
+        activeHost.host_id,
+        w,
+        h,
+        hz,
+        effHiDpi,
+        null,
+        savedVirtScale
+      )
       .then(async (updatedTargets) => {
         await onRefreshHosts?.();
         const newest =
@@ -2570,6 +2734,54 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     </div>
 
+                    {activeHost?.host_id && (
+                      <div style={{ marginTop: 10, paddingTop: 9, borderTop: "1px solid var(--border-subtle)" }}>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginBottom: 6 }}>
+                          {t("bento.routeModeLabel")}
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("bento.routeModeLabel")}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                            gap: 4,
+                          }}
+                        >
+                          {(
+                            [
+                              { mode: "inherit" as DeviceRouteModeOverride, label: t("bento.routeModeInherit") },
+                              { mode: "p2p_first" as DeviceRouteModeOverride, label: t("bento.routeModeP2p") },
+                              { mode: "force_relay" as DeviceRouteModeOverride, label: t("bento.routeModeForceRelay") },
+                            ] as const
+                          ).map((opt) => {
+                            const active = deviceRouteMode === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                size="sm"
+                                variant={active ? "default" : "outline"}
+                                className="h-7 px-2 text-xs"
+                                aria-pressed={active}
+                                onClick={() => {
+                                  setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
+                                  setDeviceRouteMode(opt.mode);
+                                  if (onReconnectWithRouteMode) {
+                                    onReconnectWithRouteMode(activeHost.host_id, opt.mode);
+                                  } else {
+                                    onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                                  }
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <Button variant="outline" size="sm"
                       type="button"
                       className="kr-btn"
@@ -2837,6 +3049,111 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           />
                         </div>
                       )}
+
+                      {isDesktopTarget &&
+                        activeTarget &&
+                        activeTarget.id !== "all" &&
+                        !isAllDisplaysTarget(activeTarget) && (
+                          <>
+                            <div className="kr-pro-divider" />
+                            <div className="kr-pro-cc-head">
+                              <span>{t("stage.systemScaleSectionTitle")}</span>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--text-muted)",
+                                  fontVariantNumeric: "tabular-nums",
+                                }}
+                              >
+                                {currentSystemScale != null
+                                  ? `${currentSystemScale}%${
+                                      recommendedSystemScale === currentSystemScale
+                                        ? ` (${t("stage.systemScaleRecommendedTag")})`
+                                        : ""
+                                    }`
+                                  : matchedModes != null
+                                  ? t("stage.hiDpiUnsupportedBadge")
+                                  : "…"}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 10.5,
+                                color: "var(--text-muted)",
+                                lineHeight: 1.35,
+                              }}
+                            >
+                              {t("stage.systemScaleHint")}
+                            </div>
+                            {systemScaleOptions.length > 1 ? (
+                              <>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                                    gap: 6,
+                                  }}
+                                >
+                                  {systemScaleOptions.map((pct) => {
+                                    const activePct = currentSystemScale === pct;
+                                    const isRec = recommendedSystemScale === pct;
+                                    return (
+                                      <Button
+                                        variant="outline"
+                                        size="xs"
+                                        key={pct}
+                                        type="button"
+                                        disabled={!isTargetRunning || switchingDisplayRes}
+                                        title={
+                                          isRec
+                                            ? `${pct}% (${t("stage.systemScaleRecommendedTag")})`
+                                            : `${pct}%`
+                                        }
+                                        className={`kr-pro-chip-btn${activePct ? " active" : ""}`}
+                                        onClick={() => handleSelectHostSystemScale(pct)}
+                                      >
+                                        {pct}%
+                                      </Button>
+                                    );
+                                  })}
+                                </div>
+                                <div className="kr-pro-inline-row">
+                                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                    {t("stage.systemScalePersistToggle")}
+                                  </span>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    type="button"
+                                    disabled={!isTargetRunning}
+                                    className={`kr-pro-mini-toggle${
+                                      savedSystemScale?.applyOnConnect || systemScalePersistEnabled
+                                        ? " active"
+                                        : ""
+                                    }`}
+                                    onClick={handleToggleSystemScalePersist}
+                                  >
+                                    {savedSystemScale?.applyOnConnect || systemScalePersistEnabled
+                                      ? "ON"
+                                      : "OFF"}
+                                  </Button>
+                                </div>
+                              </>
+                            ) : (
+                              matchedModes != null && (
+                                <div
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.35,
+                                  }}
+                                >
+                                  {t("stage.systemScaleUnsupportedHint")}
+                                </div>
+                              )
+                            )}
+                          </>
+                        )}
 
                       {isDesktopTarget &&
                         activeTarget &&
@@ -3359,6 +3676,89 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             );
                           })()}
                         </div>
+
+                        {systemScaleOptions.length > 1 && (
+                          <>
+                            <div className="kr-pro-inline-row">
+                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                {t("stage.systemScaleSectionTitle")}
+                              </span>
+                              <KrSelect
+                                ariaLabel={t("stage.systemScaleSectionTitle")}
+                                className="kr-input"
+                                disabled={!isTargetRunning || switchingDisplayRes}
+                                value={
+                                  currentSystemScale != null
+                                    ? String(currentSystemScale)
+                                    : String(systemScaleOptions[0])
+                                }
+                                onChange={(raw) => {
+                                  const nextPct = Number(raw);
+                                  if (Number.isFinite(nextPct) && nextPct >= 100) {
+                                    handleSelectHostSystemScale(nextPct);
+                                  }
+                                }}
+                                options={systemScaleOptions.map((pct) => ({
+                                  value: String(pct),
+                                  label:
+                                    recommendedSystemScale === pct
+                                      ? `${pct}% (${t("stage.systemScaleRecommendedTag")})`
+                                      : `${pct}%`,
+                                }))}
+                                style={{
+                                  height: 26,
+                                  minHeight: 26,
+                                  padding: "0 8px",
+                                  fontSize: 11.5,
+                                  width: 166,
+                                }}
+                              />
+                            </div>
+
+                            {savedSystemScale?.applyOnConnect && (
+                              <div
+                                className="kr-pro-inline-row"
+                                style={{
+                                  padding: "3px 8px",
+                                  borderRadius: 8,
+                                  background: "rgba(59, 130, 246, 0.1)",
+                                  border: "1px solid rgba(59, 130, 246, 0.25)",
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--accent, #60a5fa)",
+                                    fontWeight: 550,
+                                  }}
+                                >
+                                  {t("stage.systemScalePersistBadge", {
+                                    pct: savedSystemScale.scalePercent,
+                                  })}
+                                </span>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  type="button"
+                                  className="kr-pro-mini-toggle"
+                                  onClick={() => {
+                                    if (!activeHost || !activeTarget) return;
+                                    setSystemScalePersistEnabled(false);
+                                    clearSavedDisplaySystemScale(
+                                      activeHost.host_id,
+                                      activeTarget.id,
+                                      isVirtualTarget
+                                    );
+                                    onShowToast?.(t("stage.systemScalePersistClearedToast"));
+                                  }}
+                                  style={{ height: 20, padding: "0 7px", fontSize: 10.5 }}
+                                >
+                                  {t("stage.resScopeClearRuleBtn")}
+                                </Button>
+                              </div>
+                            )}
+                          </>
+                        )}
 
                         {savedDisplayResPolicy && (
                           <div

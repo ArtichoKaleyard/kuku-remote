@@ -2605,7 +2605,7 @@ impl HostUdpMux {
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::ws::is_public_unicast_ipv4(v4) {
+                if crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_if_tun_active()
                 } else {
                     None

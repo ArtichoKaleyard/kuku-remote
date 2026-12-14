@@ -35,8 +35,8 @@ use crate::{UntrackedWindowHost, untrack_remote_vm_window};
 
 pub use kuku_remote_backend::ops::{
     NetworkProxySettingsView, NetworkProxyTestResult, PrivateCloudStatusView,
-    activate_logged_in_session, active_cloud_base_url, apply_effective_cloud_base_url,
-    compute_local_nic_hash_cached, compute_local_nic_hash_uncached, current_node_kind,
+    WakeRemoteDeviceResult, activate_logged_in_session, active_cloud_base_url,
+    apply_effective_cloud_base_url, compute_local_nic_hash_cached, compute_local_nic_hash_uncached, current_node_kind,
     current_update_platform_slot, disconnect_active_agent_sessions_inner,
     ensure_active_cloud_lease_synced, force_sign_out_state, force_start_loginwindow_hosting,
     get_agent_host_status_inner,
@@ -3507,7 +3507,11 @@ async fn try_silent_upgrade_connection_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
-    if force_safe_relay.unwrap_or(false) {
+    if force_safe_relay.unwrap_or(false)
+        || kuku_remote::p2p_config::active_connection_route_mode()
+            == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+        || kuku_remote::active_network_profile().force_relay_only
+    {
         return Ok(None);
     }
     let clean_hid = host_id.trim();
@@ -3766,15 +3770,32 @@ async fn try_silent_upgrade_connection_inner(
         krp_port: kuku_proto::DEFAULT_KRP_PORT,
         lan_addrs: Vec::new(),
         wan_addrs: Vec::new(),
+        wol_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
         requires_pin: pin_opt.is_some(),
         targets: existing.cached_targets(),
         last_seen_ms: 0,
         ext: kuku_proto::KrpExtBag::new(),
     });
 
-    let sh_for_punch = resolve_preferred_self_hosted_relay(&state, None).or_else(|| {
-        standby_sh.as_ref().cloned().map(standby_cfg_to_relay_node)
-    });
+    let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay).then(|| {
+        let relays = load_self_hosted_relays(&state.data_dir);
+        let standby = standby_sh.clone().map(standby_cfg_to_relay_node);
+        kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
+            &relays,
+            standby.as_ref(),
+            &existing.addr,
+        )
+    }).flatten();
+    let sh_for_punch = resolve_preferred_self_hosted_relay(&state, active_sh_id.as_deref())
+        .or_else(|| standby_sh.as_ref().cloned().map(standby_cfg_to_relay_node));
+    if sh_for_punch.as_ref().is_some_and(|sh| {
+        sh.connection_mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
+    }) {
+        return Ok(None);
+    }
 
     let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
         cloud_client.as_ref(),
@@ -3795,6 +3816,32 @@ async fn try_silent_upgrade_connection_inner(
     };
 
     if direct_client.host_id != clean_hid || is_direct_p2p_media_blackholed(clean_hid) {
+        direct_client.disconnect();
+        record_silent_upgrade_failure(&state, clean_hid);
+        return Ok(None);
+    }
+
+    let relay_rtt = {
+        let r = existing.live_rtt_ms();
+        (r > 0).then_some(r)
+    };
+    let direct_rtt = {
+        let r = direct_client.live_rtt_ms();
+        (r > 0).then_some(r)
+    };
+    if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+        existing.transport_kind,
+        relay_rtt,
+        direct_rtt,
+    ) {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.p2p",
+            &format!(
+                "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
+                existing.transport_kind, relay_rtt, direct_rtt
+            ),
+        );
         direct_client.disconnect();
         record_silent_upgrade_failure(&state, clean_hid);
         return Ok(None);
@@ -4231,6 +4278,8 @@ async fn handoff_reconnect_host_inner(
                     krp_port: kuku_proto::DEFAULT_KRP_PORT,
                     lan_addrs: direct_candidates.clone(),
                     wan_addrs: Vec::new(),
+                    wol_macs: Vec::new(),
+                    wol_broadcast_addrs: Vec::new(),
                     requires_pin: pin_opt.is_some(),
                     targets: prev_for_clone
                         .as_ref()
@@ -4594,6 +4643,9 @@ pub struct RemoteDisplayModesView {
     pub modes: Vec<kuku_proto::DisplayResolutionOption>,
     pub current_hi_dpi: bool,
     pub supports_hi_dpi: bool,
+    pub current_scale_percent: Option<u32>,
+    pub recommended_scale_percent: Option<u32>,
+    pub scale_options: Vec<u32>,
 }
 
 #[tauri::command]
@@ -4611,10 +4663,14 @@ pub async fn list_remote_display_modes(
         modes: snap.modes,
         current_hi_dpi: snap.current_hi_dpi,
         supports_hi_dpi: snap.supports_hi_dpi,
+        current_scale_percent: snap.current_scale_percent,
+        recommended_scale_percent: snap.recommended_scale_percent,
+        scale_options: snap.scale_options,
     })
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_remote_display_resolution(
     host_id: String,
     target_id: String,
@@ -4622,16 +4678,18 @@ pub async fn set_remote_display_resolution(
     height: u32,
     hi_dpi: Option<bool>,
     permanent: Option<bool>,
+    scale_percent: Option<u32>,
     state: State<'_, RemoteAppState>,
 ) -> Result<String, String> {
     let client = get_client(&state, &host_id)?;
     client
-        .set_display_resolution_with_scope(
+        .set_display_resolution_with_options(
             &target_id,
             width,
             height,
             hi_dpi,
             permanent.unwrap_or(false),
+            scale_percent,
         )
         .await
 }
@@ -4645,6 +4703,7 @@ pub async fn create_remote_virtual_display(
     refresh_rate: Option<u32>,
     hi_dpi: Option<bool>,
     name: Option<String>,
+    scale_percent: Option<u32>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Vec<RemoteTargetSummary>, String> {
@@ -4660,12 +4719,13 @@ pub async fn create_remote_virtual_display(
             hp.contains("mac") || hp.contains("darwin") || cfg!(any(target_os = "macos", target_os = "ios", target_os = "android"))
         };
         let targets = client
-            .create_virtual_display(
+            .create_virtual_display_with_scale(
                 width,
                 height,
                 refresh_rate.unwrap_or(60),
                 hi_dpi.unwrap_or(default_hi_dpi),
                 name,
+                scale_percent,
             )
             .await?;
         let refreshed = if targets.is_empty() {
@@ -9794,6 +9854,20 @@ pub async fn host_power_control(
     .await
 }
 
+#[tauri::command]
+pub async fn wake_remote_device(
+    device_id: String,
+    macs: Option<Vec<String>>,
+    broadcast_addrs: Option<Vec<String>>,
+    state: State<'_, RemoteAppState>,
+) -> Result<WakeRemoteDeviceResult, String> {
+    Box::pin(async move {
+        kuku_remote_backend::ops::wake_remote_device(&state, device_id, macs, broadcast_addrs)
+            .await
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn set_agent_terminal_and_mcp_options(
@@ -10616,7 +10690,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "create_remote_virtual_display",
-                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(create_remote_virtual_display),
+                ret_sz_9::<_, _, _, _, _, _, _, St, AppHandle, _>(create_remote_virtual_display),
             ),
             (
                 "expand_local_drop_paths",
@@ -10673,6 +10747,10 @@ mod ipc_stack_budget_tests {
             (
                 "host_power_control",
                 ret_sz_4::<_, _, _, St, _>(host_power_control),
+            ),
+            (
+                "wake_remote_device",
+                ret_sz_4::<_, _, _, St, _>(wake_remote_device),
             ),
             (
                 "subscribe_remote_stream",
@@ -11297,6 +11375,8 @@ mod tests {
             krp_port: 0,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
             targets: Vec::new(),
             ext: kuku_proto::KrpExtBag::new(),
@@ -11313,6 +11393,8 @@ mod tests {
             krp_port: 17560,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
             targets: Vec::new(),
             last_seen_ms: 1,

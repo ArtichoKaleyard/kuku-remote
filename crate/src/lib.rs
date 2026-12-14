@@ -1525,6 +1525,7 @@ mod tests {
             current: (u32, u32),
             original: (u32, u32),
             hi_dpi: bool,
+            scale_percent: u32,
         }
         struct LockedDesktopMockBackend {
             staging: PathBuf,
@@ -1699,25 +1700,50 @@ mod tests {
                     ],
                     current_hi_dpi: st.hi_dpi,
                     supports_hi_dpi: true,
+                    current_scale_percent: Some(st.scale_percent),
+                    recommended_scale_percent: Some(150),
+                    scale_options: vec![100, 125, 150, 175, 200],
                 })
             }
             fn set_display_resolution_with_scope(
+                &self,
+                target_id: &str,
+                width: u32,
+                height: u32,
+                hi_dpi: Option<bool>,
+                permanent: bool,
+            ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
+                self.set_display_resolution_with_options(
+                    target_id, width, height, hi_dpi, permanent, None,
+                )
+            }
+            fn set_display_resolution_with_options(
                 &self,
                 _target_id: &str,
                 width: u32,
                 height: u32,
                 hi_dpi: Option<bool>,
                 permanent: bool,
+                scale_percent: Option<u32>,
             ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
                 let mut st = self.display_state.lock().unwrap();
-                let next_hi = hi_dpi.unwrap_or(st.hi_dpi);
+                if let Some(pct) = scale_percent {
+                    st.scale_percent = pct;
+                    st.hi_dpi = pct > 100;
+                } else {
+                    st.hi_dpi = hi_dpi.unwrap_or(st.hi_dpi);
+                }
+                let next_hi = st.hi_dpi;
                 let next_res = if width == 0 || height == 0 {
-                    st.original
+                    if scale_percent.is_some() {
+                        st.current
+                    } else {
+                        st.original
+                    }
                 } else {
                     (width, height)
                 };
                 st.current = next_res;
-                st.hi_dpi = next_hi;
                 if permanent {
                     st.original = next_res;
                 }
@@ -1730,6 +1756,7 @@ mod tests {
                     logical: next_res,
                     pixel: px,
                     hi_dpi: next_hi,
+                    scale_percent,
                 })
             }
         }
@@ -1758,6 +1785,7 @@ mod tests {
                 current: (2560, 1440),
                 original: (2560, 1440),
                 hi_dpi: true,
+                scale_percent: 150,
             }),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1854,6 +1882,17 @@ mod tests {
         assert_eq!(modes_perm.current, (1920, 1080));
         assert_eq!(modes_perm.original, (1920, 1080));
         assert!(!modes_perm.current_hi_dpi);
+
+        // 6. OS system DPI scale round-trip (`scale_percent = Some(150)`)
+        let scale_detail = cli
+            .set_display_resolution_with_options("display-0", 0, 0, Some(true), false, Some(150))
+            .await
+            .unwrap();
+        assert_eq!(scale_detail, "1920x1080 @150% (HiDPI)");
+        let modes_scaled = cli.list_display_modes("display-0").await.unwrap();
+        assert_eq!(modes_scaled.current_scale_percent, Some(150));
+        assert_eq!(modes_scaled.recommended_scale_percent, Some(150));
+        assert_eq!(modes_scaled.scale_options, vec![100, 125, 150, 175, 200]);
 
         cli.disconnect();
         let _ = shutdown_tx.send(true);

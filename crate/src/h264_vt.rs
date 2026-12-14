@@ -2817,19 +2817,20 @@ mod win_mf {
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-                if self.dxgi_manager.take().is_some() {
+                if self.dxgi_manager.is_some() {
                     let _ = self.transform.ProcessMessage(
                         windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
                         0,
                     );
                 }
-                self._d3d11_device = None;
                 if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
                     let _ = shutdown.Shutdown();
                 }
                 if let Some(act) = self.activate.take() {
                     let _ = act.ShutdownObject();
                 }
+                self.dxgi_manager = None;
+                self._d3d11_device = None;
             }
         }
 
@@ -4427,7 +4428,13 @@ mod win_mf {
                     let _ = in_buf.Unlock();
                     return Err("IMFMediaBuffer::Lock returned null".into());
                 }
-                let avail = (max_len as usize).max(nv12_len);
+                let avail = max_len as usize;
+                if avail < nv12_len {
+                    let _ = in_buf.Unlock();
+                    return Err(format!(
+                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {nv12_len} bytes"
+                    ));
+                }
                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, avail);
                 let conv_res = super::rgba_to_nv12_scaled_into_slice(
                     rgba,
@@ -4444,7 +4451,7 @@ mod win_mf {
                 conv_res?;
                 let target_len = input_alloc_bytes
                     .max(nv12_len as u32)
-                    .min(max_len.max(nv12_len as u32));
+                    .min(max_len);
                 in_buf
                     .SetCurrentLength(target_len)
                     .map_err(|e| e.to_string())?;

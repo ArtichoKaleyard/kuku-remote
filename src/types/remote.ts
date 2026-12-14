@@ -295,6 +295,8 @@ export interface DesktopQrLoginChallengeView {
   trust_mode: string;
   idle_timeout_mins: number;
   session: AccountSessionView | null;
+  lan_only?: boolean;
+  cloud_error?: string | null;
 }
 
 export interface ScannedQrLoginInfo {
@@ -336,9 +338,20 @@ export interface MeshNodeSummary {
   krp_port: number;
   lan_addrs: string[];
   wan_addrs?: string[];
+  wol_macs?: string[];
+  wol_broadcast_addrs?: string[];
   requires_pin: boolean;
   targets: RemoteTargetSummary[];
   last_seen_ms: number;
+}
+
+export interface WakeRemoteDeviceResult {
+  target_device_id: string;
+  normalized_macs: string[];
+  local_packets_sent: number;
+  peer_forwarded_count: number;
+  dispatched_peer_ids: string[];
+  cloud_error?: string | null;
 }
 
 export interface AndroidTargetCapabilities {
@@ -678,6 +691,9 @@ export interface RemoteDisplayModesView {
   modes: DisplayResolutionOption[];
   current_hi_dpi?: boolean;
   supports_hi_dpi?: boolean;
+  current_scale_percent?: number | null;
+  recommended_scale_percent?: number | null;
+  scale_options?: number[];
 }
 
 export interface TouchSlotCommand {

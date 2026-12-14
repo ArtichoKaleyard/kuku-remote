@@ -119,4 +119,58 @@ await describe("FitOscillationGuard", async () => {
     });
     assert.equal(guard.isTripped(key), false);
   });
+
+  await it("trips immediately on fast sub-2.5s stream flips (2560x1440 <-> 1920x1200) without a second recordApplied", () => {
+    const guard = new FitOscillationGuard();
+    const key = "h2::disp-mobile";
+
+    guard.recordApplied(key, 2560, 1440, 1_000);
+    // Requested 2K arrives first on live stream
+    assert.deepEqual(guard.observeHostResolution(key, 2560, 1440, 1_150), {
+      tripped: false,
+      justTripped: false,
+    });
+    // External app snaps to 1920x1200 within 400ms -> reversionCount = 1
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1200, 1_450), {
+      tripped: false,
+      justTripped: false,
+    });
+    // Host/stream flips back to 2560x1440 and then back to 1920x1200 -> trips immediately
+    assert.deepEqual(guard.observeHostResolution(key, 2560, 1440, 1_750), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1200, 2_050), {
+      tripped: true,
+      justTripped: true,
+    });
+    assert.equal(guard.isTripped(key), true);
+
+    // Subsequent recordApplied keeps tripped state until explicit reset/resetAll
+    guard.recordApplied(key, 2560, 1440, 2_200);
+    assert.equal(guard.isTripped(key), true);
+
+    guard.resetAll();
+    assert.equal(guard.isTripped(key), false);
+  });
+
+  await it("does not trip on a single static EDID snap without ping-pong", () => {
+    const guard = new FitOscillationGuard();
+    const key = "h3::disp-edid";
+
+    guard.recordApplied(key, 2560, 1440, 1_000);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1200, 2_000), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1200, 2_500), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1200, 3_500), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+  });
 });

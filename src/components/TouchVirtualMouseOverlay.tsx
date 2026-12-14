@@ -1,4 +1,4 @@
-import { Mouse } from "lucide-react";
+import { Mouse, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   useCallback,
@@ -305,6 +305,18 @@ export function TouchVirtualMouseOverlay({
   });
 
   const rightPointerIdRef = useRef<number | null>(null);
+  const collapseBtnGestureRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+  });
+  const collapsedViaPointerRef = useRef(false);
 
   const wheelGestureRef = useRef<{
     active: boolean;
@@ -737,6 +749,7 @@ export function TouchVirtualMouseOverlay({
   );
 
   const collapseToSilent = useCallback(() => {
+    collapseBtnGestureRef.current.active = false;
     releaseAllActiveInteractions();
     crossLatchedRef.current = false;
     const curVp = viewportLiveRef.current;
@@ -1904,6 +1917,75 @@ export function TouchVirtualMouseOverlay({
                   pointerEvents: "auto",
                 }}
               />
+
+              {/* Dedicated Top-Right `×` Collapse Button (outside L/R click pads, never drags or clicks) */}
+              <button
+                type="button"
+                aria-label={t("kuku.vmouseCollapseAria")}
+                title={t("kuku.vmouseCollapseAria")}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  collapsedViaPointerRef.current = false;
+                  collapseBtnGestureRef.current = {
+                    active: true,
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                  };
+                  capturePointerSafe(e.currentTarget, e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  e.stopPropagation();
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const g = collapseBtnGestureRef.current;
+                  if (!g.active || g.pointerId !== e.pointerId) return;
+                  g.active = false;
+                  if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) <= 18) {
+                    collapsedViaPointerRef.current = true;
+                    collapseToSilent();
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  e.stopPropagation();
+                  if (collapseBtnGestureRef.current.pointerId === e.pointerId) {
+                    collapseBtnGestureRef.current.active = false;
+                  }
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (collapsedViaPointerRef.current) {
+                    collapsedViaPointerRef.current = false;
+                    return;
+                  }
+                  collapseToSilent();
+                }}
+                style={{
+                  ...TOUCH_LOCK_STYLE,
+                  position: "absolute",
+                  right: -6,
+                  top: -6,
+                  width: 26,
+                  height: 26,
+                  padding: 0,
+                  borderRadius: 999,
+                  background: "rgb(23 23 23 / .92)",
+                  border: "1.5px solid rgba(255, 255, 255, 0.85)",
+                  color: "#ffffff",
+                  boxShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  pointerEvents: "auto",
+                  cursor: "pointer",
+                  zIndex: 6,
+                }}
+              >
+                <X className="size-3.5" strokeWidth={2.6} aria-hidden="true" />
+              </button>
             </>
           )}
 

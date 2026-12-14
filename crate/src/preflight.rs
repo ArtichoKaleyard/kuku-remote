@@ -1142,7 +1142,7 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
                         h_only,
                         port,
                         pb,
-                        Duration::from_millis(115),
+                        Duration::from_millis(250),
                     )
                     .await,
                 )
@@ -1152,7 +1152,7 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
                 return Some(real_sa);
             }
             let os_cand = tokio::time::timeout(
-                Duration::from_millis(75),
+                Duration::from_millis(250),
                 tokio::net::lookup_host(host_str.as_str()),
             )
             .await
@@ -1172,7 +1172,7 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
                         h_only,
                         port,
                         (Ipv4Addr::UNSPECIFIED, None),
-                        Duration::from_millis(115),
+                        Duration::from_millis(250),
                     )
                     .await,
                 )
@@ -1469,9 +1469,10 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
                 break;
             }
             if observed.len() == 1 {
-                // Wait at most 18ms for a 2nd independent STUN observation (or longer if 1st came very early)
+                // Wait up to 120ms (clamped by hard_deadline) for a 2nd independent STUN observation
+                // so Android mobile / Wi-Fi networks classify NAT behavior instead of staying Unknown.
                 current_deadline =
-                    hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(24));
+                    hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(120));
             } else if observed.len() == 2 {
                 // If both STUN servers match (`Cone`), finish immediately; if ports differ, give up to
                 // 65ms (within hard_deadline) for a 3rd server to verify Inc/Dec stride vs Hard random!

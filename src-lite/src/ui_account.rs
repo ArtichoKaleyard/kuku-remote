@@ -271,26 +271,58 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 });
                             }
                             ui.column().gap(6).children(|ui| {
-                                ui.text(format!(
-                                    "{}: {}",
-                                    lang.pick("二维码状态", "QR Status"),
-                                    qr.status
-                                ))
-                                .font_semibold();
-                                ui.text(lang.pick(
-                                    "请使用已登录的 KuKu 远控手机端扫描此二维码。",
-                                    "Scan with an authenticated KuKu Remote mobile client.",
-                                ))
-                                .text_sm()
-                                .muted();
-                                if ui
-                                    .button(lang.pick("关闭二维码", "Dismiss QR"))
-                                    .outline()
-                                    .small()
-                                    .clicked()
-                                {
-                                    state.qr_challenge = None;
+                                ui.row().gap(8).items_center().flex_wrap().children(|ui| {
+                                    ui.text(format!(
+                                        "{}: {}",
+                                        lang.pick("二维码状态", "QR Status"),
+                                        qr.status
+                                    ))
+                                    .font_semibold();
+                                    if qr.lan_only {
+                                        ui.badge(lang.pick("仅局域网模式", "LAN-Only Mode"))
+                                            .warning();
+                                    }
+                                });
+                                if qr.lan_only {
+                                    ui.text(lang.pick(
+                                        "当前无法连接云端，已降级为仅局域网二维码（手机与本机需在同一 Wi-Fi / 局域网）。",
+                                        "Cloud unreachable; phone and PC must be on the same LAN to scan.",
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                } else {
+                                    ui.text(lang.pick(
+                                        "请使用已登录的 KuKu 远控手机端扫描此二维码。",
+                                        "Scan with an authenticated KuKu Remote mobile client.",
+                                    ))
+                                    .text_sm()
+                                    .muted();
                                 }
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    if qr.lan_only
+                                        && ui
+                                            .button(lang.pick("重试云端二维码", "Retry Cloud QR"))
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        let cloud = state.cloud_url_input.clone();
+                                        let b = Arc::clone(&backend);
+                                        state.spawn_backend(async move {
+                                            LiteMsg::QrChallenge(
+                                                ops::start_desktop_qr_login(Some(cloud), &b).await,
+                                            )
+                                        });
+                                    }
+                                    if ui
+                                        .button(lang.pick("关闭二维码", "Dismiss QR"))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        state.qr_challenge = None;
+                                    }
+                                });
                             });
                         });
                     }

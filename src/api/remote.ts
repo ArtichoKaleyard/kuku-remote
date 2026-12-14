@@ -62,6 +62,7 @@ import type {
   StreamQualityPreset,
   TouchSlotCommand,
   UiPreferencesView,
+  WakeRemoteDeviceResult,
 } from "../types/remote";
 import {
   decodeRelayBundleCode,
@@ -150,6 +151,24 @@ export function getCurrentWindowLabel(): string {
   return "";
 }
 
+/**
+ * Build-gated README screenshot demo (`VITE_KUKU_DEMO=1` at build time AND `?demo=1` at runtime).
+ * Normal builds statically fold this to `false`, so the demo runtime chunk is never emitted.
+ */
+const README_DEMO_MODE: boolean =
+  import.meta.env.VITE_KUKU_DEMO === "1" &&
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("demo") === "1";
+
+let cachedReadmeDemoPromise: Promise<typeof import("../demo/readmeDemoRuntime")> | null = null;
+
+function loadReadmeDemoRuntime() {
+  if (!cachedReadmeDemoPromise) {
+    cachedReadmeDemoPromise = import("../demo/readmeDemoRuntime");
+  }
+  return cachedReadmeDemoPromise;
+}
+
 function hasNativeRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -158,6 +177,7 @@ function hasNativeRuntime(): boolean {
 }
 
 export function isWebControllerRuntime(): boolean {
+  if (README_DEMO_MODE) return false;
   return typeof window !== "undefined" && !hasNativeRuntime();
 }
 
@@ -182,6 +202,10 @@ function loadWebRuntime() {
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (README_DEMO_MODE) {
+    const demo = await loadReadmeDemoRuntime();
+    return demo.demoInvoke<T>(cmd, args ?? {});
+  }
   if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
     const raw = await window.__KUKU_OHOS__.invoke(cmd, JSON.stringify(args ?? {}));
     if (!raw || raw === "null" || raw === "undefined") {
@@ -264,6 +288,10 @@ export async function listenHostEvent<T = unknown>(
   eventName: string,
   handler: (event: { payload: T }) => void
 ): Promise<() => void> {
+  if (README_DEMO_MODE) {
+    const demo = await loadReadmeDemoRuntime();
+    return demo.listenDemoEvent<T>(eventName, handler);
+  }
   if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
     const listener = (ev: Event) => {
       const detail = (ev as CustomEvent<{ event?: string; payload?: T }>).detail;
@@ -288,6 +316,11 @@ export async function emitHostEvent<T = unknown>(
   eventName: string,
   payload: T
 ): Promise<void> {
+  if (README_DEMO_MODE) {
+    const demo = await loadReadmeDemoRuntime();
+    demo.emitDemoEvent(eventName, payload);
+    return;
+  }
   if (!hasNativeRuntime() || (typeof window !== "undefined" && window.__KUKU_OHOS__)) {
     return;
   }
@@ -299,6 +332,9 @@ export async function emitHostEvent<T = unknown>(
  */
 export const remoteApi = {
   async openWebFrameSocket(hostId: string): Promise<WebSocket> {
+    if (README_DEMO_MODE) {
+      throw new Error("frame_ws unavailable in demo mode");
+    }
     const rt = await loadWebRuntime();
     return rt.openWebVirtualFrameSocket(hostId);
   },
@@ -621,6 +657,84 @@ export const remoteApi = {
 
   listCloudMeshNodes(): Promise<MeshNodeSummary[]> {
     return invoke<MeshNodeSummary[]>("list_cloud_mesh_nodes");
+  },
+
+  async wakeRemoteDevice(
+    deviceId: string,
+    opts?: {
+      macs?: string[];
+      broadcastAddrs?: string[];
+      controllerDeviceId?: string | null;
+    }
+  ): Promise<WakeRemoteDeviceResult> {
+    if (README_DEMO_MODE) {
+      return {
+        target_device_id: deviceId,
+        normalized_macs: opts?.macs ?? [],
+        local_packets_sent: 1,
+        peer_forwarded_count: 0,
+        dispatched_peer_ids: [],
+        cloud_error: null,
+      };
+    }
+    if (hasNativeRuntime()) {
+      return invoke<WakeRemoteDeviceResult>("wake_remote_device", {
+        deviceId,
+        macs: opts?.macs?.length ? opts.macs : null,
+        broadcastAddrs: opts?.broadcastAddrs?.length ? opts.broadcastAddrs : null,
+      });
+    }
+    const { loadWebAuthSession, DEFAULT_CONTROL_REMOTE_URL, getOrCreateWebDeviceIdentity } =
+      await import("../web-runtime/webLocalStorage");
+    const sess = loadWebAuthSession();
+    if (!sess?.access_token) {
+      throw new Error("unauthorized");
+    }
+    const baseUrl = (sess.cloud_base_url || DEFAULT_CONTROL_REMOTE_URL).replace(/\/+$/, "");
+    const dev = getOrCreateWebDeviceIdentity();
+    const resp = await fetch(`${baseUrl}/v1/mesh/nodes/${encodeURIComponent(deviceId)}/wake`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sess.access_token}`,
+      },
+      body: JSON.stringify({
+        macs: opts?.macs ?? [],
+        broadcast_addrs: opts?.broadcastAddrs ?? [],
+        controller_device_id: opts?.controllerDeviceId ?? dev.device_id ?? null,
+      }),
+    });
+    if (!resp.ok) {
+      let errText = "";
+      try {
+        const raw = await resp.text();
+        try {
+          const parsed = JSON.parse(raw) as { error?: string; message?: string };
+          errText = parsed.error || parsed.message || raw;
+        } catch {
+          errText = raw;
+        }
+      } catch {
+        errText = "";
+      }
+      throw new Error(errText || `HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as {
+      target_device_id?: string;
+      normalized_macs?: string[];
+      dispatched_peer_count?: number;
+      dispatched_peer_ids?: string[];
+    };
+    return {
+      target_device_id: data.target_device_id || deviceId,
+      normalized_macs: Array.isArray(data.normalized_macs) ? data.normalized_macs : [],
+      local_packets_sent: 0,
+      peer_forwarded_count: Number(data.dispatched_peer_count ?? 0) || 0,
+      dispatched_peer_ids: Array.isArray(data.dispatched_peer_ids)
+        ? data.dispatched_peer_ids
+        : [],
+      cloud_error: null,
+    };
   },
 
   refreshCloudPolicy(): Promise<AccountSessionView> {
@@ -1467,7 +1581,8 @@ export const remoteApi = {
     height: number,
     refreshRate = 60,
     hiDpi = true,
-    name?: string | null
+    name?: string | null,
+    scalePercent?: number | null
   ): Promise<RemoteTargetSummary[]> {
     return invoke<RemoteTargetSummary[]>("create_remote_virtual_display", {
       hostId,
@@ -1476,6 +1591,7 @@ export const remoteApi = {
       refreshRate,
       hiDpi,
       name: name ?? null,
+      scalePercent: scalePercent != null ? Math.round(scalePercent) : null,
     });
   },
 
@@ -1802,7 +1918,8 @@ export const remoteApi = {
     width: number,
     height: number,
     hiDpi?: boolean | null,
-    permanent?: boolean
+    permanent?: boolean,
+    scalePercent?: number | null
   ): Promise<string> {
     return invoke<string>("set_remote_display_resolution", {
       hostId,
@@ -1811,6 +1928,7 @@ export const remoteApi = {
       height: Math.max(0, Math.round(height)),
       hiDpi: hiDpi ?? null,
       permanent: Boolean(permanent),
+      scalePercent: scalePercent != null ? Math.round(scalePercent) : null,
     });
   },
 

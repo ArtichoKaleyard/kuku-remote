@@ -74,6 +74,16 @@ pub const fn is_split_ota_allowed() -> bool {
     }
 }
 
+/// Pure helper combining compile-time split-OTA eligibility with the runtime Lite edition flag.
+pub const fn split_ota_enabled_for(allowed_by_build: bool, is_lite: bool) -> bool {
+    allowed_by_build && !is_lite
+}
+
+/// Runtime split-OTA gate combining [`is_split_ota_allowed`] with `!crate::ops::is_lite_edition()`.
+pub fn split_ota_enabled() -> bool {
+    split_ota_enabled_for(is_split_ota_allowed(), crate::ops::is_lite_edition())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotUiBootDescriptor {
@@ -269,7 +279,7 @@ pub fn init_hot_ui_on_startup(data_dir: &Path) {
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        if !is_split_ota_allowed() {
+        if !split_ota_enabled() {
             kuku_proto::set_active_ota_ui_version(None);
             return;
         }
@@ -322,7 +332,7 @@ pub fn get_hot_ui_boot_descriptor_inner(data_dir: &Path) -> HotUiBootDescriptor 
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        if !is_split_ota_allowed() {
+        if !split_ota_enabled() {
             return HotUiBootDescriptor::inactive();
         }
         let _guard = HOT_UI_LOCK.lock().ok();
@@ -413,7 +423,7 @@ pub fn confirm_hot_ui_healthy_inner(data_dir: &Path, version: &str) {
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        if !is_split_ota_allowed() {
+        if !split_ota_enabled() {
             return;
         }
         let _guard = HOT_UI_LOCK.lock().ok();
@@ -454,7 +464,7 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        if !is_split_ota_allowed() {
+        if !split_ota_enabled() {
             return;
         }
         let _guard = HOT_UI_LOCK.lock().ok();
@@ -2777,7 +2787,7 @@ pub fn spawn_background_ui_ota_prefetch(
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        if !is_split_ota_allowed() {
+        if !split_ota_enabled() {
             return;
         }
         crate::spawn_bg(async move {
@@ -2791,7 +2801,7 @@ pub fn spawn_background_ui_ota_prefetch(
                     &native_ver,
                     &effective_ver,
                     kuku_proto::KUKU_REMOTE_IPC_ABI,
-                    is_split_ota_allowed(),
+                    split_ota_enabled(),
                 )
                 .await
             else {
@@ -2885,7 +2895,7 @@ pub async fn remote_check_host_self_update(
     data_dir: &Path,
     cloud_base_url: &str,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
-    if !is_split_ota_allowed() || is_community_build() {
+    if !split_ota_enabled() || is_community_build() {
         let _ = (data_dir, cloud_base_url);
         return Err((
             "remote_ota_unsupported".into(),
@@ -2903,7 +2913,7 @@ pub async fn remote_check_host_self_update(
             &native_ver,
             &effective_ver,
             kuku_proto::KUKU_REMOTE_IPC_ABI,
-            is_split_ota_allowed(),
+            split_ota_enabled(),
         )
         .await
         .map_err(|e| ("ota_check_failed".to_owned(), e))?;
@@ -2972,7 +2982,7 @@ pub async fn remote_trigger_host_self_update(
     target_version: Option<String>,
     allow_restart: bool,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
-    if !is_split_ota_allowed() || is_community_build() {
+    if !split_ota_enabled() || is_community_build() {
         let _ = (
             ui,
             agent_backend,
@@ -3021,7 +3031,7 @@ pub async fn remote_trigger_host_self_update(
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
-                is_split_ota_allowed(),
+                split_ota_enabled(),
             )
             .await
             .map_err(|e| ("ota_check_failed".to_owned(), e))?;
@@ -3403,6 +3413,10 @@ mod tests {
         let pinned = kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX;
         assert_eq!(pinned.len(), 64);
         assert!(pinned.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(!split_ota_enabled_for(true, true));
+        assert!(!split_ota_enabled_for(false, true));
+        assert!(!split_ota_enabled_for(false, false));
+        assert!(split_ota_enabled_for(true, false));
     }
 
     #[test]

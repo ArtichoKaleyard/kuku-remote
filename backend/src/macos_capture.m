@@ -6,6 +6,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
@@ -37,6 +38,16 @@ typedef struct {
     uint8_t isKey;
     uint8_t isHevc;
 } KukuH264Slot;
+
+@class KukuMacCaptureOutput;
+
+typedef struct {
+    os_unfair_lock lock;
+    BOOL alive;
+    CFTypeRef retainedCap;
+} KukuVtCallbackBox;
+
+int kuku_macos_wake_display(void);
 
 @interface KukuMacCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
@@ -71,8 +82,11 @@ typedef struct {
     CVPixelBufferRef _lastPixelBuf;
 
     // Zero-copy SCStream CVImageBuffer -> VideoToolbox HEVC/H.264 hardware pipeline
+    pthread_mutex_t _vtFlushMutex;
     os_unfair_lock _vtLock;
     VTCompressionSessionRef _vtSession;
+    KukuVtCallbackBox *_vtBox;
+    BOOL _invalidated;
     uint32_t _vtWidth;
     uint32_t _vtHeight;
     uint32_t _vtFps;
@@ -107,6 +121,7 @@ typedef struct {
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream;
 - (void)ingestLegacyPixelBuffer:(CVPixelBufferRef)imageBuf;
 - (void)teardownVtSession;
+- (void)teardownVtSessionWithPermanentInvalidation:(BOOL)permanent;
 @end
 
 static void kuku_compute_scstream_dims(
@@ -304,7 +319,17 @@ static void kuku_vt_output_callback(
     if (!CMSampleBufferDataIsReady(sampleBuffer)) {
         return;
     }
-    KukuMacCaptureOutput *cap = (__bridge KukuMacCaptureOutput *)outputCallbackRefCon;
+    KukuVtCallbackBox *box = (KukuVtCallbackBox *)outputCallbackRefCon;
+    os_unfair_lock_lock(&box->lock);
+    if (!box->alive || !box->retainedCap) {
+        os_unfair_lock_unlock(&box->lock);
+        return;
+    }
+    KukuMacCaptureOutput *cap = (__bridge KukuMacCaptureOutput *)box->retainedCap;
+    os_unfair_lock_unlock(&box->lock);
+    if (!cap) {
+        return;
+    }
 
     uint8_t isKey = 1;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -475,6 +500,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     self = [super init];
     if (self) {
         _lock = OS_UNFAIR_LOCK_INIT;
+        pthread_mutex_init(&_vtFlushMutex, NULL);
         _vtLock = OS_UNFAIR_LOCK_INIT;
         _rgbaBuf = NULL;
         _rgbaCap = 0;
@@ -510,6 +536,8 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _lifecycleQueue = dispatch_queue_create("com.kukuvm.remote.sclifecycle", DISPATCH_QUEUE_SERIAL);
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", hiAttr);
         _vtSession = NULL;
+        _vtBox = NULL;
+        _invalidated = NO;
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
@@ -618,23 +646,53 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     os_unfair_lock_unlock(&_lock);
 }
 
-- (void)teardownVtSession {
+- (void)teardownVtSessionWithPermanentInvalidation:(BOOL)permanent {
+    pthread_mutex_lock(&_vtFlushMutex);
     os_unfair_lock_lock(&_vtLock);
+    if (permanent) {
+        _invalidated = YES;
+    }
     VTCompressionSessionRef old = _vtSession;
+    KukuVtCallbackBox *oldBox = _vtBox;
     _vtSession = NULL;
+    _vtBox = NULL;
     _vtWidth = 0;
     _vtHeight = 0;
     _vtFrameIndex = 0;
     _lastVtPtsUs = 0;
     _lastVtEncodeNs = 0;
+    if (oldBox) {
+        os_unfair_lock_lock(&oldBox->lock);
+        oldBox->alive = NO;
+        os_unfair_lock_unlock(&oldBox->lock);
+    }
     os_unfair_lock_unlock(&_vtLock);
     if (old) {
         VTCompressionSessionInvalidate(old);
         CFRelease(old);
     }
+    if (oldBox) {
+        CFTypeRef relCap = oldBox->retainedCap;
+        oldBox->retainedCap = NULL;
+        if (relCap) {
+            CFRelease(relCap);
+        }
+        free(oldBox);
+    }
+    pthread_mutex_unlock(&_vtFlushMutex);
 }
 
-- (BOOL)ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps bitrate:(uint32_t)bps preferHevc:(BOOL)preferHevc {
+- (void)teardownVtSession {
+    [self teardownVtSessionWithPermanentInvalidation:NO];
+}
+
+// Caller MUST hold `_vtFlushMutex` and `_vtLock`. Temporarily unlocks `_vtLock` around
+// `VTCompressionSessionInvalidate` / `VTCompressionSessionCreate` / `PrepareToEncodeFrames`
+// so callbacks never deadlock against `_vtLock`.
+- (BOOL)ensureVtSessionLockedForWidth:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps bitrate:(uint32_t)bps preferHevc:(BOOL)preferHevc {
+    if (_invalidated) {
+        return NO;
+    }
     uint32_t evenW = (w & ~1u);
     uint32_t evenH = (h & ~1u);
     if (evenW < 16) evenW = 16;
@@ -663,11 +721,40 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         return YES;
     }
 
-    if (_vtSession) {
-        VTCompressionSessionInvalidate(_vtSession);
-        CFRelease(_vtSession);
-        _vtSession = NULL;
+    VTCompressionSessionRef old = _vtSession;
+    KukuVtCallbackBox *oldBox = _vtBox;
+    _vtSession = NULL;
+    _vtBox = NULL;
+    _vtWidth = 0;
+    _vtHeight = 0;
+    if (oldBox) {
+        os_unfair_lock_lock(&oldBox->lock);
+        oldBox->alive = NO;
+        os_unfair_lock_unlock(&oldBox->lock);
     }
+    os_unfair_lock_unlock(&_vtLock);
+
+    if (old) {
+        VTCompressionSessionInvalidate(old);
+        CFRelease(old);
+    }
+    if (oldBox) {
+        CFTypeRef relCap = oldBox->retainedCap;
+        oldBox->retainedCap = NULL;
+        if (relCap) {
+            CFRelease(relCap);
+        }
+        free(oldBox);
+    }
+
+    KukuVtCallbackBox *box = (KukuVtCallbackBox *)calloc(1, sizeof(KukuVtCallbackBox));
+    if (!box) {
+        os_unfair_lock_lock(&_vtLock);
+        return NO;
+    }
+    box->lock = OS_UNFAIR_LOCK_INIT;
+    box->alive = YES;
+    box->retainedCap = CFBridgingRetain(self);
 
     VTCompressionSessionRef session = NULL;
     BOOL actualHevc = NO;
@@ -681,7 +768,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             NULL,
             NULL,
             kuku_vt_output_callback,
-            (__bridge void *)self,
+            box,
             &session
         );
         if (hevcSt == noErr && session != NULL) {
@@ -700,10 +787,20 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             NULL,
             NULL,
             kuku_vt_output_callback,
-            (__bridge void *)self,
+            box,
             &session
         );
         if (st != noErr || !session) {
+            os_unfair_lock_lock(&box->lock);
+            box->alive = NO;
+            os_unfair_lock_unlock(&box->lock);
+            CFTypeRef relCap = box->retainedCap;
+            box->retainedCap = NULL;
+            if (relCap) {
+                CFRelease(relCap);
+            }
+            free(box);
+            os_unfair_lock_lock(&_vtLock);
             return NO;
         }
     }
@@ -764,12 +861,41 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     kuku_vt_apply_bitrate(session, bps);
 
     if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
+        os_unfair_lock_lock(&box->lock);
+        box->alive = NO;
+        os_unfair_lock_unlock(&box->lock);
         VTCompressionSessionInvalidate(session);
         CFRelease(session);
+        CFTypeRef relCap = box->retainedCap;
+        box->retainedCap = NULL;
+        if (relCap) {
+            CFRelease(relCap);
+        }
+        free(box);
+        os_unfair_lock_lock(&_vtLock);
+        return NO;
+    }
+
+    os_unfair_lock_lock(&_vtLock);
+    if (_invalidated) {
+        os_unfair_lock_unlock(&_vtLock);
+        os_unfair_lock_lock(&box->lock);
+        box->alive = NO;
+        os_unfair_lock_unlock(&box->lock);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        CFTypeRef relCap = box->retainedCap;
+        box->retainedCap = NULL;
+        if (relCap) {
+            CFRelease(relCap);
+        }
+        free(box);
+        os_unfair_lock_lock(&_vtLock);
         return NO;
     }
 
     _vtSession = session;
+    _vtBox = box;
     _vtWidth = evenW;
     _vtHeight = evenH;
     _vtFps = fps;
@@ -798,49 +924,52 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
 
     BOOL encoded = NO;
     VTCompressionSessionRef sessionToFlush = NULL;
+    pthread_mutex_lock(&_vtFlushMutex);
     os_unfair_lock_lock(&_vtLock);
-    BOOL paceSkip = (!forceKey && _vtFrameIndex > 0 && _lastVtEncodeNs > 0 && (nowNs - _lastVtEncodeNs) < minIntervalNs);
-    if (paceSkip) {
-        encoded = YES;
-    } else if ([self ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:effCapFps bitrate:desiredBps preferHevc:wantHevc]) {
-        _lastVtEncodeNs = nowNs;
-        int64_t nowUs = (int64_t)(nowNs / 1000ULL);
-        if (nowUs <= _lastVtPtsUs) {
-            nowUs = _lastVtPtsUs + 1000;
-        }
-        _lastVtPtsUs = nowUs;
-        // Strictly monotonic microsecond PTS (`timescale = 1,000,000`) guarantees PTS NEVER jumps
-        // backwards when `_vtFps` changes dynamically (`still_fps` <-> `120fps`) or when static-screen
-        // synthetic IDR keyframes are injected between `SCStream` callbacks.
-        CMTime pts = CMTimeMake(nowUs, 1000000);
-        CMTime dur = CMTimeMake(1, (int32_t)_vtFps);
-        _vtFrameIndex += 1;
-        CFDictionaryRef frameProps = NULL;
-        if (forceKey || _vtFrameIndex == 1) {
-            const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
-            const void *vals[1] = { kCFBooleanTrue };
-            frameProps = CFDictionaryCreate(
-                NULL, keys, vals, 1,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks
-            );
-        }
-        VTEncodeInfoFlags infoFlags = 0;
-        OSStatus encSt = VTCompressionSessionEncodeFrame(
-            _vtSession,
-            imageBuf,
-            pts,
-            dur,
-            frameProps,
-            NULL,
-            &infoFlags
-        );
-        if (frameProps) {
-            CFRelease(frameProps);
-        }
-        if (encSt == noErr) {
+    if (!_invalidated) {
+        BOOL paceSkip = (!forceKey && _vtFrameIndex > 0 && _lastVtEncodeNs > 0 && (nowNs - _lastVtEncodeNs) < minIntervalNs);
+        if (paceSkip) {
             encoded = YES;
-            sessionToFlush = (VTCompressionSessionRef)CFRetain(_vtSession);
+        } else if ([self ensureVtSessionLockedForWidth:(uint32_t)w height:(uint32_t)h fps:effCapFps bitrate:desiredBps preferHevc:wantHevc]) {
+            _lastVtEncodeNs = nowNs;
+            int64_t nowUs = (int64_t)(nowNs / 1000ULL);
+            if (nowUs <= _lastVtPtsUs) {
+                nowUs = _lastVtPtsUs + 1000;
+            }
+            _lastVtPtsUs = nowUs;
+            // Strictly monotonic microsecond PTS (`timescale = 1,000,000`) guarantees PTS NEVER jumps
+            // backwards when `_vtFps` changes dynamically (`still_fps` <-> `120fps`) or when static-screen
+            // synthetic IDR keyframes are injected between `SCStream` callbacks.
+            CMTime pts = CMTimeMake(nowUs, 1000000);
+            CMTime dur = CMTimeMake(1, (int32_t)_vtFps);
+            _vtFrameIndex += 1;
+            CFDictionaryRef frameProps = NULL;
+            if (forceKey || _vtFrameIndex == 1) {
+                const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+                const void *vals[1] = { kCFBooleanTrue };
+                frameProps = CFDictionaryCreate(
+                    NULL, keys, vals, 1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks
+                );
+            }
+            VTEncodeInfoFlags infoFlags = 0;
+            OSStatus encSt = VTCompressionSessionEncodeFrame(
+                _vtSession,
+                imageBuf,
+                pts,
+                dur,
+                frameProps,
+                NULL,
+                &infoFlags
+            );
+            if (frameProps) {
+                CFRelease(frameProps);
+            }
+            if (encSt == noErr && _vtSession) {
+                encoded = YES;
+                sessionToFlush = (VTCompressionSessionRef)CFRetain(_vtSession);
+            }
         }
     }
     os_unfair_lock_unlock(&_vtLock);
@@ -848,9 +977,11 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     if (sessionToFlush) {
         // Immediately flush the encoded frame out of Apple Silicon Media Engine so single
         // post-keystroke / post-click / static-reconnect frames NEVER wait inside VideoToolbox!
+        // Held under `_vtFlushMutex` so `VTCompressionSessionInvalidate` cannot race with `CompleteFrames`.
         VTCompressionSessionCompleteFrames(sessionToFlush, kCMTimeInvalid);
         CFRelease(sessionToFlush);
     }
+    pthread_mutex_unlock(&_vtFlushMutex);
     return encoded;
 }
 
@@ -894,7 +1025,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
 }
 
 - (void)dealloc {
-    [self teardownVtSession];
+    [self teardownVtSessionWithPermanentInvalidation:YES];
     os_unfair_lock_lock(&_lock);
     CVPixelBufferRef oldPb = _lastPixelBuf;
     _lastPixelBuf = NULL;
@@ -909,6 +1040,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     if (oldPb) {
         CVPixelBufferRelease(oldPb);
     }
+    pthread_mutex_destroy(&_vtFlushMutex);
 }
 
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream {
@@ -1753,17 +1885,33 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
     cap->_highestTakenSeq = 0;
     [cap clearH264RingLocked];
     os_unfair_lock_unlock(&cap->_lock);
+    os_unfair_lock_lock(&cap->_vtLock);
+    cap->_invalidated = YES;
+    os_unfair_lock_unlock(&cap->_vtLock);
     if (pendingSem) {
         dispatch_semaphore_signal(pendingSem);
     }
     if (oldPb) {
         CVPixelBufferRelease(oldPb);
     }
-    [cap teardownVtSession];
     if (oldStream) {
-        [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
+        if (@available(macOS 12.3, *)) {
+            NSError *rmErr = nil;
+            [oldStream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmErr];
+            (void)rmErr;
+            dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+            [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
+                (void)err;
+                dispatch_semaphore_signal(stopSem);
+            }];
+            dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)));
+        }
     }
     kuku_stop_legacy_cgstream(oldLegacyStream, oldFallbackTimer);
+    if (cap->_sampleQueue) {
+        dispatch_sync(cap->_sampleQueue, ^{});
+    }
+    [cap teardownVtSessionWithPermanentInvalidation:YES];
 }
 
 static void kuku_reap_idle_secondary_captures(void) {
@@ -2304,9 +2452,12 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         os_unfair_lock_lock(&cap->_lock);
         cap->_lastPollNs = nowNs;
-        BOOL alreadySame = (cap->_active
+        BOOL hasActiveHandle = (cap->_active
             && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil));
+        BOOL stalledZeroFrame = (cap->_lastPixelBuf == NULL && cap->_h264Seq == 0);
         os_unfair_lock_unlock(&cap->_lock);
+        BOOL displayAwake = (CGDisplayIsAsleep(resolvedId) == 0);
+        BOOL alreadySame = hasActiveHandle && !(stalledZeroFrame && displayAwake);
         if (alreadySame) {
             kuku_ensure_dedicated_audio_started_async(resolvedId);
             kuku_maybe_refresh_excluded_windows_for_cap(cap);
@@ -2368,11 +2519,24 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         if (oldPb) {
             CVPixelBufferRelease(oldPb);
         }
-        [cap teardownVtSession];
         if (oldStream) {
-            [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
+            if (@available(macOS 12.3, *)) {
+                NSError *rmErr = nil;
+                [oldStream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmErr];
+                (void)rmErr;
+                dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+                [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
+                    (void)err;
+                    dispatch_semaphore_signal(stopSem);
+                }];
+                dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)));
+            }
         }
         kuku_stop_legacy_cgstream(oldLegacyStream, oldFallbackTimer);
+        if (cap->_sampleQueue) {
+            dispatch_sync(cap->_sampleQueue, ^{});
+        }
+        [cap teardownVtSession];
 
         if (@available(macOS 12.3, *)) {
             __block int resultCode = -2;
@@ -4420,6 +4584,39 @@ void kuku_macos_set_controller_app_nap_disabled(int active) {
     }
 }
 
+static os_unfair_lock gWakeAssertionLock = OS_UNFAIR_LOCK_INIT;
+static IOPMAssertionID gWakeAssertionId = kIOPMNullAssertionID;
+
+static void kuku_macos_release_wake_assertion(void) {
+    os_unfair_lock_lock(&gWakeAssertionLock);
+    IOPMAssertionID oldAid = gWakeAssertionId;
+    gWakeAssertionId = kIOPMNullAssertionID;
+    os_unfair_lock_unlock(&gWakeAssertionLock);
+    if (oldAid != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(oldAid);
+    }
+}
+
+int kuku_macos_wake_display(void) {
+    IOPMAssertionID aid = kIOPMNullAssertionID;
+    IOReturn rc = IOPMAssertionDeclareUserActivity(
+        CFSTR("KuKu Remote active session wake"),
+        kIOPMUserActiveLocal,
+        &aid
+    );
+    if (rc == kIOReturnSuccess && aid != kIOPMNullAssertionID) {
+        os_unfair_lock_lock(&gWakeAssertionLock);
+        IOPMAssertionID prevAid = gWakeAssertionId;
+        gWakeAssertionId = aid;
+        os_unfair_lock_unlock(&gWakeAssertionLock);
+        if (prevAid != kIOPMNullAssertionID && prevAid != aid) {
+            IOPMAssertionRelease(prevAid);
+        }
+        return 0;
+    }
+    return -1;
+}
+
 void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     static os_unfair_lock sPowerLock = OS_UNFAIR_LOCK_INIT;
     static id<NSObject> sActivityToken = nil;
@@ -4428,7 +4625,8 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     int desiredTier = (active_controllers > 0) ? 2 : (listening != 0 ? 1 : 0);
 
     os_unfair_lock_lock(&sPowerLock);
-    if (desiredTier == sCurrentTier) {
+    int prevTier = sCurrentTier;
+    if (desiredTier == prevTier) {
         os_unfair_lock_unlock(&sPowerLock);
         return;
     }
@@ -4462,6 +4660,11 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
                 [[NSProcessInfo processInfo] endActivity:newToken];
             }
         }
+    }
+    if (desiredTier >= 2 && prevTier < 2) {
+        (void)kuku_macos_wake_display();
+    } else if (desiredTier < 2 && prevTier >= 2) {
+        kuku_macos_release_wake_assertion();
     }
 }
 
@@ -5168,11 +5371,11 @@ int kuku_macos_create_virtual_display(
     }
 
     // Wait up to 500ms for WindowServer to activate the new CGDirectDisplayID in CGGetActiveDisplayList
+    BOOL online = NO;
     for (int i = 0; i < 20; i++) {
         uint32_t activeIds[16] = {0};
         uint32_t count = 0;
         if (CGGetActiveDisplayList(16, activeIds, &count) == kCGErrorSuccess) {
-            BOOL online = NO;
             for (uint32_t j = 0; j < count; j++) {
                 if (activeIds[j] == createdId) {
                     online = YES;
@@ -5181,34 +5384,67 @@ int kuku_macos_create_virtual_display(
             }
             if (online) break;
         }
+        if (i == 0 || i == 8) {
+            (void)kuku_macos_wake_display();
+        }
         struct timespec ts = { 0, 25 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
 
     // Confirm ScreenCaptureKit shareable content enumerates the new virtual display before returning
-    for (int attempt = 0; attempt < 4; attempt++) {
-        __block BOOL sckSeen = NO;
-        dispatch_semaphore_t sckSem = dispatch_semaphore_create(0);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:NO
-                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-            if (!error && content) {
-                for (SCDisplay *d in content.displays) {
-                    if (d.displayID == createdId) {
-                        sckSeen = YES;
-                        break;
+    BOOL sckSeen = NO;
+    if (kuku_macos_preflight_screen_capture()) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            __block BOOL foundAttempt = NO;
+            dispatch_semaphore_t sckSem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                if (!error && content) {
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == createdId) {
+                            foundAttempt = YES;
+                            break;
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(sckSem);
+            }];
+            dispatch_semaphore_wait(sckSem, dispatch_time(DISPATCH_TIME_NOW, 350LL * 1000 * 1000));
+            if (foundAttempt) {
+                sckSeen = YES;
+                break;
+            }
+            if (!online) {
+                uint32_t activeIds[16] = {0};
+                uint32_t count = 0;
+                if (CGGetActiveDisplayList(16, activeIds, &count) == kCGErrorSuccess) {
+                    for (uint32_t j = 0; j < count; j++) {
+                        if (activeIds[j] == createdId) {
+                            online = YES;
+                            break;
+                        }
                     }
                 }
             }
-            dispatch_semaphore_signal(sckSem);
-        }];
-        dispatch_semaphore_wait(sckSem, dispatch_time(DISPATCH_TIME_NOW, 350LL * 1000 * 1000));
-        if (sckSeen) {
-            break;
+            struct timespec ts = { 0, 40 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
         }
-        struct timespec ts = { 0, 40 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
     }
+
+    if (!online && !sckSeen) {
+        dispatch_sync(kuku_virtual_display_queue(), ^{
+            @autoreleasepool {
+                os_unfair_lock_lock(&gVirtualDisplayLock);
+                if (gVirtualDisplays) {
+                    [gVirtualDisplays removeObjectForKey:@(createdId)];
+                }
+                os_unfair_lock_unlock(&gVirtualDisplayLock);
+            }
+        });
+        return -4;
+    }
+
     kuku_macos_capture_notify_display_resized(0);
 
     if (outDisplayId) *outDisplayId = createdId;
@@ -6022,6 +6258,8 @@ static KukuMacOutboundDragSource *kuku_shared_outbound_drag_source(void) {
     return s_src;
 }
 
+static NSWindow *kuku_mac_find_live_window_on_main(uintptr_t ns_window_ptr);
+
 int kuku_macos_start_outbound_file_drag(
     void *ns_window_ptr,
     const char * const *paths,
@@ -6030,70 +6268,82 @@ int kuku_macos_start_outbound_file_drag(
     if (!ns_window_ptr || !paths || count == 0) {
         return -1;
     }
-    @autoreleasepool {
-        NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
-        NSView *view = [win contentView];
-        if (!win || !view) {
-            return -2;
-        }
-        NSPoint locInWin = [win mouseLocationOutsideOfEventStream];
-        NSPoint locInView = [view convertPoint:locInWin fromView:nil];
-        NSMutableArray<NSDraggingItem *> *items = [NSMutableArray arrayWithCapacity:count];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    __block int result = -2;
+    void (^dragWork)(void) = ^{
+        @autoreleasepool {
+            NSWindow *win = kuku_mac_find_live_window_on_main((uintptr_t)ns_window_ptr);
+            NSView *view = win ? [win contentView] : nil;
+            if (!win || !view) {
+                result = -2;
+                return;
+            }
+            NSPoint locInWin = [win mouseLocationOutsideOfEventStream];
+            NSPoint locInView = [view convertPoint:locInWin fromView:nil];
+            NSMutableArray<NSDraggingItem *> *items = [NSMutableArray arrayWithCapacity:count];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSWorkspace *ws = [NSWorkspace sharedWorkspace];
 
-        for (size_t i = 0; i < count && items.count < 64; i++) {
-            const char *raw = paths[i];
-            if (!raw || raw[0] == '\0') continue;
-            NSString *nsPath = [NSString stringWithUTF8String:raw];
-            if (nsPath.length == 0) continue;
-            BOOL isDir = NO;
-            if (![fm fileExistsAtPath:nsPath isDirectory:&isDir]) continue;
-            NSURL *fileUrl = [NSURL fileURLWithPath:nsPath isDirectory:isDir];
-            if (!fileUrl) continue;
+            for (size_t i = 0; i < count && items.count < 64; i++) {
+                const char *raw = paths[i];
+                if (!raw || raw[0] == '\0') continue;
+                NSString *nsPath = [NSString stringWithUTF8String:raw];
+                if (nsPath.length == 0) continue;
+                BOOL isDir = NO;
+                if (![fm fileExistsAtPath:nsPath isDirectory:&isDir]) continue;
+                NSURL *fileUrl = [NSURL fileURLWithPath:nsPath isDirectory:isDir];
+                if (!fileUrl) continue;
 
-            NSDraggingItem *dragItem = [[NSDraggingItem alloc] initWithPasteboardWriter:fileUrl];
-            NSImage *icon = [ws iconForFile:nsPath];
-            NSSize iconSize = NSMakeSize(36.0, 36.0);
-            CGFloat offset = (CGFloat)(items.count * 6);
-            NSRect frame = NSMakeRect(
-                locInView.x - 18.0 + offset,
-                locInView.y - 18.0 - offset,
-                iconSize.width,
-                iconSize.height
-            );
-            [dragItem setDraggingFrame:frame contents:icon];
-            [items addObject:dragItem];
-        }
-        if (items.count == 0) {
-            return -3;
-        }
+                NSDraggingItem *dragItem = [[NSDraggingItem alloc] initWithPasteboardWriter:fileUrl];
+                NSImage *icon = [ws iconForFile:nsPath];
+                NSSize iconSize = NSMakeSize(36.0, 36.0);
+                CGFloat offset = (CGFloat)(items.count * 6);
+                NSRect frame = NSMakeRect(
+                    locInView.x - 18.0 + offset,
+                    locInView.y - 18.0 - offset,
+                    iconSize.width,
+                    iconSize.height
+                );
+                [dragItem setDraggingFrame:frame contents:icon];
+                [items addObject:dragItem];
+            }
+            if (items.count == 0) {
+                result = -3;
+                return;
+            }
 
-        NSEvent *curEv = [win currentEvent];
-        NSEvent *dragEv = nil;
-        if (curEv && curEv.window == win &&
-            (curEv.type == NSEventTypeLeftMouseDown || curEv.type == NSEventTypeLeftMouseDragged)) {
-            dragEv = curEv;
-        } else {
-            dragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
-                                        location:locInWin
-                                   modifierFlags:0
-                                       timestamp:[NSProcessInfo processInfo].systemUptime
-                                    windowNumber:win.windowNumber
-                                         context:nil
-                                     eventNumber:0
-                                      clickCount:1
-                                        pressure:1.0f];
-        }
-        if (!dragEv) {
-            return -4;
-        }
+            NSEvent *curEv = [win currentEvent];
+            NSEvent *dragEv = nil;
+            if (curEv && curEv.window == win &&
+                (curEv.type == NSEventTypeLeftMouseDown || curEv.type == NSEventTypeLeftMouseDragged)) {
+                dragEv = curEv;
+            } else {
+                dragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                            location:locInWin
+                                       modifierFlags:0
+                                           timestamp:[NSProcessInfo processInfo].systemUptime
+                                        windowNumber:win.windowNumber
+                                             context:nil
+                                         eventNumber:0
+                                          clickCount:1
+                                            pressure:1.0f];
+            }
+            if (!dragEv) {
+                result = -4;
+                return;
+            }
 
-        [view beginDraggingSessionWithItems:items
-                                      event:dragEv
-                                     source:kuku_shared_outbound_drag_source()];
-        return 0;
+            [view beginDraggingSessionWithItems:items
+                                          event:dragEv
+                                         source:kuku_shared_outbound_drag_source()];
+            result = 0;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        dragWork();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), dragWork);
     }
+    return result;
 }
 
 // ============================================================================

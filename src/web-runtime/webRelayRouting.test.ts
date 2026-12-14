@@ -22,6 +22,7 @@ import {
   deriveDeterministicPeerCode,
   isDeterministicBridgeRejectionError,
   resolveActiveWebSelfHostedRelayFromParts,
+  resolveWebPeerConnectPlan,
   WEB_OFFICIAL_RELAY_OVERRIDE_ID,
   WEB_PRIVATE_CLOUD_RELAY_ID,
 } from "./webRelayRouting.ts";
@@ -153,5 +154,88 @@ await describe("webRelayRouting", async () => {
       "  web-18187b11-2346-4b83-b346-7fddd3d3599e  "
     );
     assert.equal(again, code);
+  });
+
+  await it("resolves Web Peer ID connect plans across signed-in, private-relay, and unauthenticated states", () => {
+    const emptyPlan = resolveWebPeerConnectPlan({
+      rawPeerId: "   ",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: false,
+      privateCloud: null,
+      savedRelays: [],
+    });
+    assert.equal(emptyPlan.kind, "error");
+    if (emptyPlan.kind === "error") {
+      assert.equal(emptyPlan.code, "PEER_ID_REQUIRED");
+    }
+
+    const selfPlan = resolveWebPeerConnectPlan({
+      rawPeerId: "111 222 333",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: true,
+      privateCloud: null,
+      savedRelays: [],
+    });
+    assert.equal(selfPlan.kind, "error");
+    if (selfPlan.kind === "error") {
+      assert.equal(selfPlan.code, "SELF_CONNECTION_FORBIDDEN");
+    }
+
+    const signedInNoPrivate = resolveWebPeerConnectPlan({
+      rawPeerId: "384 920 174",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: true,
+      privateCloud: null,
+      savedRelays: [],
+    });
+    assert.equal(signedInNoPrivate.kind, "official_then_optional_private");
+    if (signedInNoPrivate.kind === "official_then_optional_private") {
+      assert.equal(signedInNoPrivate.lookupKey, "384920174");
+      assert.equal(signedInNoPrivate.fallbackRelay, null);
+    }
+
+    const signedInWithPrivate = resolveWebPeerConnectPlan({
+      rawPeerId: "384 920 174",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: true,
+      privateCloud: { ws_url: "wss://relay.home.example:17690", access_key: "key-1" },
+      savedRelays: [],
+    });
+    assert.equal(signedInWithPrivate.kind, "official_then_optional_private");
+    if (signedInWithPrivate.kind === "official_then_optional_private") {
+      assert.equal(signedInWithPrivate.fallbackRelay?.wsUrl, "wss://relay.home.example:17690");
+    }
+
+    const unauthNoRelay = resolveWebPeerConnectPlan({
+      rawPeerId: "384 920 174",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: false,
+      privateCloud: null,
+      savedRelays: [],
+    });
+    assert.equal(unauthNoRelay.kind, "error");
+    if (unauthNoRelay.kind === "error") {
+      assert.equal(unauthNoRelay.code, "PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED");
+    }
+
+    const unauthWithSavedRelay = resolveWebPeerConnectPlan({
+      rawPeerId: "384 920 174",
+      selfDeviceId: "web-self",
+      selfPeerCode: "111222333",
+      signedIn: false,
+      privateCloud: null,
+      savedRelays: [sampleNode()],
+    });
+    assert.equal(unauthWithSavedRelay.kind, "private_relay");
+    if (unauthWithSavedRelay.kind === "private_relay") {
+      assert.equal(unauthWithSavedRelay.roomId, "384920174");
+      assert.equal(unauthWithSavedRelay.wsUrl, "wss://relay.example.com:17690");
+      assert.equal(unauthWithSavedRelay.accessToken, "secret-key-1234");
+    }
   });
 });

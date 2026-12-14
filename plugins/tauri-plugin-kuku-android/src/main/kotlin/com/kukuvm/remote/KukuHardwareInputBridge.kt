@@ -143,7 +143,21 @@ object KukuHardwareInputBridge {
             KeyEvent.KEYCODE_SHIFT_LEFT,
             KeyEvent.KEYCODE_SHIFT_RIGHT,
             KeyEvent.KEYCODE_TAB,
-            KeyEvent.KEYCODE_ESCAPE -> true
+            KeyEvent.KEYCODE_ESCAPE,
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MOVE_HOME,
+            KeyEvent.KEYCODE_MOVE_END,
+            KeyEvent.KEYCODE_PAGE_UP,
+            KeyEvent.KEYCODE_PAGE_DOWN,
+            KeyEvent.KEYCODE_INSERT,
+            KeyEvent.KEYCODE_FORWARD_DEL,
+            KeyEvent.KEYCODE_SYSRQ,
+            KeyEvent.KEYCODE_SCROLL_LOCK,
+            KeyEvent.KEYCODE_BREAK,
+            KeyEvent.KEYCODE_MENU -> true
             else -> event.keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12
         }
         if (!shouldBypassIme) return false

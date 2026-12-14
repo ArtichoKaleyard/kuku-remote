@@ -3693,6 +3693,67 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </Card>
               )}
 
+              {/* Controller-side privacy defaults applied to remote hosts this client controls */}
+              <Card className="overflow-visible p-5 shadow-none" style={{ gap: 15 }}>
+                <div>
+                  <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                    {t("stage.privacyDefaultsDesc")}
+                  </div>
+                </div>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.prefDefaultBlackoutTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.prefDefaultBlackoutDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
+                    }}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.prefDefaultLockOnExitTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.prefDefaultLockOnExitDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={stagePrefs.defaultLockHostOnDisconnect}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      updateStagePrefs({ defaultLockHostOnDisconnect: checked });
+                    }}
+                  />
+                </label>
+              </Card>
+
               {agentHostStatus?.supported &&
                 (() => {
                   const isDesktopPerms = Boolean(desktopPermissions?.supported);
@@ -5952,58 +6013,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDefaultBlackoutTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.prefDefaultBlackoutDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
-                      }}
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefDefaultLockOnExitTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.prefDefaultLockOnExitDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.defaultLockHostOnDisconnect}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        updateStagePrefs({ defaultLockHostOnDisconnect: checked });
-                      }}
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                         {t("stage.smartClipPrefTitle")}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
@@ -6137,14 +6146,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                   {isMobile && (() => {
                     const currentOrientMode: MobileStageOrientationMode =
-                      stagePrefs.mobileDefaultOrientation ?? "auto_landscape";
+                      stagePrefs.mobileDefaultOrientation ?? "keep_portrait";
                     const orientOptions: Array<{
                       mode: MobileStageOrientationMode;
                       label: string;
                     }> = [
+                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                       { mode: "auto_landscape", label: t("kuku.mobileDefaultOrientAuto") },
                       { mode: "always_landscape", label: t("kuku.mobileDefaultOrientLandscape") },
-                      { mode: "keep_portrait", label: t("kuku.mobileDefaultOrientPortrait") },
                     ];
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>

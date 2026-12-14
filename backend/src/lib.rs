@@ -1899,6 +1899,8 @@ impl RemoteAppState {
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
+                    wol_macs: Vec::new(),
+                    wol_broadcast_addrs: Vec::new(),
                     requires_pin: {
                         #[cfg(feature = "role-agent")]
                         {

@@ -31,7 +31,9 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
   const signedIn = Boolean(account?.signed_in || privateCloud?.enabled);
   const temporary = account?.signed_in && account.trust_mode === "temporary";
   const current = activeSection === "devices" ? pane :
-    activeSection === "apps" ? "transfer" : activeSection === "terminal" ? "toolbox" : activeSection;
+    activeSection === "apps" ? "transfer" :
+    // The terminal belongs to a device: its sidebar device cell is highlighted instead of a rail link.
+    activeSection === "terminal" ? null : activeSection;
   const links = [
     ["device", House, t("bento.navHome")],
     ["assist", MonitorUp, t("bento.navRemoteConnect")],

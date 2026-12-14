@@ -39,7 +39,9 @@ export function isPermissionDeniedError(err: unknown): boolean {
 }
 
 export function localizeRemoteError(err: unknown, t: TranslateFn): string {
-  const raw = String(err ?? "").trim();
+  const raw = (err instanceof Error ? err.message : String(err ?? ""))
+    .replace(/^Error:\s*/i, "")
+    .trim();
   if (!raw) return t("errors.genericOperationFailed");
 
   // 1. Authentication, Cooldown & Manual Approval
@@ -108,6 +110,19 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/RELAY_QUOTA_EXCEEDED|relay_quota_exceeded|BPU_INSUFFICIENT/i.test(raw)) {
     return t("errors.relayQuotaExceeded");
+  }
+  if (
+    /PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED|Private WSS relay URL is not configured/i.test(
+      raw
+    )
+  ) {
+    return t("errors.peerConnectLoginOrRelayRequired");
+  }
+  if (/PEER_CODE_NOT_FOUND/i.test(raw)) {
+    return t("errors.peerCodeNotFound");
+  }
+  if (/PEER_ID_REQUIRED/i.test(raw)) {
+    return t("errors.peerIdRequired");
   }
 
   // 3. Terminal & MCP Capabilities
@@ -193,6 +208,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (raw.includes("HIDPI_MODE_UNAVAILABLE")) {
     return t("stage.errHiDpiModeUnavailable");
+  }
+  if (raw.includes("DISPLAY_SCALE_UNSUPPORTED")) {
+    return t("stage.errSystemScaleUnsupported");
+  }
+  if (raw.includes("DISPLAY_SCALE_UNAVAILABLE")) {
+    return t("stage.errSystemScaleUnavailable");
   }
   if (raw.includes("COMBINED_DESKTOP_FIXED_TOPOLOGY")) {
     return t("stage.errCombinedDesktopFixedTopology");

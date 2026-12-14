@@ -1401,6 +1401,8 @@ impl OhosRemoteRuntime {
                 krp_port,
                 lan_addrs,
                 wan_addrs: Vec::new(),
+                wol_macs: Vec::new(),
+                wol_broadcast_addrs: Vec::new(),
                 requires_pin: hosting_active && self.agent_backend.requires_pin(),
                 targets,
                 ext: kuku_proto::KrpExtBag::new(),
@@ -4175,6 +4177,9 @@ impl OhosRemoteRuntime {
                     "modes": snap.modes,
                     "current_hi_dpi": snap.current_hi_dpi,
                     "supports_hi_dpi": snap.supports_hi_dpi,
+                    "current_scale_percent": snap.current_scale_percent,
+                    "recommended_scale_percent": snap.recommended_scale_percent,
+                    "scale_options": snap.scale_options,
                 }))
             }
             "set_remote_display_resolution" => {
@@ -4193,9 +4198,20 @@ impl OhosRemoteRuntime {
                     .get("permanent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let scale_percent = args
+                    .get("scalePercent")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
                 let detail = self
                     .get_client(host_id)?
-                    .set_display_resolution_with_scope(target_id, width, height, hi_dpi, permanent)
+                    .set_display_resolution_with_options(
+                        target_id,
+                        width,
+                        height,
+                        hi_dpi,
+                        permanent,
+                        scale_percent,
+                    )
                     .await?;
                 Ok(json!(detail))
             }
@@ -4213,8 +4229,19 @@ impl OhosRemoteRuntime {
                 let client = self.get_client(host_id)?;
                 let hi_dpi = args.get("hiDpi").and_then(Value::as_bool).unwrap_or(true);
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
+                let scale_percent = args
+                    .get("scalePercent")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
                 let targets = client
-                    .create_virtual_display(width, height, refresh_rate, hi_dpi, name)
+                    .create_virtual_display_with_scale(
+                        width,
+                        height,
+                        refresh_rate,
+                        hi_dpi,
+                        name,
+                        scale_percent,
+                    )
                     .await?;
                 serde_json::to_value(targets).map_err(|e| e.to_string())
             }
@@ -6352,7 +6379,13 @@ impl OhosRemoteRuntime {
         force_safe_relay: bool,
         nic_changed: bool,
     ) -> Result<Option<ConnectedHostView>, String> {
-        if force_safe_relay || clean_hid.is_empty() || clean_hid == self.current_device_id() {
+        if force_safe_relay
+            || kuku_remote::p2p_config::active_connection_route_mode()
+                == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
+            || kuku_remote::active_network_profile().force_relay_only
+            || clean_hid.is_empty()
+            || clean_hid == self.current_device_id()
+        {
             return Ok(None);
         }
         let host_conn_lock = self.connect_lock_for(clean_hid);
@@ -6518,15 +6551,35 @@ impl OhosRemoteRuntime {
             krp_port: DEFAULT_KRP_PORT,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
             requires_pin: pin_opt.is_some(),
             targets: existing.cached_targets(),
             last_seen_ms: 0,
             ext: kuku_proto::KrpExtBag::new(),
         });
 
+        let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay)
+            .then(|| {
+                let relays = load_self_hosted_relays(&dir);
+                let standby = standby_sh.clone().map(ohos_standby_cfg_to_relay_node);
+                kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
+                    &relays,
+                    standby.as_ref(),
+                    &existing.addr,
+                )
+            })
+            .flatten();
         let sh_for_punch = self
-            .resolve_preferred_self_hosted_relay(None)
+            .resolve_preferred_self_hosted_relay(active_sh_id.as_deref())
             .or_else(|| standby_sh.as_ref().cloned().map(ohos_standby_cfg_to_relay_node));
+        if sh_for_punch.as_ref().is_some_and(|sh| {
+            sh.connection_mode
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("relay_only"))
+        }) {
+            return Ok(None);
+        }
 
         let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
             cloud_client.as_ref(),
@@ -6554,8 +6607,45 @@ impl OhosRemoteRuntime {
             return Ok(None);
         }
 
+        let relay_rtt = {
+            let r = existing.live_rtt_ms();
+            (r > 0).then_some(r)
+        };
+        let direct_rtt = {
+            let r = direct_client.live_rtt_ms();
+            (r > 0).then_some(r)
+        };
+        if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
+            existing.transport_kind,
+            relay_rtt,
+            direct_rtt,
+        ) {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.p2p",
+                &format!(
+                    "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
+                    existing.transport_kind, relay_rtt, direct_rtt
+                ),
+            );
+            self.record_silent_upgrade_failure(clean_hid, Instant::now());
+            direct_client.disconnect();
+            return Ok(None);
+        }
+
+        let require_initial_frame =
+            existing.is_stream_subscribed() || existing.frames.has_decodable_initial_frame();
         // Pre-subscribe stream & warm first IDR keyframe BEFORE cutting over (`0ms` viewer drop)!
         direct_client.clone_stream_state_from(&existing).await;
+        if require_initial_frame
+            && !direct_client
+                .wait_for_initial_video_frame(Duration::from_millis(950))
+                .await
+        {
+            self.record_silent_upgrade_failure(clean_hid, Instant::now());
+            direct_client.disconnect();
+            return Ok(None);
+        }
         let mut view = to_connected_host_view(&direct_client);
         view.transport_kind = TransportPathKind::DirectP2p;
 

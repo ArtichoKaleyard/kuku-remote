@@ -586,23 +586,25 @@ fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
                     .ok()
                     .is_some_and(|mut s| s.insert(hwnd_isize))
             {
-                let win_clone = win.clone();
+                let win_emit = win.clone();
                 let label = win.label().to_owned();
-                crate::desktop_host::enable_window_uipi_file_drop(
-                    hwnd_isize,
-                    move |paths, x, y| {
-                        if paths.is_empty() || !should_emit_deduped_file_drop(&label, &paths) {
-                            return;
-                        }
-                        let payload = serde_json::json!({
-                            "kind": "drop",
-                            "paths": paths,
-                            "x": x as f64,
-                            "y": y as f64,
-                        });
-                        let _ = win_clone.emit_to(&label, "kuku://native-drag-drop", payload);
-                    },
-                );
+                let _ = win.run_on_main_thread(move || {
+                    crate::desktop_host::enable_window_uipi_file_drop(
+                        hwnd_isize,
+                        move |paths, x, y| {
+                            if paths.is_empty() || !should_emit_deduped_file_drop(&label, &paths) {
+                                return;
+                            }
+                            let payload = serde_json::json!({
+                                "kind": "drop",
+                                "paths": paths,
+                                "x": x as f64,
+                                "y": y as f64,
+                            });
+                            let _ = win_emit.emit_to(&label, "kuku://native-drag-drop", payload);
+                        },
+                    );
+                });
             }
         }
     }
@@ -1713,8 +1715,6 @@ pub fn run() {
         return;
     }
 
-    kuku_remote_backend::register_runtime_handle(tauri::async_runtime::handle().inner().clone());
-
     #[cfg(not(mobile))]
     {
         let first_cli_arg = std::env::args().nth(1);
@@ -1920,6 +1920,7 @@ pub fn run() {
             }
         }
     }
+    kuku_remote_backend::register_runtime_handle(tauri::async_runtime::handle().inner().clone());
     let builder = tauri::Builder::default();
     #[cfg(not(any(
         target_os = "ios",
@@ -2664,6 +2665,7 @@ pub fn run() {
             commands::paste_image_to_remote_terminal,
             commands::set_agent_terminal_and_mcp_options,
             commands::host_power_control,
+            commands::wake_remote_device,
             commands::list_port_mapping_rules,
             commands::upsert_port_mapping_rule,
             commands::delete_port_mapping_rule,
@@ -2880,6 +2882,7 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            desktop_host::shutdown_for_process_exit();
             crate::pointer_lock::restore_pointer_lock_unconditional();
             if let Some(st) = app_handle.try_state::<RemoteAppState>() {
                 kuku_proto::mark_clean_process_exit(&st.data_dir);

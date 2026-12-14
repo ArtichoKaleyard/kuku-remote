@@ -124,7 +124,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileImeShortcutBarMode: "landscape_auto",
   mobileImeShortcutBarStyle: "standard",
   mobilePcKeyboardLayout: "classic_2page",
-  mobileDefaultOrientation: "auto_landscape",
+  mobileDefaultOrientation: "keep_portrait",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
   stageTopBarMode: "auto",

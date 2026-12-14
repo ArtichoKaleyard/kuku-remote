@@ -6508,6 +6508,9 @@ pub fn list_monitor_display_modes(
                 }],
                 current_hi_dpi: false,
                 supports_hi_dpi: false,
+                current_scale_percent: None,
+                recommended_scale_percent: None,
+                scale_options: Vec::new(),
             });
         }
         let Some(info) = query_xrandr_output_modes(monitor) else {
@@ -6524,6 +6527,9 @@ pub fn list_monitor_display_modes(
                 }],
                 current_hi_dpi: false,
                 supports_hi_dpi: false,
+                current_scale_percent: None,
+                recommended_scale_percent: None,
+                scale_options: Vec::new(),
             });
         };
         let mut unique = info.modes;
@@ -6558,6 +6564,9 @@ pub fn list_monitor_display_modes(
             modes,
             current_hi_dpi: false,
             supports_hi_dpi: false,
+            current_scale_percent: None,
+            recommended_scale_percent: None,
+            scale_options: Vec::new(),
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -6575,6 +6584,9 @@ pub fn list_monitor_display_modes(
             }],
             current_hi_dpi: false,
             supports_hi_dpi: false,
+            current_scale_percent: None,
+            recommended_scale_percent: None,
+            scale_options: Vec::new(),
         })
     }
 }
@@ -6585,6 +6597,7 @@ pub fn set_monitor_display_resolution(
     height: u32,
     hi_dpi: Option<bool>,
     permanent: bool,
+    scale_percent: Option<u32>,
 ) -> Result<kuku_proto::AppliedDisplayResolution, String> {
     #[cfg(target_os = "linux")]
     {
@@ -6592,6 +6605,12 @@ pub fn set_monitor_display_resolution(
         if monitor.id == super::ALL_MONITORS_TARGET_ID {
             return Err(
                 "COMBINED_DESKTOP_FIXED_TOPOLOGY: display resolution cannot be changed on combined All Displays view"
+                    .into(),
+            );
+        }
+        if (width == 0 || height == 0) && scale_percent.is_some() {
+            return Err(
+                "DISPLAY_SCALE_UNSUPPORTED: 当前 Linux 桌面环境暂不支持远程动态调整系统缩放倍率"
                     .into(),
             );
         }
@@ -6622,6 +6641,7 @@ pub fn set_monitor_display_resolution(
                 logical: saved,
                 pixel: saved,
                 hi_dpi: false,
+                scale_percent: None,
             });
         }
 
@@ -6657,11 +6677,12 @@ pub fn set_monitor_display_resolution(
             logical: (chosen_w, chosen_h),
             pixel: (chosen_w, chosen_h),
             hi_dpi: false,
+            scale_percent: None,
         })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (monitor, width, height, hi_dpi, permanent);
+        let _ = (monitor, width, height, hi_dpi, permanent, scale_percent);
         Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
     }
 }
@@ -6839,7 +6860,7 @@ pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
     if activate_now {
-        let _ = create_virtual_display(1920, 1080, 60, false, None)?;
+        let _ = create_virtual_display(1920, 1080, 60, false, None, None)?;
     }
     Ok(virtual_display_host_status())
 }
@@ -6850,6 +6871,7 @@ pub fn create_virtual_display(
     refresh_rate: u32,
     _hi_dpi: bool,
     _name: Option<&str>,
+    _scale_percent: Option<u32>,
 ) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {

@@ -198,6 +198,19 @@ const KEY_OR_KEYCODE_FALLBACK: Record<string, [string, number]> = {
   "?": ["Slash", 0x38],
 };
 
+const NUMERIC_KEYCODE_TO_DOM_CODE: Record<number, string> = {
+  33: "PageUp",
+  34: "PageDown",
+  35: "End",
+  36: "Home",
+  37: "ArrowLeft",
+  38: "ArrowUp",
+  39: "ArrowRight",
+  40: "ArrowDown",
+  45: "Insert",
+  46: "Delete",
+};
+
 export function codeToHidUsage(code: string): number | undefined {
   return CODE_TO_HID[code];
 }
@@ -276,6 +289,14 @@ export function resolveKeyboardEventHid(e: {
   if (kc === 13) return { code: "Enter", usage: 0x28 };
   if (kc === 8) return { code: "Backspace", usage: 0x2a };
   if (kc === 32) return { code: "Space", usage: 0x2c };
+  const mappedNavCode = NUMERIC_KEYCODE_TO_DOM_CODE[kc];
+  if (mappedNavCode) {
+    return { code: mappedNavCode, usage: CODE_TO_HID[mappedNavCode] };
+  }
+  if (kc >= 112 && kc <= 123) {
+    const fnCode = `F${kc - 111}`;
+    return { code: fnCode, usage: CODE_TO_HID[fnCode] };
+  }
   return undefined;
 }
 

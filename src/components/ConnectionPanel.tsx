@@ -207,7 +207,11 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             <div>
               <p className="text-[13px] text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
               <p className="mt-1 select-text text-2xl font-semibold tracking-wide tabular-nums">{formattedLocalPeerCode}</p>
-              {!localPeerCodeRaw && <p className="mt-2 text-xs text-muted-foreground">{t("desk.idSetup")}</p>}
+              {!localPeerCodeRaw ? (
+                <p className="mt-2 text-xs text-muted-foreground">{t("desk.idSetup")}</p>
+              ) : !account?.signed_in && !privateCloud?.enabled ? (
+                <p className="mt-2 text-xs text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
+              ) : null}
             </div>
             <div>
               <p className="text-[13px] text-muted-foreground">{t("proHome.assistDynCodeLabel")}</p>

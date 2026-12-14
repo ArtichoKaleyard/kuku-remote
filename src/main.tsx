@@ -11,35 +11,48 @@ import "./styles.css";
 import "./workspace.css";
 import { TooltipProvider } from "./components/ui/tooltip";
 
-installGlobalFrontendDiagHooks();
-initThemeOnBoot();
+async function mountApp() {
+  if (
+    import.meta.env.VITE_KUKU_DEMO === "1" &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("demo") === "1"
+  ) {
+    const demo = await import("./demo/readmeDemoRuntime");
+    demo.seedDemoLocalStorage();
+  }
 
-if (typeof window !== "undefined" && window.location.search.includes("view=host-guard")) {
-  document.documentElement.dataset.guardView = "1";
+  installGlobalFrontendDiagHooks();
+  initThemeOnBoot();
+
+  if (typeof window !== "undefined" && window.location.search.includes("view=host-guard")) {
+    document.documentElement.dataset.guardView = "1";
+  }
+
+  const rootEl = document.getElementById("root") as HTMLElement;
+  ReactDOM.createRoot(rootEl).render(
+    <React.StrictMode>
+      <ErrorBoundary>
+        <I18nProvider>
+          <TooltipProvider delayDuration={350}>
+            <App />
+          </TooltipProvider>
+        </I18nProvider>
+      </ErrorBoundary>
+    </React.StrictMode>
+  );
+
+  if (typeof window !== "undefined" && window.__KUKU_ACTIVE_HOT_UI_VERSION__) {
+    const hotVer = window.__KUKU_ACTIVE_HOT_UI_VERSION__;
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        if (!window.__KUKU_HOT_UI_FATAL__ && rootEl && rootEl.childElementCount > 0) {
+          window.__KUKU_HOT_UI_CONFIRMED__ = true;
+          window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
+          void confirmHotUiHealthy(hotVer).catch(() => {});
+        }
+      }, 150);
+    });
+  }
 }
 
-const rootEl = document.getElementById("root") as HTMLElement;
-ReactDOM.createRoot(rootEl).render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <I18nProvider>
-        <TooltipProvider delayDuration={350}>
-          <App />
-        </TooltipProvider>
-      </I18nProvider>
-    </ErrorBoundary>
-  </React.StrictMode>
-);
-
-if (typeof window !== "undefined" && window.__KUKU_ACTIVE_HOT_UI_VERSION__) {
-  const hotVer = window.__KUKU_ACTIVE_HOT_UI_VERSION__;
-  window.requestAnimationFrame(() => {
-    window.setTimeout(() => {
-      if (!window.__KUKU_HOT_UI_FATAL__ && rootEl && rootEl.childElementCount > 0) {
-        window.__KUKU_HOT_UI_CONFIRMED__ = true;
-        window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
-        void confirmHotUiHealthy(hotVer).catch(() => {});
-      }
-    }, 150);
-  });
-}
+void mountApp();

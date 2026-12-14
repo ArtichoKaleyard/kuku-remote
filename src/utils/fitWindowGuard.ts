@@ -57,6 +57,7 @@ interface SessionOscillationState {
   lastRequestedW: number;
   lastRequestedH: number;
   allowHiDpi2x: boolean;
+  sawRequestedAfterApply: boolean;
   lastAppliedAtMs: number;
   windowStartMs: number;
   reversionCount: number;
@@ -91,6 +92,7 @@ export class FitOscillationGuard {
       lastRequestedW: reqW,
       lastRequestedH: reqH,
       allowHiDpi2x,
+      sawRequestedAfterApply: false,
       lastAppliedAtMs: nowMs,
       windowStartMs: inWindow ? prev.windowStartMs : nowMs,
       reversionCount: inWindow ? prev.reversionCount : 0,
@@ -112,9 +114,6 @@ export class FitOscillationGuard {
     const st = this.sessions.get(sessionKey);
     if (!st) return { tripped: false, justTripped: false };
     if (st.tripped) return { tripped: true, justTripped: false };
-    if (nowMs - st.lastAppliedAtMs < IN_FLIGHT_GRACE_MS) {
-      return { tripped: false, justTripped: false };
-    }
     if (nowMs - st.windowStartMs > OSCILLATION_WINDOW_MS) {
       st.windowStartMs = nowMs;
       st.reversionCount = 0;
@@ -130,8 +129,12 @@ export class FitOscillationGuard {
       Math.abs(hostW - st.lastRequestedW * 2) <= 64 &&
       Math.abs(hostH - st.lastRequestedH * 2) <= 64;
     if (matchesRequested || matchesHiDpi2x) {
+      st.sawRequestedAfterApply = true;
       st.lastObservedW = hostW;
       st.lastObservedH = hostH;
+      return { tripped: false, justTripped: false };
+    }
+    if (!st.sawRequestedAfterApply && nowMs - st.lastAppliedAtMs < IN_FLIGHT_GRACE_MS) {
       return { tripped: false, justTripped: false };
     }
     const sameAsPreviousObservation =
@@ -158,5 +161,9 @@ export class FitOscillationGuard {
     if (sessionKey) {
       this.sessions.delete(sessionKey);
     }
+  }
+
+  resetAll(): void {
+    this.sessions.clear();
   }
 }

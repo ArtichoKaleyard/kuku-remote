@@ -114,6 +114,99 @@ export function isDeterministicBridgeRejectionError(errMsg: string): boolean {
 }
 
 /**
+ * Normalizes a 9-digit Peer ID by stripping all non-digit characters (spaces, dashes, etc.).
+ */
+export function normalizePeerCodeDigits(raw: string): string {
+  return raw.replace(/\D/g, "");
+}
+
+export type WebPeerConnectPlan =
+  | {
+      kind: "error";
+      code:
+        | "PEER_ID_REQUIRED"
+        | "SELF_CONNECTION_FORBIDDEN"
+        | "PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED";
+    }
+  | {
+      kind: "official_then_optional_private";
+      lookupKey: string;
+      fallbackRelay: { wsUrl: string; accessToken: string | null } | null;
+    }
+  | {
+      kind: "private_relay";
+      roomId: string;
+      wsUrl: string;
+      accessToken: string | null;
+    };
+
+/**
+ * Resolves the connection strategy for a 9-digit Peer ID (or raw host ID) in the Web runtime:
+ * - Signed-in users resolve via Official Cloud `/v1/mesh/peers/resolve` first, optionally falling
+ *   back to a configured private/self-hosted relay if the target is not in the official mesh.
+ * - Unauthenticated users can connect when a Private Cloud WSS URL or saved self-hosted relay is
+ *   configured; otherwise return `PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED` for localized UI guidance.
+ */
+export function resolveWebPeerConnectPlan(opts: {
+  rawPeerId: string;
+  selfDeviceId: string;
+  selfPeerCode: string;
+  signedIn: boolean;
+  privateCloud: PrivateCloudRelayConfigInput | null | undefined;
+  savedRelays: SelfHostedRelayNode[];
+  preferredSelfHostedRelayId?: string | null;
+}): WebPeerConnectPlan {
+  const rawTrimmed = opts.rawPeerId.trim();
+  const cleanCode = normalizePeerCodeDigits(rawTrimmed);
+  if (!rawTrimmed && !cleanCode) {
+    return { kind: "error", code: "PEER_ID_REQUIRED" };
+  }
+  if (
+    (cleanCode && cleanCode === opts.selfPeerCode) ||
+    rawTrimmed === opts.selfDeviceId.trim()
+  ) {
+    return { kind: "error", code: "SELF_CONNECTION_FORBIDDEN" };
+  }
+
+  const lookupKey = cleanCode || rawTrimmed;
+  const standbyNode = privateCloudToSelfHostedNode(opts.privateCloud);
+  const activeRelay =
+    standbyNode ??
+    resolveActiveWebSelfHostedRelayFromParts(
+      opts.savedRelays,
+      opts.privateCloud,
+      null,
+      opts.preferredSelfHostedRelayId
+    );
+  const fallbackRelay = activeRelay
+    ? {
+        wsUrl: activeRelay.ws_url,
+        accessToken: activeRelay.access_token ?? null,
+      }
+    : null;
+
+  if (opts.signedIn) {
+    return {
+      kind: "official_then_optional_private",
+      lookupKey,
+      fallbackRelay,
+    };
+  }
+  if (fallbackRelay) {
+    return {
+      kind: "private_relay",
+      roomId: lookupKey,
+      wsUrl: fallbackRelay.wsUrl,
+      accessToken: fallbackRelay.accessToken,
+    };
+  }
+  return {
+    kind: "error",
+    code: "PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED",
+  };
+}
+
+/**
  * Derives a deterministic 9-digit numeric Peer ID (`100000000..999999999`) matching
  * `shared/kuku-proto/src/cloud.rs::derive_peer_code` (SHA-256 first 8 bytes LE mod 900_000_000).
  */

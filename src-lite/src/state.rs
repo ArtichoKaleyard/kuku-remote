@@ -89,7 +89,6 @@ pub enum LiteMsg {
     WindowsPrelogin(Result<WindowsPreloginStatus, String>),
     UpdateCheck(Result<AppUpdateCheckView, String>),
     UpdateProgress(AppUpdateProgressEvent),
-    UpdateInstallResult(Result<String, String>),
     IncomingApproval(Option<PendingControlApprovalView>),
     LanPeers(Vec<DiscoveredPeer>),
     RemoteConnected(Result<ActiveRemoteSession, String>),
@@ -433,7 +432,12 @@ pub struct LiteAppState {
     pub remote_fullscreen: bool,
     pub remote_hud_hidden: bool,
     pub remote_hud_hover_revealed: bool,
+    pub remote_hud_bottom_px: Option<f32>,
     pub remote_needs_focus: bool,
+    #[cfg(feature = "readme-demo")]
+    pub demo_active: bool,
+    #[cfg(feature = "readme-demo")]
+    pub demo_krp_port: Option<u16>,
 }
 
 impl LiteAppState {
@@ -553,7 +557,12 @@ impl LiteAppState {
             remote_fullscreen: false,
             remote_hud_hidden: false,
             remote_hud_hover_revealed: false,
+            remote_hud_bottom_px: None,
             remote_needs_focus: false,
+            #[cfg(feature = "readme-demo")]
+            demo_active: false,
+            #[cfg(feature = "readme-demo")]
+            demo_krp_port: None,
         }
     }
 
@@ -585,6 +594,13 @@ impl LiteAppState {
         if self.is_busy("remote_connect") {
             return;
         }
+        #[cfg(feature = "readme-demo")]
+        if self.demo_active
+            && let Some(port) = self.demo_krp_port
+        {
+            self.connect_direct_addr(format!("127.0.0.1:{port}"), None);
+            return;
+        }
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
             "lite.remote",
@@ -610,6 +626,14 @@ impl LiteAppState {
         if self.is_busy("remote_connect") {
             return;
         }
+        #[cfg(feature = "readme-demo")]
+        let addr = if self.demo_active
+            && let Some(port) = self.demo_krp_port
+        {
+            format!("127.0.0.1:{port}")
+        } else {
+            addr
+        };
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
             "lite.remote",
@@ -653,6 +677,10 @@ impl LiteAppState {
     }
 
     pub fn refresh_all_async(&mut self) {
+        #[cfg(feature = "readme-demo")]
+        if self.demo_active {
+            return;
+        }
         self.host_status = ops::get_agent_host_status_inner(&self.backend);
         self.apply_host_status(self.host_status.clone());
         self.account = ops::get_account_session(&self.backend);
@@ -692,6 +720,10 @@ impl LiteAppState {
     }
 
     pub fn refresh_devices(&self) {
+        #[cfg(feature = "readme-demo")]
+        if self.demo_active {
+            return;
+        }
         let st = Arc::clone(&self.backend);
         self.spawn_backend(async move { LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st).await) });
         if self.private_cloud.enabled {
@@ -704,6 +736,10 @@ impl LiteAppState {
     }
 
     pub fn scan_lan(&self) {
+        #[cfg(feature = "readme-demo")]
+        if self.demo_active {
+            return;
+        }
         self.spawn_backend(async move {
             LiteMsg::LanPeers(
                 kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,

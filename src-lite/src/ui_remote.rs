@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Place, Side, Sizing, Ui};
+use cpui::{Color, IconName, Place, Rect, Side, Sizing, Ui};
 use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset};
 use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
 
@@ -853,6 +853,21 @@ struct HudBarActions {
     toggle_fullscreen: bool,
 }
 
+pub(crate) fn hud_hover_hide_y(measured_bottom_px: Option<f32>) -> f32 {
+    match measured_bottom_px {
+        Some(bottom) if bottom.is_finite() && bottom > 0.0 => bottom + 8.0,
+        _ => 88.0,
+    }
+}
+
+pub(crate) fn should_hide_revealed_hud(
+    area_hovered: bool,
+    pointer: Option<(f32, f32)>,
+    measured_bottom_px: Option<f32>,
+) -> bool {
+    area_hovered && pointer.is_some_and(|(_, py)| py > hud_hover_hide_y(measured_bottom_px))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_hud_bar(
     state: &mut LiteAppState,
@@ -862,9 +877,10 @@ fn render_hud_bar(
     fps_measured: u32,
     rtt: u32,
     out: &mut HudBarActions,
-) {
+) -> Rect {
     let lang = state.lang;
-    ui.row()
+    let (_, resp) = ui
+        .row()
         .w_fill()
         .bg_surface()
         .bordered()
@@ -874,7 +890,7 @@ fn render_hud_bar(
         .gap(8)
         .items_center()
         .flex_wrap()
-        .children(|ui| {
+        .children_with_response(|ui| {
             ui.badge(session.transport_label()).success();
             ui.text(format!(
                 "{} [{}] · {} ms",
@@ -1001,6 +1017,7 @@ fn render_hud_bar(
                 {
                     state.remote_hud_hidden = false;
                     state.remote_hud_hover_revealed = false;
+                    state.remote_hud_bottom_px = None;
                 }
             } else if ui
                 .button(lang.pick("隐藏顶栏", "Hide Bar"))
@@ -1011,6 +1028,7 @@ fn render_hud_bar(
             {
                 state.remote_hud_hidden = true;
                 state.remote_hud_hover_revealed = false;
+                state.remote_hud_bottom_px = None;
                 state.toast(
                     lang.pick(
                         "已隐藏顶栏：将鼠标移至屏幕顶部边缘可随时呼出",
@@ -1048,6 +1066,7 @@ fn render_hud_bar(
                 out.disconnect_now = true;
             }
         });
+    resp.rect()
 }
 
 fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
@@ -1077,7 +1096,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         .gap(if edge_to_edge { 0 } else { 6 })
         .children(|ui| {
             if !state.remote_hud_hidden {
-                render_hud_bar(
+                let _ = render_hud_bar(
                     state,
                     &mut session,
                     ui,
@@ -1128,13 +1147,17 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 {
                     state.remote_hud_hover_revealed = true;
                 } else if state.remote_hud_hover_revealed
-                    && area.hovered()
-                    && pointer.is_some_and(|(_, py)| py > 76.0)
+                    && should_hide_revealed_hud(
+                        area.hovered(),
+                        pointer,
+                        state.remote_hud_bottom_px,
+                    )
                 {
                     state.remote_hud_hover_revealed = false;
                 }
                 if state.remote_hud_hover_revealed {
-                    ui.overlay(Place::Edge(Side::Top))
+                    let bar_rect = ui
+                        .overlay(Place::Edge(Side::Top))
                         .w_fill()
                         .p(6)
                         .children(|ui| {
@@ -1146,8 +1169,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 fps_measured,
                                 rtt,
                                 &mut hud_out,
-                            );
+                            )
                         });
+                    if bar_rect.h > 0.0 {
+                        state.remote_hud_bottom_px = Some(bar_rect.bottom());
+                    }
                 }
             }
 
@@ -1166,6 +1192,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         if state.remote_fullscreen {
             state.remote_hud_hidden = true;
             state.remote_hud_hover_revealed = false;
+            state.remote_hud_bottom_px = None;
             state.toast(
                 lang.pick(
                     "已进入全屏并隐藏顶栏：将鼠标移至屏幕顶部边缘可呼出工具栏",
@@ -1176,6 +1203,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         } else {
             state.remote_hud_hidden = false;
             state.remote_hud_hover_revealed = false;
+            state.remote_hud_bottom_px = None;
         }
     }
 
@@ -1210,6 +1238,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         }
         state.remote_hud_hidden = false;
         state.remote_hud_hover_revealed = false;
+        state.remote_hud_bottom_px = None;
         state.prev_mouse_buttons = 0;
         state.prev_mouse_norm = None;
         state.remote_needs_focus = false;
@@ -1234,5 +1263,31 @@ pub fn sync_clipboard_msg(state: &mut LiteAppState, res: Result<String, String>)
             state.toast(err, true);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hud_hover_hide_y, should_hide_revealed_hud};
+
+    #[test]
+    fn hud_hover_hide_adapts_to_single_and_wrapped_hud_heights() {
+        // Fallback before the first measured overlay frame
+        assert_eq!(hud_hover_hide_y(None), 88.0);
+        assert_eq!(hud_hover_hide_y(Some(0.0)), 88.0);
+
+        // Single-row HUD (~44px bottom) hides right below 52px
+        let one_row_bottom = Some(44.0);
+        assert!(!should_hide_revealed_hud(true, Some((500.0, 50.0)), one_row_bottom));
+        assert!(should_hide_revealed_hud(true, Some((500.0, 53.0)), one_row_bottom));
+
+        // Wrapped 2-row HUD (~85px bottom) must NOT hide at y=80 (old 76px cutoff bug)
+        let two_row_bottom = Some(85.0);
+        assert!(!should_hide_revealed_hud(true, Some((500.0, 80.0)), two_row_bottom));
+        assert!(!should_hide_revealed_hud(true, Some((500.0, 92.0)), two_row_bottom));
+        assert!(should_hide_revealed_hud(true, Some((500.0, 94.0)), two_row_bottom));
+
+        // Never hides while pointer is not hovering the underlying remote area (e.g. open Select menu)
+        assert!(!should_hide_revealed_hud(false, Some((500.0, 150.0)), two_row_bottom));
     }
 }

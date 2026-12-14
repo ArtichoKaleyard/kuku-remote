@@ -5,162 +5,321 @@
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-**English** | [简体中文](./README.zh-CN.md) | [Official Website](https://remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security & Signature Verification](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) | [Website](https://remote.kukuvm.com) | [China Mirror](https://yc.kukuvm.com) | [Web Controller](https://web-remote.kukuvm.com) | [Self-Hosted Relay (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Security](./SECURITY.md)
 
-**KuKu Remote** is a high-refresh (up to 144Hz), low-latency, cross-platform remote desktop, mobile control, and **Zero-SSH remote terminal / MCP gateway** built in **Rust + Tauri 2** across **Windows, macOS, Linux, Android, iOS/iPadOS, and HarmonyOS NEXT**.
+**KuKu Remote** is an open-source, end-to-end encrypted remote desktop for **Windows, macOS, Linux, Android, iOS/iPadOS and the browser**, written in **Rust**. It streams desktops at up to **144 Hz**, controls phones without root, and opens a **persistent remote terminal without SSH** — including an AI-agent friendly **MCP gateway**. A pure-CPU **KuKu Remote Lite** edition keeps legacy machines (Windows 7, macOS 11, glibc 2.31 Linux) in the fleet.
 
-Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) is compiled transparently from this open-source repository on GitHub-hosted runners with cryptographic **GitHub Artifact Attestations**.
-
-<p align="center">
-  <img src="./assets/desktop-home.png" alt="KuKu Remote Desktop Split Home" width="880" />
-</p>
-
----
-
-## Live Demos & Screenshots
-
-### Animated Walkthroughs (`144Hz Stage` & `Zero-SSH Terminal`)
-
-<table>
-  <tr>
-    <th align="center">Remote Desktop Stage · Direct P2P + HUD</th>
-    <th align="center">Zero-SSH Terminal · tmux + Claude Code</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="./assets/demo-remote-stage.gif" alt="KuKu Remote Stage Demo" width="440" /></td>
-    <td align="center"><img src="./assets/demo-zero-ssh-terminal.gif" alt="Zero-SSH Terminal Demo" width="440" /></td>
-  </tr>
-</table>
-
-### Desktop Workspace, Screen Wall & File Transfer
-
-<table>
-  <tr>
-    <th align="center">Multi-Device 2x2 Screen Wall Matrix</th>
-    <th align="center">Low-Latency E2EE Remote Stage</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="./assets/desktop-screen-wall.png" alt="Multi-Device Screen Wall" width="440" /></td>
-    <td align="center"><img src="./assets/desktop-remote-stage.png" alt="Remote Desktop Stage" width="440" /></td>
-  </tr>
-  <tr>
-    <th align="center">Zero-SSH Persistent PTY & AI CLI HUD</th>
-    <th align="center">Dual-Pane File Transfer & Split APK Installer</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="./assets/desktop-terminal.png" alt="Zero-SSH Terminal View" width="440" /></td>
-    <td align="center"><img src="./assets/desktop-files.png" alt="Bidirectional File Transfer View" width="440" /></td>
-  </tr>
-</table>
-
-### Android & Mobile Controller (Verified Live on Android 15)
-
-<table>
-  <tr>
-    <th align="center" width="220">Mobile Portrait UI</th>
-    <th align="center" width="330">Android Fleet & LAN Discovery</th>
-    <th align="center" width="330">Passwordless Self-Hosted Relay Pairing</th>
-  </tr>
-  <tr>
-    <td align="center"><img src="./assets/mobile-home.png" alt="Mobile Portrait Controller" width="195" /></td>
-    <td align="center"><img src="./assets/android-home.png" alt="Android Live Discovery" width="320" /></td>
-    <td align="center"><img src="./assets/android-self-hosted-relay.png" alt="Android Self-Hosted Relay Setup" width="320" /></td>
-  </tr>
-</table>
+Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) is built from this repository on GitHub-hosted runners and carries a **GitHub Artifact Attestation** you can verify.
 
 <p align="center">
-  <img src="./assets/krp-architecture.svg" alt="KuKu Remote 3-Tier Transport and E2EE Architecture" width="880" />
+  <img src="./assets/readme/en/home.png" alt="KuKu Remote desktop home (Bento workbench)" width="900" />
 </p>
 
----
-
-## Why KuKu Remote?
-
-- **100% Auditable Mandatory E2EE (`X25519 + ChaCha20-Poly1305`)**: Every control, video, audio, file, clipboard, and PTY terminal packet is end-to-end encrypted with `Ed25519` host identity pinning across LAN, P2P, self-hosted relays, and official relays. Relays cannot inspect a single pixel or keystroke.
-- **Smart 3-Tier Transport (`KRP v1` + `KRP-UDP` + Striped Relay)**:
-  1. **Tier 0 — Direct LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs race with UPnP/PCP/NAT-PMP, Fake-IP TUN bypass (`198.18.0.0/15`), XOR FEC + NACK/TLP tail recovery (`3–15 ms`).
-  2. **Tier 1 — 100% Free Self-Hosted Relay ([`kuku-relay`](https://github.com/kukuvm/kuku-relay))**: Deploy your own zero-telemetry Rust relay in 1 command with multi-lane striped WebSockets and `KRP-UDP` forwarding — unrestricted on all accounts.
-  3. **Tier 2 — Zero-Config Cloud Mesh**: Sign in at `remote.kukuvm.com` to instantly connect across NATs with multi-lane BLAKE3-bound striped relays.
-- **Zero-SSH Persistent Remote Terminal & Safe MCP Gateway (`kuku-remote-agent`)**:
-  - Single static `musl` binary for headless Linux servers (`x86_64` & `aarch64`) and macOS/Windows hosts — zero X11/Wayland/SSH port exposure required.
-  - Built for **Claude Code, Codex, Gemini CLI, and TUI workflows** with `256 KiB` sliding-window flow control, 0ms out-of-band `SIGINT`, mobile touch keyboard bar, and loopback OAuth callback tunneling.
-- **Hardware-Accelerated Desktop Host Engines**:
-  - **Windows**: `DXGI Desktop Duplication` → `WGC` → `GDI` fallback + SSE4.1 row swizzle + **scRGB HDR tone-mapping LUT** + Media Foundation `MFT H.264` (200ms tight VBV) + **Pre-login Winlogon `KuKuRemoteService` & Secure Desktop UAC (`SendSAS`)** + `WDA_EXCLUDEFROMCAPTURE` Privacy Curtain.
-  - **macOS**: Zero-copy `ScreenCaptureKit` → `VideoToolbox` hardware encode + digital audio capture + headless **`CGVirtualDisplay`** + FileVault `fdesetup authrestart`.
-- **Android 3-Flavor Clean Permission Architecture**:
-  - `controller` (`com.kukuvm.remote`): **Zero sensitive permissions** (`aapt2`-verified in CI) — safe for strict app stores.
-  - `agent` (`com.kukuvm.remote.agent`) & `full` (`com.kukuvm.remote.full`): **Rootless 10-finger `AccessibilitySlotSynthesizer`** (eliminates multi-touch gesture cancellation in games!), Android 10+ internal audio capture, `.apk`/`.apks` split-bundle installer, and **AMOLED Black-Overlay Keep-Awake** mode.
-- **Pin Remote Android Apps as Native Desktop Shortcuts**: Launch remote Android apps from [`KuKuVM`](https://kukuvm.com) or physical phones directly as standalone Windows `.lnk`, macOS `.app`, Linux `.desktop`, or iOS `WidgetKit` home-screen icons.
+> All screenshots and animations in this README are rendered from fictional demo data (no real accounts, devices or IP addresses). See [Regenerating README images](./CONTRIBUTING.md#6-regenerating-readme-screenshots--gifs).
 
 ---
 
-## Download & Verify
+## Contents
 
-Grab the latest signed installers from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (or high-speed Mainland China mirror at **[yc.kukuvm.com](https://yc.kukuvm.com)**):
+- [Editions at a glance](#editions-at-a-glance)
+- [Demos](#demos)
+- [Feature tour](#feature-tour)
+- [KuKu Remote Lite](#kuku-remote-lite)
+- [Connectivity & self-hosting](#connectivity--self-hosting)
+- [Security model](#security-model)
+- [Download & verify](#download--verify)
+- [Updates](#updates)
+- [Repository layout](#repository-layout)
+- [Build from source & contribute](#build-from-source--contribute)
 
-| Platform | Download Asset | Notes |
+---
+
+## Editions at a glance
+
+| Edition | Runs on | Control others | Be controlled | Choose it when… |
+|---|---|:---:|:---:|---|
+| **KuKu Remote** (full, Tauri 2 + React) | Windows 10/11, macOS 12.3+, Linux x64/ARM64 | ✅ | ✅ | You want everything: Bento workbench, screen wall, terminal, file transfer, toolbox, wireless second display |
+| **KuKu Remote Lite** (pure-CPU `cpui`, no WebView) | Windows 7 SP1–11, macOS 11+, Linux glibc ≥ 2.31 (Ubuntu 20.04, Kylin V10, UOS) | ✅ | ✅ | Old or locked-down machines, no WebView2/WebKitGTK, minimal footprint |
+| **Android** (`full` / `controller` / `agent`) | Android 10+ arm64 | ✅ | ✅ | Phone-to-PC control, or rootless phone hosting with 10-finger touch |
+| **iOS / iPadOS** | iOS 14+ | ✅ | Screen share only | iPhone/iPad controller with Magic Keyboard, Split View & widgets |
+| **Web Controller** | Any modern browser ([web-remote.kukuvm.com](https://web-remote.kukuvm.com)) | ✅ | — | Zero install on a borrowed or managed computer |
+| **`kuku-remote-agent` + `kuku` CLI** | Headless Linux x86_64/aarch64, macOS | via CLI | ✅ (terminal / files / MCP) | Servers without a desktop, scripts and AI agents |
+| **HarmonyOS NEXT** *(preview)* | `src-ohos/` + `ohos/` | ✅ | Screen share | Build from source; no release package yet |
+
+---
+
+## Demos
+
+<table>
+  <tr>
+    <th align="center">Remote desktop stage</th>
+    <th align="center">Zero-SSH terminal</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="./assets/readme/en/demo-stage.gif" alt="Opening a remote desktop and switching stream quality" width="440" /></td>
+    <td align="center"><img src="./assets/readme/en/demo-terminal.gif" alt="Persistent remote terminal with tmux and an AI CLI" width="440" /></td>
+  </tr>
+  <tr>
+    <th align="center" colspan="2">KuKu Remote Lite — connect, switch quality, fullscreen with auto-hiding toolbar</th>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="./assets/readme/en/demo-lite.gif" alt="KuKu Remote Lite remote session demo" width="720" /></td>
+  </tr>
+</table>
+
+---
+
+## Feature tour
+
+### Home & device management
+
+<table>
+  <tr>
+    <td width="50%"><img src="./assets/readme/en/home.png" alt="Bento home" /></td>
+    <td width="50%"><img src="./assets/readme/en/devices.png" alt="Device manager" /></td>
+  </tr>
+</table>
+
+- **Six top-level views**: Home · Devices · Remote Connect · File Transfer · Screen Wall · Toolbox.
+- **Bento Workbench** (or **Classic Compact**) home: device card with OS, resolution, refresh rate and route; live **display snapshots**; a 2×4 **Quick Tools** grid (Reboot, Shut Down, Lock Screen, Terminal, Record, Screenshot, Send / Receive File); live **CPU / RAM / disk / network** telemetry; and your **favorite devices**.
+- **Device manager**: search by name, remark or IP; **remarks**, **favorites ★**, **custom groups**, "offline · 3 h ago" timestamps, and distinct markers for Windows, macOS, Linux, Android, iOS/iPadOS, HarmonyOS, KuKuVM and browser (Chrome / Safari / Firefox / Edge) devices. Remarks, favorites and preferences roam across your devices in real time.
+- **Virtual Devices (KuKuVM)**: Android VMs from [KuKuVM](https://kukuvm.com) appear next to physical devices, can be booted remotely and get silent APK installs.
+
+### Connect anywhere
+
+<p align="center"><img src="./assets/readme/en/remote-connect.png" alt="Remote Connect" width="900" /></p>
+
+- Connect with a **9-digit device ID**, LAN IP or hostname plus a **5-minute dynamic security code** or a **custom password** — or simply sign in: devices on the same account trust each other without prompts.
+- **LAN discovery**, **favorites**, **QR-code login** (trusted or temporary device that signs out when idle), OAuth sign-in and **Private Cloud (zero login)** with your own relay.
+- Routes are raced automatically: **LAN direct → WAN P2P (KRP-UDP) → your self-hosted relay → official multi-lane relay**, with a color chip showing which one you are on. NAT type detection, port-stride prediction and birthday-paradox hole punching keep P2P working behind most routers, Clash/TUN fake-IP, Tailscale and EasyTier.
+- Per-device or global **Force Relay**, a TCP/WSS-only mode for networks that throttle UDP, a **pinned P2P listen port** with optional UPnP / NAT-PMP / PCP mapping and DDNS, and a configurable **network proxy**.
+
+### Remote desktop stage
+
+<p align="center"><img src="./assets/readme/en/stage.png" alt="Remote desktop stage with control center" width="900" /></p>
+
+- **Up to 144 fps** with hardware encoding (Windows DXGI → WGC → GDI capture + Media Foundation H.264, macOS ScreenCaptureKit + VideoToolbox, Linux X11/Wayland) and HDR tone mapping.
+- **Quality presets** (Smart Auto, Original, Ultra, HD, Smooth, Low-latency, Saver) per device or as a global default; **viewport scale** Fit / 1:1 / Stretch / Custom (50–200 %), plus remote **system display scaling**, resolution modes and a live **minimap** when the image overflows.
+- **Multi-monitor**: display tabs, all-displays view, one window per display, up to 4 **virtual extended displays**, and **Wireless Second Display** that turns a tablet, phone or laptop into an extra monitor.
+- **Chrome-style tabs**: drag a session out into its own window and drop it back to merge; keep the main window or hide it behind the stage.
+- **Keyboard done right**: Mac ↔ Windows modifier mapping (Smart Hybrid / Strict / Swap), capture of system shortcuts (Win, Alt+Tab, Cmd+Tab, Cmd+Space…), F1–F12 passthrough, trackpad gesture passthrough, Ctrl+Alt+Del and lock shortcuts.
+- **Remote audio**, **Smart Clipboard** (text, images and files, with copy/paste and drag-and-drop in both directions), **recording and screenshots**, and toolbar modes (Smart / Pinned / Pull-tab / Locked with a floating ball).
+
+### Screen wall
+
+<p align="center"><img src="./assets/readme/en/screen-wall.png" alt="Screen wall" width="900" /></p>
+
+Watch many machines at once in Auto / 2×2 / 3×3 / 4×4 grids with Fit or Fill, 1 s – 5 s refresh, auto-connect and dim / wake all. Headless servers appear as terminal tiles; double-click any tile to open a dedicated 60–144 Hz session.
+
+### Zero-SSH terminal, MCP gateway & CLI
+
+<p align="center"><img src="./assets/readme/en/terminal.png" alt="Zero-SSH terminal" width="900" /></p>
+
+- Persistent multi-tab **PTY sessions** (PowerShell, zsh, bash) with split panes that **survive disconnects** — no SSH port exposed, works through every route above, including headless Linux servers via the ~6 MB static `kuku-remote-agent`.
+- Tuned for **Claude Code, Codex, Gemini CLI and tmux**: Shift+Enter, bracketed paste, 0 ms out-of-band Ctrl+C, 256 KiB flow control, a mobile symbol bar and a loopback **OAuth callback tunnel** for CLI logins on remote servers.
+- **MCP gateway** (`127.0.0.1:17581` or `kuku mcp stdio`) with 41 `kuku_*` tools for view / background / operate modes, per-scope host switches, a human-in-the-loop **pause hotkey** and an audit log.
+- **`kuku` CLI**: `kuku remote devices | connect | exec | cp | ls | snap | forward | tunnel …` for scripts and automation.
+
+### File transfer & APK install
+
+<p align="center"><img src="./assets/readme/en/files.png" alt="Dual-pane file transfer" width="900" /></p>
+
+Dual-pane, end-to-end encrypted file manager with chunked transfers and drag-and-drop between panes. `.apk` and split `.apks` bundles are inspected offline and pushed to Android phones or KuKuVM (silent install on KuKuVM).
+
+### Toolbox & port mapping
+
+<p align="center"><img src="./assets/readme/en/toolbox.png" alt="Toolbox" width="900" /></p>
+
+Terminal, Wireless Second Display, file transfer, screen wall, APK installer and the **AI MCP Gateway & Security Center** in one place. **Port Mapping** forwards TCP ports (`-L`) or a SOCKS5 proxy (`-D`) through the encrypted session, with cloud sync, JSON import/export and host-side policy.
+
+### Security & privacy
+
+<p align="center"><img src="./assets/readme/en/settings-security.png" alt="Host security settings" width="900" /></p>
+
+- Host verification: dynamic security code, custom password, **manual approval**, optional verification even for your own account, and **paired trusted controllers**.
+- **Host Privacy Blackout** (Ctrl+Alt+Shift+B) blanks the physical screen and hides the cursor while you work; **enable it by default** and **auto-lock the host on disconnect**, remembered per device.
+- **Host guard banner** with emergency stop, **anti-fraud warning** before hosting is enabled, **App Lock** (PIN / pattern / biometrics) on mobile, a **Boss Key** that instantly hides every window, guest power-control restrictions, and a local security audit log.
+
+### Personalize
+
+<table>
+  <tr>
+    <td width="50%"><img src="./assets/readme/en/settings-appearance.png" alt="Appearance settings" /></td>
+    <td width="50%"><img src="./assets/readme/en/announcements.png" alt="Announcements dialog" /></td>
+  </tr>
+</table>
+
+Light / Dark / System appearance, accent palettes with a custom color picker, five base colors, adjustable corner radius, solid or gradient buttons and Bento / Classic home layouts — all in **Settings → General**. Announcements open in place from the bell, and **About → Changelog** is fetched live.
+
+### Mobile controller
+
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="./assets/readme/en/mobile-devices.png" alt="Mobile device list" width="230" /></td>
+    <td align="center" width="50%"><img src="./assets/readme/en/mobile-stage.png" alt="Mobile remote stage" width="460" /></td>
+    <td align="center" width="25%"><img src="./assets/readme/en/mobile-profile.png" alt="Mobile profile" width="230" /></td>
+  </tr>
+</table>
+
+- **Screen Touch** or **Mouse Pointer** modes, a 3-state **virtual mouse** with scroll joystick, one-finger panning when zoomed, a full **PC keyboard** and a Termux-style two-row shortcut bar.
+- Auto / landscape / portrait orientation, **Picture-in-Picture** when you switch apps, and an **Apps** tab that launches Android / KuKuVM apps remotely and pins them as home-screen shortcuts (desktop `.lnk` / `.app` / `.desktop`, Android shortcuts, iOS widgets).
+- **Android flavors**: `controller` (zero sensitive permissions, verified with `aapt2` in CI), `agent` (rootless hosting with a 10-finger accessibility gesture synthesizer, internal audio, APK installer, AMOLED black-overlay keep-awake) and `full` (both).
+
+---
+
+## KuKu Remote Lite
+
+<p align="center"><img src="./assets/readme/en/lite-remote.png" alt="KuKu Remote Lite device list" width="900" /></p>
+
+**KuKu Remote Lite** is a native, pure-CPU edition built with the [`cpui`](https://github.com/DEEIX-AI/cpui) toolkit. It needs **no WebView2, WebKitGTK or GPU driver**, ships as a single small binary, and shares the same Rust engine (`kuku-remote-backend`), account, bookmarks and relays as the full client.
+
+| Platform | Baseline |
+|---|---|
+| Windows | Windows 7 SP1 – Windows 11 x64 (also Server 2008 R2+), no WebView2 |
+| macOS | macOS 11 Big Sur+, Apple Silicon and Intel |
+| Linux | x64 / ARM64 with glibc ≥ 2.31 — Ubuntu 20.04, Debian 11, Kylin V10, UOS; no GTK / WebKitGTK |
+
+<table>
+  <tr>
+    <th align="center">Remote session with toolbar</th>
+    <th align="center">Edge-to-edge fullscreen (toolbar auto-hides)</th>
+  </tr>
+  <tr>
+    <td><img src="./assets/readme/en/lite-stage.png" alt="Lite remote session" /></td>
+    <td><img src="./assets/readme/en/lite-stage-fullscreen.png" alt="Lite fullscreen" /></td>
+  </tr>
+  <tr>
+    <th align="center">Host — be controlled</th>
+    <th align="center">Relays & private cloud</th>
+  </tr>
+  <tr>
+    <td><img src="./assets/readme/en/lite-host.png" alt="Lite host tab" /></td>
+    <td><img src="./assets/readme/en/lite-relay.png" alt="Lite relay tab" /></td>
+  </tr>
+  <tr>
+    <th align="center">Service, updates & diagnostics</th>
+    <th align="center">Light theme</th>
+  </tr>
+  <tr>
+    <td><img src="./assets/readme/en/lite-service.png" alt="Lite service tab" /></td>
+    <td><img src="./assets/readme/en/lite-remote-light.png" alt="Lite light theme" /></td>
+  </tr>
+</table>
+
+- **Remote**: account devices split into **Online** and **Offline** groups with one-click **Connect**, plus LAN, private-cloud and direct-address connections.
+- **Viewer**: Fit / 1:1, monitor switching, 30 / 60 fps, quality presets chosen automatically by route (Original on LAN, Ultra on P2P, Balanced on relay) and switchable from the toolbar, clipboard sync, Ctrl+Alt+Del, and **edge-to-edge fullscreen** whose toolbar appears at the top edge and hides when you move away (or pin it).
+- **Host**: start / pause hosting, device ID and dynamic code, approval prompts, trusted controllers and MCP switches — the host still serves the terminal, files and MCP to full clients.
+- **Account / Relay / Service**: password or QR login, self-hosted relays with encrypted share codes, private cloud, network proxy, LAN-only / relay-only modes, background service, launch at login, smart updates and diagnostics. Closing the window quits cleanly; tray mode is optional.
+- **Deliberately not in Lite**: Bento workbench, screen wall, GUI file-transfer and terminal workbench, hot UI updates and mobile builds — use the full client for those.
+
+---
+
+## Connectivity & self-hosting
+
+<p align="center">
+  <img src="./assets/krp-architecture.svg" alt="KuKu Remote 3-tier transport and E2EE architecture" width="880" />
+</p>
+
+1. **Tier 0 — LAN / WAN P2P (`KRP-UDP`)**: Happy-Eyeballs racing, UPnP / PCP / NAT-PMP, XOR FEC with NACK/TLP tail recovery; typical LAN latency 3–15 ms.
+2. **Tier 1 — Your own relay, free and unrestricted**: deploy [`kuku-relay`](https://github.com/kukuvm/kuku-relay) on a VPS, router or NAS with one command (systemd / Docker / compose; the in-app wizard generates the commands). Up to 16 striped lanes plus KRP-UDP forwarding and built-in STUN for zero-login P2P.
+3. **Tier 2 — Official cloud mesh**: sign in to connect across NATs with multi-lane relays.
+
+Relays are shared with **encrypted share codes** (`kuku-relay://enc1/…`) and can optionally sync across your devices (end-to-end encrypted or metadata-only). If your own relay is unreachable, KuKu Remote **asks before** falling back to official relays.
+
+---
+
+## Security model
+
+- **Mandatory end-to-end encryption** on every route: `X25519` key exchange, `HKDF-SHA256`, `ChaCha20-Poly1305`, with `Ed25519` host identity pinning. Relays only see ciphertext; a changed host key requires explicit re-trust.
+- **Fail-closed hosting**: a host refuses to listen without an account binding or a strong credential; unencrypted sessions get no input, files, clipboard or terminal.
+- **Transparent builds**: installers are built from this repository with signed provenance; pinned signing identities keep OS permissions across updates. Details and fingerprints: [`SECURITY.md`](./SECURITY.md).
+
+---
+
+## Download & verify
+
+Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest)** (mainland China mirror: **[yc.kukuvm.com](https://yc.kukuvm.com)**).
+
+| Platform | Asset | Notes |
 |---|---|---|
-| **Windows 10/11 (x64)** | `KuKu-Remote-windows-x64-setup.exe` / `.msi` | Includes DXGI/MFT host, Winlogon pre-login service & UAC bridge |
-| **macOS 12.3+ (Apple Silicon)** | `KuKu-Remote-<ver>-arm64.dmg` | Signed with pinned identity preserving Screen Recording & Accessibility TCC |
-| **macOS 12.3+ (Intel x64)** | `KuKu-Remote-<ver>-x64.dmg` | Native Intel Mac build supporting macOS Monterey 12.3+ with pinned TCC signature |
-| **Linux Desktop (x64)** | `KuKu-Remote-linux-x86_64.AppImage` / `.deb` | Controller + Terminal/Files/MCP |
-| **Linux / macOS Headless Server** | `kuku-remote-agent-linux-{x86_64,aarch64}` / `darwin-{arm64,x64}` | Static zero-GUI daemon for Zero-SSH PTY, file transfer & MCP |
-| **Android 10+ (`arm64-v8a`)** | `full` / `controller` / `agent` `.apk` | Choose `full` for all-in-one, `controller` for zero sensitive permissions |
-| **iOS / iPadOS 15+** | `KuKu-Remote-ios-arm64-unsigned.ipa` | VideoToolbox hardware decode + WidgetKit + AppIntents |
+| Windows 10/11 x64 | `KuKu-Remote-windows-x64-setup.exe` / `KuKu-Remote-windows-x64.msi` | Full client, pre-login service and UAC secure-desktop support |
+| macOS 12.3+ (Apple Silicon / Intel) | `KuKu-Remote-<ver>-arm64.dmg` / `KuKu-Remote-<ver>-x64.dmg` | Drag-to-Applications installer; pinned signature keeps Screen Recording & Accessibility grants |
+| Linux x64 | `KuKu-Remote-linux-x86_64.AppImage` / `KuKu-Remote-linux-amd64.deb` | Controller and host (X11 / Wayland) |
+| Linux ARM64 | `KuKu-Remote-linux-aarch64.AppImage` / `KuKu-Remote-linux-arm64.deb` | Controller and host |
+| **Lite** — Windows 7 SP1+ x64 | `KuKu-Remote-Lite-windows-x64.exe` | Single executable, no WebView2 |
+| **Lite** — macOS 11+ | `KuKu-Remote-Lite-<ver>-arm64.dmg` / `KuKu-Remote-Lite-<ver>-x64.dmg` (+ `.tar.gz`) | Apple Silicon / Intel |
+| **Lite** — Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb` (+ `.tar.gz`) | glibc ≥ 2.31, Kylin V10 / UOS |
+| Headless agent | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | Static daemon for terminal, files and MCP |
+| CLI | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` and `kuku mcp stdio` |
+| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md) |
+| iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | Unsigned, for sideloading tools |
 
-Verify build provenance with one command:
+Verify that a file was built from this repository:
+
 ```bash
 gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
 ```
 
 ---
 
-## Repository Layout
+## Updates
 
-```text
-.
-├── Cargo.toml                  # Standalone KuKu Remote Rust workspace (AGPL-3.0-only)
-├── VERSION                     # 4-segment build version (X.Y.Z.BBBB)
-├── crate/                      # KRP v1 transport, KRP-UDP (FEC/NACK), X25519 E2EE, PTY & MCP core
-├── web-wasm/                   # Pure-Rust WASM KRP v1 E2EE & APK microkernel for Web Controller
-├── agent-cli/                  # Headless server daemon (`kuku-remote-agent`)
-├── cli/                        # Official zero-GUI CLI (`kuku remote` & `kuku mcp stdio`)
-├── src/                        # React 19 + TypeScript stage HUD, terminal & 8s anti-brick boot watchdog
-├── src-tauri/                  # Tauri 2 host (Windows DXGI/MFT/Service, macOS SCK/VT/VirtualDisplay, iOS/Android)
-├── src-ohos/ & ohos/           # HarmonyOS NEXT ArkWeb + Node-API native runtime
-└── plugins/                    # Native Kotlin (Android 3-flavor) & Swift (iOS VideoToolbox/WidgetKit) plugins
-```
-
-## Related KuKu Open-Source Repositories
-
-| Repository | Purpose |
-|---|---|
-| [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | Standalone self-hosted & community-contributed KRP relay node |
-| [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | KuKu Remote Protocol (`KRP v1`) binary wire codecs & mesh DTOs |
-| [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Normalized multi-touch, keymap, macro playback & input domain models |
-| [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Pure-Rust zero-dependency APK / APKS / AXML / ARSC inspector |
-
-> **Scope Boundary**: All 6-platform `kuku-remote` clients, `kuku-remote-agent`, the foundational protocol/APK repositories above, and `kuku-relay` are 100% open-source. Official managed `KuKu Cloud` control-plane services and the macOS [`KuKuVM`](https://kukuvm.com) virtualization engine remain closed-source.
+Official desktop builds update on three tracks: **UI bundles** in under a second (with an anti-brick boot watchdog), silent **core patches**, and full installers — all signed with Ed25519 and gated by an IPC ABI check. Builds from source set `KUKU_IS_COMMUNITY_BUILD=1`, which disables split OTA so official updates never overwrite your changes; mobile builds from source get a `.oss` bundle-id suffix.
 
 ---
 
-## Build from Source & Contribute
+## Repository layout
 
-See **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** for full setup instructions across all platforms.
+```text
+.
+├── Cargo.toml        # Standalone Rust workspace (AGPL-3.0-only)
+├── VERSION           # Build version X.Y.Z.BBB
+├── crate/            # KRP v1 transport, KRP-UDP (FEC/NACK), X25519 E2EE, PTY & MCP core
+├── backend/          # kuku-remote-backend: shared engine for the full client and Lite (capture, encode, hosting, vaults)
+├── src/              # React 19 + TypeScript UI (desktop, mobile and web controller)
+├── src-tauri/        # Tauri 2 shell: commands, windows, tray, boss key, keyboard hooks, mobile entry
+├── src-lite/         # KuKu Remote Lite: pure-CPU cpui UI
+├── web-wasm/         # Pure-Rust WASM E2EE & APK microkernel for the Web Controller
+├── agent-cli/        # Headless daemon (kuku-remote-agent)
+├── cli/              # kuku CLI (kuku remote …, kuku mcp stdio)
+├── plugins/          # Native Kotlin (Android 3 flavors) & Swift (iOS) plugins
+├── src-ohos/, ohos/  # HarmonyOS NEXT runtime (preview)
+├── assets/           # README images and macOS DMG artwork
+└── scripts/          # Packaging, compatibility checks and README demo capture
+```
+
+## Related KuKu open-source repositories
+
+| Repository | Purpose |
+|---|---|
+| [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | Self-hosted and community relay node |
+| [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` wire codecs and mesh DTOs |
+| [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-touch, keymap, macro and input domain models |
+| [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Pure-Rust APK / APKS / AXML / ARSC inspector |
+
+> **Scope**: all KuKu Remote clients (full, Lite, web, mobile), `kuku-remote-agent`, the CLI, the protocol/APK libraries and `kuku-relay` are open source. The managed KuKu Cloud control plane and the macOS [KuKuVM](https://kukuvm.com) engine are closed source.
+
+---
+
+## Build from source & contribute
+
+See **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** for prerequisites and the full, Lite, agent and Android builds.
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm tauri dev
+pnpm tauri dev                          # full client
+cargo run -p kuku-remote-lite           # KuKu Remote Lite
+cargo build --release -p kuku-remote-agent
 ```
 
 ---
 
 ## Acknowledgements
 
-Thanks to **[LINUX DO](https://linux.do/)** .
+Thanks to **[LINUX DO](https://linux.do/)** and to everyone who contributes code, reports and ideas — including [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395) and [@ultraypy](https://github.com/ultraypy).
 
 ---
 
 ## License
 
-This repository is licensed exclusively under **[`AGPL-3.0-only`](./LICENSE)** (commercial OEM licensing available; see [`NOTICE`](./NOTICE), [`TRADEMARKS.md`](./TRADEMARKS.md), and [`CLA.md`](./CLA.md)).
+Licensed exclusively under **[`AGPL-3.0-only`](./LICENSE)** (commercial OEM licensing available; see [`NOTICE`](./NOTICE), [`TRADEMARKS.md`](./TRADEMARKS.md) and [`CLA.md`](./CLA.md)).

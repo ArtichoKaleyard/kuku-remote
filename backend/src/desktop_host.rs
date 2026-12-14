@@ -315,6 +315,65 @@ pub fn score_display_mode_fit(req_w: u32, req_h: u32, mw: u32, mh: u32) -> f64 {
     aspect_err * 4.0 + size_err + undershoot_penalty
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_CCD_DPI_PERCENT_STEPS: [u32; 12] =
+    [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WinCcdScaleSummary {
+    pub current_percent: u32,
+    pub recommended_percent: u32,
+    pub options: Vec<u32>,
+    pub rec_idx: usize,
+    pub min_idx: usize,
+    pub max_idx: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_win_ccd_scale_summary(
+    min_rel: i32,
+    cur_rel: i32,
+    max_rel: i32,
+) -> WinCcdScaleSummary {
+    let rec_idx = (-min_rel).clamp(0, 11) as usize;
+    let min_idx = (rec_idx as i32 + min_rel).clamp(0, 11) as usize;
+    let max_idx = (rec_idx as i32 + max_rel).clamp(0, 11) as usize;
+    let cur_idx = (rec_idx as i32 + cur_rel).clamp(min_idx as i32, max_idx.max(min_idx) as i32) as usize;
+    let current_percent = WIN_CCD_DPI_PERCENT_STEPS[cur_idx];
+    let recommended_percent = WIN_CCD_DPI_PERCENT_STEPS[rec_idx];
+    let options = if max_idx >= min_idx {
+        WIN_CCD_DPI_PERCENT_STEPS[min_idx..=max_idx].to_vec()
+    } else {
+        vec![current_percent]
+    };
+    WinCcdScaleSummary {
+        current_percent,
+        recommended_percent,
+        options,
+        rec_idx,
+        min_idx,
+        max_idx,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn resolve_win_ccd_target_rel(min_rel: i32, max_rel: i32, target_percent: u32) -> i32 {
+    let summary = compute_win_ccd_scale_summary(min_rel, 0, max_rel);
+    let lo = summary.min_idx;
+    let hi = summary.max_idx.max(lo);
+    let mut best_idx = lo;
+    let mut best_diff = u32::MAX;
+    for (idx, &pct) in WIN_CCD_DPI_PERCENT_STEPS.iter().enumerate().take(hi + 1).skip(lo) {
+        let diff = pct.abs_diff(target_percent);
+        if diff < best_diff {
+            best_diff = diff;
+            best_idx = idx;
+        }
+    }
+    ((best_idx as i32) - (summary.rec_idx as i32)).clamp(min_rel, max_rel)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -1912,6 +1971,13 @@ pub fn cleanup_orphaned_kuku_virtual_displays_on_startup() {
     platform::cleanup_orphaned_kuku_virtual_displays_on_startup();
 }
 
+/// Signals background desktop capture/audio threads to exit and release COM objects before
+/// process teardown so DLL/CRT unloading never races with live DXGI/WGC/WASAPI workers.
+pub fn shutdown_for_process_exit() {
+    #[cfg(target_os = "windows")]
+    platform::shutdown_for_process_exit();
+}
+
 /// Enables cross-integrity (`Medium-IL explorer.exe` -> `High-IL requireAdministrator`) native file
 /// drag-and-drop on a Win32 `HWND` via `ChangeWindowMessageFilterEx` + `DragAcceptFiles` +
 /// `WM_DROPFILES` interception (`Issue #2`). Clean no-op on non-Windows targets.
@@ -2689,5 +2755,39 @@ mod tests {
             *calls.borrow(),
             vec![("display-0".to_owned(), true), ("all".to_owned(), false)]
         );
+    }
+
+    #[test]
+    fn windows_ccd_scale_summary_and_target_rel_cover_1080p_2k_4k_and_clamping() {
+        // 1080p physical monitor: recommended = 100% (`min_rel = 0, max_rel = 3` -> 100..=175%)
+        let s1080 = compute_win_ccd_scale_summary(0, 0, 3);
+        assert_eq!(s1080.current_percent, 100);
+        assert_eq!(s1080.recommended_percent, 100);
+        assert_eq!(s1080.options, vec![100, 125, 150, 175]);
+        assert_eq!(resolve_win_ccd_target_rel(0, 3, 150), 2);
+        assert_eq!(resolve_win_ccd_target_rel(0, 3, 250), 3);
+
+        // 2560x1600 laptop / virtual display: recommended = 150% (`min_rel = -2, cur_rel = 0, max_rel = 5`)
+        let s2k = compute_win_ccd_scale_summary(-2, 0, 5);
+        assert_eq!(s2k.current_percent, 150);
+        assert_eq!(s2k.recommended_percent, 150);
+        assert_eq!(s2k.options, vec![100, 125, 150, 175, 200, 225, 250, 300]);
+        assert_eq!(resolve_win_ccd_target_rel(-2, 5, 100), -2);
+        assert_eq!(resolve_win_ccd_target_rel(-2, 5, 150), 0);
+        assert_eq!(resolve_win_ccd_target_rel(-2, 5, 200), 2);
+        assert_eq!(resolve_win_ccd_target_rel(-2, 5, 50), -2);
+        assert_eq!(resolve_win_ccd_target_rel(-2, 5, 500), 5);
+
+        // 4K monitor: recommended = 200% (`min_rel = -4, cur_rel = -2, max_rel = 4` -> cur 150%, rec 200%)
+        let s4k = compute_win_ccd_scale_summary(-4, -2, 4);
+        assert_eq!(s4k.current_percent, 150);
+        assert_eq!(s4k.recommended_percent, 200);
+        assert_eq!(s4k.options, vec![100, 125, 150, 175, 200, 225, 250, 300, 350]);
+        assert_eq!(resolve_win_ccd_target_rel(-4, 4, 175), -1);
+
+        // Clamping when max_rel < min_rel or out-of-range cur_rel
+        let degenerate = compute_win_ccd_scale_summary(0, 99, -1);
+        assert_eq!(degenerate.current_percent, 100);
+        assert_eq!(degenerate.options, vec![100]);
     }
 }

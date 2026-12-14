@@ -301,6 +301,8 @@ async fn sign_in_pioneer_account_inner(
             krp_port,
             lan_addrs,
             wan_addrs: Vec::new(),
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
             requires_pin: {
                 #[cfg(all(
                     feature = "role-agent",
@@ -492,6 +494,8 @@ pub fn activate_logged_in_session(
                 krp_port,
                 lan_addrs,
                 wan_addrs: Vec::new(),
+                wol_macs: Vec::new(),
+                wol_broadcast_addrs: Vec::new(),
                 requires_pin: {
                     #[cfg(feature = "role-agent")]
                     {
@@ -1875,6 +1879,8 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         krp_port,
         lan_addrs,
         wan_addrs: Vec::new(),
+        wol_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
         requires_pin,
         targets,
         ext: kuku_proto::KrpExtBag::new(),
@@ -2394,6 +2400,19 @@ pub async fn request_desktop_permission(
         .map_err(|e| e.to_string())
 }
 
+static LITE_EDITION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the running process as `KuKu Remote Lite` (`cpui`) so update slots,
+/// split-OTA checks, and in-place installer logic follow Lite rules at runtime.
+pub fn mark_lite_edition() {
+    LITE_EDITION.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when the current process runs as `KuKu Remote Lite`.
+pub fn is_lite_edition() -> bool {
+    LITE_EDITION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub const fn macos_update_platform_slot_for_arch(arch: &str) -> &'static str {
     if arch.len() == 6 {
         let b = arch.as_bytes();
@@ -2417,18 +2436,38 @@ pub fn linux_update_platform_slot_for_arch(arch: &str) -> &'static str {
     }
 }
 
+pub fn lite_platform_slot_for_base(base_slot: &str) -> &'static str {
+    match base_slot {
+        "win-x64" => "win-x64-lite",
+        "darwin-arm64" => "darwin-arm64-lite",
+        "darwin-x64" => "darwin-x64-lite",
+        "linux-x64" => "linux-x64-lite",
+        "linux-arm64" => "linux-arm64-lite",
+        "ios" => "ios",
+        "android-controller" => "android-controller",
+        "android-agent" => "android-agent",
+        "android-full" => "android-full",
+        _ => "darwin-arm64-lite",
+    }
+}
+
+pub fn update_platform_slot_for(os: &str, arch: &str, is_lite: bool) -> &'static str {
+    let base = match os {
+        "windows" => "win-x64",
+        "linux" => linux_update_platform_slot_for_arch(arch),
+        _ => macos_update_platform_slot_for_arch(arch),
+    };
+    if is_lite {
+        lite_platform_slot_for_base(base)
+    } else {
+        base
+    }
+}
+
 pub fn current_update_platform_slot() -> &'static str {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        "win-x64"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_update_platform_slot_for_arch(std::env::consts::ARCH)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_update_platform_slot_for_arch(std::env::consts::ARCH)
+        update_platform_slot_for(std::env::consts::OS, std::env::consts::ARCH, is_lite_edition())
     }
     #[cfg(target_os = "ios")]
     {
@@ -2450,7 +2489,11 @@ pub fn current_update_platform_slot() -> &'static str {
         target_os = "android"
     )))]
     {
-        "darwin-arm64"
+        if is_lite_edition() {
+            "darwin-arm64-lite"
+        } else {
+            "darwin-arm64"
+        }
     }
 }
 
@@ -2551,7 +2594,7 @@ async fn check_app_update_inner(
             &native_ver,
             &effective_ver,
             kuku_proto::KUKU_REMOTE_IPC_ABI,
-            crate::ota_updater::is_split_ota_allowed(),
+            crate::ota_updater::split_ota_enabled(),
         )
         .await?;
     if let Ok(mut guard) = state.cached_update_check.write() {
@@ -2621,9 +2664,20 @@ pub async fn download_and_install_app_update(
     Box::pin(download_and_install_app_update_outer(state)).await
 }
 
+pub(crate) fn check_lite_inplace_update_supported(is_lite: bool) -> Result<(), String> {
+    if is_lite {
+        return Err(
+            "KuKu Remote Lite does not support in-place installer replacement; open the release URL in your browser to download the new Lite version."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 async fn download_and_install_app_update_outer(
     state: &RemoteAppState,
 ) -> Result<String, String> {
+    check_lite_inplace_update_supported(is_lite_edition())?;
     let ui = state.ui_port();
     let base = official_update_cloud_base_url(state);
     let data_dir = state.data_dir.clone();
@@ -2713,7 +2767,7 @@ async fn download_and_install_app_update_inner(
                 &native_ver,
                 &effective_ver,
                 kuku_proto::KUKU_REMOTE_IPC_ABI,
-                crate::ota_updater::is_split_ota_allowed(),
+                crate::ota_updater::split_ota_enabled(),
             )
             .await
         {
@@ -3443,4 +3497,166 @@ async fn test_network_proxy_inner(
         effective_proxy_display,
         error: err_msg,
     })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WakeRemoteDeviceResult {
+    pub target_device_id: String,
+    pub normalized_macs: Vec<String>,
+    pub local_packets_sent: usize,
+    pub peer_forwarded_count: usize,
+    pub dispatched_peer_ids: Vec<String>,
+    pub cloud_error: Option<String>,
+}
+
+pub async fn wake_remote_device(
+    state: &RemoteAppState,
+    device_id: String,
+    macs: Option<Vec<String>>,
+    broadcast_addrs: Option<Vec<String>>,
+) -> Result<WakeRemoteDeviceResult, String> {
+    let clean_device_id = device_id.trim().to_owned();
+    if clean_device_id.is_empty() {
+        return Err("target device_id is required".into());
+    }
+
+    let mut target_node = live_cloud_mesh_nodes_snapshot(state)
+        .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_device_id));
+    if target_node.is_none()
+        && let Some(nodes) = list_cloud_mesh_nodes(state).await.ok()
+    {
+        target_node = nodes.into_iter().find(|n| n.device_id == clean_device_id);
+    }
+
+    let custom_macs = kuku_proto::cloud::normalize_wol_mac_list(&macs.unwrap_or_default());
+    let custom_bcasts =
+        kuku_proto::cloud::normalize_wol_broadcast_addrs(&broadcast_addrs.unwrap_or_default());
+
+    let mut merged_raw_macs = custom_macs.clone();
+    let mut merged_raw_bcasts = custom_bcasts.clone();
+    let mut hint_lan_addrs = Vec::new();
+    if let Some(node) = target_node {
+        merged_raw_macs.extend(node.wol_macs);
+        merged_raw_bcasts.extend(node.wol_broadcast_addrs);
+        hint_lan_addrs = node.lan_addrs;
+    }
+
+    let mut normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&merged_raw_macs);
+    let merged_bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&merged_raw_bcasts);
+
+    let local_packets_sent = if !normalized_macs.is_empty() {
+        let macs_for_local = normalized_macs.clone();
+        let bcasts_for_local = merged_bcasts.clone();
+        let lan_for_local = hint_lan_addrs.clone();
+        tokio::task::spawn_blocking(move || {
+            kuku_remote::discovery::send_wol_magic_packets(
+                &macs_for_local,
+                &bcasts_for_local,
+                &lan_for_local,
+            )
+        })
+        .await
+        .map(|r| r.packets_sent)
+        .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (acc_url_opt, acc_tok_opt, acc_dev_id) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone(), a.device_id.clone()))
+        .unwrap_or((None, None, String::new()));
+    let cloud_creds = match (
+        acc_url_opt.filter(|s| !s.trim().is_empty()),
+        acc_tok_opt.filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(url), Some(tok)) => {
+            let did = if acc_dev_id.trim().is_empty() {
+                state.device_id.clone()
+            } else {
+                acc_dev_id
+            };
+            Some((url, tok, did))
+        }
+        _ => kuku_remote::load_cloud_session(&state.data_dir)
+            .filter(|s| !s.cloud_base_url.trim().is_empty() && !s.access_token.trim().is_empty())
+            .map(|s| (s.cloud_base_url, s.access_token, state.device_id.clone())),
+    };
+
+    let mut peer_forwarded_count = 0usize;
+    let mut dispatched_peer_ids = Vec::new();
+    let mut cloud_error = None;
+
+    if let Some((cloud_url, access_token, controller_did)) = cloud_creds {
+        let req = kuku_proto::cloud::WakeOnLanHttpRequest {
+            macs: custom_macs,
+            broadcast_addrs: custom_bcasts,
+            controller_device_id: Some(controller_did),
+        };
+        match CloudClient::new(&cloud_url)
+            .wake_mesh_node(&access_token, &clean_device_id, &req)
+            .await
+        {
+            Ok(resp) => {
+                peer_forwarded_count = resp.dispatched_peer_count;
+                dispatched_peer_ids = resp.dispatched_peer_ids;
+                if !resp.normalized_macs.is_empty() {
+                    let mut combined = normalized_macs;
+                    combined.extend(resp.normalized_macs);
+                    normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&combined);
+                }
+            }
+            Err(err) => {
+                cloud_error = Some(err);
+            }
+        }
+    }
+
+    if local_packets_sent == 0
+        && peer_forwarded_count == 0
+        && normalized_macs.is_empty()
+        && let Some(err) = cloud_error
+    {
+        return Err(err);
+    }
+
+    Ok(WakeRemoteDeviceResult {
+        target_device_id: clean_device_id,
+        normalized_macs,
+        local_packets_sent,
+        peer_forwarded_count,
+        dispatched_peer_ids,
+        cloud_error,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        check_lite_inplace_update_supported, lite_platform_slot_for_base,
+        update_platform_slot_for,
+    };
+
+    #[test]
+    fn desktop_update_platform_slots_map_full_and_lite_editions() {
+        assert_eq!(update_platform_slot_for("windows", "x86_64", false), "win-x64");
+        assert_eq!(update_platform_slot_for("windows", "x86_64", true), "win-x64-lite");
+
+        assert_eq!(update_platform_slot_for("macos", "aarch64", false), "darwin-arm64");
+        assert_eq!(update_platform_slot_for("macos", "aarch64", true), "darwin-arm64-lite");
+        assert_eq!(update_platform_slot_for("macos", "x86_64", false), "darwin-x64");
+        assert_eq!(update_platform_slot_for("macos", "x86_64", true), "darwin-x64-lite");
+
+        assert_eq!(update_platform_slot_for("linux", "x86_64", false), "linux-x64");
+        assert_eq!(update_platform_slot_for("linux", "x86_64", true), "linux-x64-lite");
+        assert_eq!(update_platform_slot_for("linux", "aarch64", false), "linux-arm64");
+        assert_eq!(update_platform_slot_for("linux", "aarch64", true), "linux-arm64-lite");
+
+        assert_eq!(lite_platform_slot_for_base("ios"), "ios");
+        assert_eq!(lite_platform_slot_for_base("android-full"), "android-full");
+
+        assert!(check_lite_inplace_update_supported(false).is_ok());
+        assert!(check_lite_inplace_update_supported(true).is_err());
+    }
 }

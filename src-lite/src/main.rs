@@ -5,6 +5,8 @@
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(feature = "readme-demo")]
+mod demo;
 mod remote_session;
 mod state;
 mod ui_account;
@@ -93,6 +95,10 @@ impl KuKuLiteApp {
     fn process_state_msg(&mut self, msg: LiteMsg) -> Option<WindowAction> {
         match msg {
             LiteMsg::RefreshAll => {
+                #[cfg(feature = "readme-demo")]
+                if self.state.demo_active {
+                    return None;
+                }
                 let st = ops::get_agent_host_status_inner(&self.state.backend);
                 self.state.apply_host_status(st);
                 self.state.account = ops::get_account_session(&self.state.backend);
@@ -193,14 +199,6 @@ impl KuKuLiteApp {
             LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
-            LiteMsg::UpdateInstallResult(Ok(msg)) => {
-                self.state.busy_flags.insert("ota_install", false);
-                self.state.toast(msg, false);
-            }
-            LiteMsg::UpdateInstallResult(Err(err)) => {
-                self.state.busy_flags.insert("ota_install", false);
-                self.state.toast(err, true);
-            }
             LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
             LiteMsg::RemoteConnected(res) => {
                 self.state.busy_flags.insert("remote_connect", false);
@@ -224,6 +222,7 @@ impl KuKuLiteApp {
                         self.state.remote_needs_focus = true;
                         self.state.remote_hud_hidden = false;
                         self.state.remote_hud_hover_revealed = false;
+                        self.state.remote_hud_bottom_px = None;
                         self.state.tab = Tab::Remote;
                         self.state.toast(
                             self.state.lang.pick("远程控制已连接", "Remote session connected"),
@@ -260,6 +259,7 @@ impl KuKuLiteApp {
                 self.state.remote_fullscreen = false;
                 self.state.remote_hud_hidden = false;
                 self.state.remote_hud_hover_revealed = false;
+                self.state.remote_hud_bottom_px = None;
                 self.state.remote_needs_focus = false;
                 self.state.toast(reason, true);
             }
@@ -802,10 +802,16 @@ impl App for KuKuLiteApp {
         }
 
         if self.state.tab == Tab::Service && self.last_tab != Tab::Service {
-            self.state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
-                Some(120),
-                Some(self.state.diag_warn_only),
-            ));
+            #[cfg(feature = "readme-demo")]
+            let skip_diag = self.state.demo_active;
+            #[cfg(not(feature = "readme-demo"))]
+            let skip_diag = false;
+            if !skip_diag {
+                self.state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                    Some(120),
+                    Some(self.state.diag_warn_only),
+                ));
+            }
         }
         self.last_tab = self.state.tab;
 
@@ -931,8 +937,12 @@ impl App for KuKuLiteApp {
             return;
         }
 
+        #[cfg(feature = "readme-demo")]
+        let skip_poll = self.state.demo_active;
+        #[cfg(not(feature = "readme-demo"))]
+        let skip_poll = false;
         let now = kuku_remote::now_epoch_ms();
-        if now.saturating_sub(self.last_tick_refresh_ms) >= 3_500 {
+        if !skip_poll && now.saturating_sub(self.last_tick_refresh_ms) >= 3_500 {
             self.last_tick_refresh_ms = now;
             let st = ops::get_agent_host_status_inner(&self.state.backend);
             self.state.apply_host_status(st);
@@ -943,7 +953,8 @@ impl App for KuKuLiteApp {
                 ));
             }
         }
-        if now.saturating_sub(self.last_perm_poll_ms) >= 5_000
+        if !skip_poll
+            && now.saturating_sub(self.last_perm_poll_ms) >= 5_000
             && matches!(self.state.tab, Tab::Host | Tab::Service)
         {
             let needs_perm_poll = self.state.permissions.as_ref().is_none_or(|p| {
@@ -1082,8 +1093,17 @@ fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> Option<Sing
 }
 
 fn main() -> Result<(), cpui::Error> {
+    kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
+    }
+    #[cfg(feature = "readme-demo")]
+    if demo::should_run_headless() {
+        if let Err(err) = demo::run_headless_demo() {
+            eprintln!("ERROR: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let is_relaunch = std::env::args()

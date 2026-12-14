@@ -302,31 +302,42 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     }
                     if let Some(ref chk) = state.update_check
                         && chk.has_update
-                        && !state.is_busy("ota_install")
                         && ui
-                            .button(lang.pick("立即下载并更新", "Download & Install"))
+                            .button(lang.pick("前往下载新版", "Download new version"))
                             .icon(IconName::Download)
                             .primary()
                             .small()
                             .clicked()
                     {
-                        state.busy_flags.insert("ota_install", true);
-                        let b = Arc::clone(&backend);
-                        state.spawn_backend(async move {
-                            LiteMsg::UpdateInstallResult(
-                                ops::download_and_install_app_update(&b).await,
-                            )
-                        });
+                        let raw_url = chk.download_url.trim();
+                        let target_url = if raw_url.is_empty() {
+                            "https://github.com/kukuvm/kuku-remote/releases/latest".to_owned()
+                        } else {
+                            raw_url.to_owned()
+                        };
+                        match ops::open_external_url(state.ui_port.as_ref(), target_url) {
+                            Ok(()) => state.toast(
+                                lang.pick(
+                                    "已在浏览器打开新版 Lite 下载页面，请下载后退出程序再覆盖安装",
+                                    "Opened the new Lite download in your browser — quit KuKu Lite before installing",
+                                ),
+                                false,
+                            ),
+                            Err(err) => state.toast(err, true),
+                        }
                     }
                 });
 
                 if let Some(ref chk) = state.update_check {
                     ui.text(if chk.has_update {
                         format!(
-                            "{}: v{} ({})",
+                            "{}: v{} — {}",
                             lang.pick("发现新版本", "Update available"),
                             chk.latest_version,
-                            chk.update_mode
+                            lang.pick(
+                                "请点击上方按钮前往浏览器下载新版 Lite",
+                                "Click above to download the new Lite release in your browser",
+                            )
                         )
                     } else {
                         format!(

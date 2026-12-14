@@ -3320,6 +3320,8 @@ fn spawn_server_cloud_mesh(
         krp_port: bound_port,
         lan_addrs,
         wan_addrs: Vec::new(),
+        wol_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
         requires_pin: backend.requires_pin(),
         targets: backend.list_targets(),
         ext: kuku_proto::KrpExtBag::new(),

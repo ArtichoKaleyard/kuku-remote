@@ -1046,7 +1046,7 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
             let (phys_cand, headstart_ms) =
                 if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
                     (Some(lan_phys), 120u64)
-                } else if is_public_unicast_ipv4(v4) {
+                } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                     (
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
                         65u64,

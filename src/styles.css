@@ -1767,7 +1767,7 @@ canvas[data-crisp-webkit="1"] {
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    gap: clamp(10px, 3vw, 22px);
+    gap: clamp(6px, 2vw, 18px);
     flex: 1;
     min-width: 0;
   }
@@ -1813,6 +1813,7 @@ canvas[data-crisp-webkit="1"] {
     position: relative;
     cursor: pointer;
     padding: 0 6px;
+    white-space: nowrap;
   }
   .kr-kuku-kbd-tab.active {
     color: #60a5fa;
@@ -2045,20 +2046,35 @@ canvas[data-crisp-webkit="1"] {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    padding-top: 3px;
+    gap: 10px;
+    padding: 6px 8px 6px;
   }
-  .kr-kuku-page-dot {
-    width: 20px;
-    height: 4px;
-    border-radius: 999px;
-    border: none;
-    background: rgba(255, 255, 255, 0.26);
-    padding: 0;
+  .kr-kuku-page-dot,
+  .kr-kuku-page-tab {
+    flex: 1 1 0;
+    max-width: 180px;
+    min-width: 96px;
+    min-height: 36px;
+    height: 36px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(228, 228, 231, 0.85);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
     cursor: pointer;
+    touch-action: manipulation;
   }
-  .kr-kuku-page-dot.active {
-    background: #ffffff;
+  .kr-kuku-page-dot.active,
+  .kr-kuku-page-tab.active {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #ffffff;
   }
 
   /* Interactive 3-Step Gesture Guide & Landscape Left-Edge Trigger Zones (界面样式 12–14) */

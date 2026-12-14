@@ -14,6 +14,7 @@ import type {
   ScannedQrLoginInfo,
 } from "../types/remote";
 import { logDiag } from "../utils/diagLogger";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 import { buildQrSvgPath, encodeQrMatrix } from "../utils/qrCodeSvg";
 import { ControlCenterSsoSection } from "./ControlCenterSsoSection";
 
@@ -207,7 +208,11 @@ export function DesktopQrLoginPanel({
         setSecondsLeft(Math.max(0, Math.ceil((ch.expires_at_ms - Date.now()) / 1000)));
       })
       .catch((e) => {
-        const msg = String(e) === "TypeError: Failed to fetch" ? t("desk.qrUnavailable") : String(e);
+        const rawMsg = e instanceof Error ? e.message : String(e ?? "");
+        const msg =
+          rawMsg === "TypeError: Failed to fetch" || rawMsg === "Failed to fetch"
+            ? t("desk.qrUnavailable")
+            : localizeRemoteError(e, t);
         setQrError(msg);
         onShowToast(msg);
       })
@@ -222,6 +227,7 @@ export function DesktopQrLoginPanel({
     if (!challenge || challenge.status === "expired" || challenge.status === "confirmed") {
       return;
     }
+    let pollInFlight = false;
     const timer = window.setInterval(() => {
       const rem = Math.max(0, Math.ceil((challenge.expires_at_ms - Date.now()) / 1000));
       setSecondsLeft(rem);
@@ -229,6 +235,8 @@ export function DesktopQrLoginPanel({
         setChallenge((prev) => (prev ? { ...prev, status: "expired" } : prev));
         return;
       }
+      if (pollInFlight) return;
+      pollInFlight = true;
       void remoteApi
         .pollDesktopQrLogin(challenge.qr_id)
         .then((next) => {
@@ -237,7 +245,10 @@ export function DesktopQrLoginPanel({
             onSuccessRef.current(next.session, next.trust_mode);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          pollInFlight = false;
+        });
     }, 1100);
     return () => window.clearInterval(timer);
   }, [challenge?.qr_id, challenge?.status, challenge?.expires_at_ms]);
@@ -352,6 +363,14 @@ export function DesktopQrLoginPanel({
             <RefreshCw />{t("kuku.qrRefreshBtn")}
           </Button>
         </div>
+      )}
+      {challenge?.lan_only && !loading && !qrError && (
+        <Alert className="w-full border-amber-500/40 bg-amber-500/10">
+          <ShieldAlert />
+          <AlertDescription className="text-xs leading-5 text-foreground">
+            {t("kuku.qrLanOnlyWarning")}
+          </AlertDescription>
+        </Alert>
       )}
       <div className="flex w-full flex-col gap-2 border-t border-border pt-4">
         <ControlCenterSsoSection
@@ -532,7 +551,7 @@ export function MobileQrScannerModal({
             "qr.login",
             `scanQrLoginUri failed: ${err instanceof Error ? err.message : String(err)}`
           );
-          onShowToast(String(err));
+          onShowToast(localizeRemoteError(err, t));
         })
         .finally(() => {
           handlingScanRef.current = false;
@@ -898,7 +917,7 @@ export function MobileQrScannerModal({
           "qr.login",
           `confirmQrLoginUri(${mode}) failed: ${err instanceof Error ? err.message : String(err)}`
         );
-        onShowToast(String(err));
+        onShowToast(localizeRemoteError(err, t));
       })
       .finally(() => setSubmitting(false));
   };
