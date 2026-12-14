@@ -2,6 +2,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { markerForDevice } from "../utils/deviceMarker";
+import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
@@ -42,7 +44,6 @@ import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible }
 import {
   BentoDeviceHomeView,
   WorkbenchDeviceManagerView,
-  WorkbenchPlatformTile,
   WorkbenchToolboxView,
   type WorkbenchDeviceItem,
   type WorkbenchPlatformKind,
@@ -209,16 +210,6 @@ function isVmEntry(targets: RemoteTargetSummary[], nodeKind?: string | null): bo
       tg.capabilities.node_kind === "kuku_vm_instance" ||
       Boolean(tg.capabilities.android?.supports_vm_lifecycle)
   );
-}
-
-function PlatformBadgeIcon({
-  kind,
-  size = 32,
-}: {
-  kind: WorkbenchPlatformKind;
-  size?: number;
-}) {
-  return <WorkbenchPlatformTile kind={kind} size={size} />;
 }
 
 function formatDurationShort(connectedAtMs: number, nowMs: number): string {
@@ -819,7 +810,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             }}
                             onDoubleClick={() => handlePrimaryEnter(item, false)}
                           >
-                            <PlatformBadgeIcon kind={item.platformKind} size={30} />
+                            <DeviceBadge marker={markerForDevice(item)} size={30} />
                             <div className="kr-pro-dev-cell-meta">
                               <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
                             </div>
@@ -876,7 +867,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       }}
                       onDoubleClick={() => handlePrimaryEnter(item, false)}
                     >
-                      <PlatformBadgeIcon kind={item.platformKind} size={32} />
+                      <DeviceBadge marker={markerForDevice(item)} size={32} />
                       <div className="kr-pro-dev-cell-meta">
                         <div
                           className="kr-pro-dev-cell-name"
@@ -974,7 +965,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         }}
                         onDoubleClick={() => handlePrimaryEnter(item, false)}
                       >
-                        <PlatformBadgeIcon kind="vm" size={32} />
+                        <DeviceBadge marker="vm" size={32} />
                         <div className="kr-pro-dev-cell-meta">
                           <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
                           <div className="kr-pro-dev-cell-sub">
@@ -1397,7 +1388,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     )}
                     <div className="kr-pro-hero-card">
                       <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
-                        <PlatformBadgeIcon kind={selectedItem.platformKind} size={44} />
+                        <DeviceBadge marker={markerForDevice(selectedItem)} size={44} />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <span className="kr-pro-hero-title">{selectedItem.displayTitle}</span>
@@ -1938,7 +1929,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               }
                             }}
                           >
-                            <PlatformBadgeIcon kind={selectedItem.platformKind} size={34} />
+                            <DeviceBadge marker={markerForDevice(selectedItem)} size={34} />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
                                 {disp.id === "desktop-all"

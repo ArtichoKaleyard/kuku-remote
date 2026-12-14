@@ -30,13 +30,13 @@ import {
 } from "../utils/deviceGroups";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
 import { isHostOnLan, resolveHostTransportSummary } from "../utils/lanTransport";
+import { DeviceGlyph } from "./DeviceGlyph";
+import { deviceMarker, markerCaption, markerForDevice } from "../utils/deviceMarker";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
   KukuLogo,
-  MacHostIcon,
   OfflineScreenArt,
-  PhoneDeviceIcon,
   RemoteAssistPlusIcon,
   SearchIcon,
   WirelessSecondDisplayIcon,
@@ -1113,11 +1113,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                           />
                         ) : (
-                          <MacHostIcon size={26} />
+                          <DeviceGlyph marker={markerForDevice(entry)} size={26} />
                         )}
                       </div>
                       <span className="kr-mobile-device-badge kr-show-mobile">
-                        <MacHostIcon size={20} />
+                        <DeviceGlyph marker={markerForDevice(entry)} size={20} />
                       </span>
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
@@ -1246,10 +1246,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
-                      {n.online ? <MacHostIcon size={26} /> : <OfflineScreenArt size={26} />}
+                      {n.online ? <DeviceGlyph marker={markerForDevice(entry)} size={26} /> : <OfflineScreenArt size={26} />}
                     </div>
                     <span className="kr-mobile-device-badge kr-show-mobile">
-                      <MacHostIcon size={20} />
+                      <DeviceGlyph marker={markerForDevice(entry)} size={20} />
                     </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1257,7 +1257,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {displayNodeName}
                         </span>
-                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{n.os_platform}</span>
+                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{markerCaption(markerForDevice(entry), n.os_platform)}</span>
                           </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
@@ -1393,11 +1393,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                             />
                           ) : (
-                            <PhoneDeviceIcon size={24} />
+                            <DeviceGlyph marker={markerForDevice(entry)} size={24} />
                           )}
                         </div>
                         <span className="kr-mobile-device-badge kr-show-mobile">
-                          <PhoneDeviceIcon size={20} />
+                          <DeviceGlyph marker={markerForDevice(entry)} size={20} />
                         </span>
                         <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1500,10 +1500,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     >
                     <div className="kr-phone-card kr-mobile-direct-card">
                       <div className="kr-phone-thumb kr-hide-mobile">
-                        {n.online ? <PhoneDeviceIcon size={24} /> : <OfflineScreenArt size={26} />}
+                        {n.online ? <DeviceGlyph marker={markerForDevice(entry)} size={24} /> : <OfflineScreenArt size={26} />}
                       </div>
                       <span className="kr-mobile-device-badge kr-show-mobile">
-                        <PhoneDeviceIcon size={20} />
+                        <DeviceGlyph marker={markerForDevice(entry)} size={20} />
                       </span>
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1511,7 +1511,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {displayPhoneNode}
                           </span>
-                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{n.os_platform}</span>
+                            <span className="kr-show-mobile truncate text-xs text-muted-foreground">{markerCaption(markerForDevice(entry), n.os_platform)}</span>
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
@@ -1576,18 +1576,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
-                      {isDesk ? (
-                        <MacHostIcon size={26} />
-                      ) : (
-                        <PhoneDeviceIcon size={24} />
-                      )}
+                      <DeviceGlyph marker={deviceMarker(p.beacon.platform, undefined, p.beacon.host_name)} size={26} />
                     </div>
                     <span className="kr-mobile-device-badge kr-show-mobile">
-                      {isDesk ? (
-                        <MacHostIcon size={20} />
-                      ) : (
-                        <PhoneDeviceIcon size={20} />
-                      )}
+                      <DeviceGlyph marker={deviceMarker(p.beacon.platform, undefined, p.beacon.host_name)} size={20} />
                     </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1654,10 +1646,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
-                      <MacHostIcon size={26} />
+                      <DeviceGlyph marker="unknown" size={26} />
                     </div>
                     <span className="kr-mobile-device-badge kr-show-mobile">
-                      <MacHostIcon size={20} />
+                      <DeviceGlyph marker="unknown" size={20} />
                     </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -1791,7 +1783,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               >
                 <header className="flex min-w-0 items-center gap-3 border-b px-5 py-4">
                   <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted" aria-hidden="true">
-                    {isDesktop ? <MacHostIcon size={20} /> : <PhoneDeviceIcon size={20} />}
+                    <DeviceGlyph marker={markerForDevice(d)} size={20} />
                   </span>
                   <div className="grid min-w-0 flex-1 gap-1">
                     <DialogTitle className="truncate text-base" title={displayTitle}>{displayTitle}</DialogTitle>

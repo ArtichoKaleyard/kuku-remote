@@ -27,7 +27,6 @@ import {
   type WallAspectFit,
   type WallCandidateDevice,
   type WallGridPreset,
-  type WallPlatformKind,
   type WallRefreshIntervalMs,
 } from "../utils/screenWallEngine";
 import { Button } from "@/components/ui/button";
@@ -41,7 +40,9 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Monitor, Plus, RefreshCw, Search, SlidersHorizontal, Smartphone, SquareTerminal } from "lucide-react";
-import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { OfflineScreenArt } from "./Icons";
+import { DeviceBadge } from "./DeviceGlyph";
+import { deviceMarker } from "../utils/deviceMarker";
 import { isHostOnLan } from "../utils/lanTransport";
 
 export interface ScreenWallGridViewProps {
@@ -99,104 +100,12 @@ function preloadImageUrl(dataUrl: string): Promise<void> {
   });
 }
 
-function WallPlatformBadge({
-  kind,
-  size = 26,
-}: {
-  kind: WallPlatformKind;
-  size?: number;
-}) {
-  if (kind === "vm") {
-    return <KukuLogo size={size} />;
-  }
-  const iconSz = Math.round(size * 0.58);
-  const palette: Record<Exclude<WallPlatformKind, "vm">, { bg: string; fg: string }> = {
-    windows: { bg: "rgba(99, 102, 241, 0.14)", fg: "var(--accent)" },
-    macos: { bg: "rgba(168, 85, 247, 0.14)", fg: "#a855f7" },
-    linux: { bg: "rgba(245, 158, 11, 0.14)", fg: "#f59e0b" },
-    android: { bg: "rgba(6, 182, 212, 0.14)", fg: "#06b6d4" },
-    harmony: { bg: "rgba(14, 165, 233, 0.14)", fg: "#0ea5e9" },
-  };
-  const { bg, fg } = palette[kind];
-
-  return (
-    <span
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.28),
-        background: bg,
-        color: fg,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-      aria-hidden="true"
-    >
-      {kind === "windows" ? (
-        <svg width={iconSz} height={iconSz} viewBox="0 0 24 24" fill="currentColor">
-          <path d="M3 4.5L10.8 3.4V11.2H3V4.5ZM12 3.2L21 2V11.2H12V3.2ZM3 12.6H10.8V20.4L3 19.3V12.6ZM12 12.6H21V22L12 20.7V12.6Z" />
-        </svg>
-      ) : kind === "harmony" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        >
-          <circle cx="12" cy="10" r="6" />
-          <line x1="6.5" y1="19.5" x2="17.5" y2="19.5" />
-        </svg>
-      ) : kind === "android" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="6" y="2.5" width="12" height="19" rx="2.4" />
-          <line x1="10" y1="18.5" x2="14" y2="18.5" />
-        </svg>
-      ) : kind === "linux" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <polyline points="7.5 10 10.5 12.5 7.5 15" />
-          <line x1="12.5" y1="15" x2="16.5" y2="15" />
-        </svg>
-      ) : (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="2.5" y="4" width="19" height="13" rx="2" />
-          <line x1="8" y1="20" x2="16" y2="20" />
-          <line x1="12" y1="17" x2="12" y2="20" />
-        </svg>
-      )}
-    </span>
+function wallMarker(tile: ResolvedWallTile) {
+  if (tile.platformKind === "vm") return "vm";
+  return deviceMarker(
+    tile.host?.host_platform || tile.cloudNode?.os_platform || tile.lanPeer?.beacon.platform || tile.item.platform,
+    tile.target?.capabilities.node_kind ?? tile.cloudNode?.node_kind ?? tile.item.nodeKind,
+    tile.host?.host_name || tile.cloudNode?.display_name || tile.lanPeer?.beacon.host_name || tile.item.label,
   );
 }
 
@@ -806,7 +715,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                       flex: 1,
                     }}
                   >
-                    <WallPlatformBadge kind={tile.platformKind} size={28} />
+                    <DeviceBadge marker={wallMarker(tile)} size={28} />
                     <div className="kr-wall-tile-title-wrap">
                       <div className="kr-wall-tile-title" title={tile.displayTitle}>
                         {tile.displayTitle}
@@ -1319,7 +1228,10 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
             </p>}
             {filteredCandidates.map(cand => (
               <label key={cand.key} className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-3 hover:bg-muted">
-                <WallPlatformBadge kind={cand.platformKind} size={34} />
+                <DeviceBadge
+                  marker={cand.platformKind === "vm" ? "vm" : deviceMarker(cand.platform, cand.nodeKind, cand.label)}
+                  size={34}
+                />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{cand.label}</span>
                   <span className="block truncate text-[13px] text-muted-foreground">{cand.subtitle}</span>

@@ -9,10 +9,12 @@ import { remoteApi } from "../api/remote";
 import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
   FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
-  MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw, Smartphone,
+  MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
   SquareTerminal, Star, Trash2, Unplug, Upload, Video,
 } from "lucide-react";
 import { DevicePicture } from "./DevicePicture";
+import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
+import { markerForDevice, markerCaption, isBrowserMarker, isHandheldMarker } from "../utils/deviceMarker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -104,105 +106,6 @@ export type WorkbenchDeviceItem =
       hostDisabled: boolean;
       lastSeenMs?: number;
     };
-
-export function WorkbenchPlatformTile({
-  kind,
-  size = 36,
-}: {
-  kind: WorkbenchPlatformKind;
-  size?: number;
-}) {
-  const iconSz = Math.round(size * 0.54);
-  if (kind === "vm") {
-    return <KukuLogo size={size} />;
-  }
-
-  const p = { bg: "var(--muted)", fg: "var(--foreground)", solidBg: "#262626" };
-  const isHeroWindows = kind === "windows" && size >= 44;
-
-  return (
-    <div
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.25),
-        background: isHeroWindows ? p.solidBg : p.bg,
-        color: isHeroWindows ? "#ffffff" : p.fg,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-    >
-      {kind === "windows" ? (
-        <svg width={iconSz} height={iconSz} viewBox="0 0 24 24" fill="currentColor">
-          <path d="M3 4.5L10.8 3.4V11.2H3V4.5ZM12 3.2L21 2V11.2H12V3.2ZM3 12.6H10.8V20.4L3 19.3V12.6ZM12 12.6H21V22L12 20.7V12.6Z" />
-        </svg>
-      ) : kind === "ios" || kind === "macos" ? (
-        <svg width={iconSz} height={iconSz} viewBox="0 0 24 24" fill="currentColor">
-          <path d="M16.36 12.76c-.02-2.17 1.77-3.22 1.85-3.27-1.01-1.48-2.58-1.68-3.13-1.7-1.33-.14-2.61.79-3.29.79-.68 0-1.72-.77-2.84-.75-1.46.02-2.81.85-3.56 2.16-1.52 2.64-.39 6.54 1.09 8.68.72 1.05 1.58 2.22 2.71 2.18 1.09-.04 1.5-.7 2.82-.7 1.31 0 1.69.7 2.84.68 1.18-.02 1.92-1.06 2.63-2.11.83-1.21 1.17-2.39 1.19-2.45-.03-.01-2.29-.88-2.31-3.51zM14.2 6.38c.6-.73 1.01-1.74.89-2.75-.87.04-1.93.58-2.55 1.3-.55.64-1.04 1.67-.91 2.66.97.08 1.97-.49 2.57-1.21z" />
-        </svg>
-      ) : kind === "harmony" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        >
-          <circle cx="12" cy="10" r="6" />
-          <line x1="6.5" y1="19.5" x2="17.5" y2="19.5" />
-        </svg>
-      ) : kind === "android" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="6" y="2.5" width="12" height="19" rx="2.4" />
-          <line x1="10" y1="18.5" x2="14" y2="18.5" />
-        </svg>
-      ) : kind === "linux" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <polyline points="7 10 10 12.5 7 15" />
-          <line x1="12.5" y1="15" x2="17" y2="15" />
-        </svg>
-      ) : (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="2.5" y="4" width="19" height="13" rx="2" />
-          <line x1="8" y1="20" x2="16" y2="20" />
-          <line x1="12" y1="17" x2="12" y2="20" />
-        </svg>
-      )}
-    </div>
-  );
-}
 
 /**
  * Safely saves a `data:image/png;base64,...` screenshot to local disk without 0-byte WebKit/Firefox
@@ -519,11 +422,11 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onPrimaryEnter(selectedItem, viewOnly);
   };
 
-  const osBaseLabel =
-    telemetry?.os_name ||
-    (selectedItem.kind === "connected"
-      ? selectedItem.host.host_platform
-      : selectedItem.node.os_platform);
+  const marker = markerForDevice(selectedItem);
+  const osBaseLabel = telemetry?.os_name || markerCaption(
+    marker,
+    selectedItem.kind === "connected" ? selectedItem.host.host_platform : selectedItem.node.os_platform,
+  );
 
   const rawIpAddr = useMemo(() => {
     if (selectedItem.kind === "connected") {
@@ -808,7 +711,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const morePorts = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
   const favoriteLabel = selectedItem.favorite ? t("desk.unstar") : t("bento.setFavoriteBtn");
   const title = isVm && !selectedItem.online ? t("proHome.bootVmBtn") : isHeadless
-    ? t("terminal.enterTerminalBtn") : isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn");
+    ? t("terminal.enterTerminalBtn") : isHandheldMarker(marker) ? t("proHome.enterPhoneBtn")
+    : isBrowserMarker(marker) || marker === "unknown" || marker === "harmony"
+    ? t("desk.connectNow") : t("proHome.enterDesktopBtn");
   const editRemark = () => { setRemarkDraft(selectedItem.remark || ""); setRemarkModalOpen(true); };
   const saveRemark = (value:string) => { onSetDeviceRemark(selectedItem.deviceId, value); setRemarkModalOpen(false); };
   const status = paused ? t("desk.hostPaused") : !selectedItem.online ? t("proHome.statusOffline") :
@@ -886,7 +791,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         <div className="ku-screen">
           <Button className="ku-preview-action" variant="ghost" aria-label={title} disabled={disabled}
             onClick={() => { if (activeDisplay) onEnterDisplayTarget(selectedItem,activeDisplay,false); else handleHeroEnter(false); }}>
-            <DevicePicture image={thumbUrl} phone={!isDesktop && !isHeadless} terminal={isHeadless}
+            <DevicePicture image={thumbUrl} marker={marker} terminal={isHeadless}
               label={thumbUrl ? wallpaperLabel : t("desk.preview")} />
           </Button>
           {displays.length > 1 && !isAndroidOrVm && !isHeadless && (
@@ -901,7 +806,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
         <div className="ku-device-actions">
           <Button className="h-11 w-full" size="lg" disabled={disabled} onClick={() => handleHeroEnter(false)}>
-            {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : isDesktop ? <Monitor /> : <Smartphone />}
+            {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : <DeviceGlyph marker={marker} size={16}/>}
             {connecting?t("desk.connecting"):title}
           </Button>
           {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
@@ -1057,7 +962,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 onDoubleClick={() => onPrimaryEnter(fav, false)}>
                 <span className={fav.online ? "size-1.5 rounded-full bg-emerald-600" : "size-1.5 rounded-full bg-muted-foreground"}
                   role="img" aria-label={fav.online ? t("proHome.statusOnline") : t("desk.offline")} />
-                <WorkbenchPlatformTile kind={fav.platformKind} size={22} /><span className="truncate">{fav.displayTitle}</span></Button>
+                <DeviceBadge marker={markerForDevice(fav)} size={22} /><span className="truncate">{fav.displayTitle}</span></Button>
               <Button variant="ghost" size="icon-sm" aria-pressed={fav.favorite} aria-label={fav.favorite?t("desk.unstar"):t("bento.setFavoriteBtn")}
                 onClick={() => onToggleDeviceFavorite(fav.deviceId)}><Star fill={fav.favorite?"currentColor":"none"} /></Button>
             </div>)}
@@ -1160,7 +1065,9 @@ export function WorkbenchDeviceManagerView({
   function renderDevice(item: WorkbenchDeviceItem) {
     const ago = !item.online ? formatRelativeOfflineAgo(item.lastSeenMs,nowMs,t):"";
     const paused = item.kind==="cloud" && item.hostDisabled;
-    const os = item.kind==="connected" ? item.host.host_platform : item.node.os_platform;
+    const marker = markerForDevice(item);
+    const platform = item.kind==="connected" ? item.host.host_platform : item.node.os_platform;
+    const os = markerCaption(marker, platform);
     const canEnter = (item.online || item.platformKind==="vm") && !paused;
     const primary = item.platformKind==="vm" && !item.online ? t("proHome.bootVmBtn") : t("desk.connectNow");
     const status = paused ? t("desk.hostPaused") : item.kind==="connected" && item.online ?
@@ -1177,7 +1084,7 @@ export function WorkbenchDeviceManagerView({
     const name = (
       <Button variant="ghost" className="h-auto min-w-0 shrink justify-start gap-2.5 px-1.5 py-0.5"
         title={item.displayTitle} onClick={()=>onSelectAndGoHome(item.key)}>
-        <WorkbenchPlatformTile kind={item.platformKind} size={32}/>
+        <DeviceBadge marker={marker} size={32}/>
         <span className="truncate">{item.displayTitle}</span>
       </Button>
     );
