@@ -2780,7 +2780,7 @@ pub fn spawn_background_ui_ota_prefetch(
         if !is_split_ota_allowed() {
             return;
         }
-        tokio::spawn(async move {
+        crate::spawn_bg(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let native_ver = kuku_proto::native_build_version();
             let effective_ver = kuku_proto::app_display_version();

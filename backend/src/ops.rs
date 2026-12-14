@@ -391,7 +391,7 @@ async fn sign_in_pioneer_account_inner(
         && let Some(ref url) = session.cloud_url
     {
         let url_for_pk = url.clone();
-        tokio::spawn(async move {
+        crate::spawn_bg(async move {
             if let Ok(pk) = CloudClient::new(&url_for_pk).fetch_authority_pubkey().await {
                 kuku_remote::set_trusted_cloud_authority_pubkey(Some(&pk));
             }
@@ -432,7 +432,7 @@ pub fn activate_logged_in_session(
         }
         if kuku_remote::trusted_cloud_authority_pubkey().is_none() {
             let url_for_pk = url.clone();
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 if let Ok(pk) = CloudClient::new(&url_for_pk).fetch_authority_pubkey().await {
                     kuku_remote::set_trusted_cloud_authority_pubkey(Some(&pk));
                 }
@@ -649,7 +649,7 @@ pub fn expire_temporary_session(state: &RemoteAppState) -> AccountSessionView {
         let creds = snapshot_logout_credentials(state);
         let reset = force_sign_out_state(state, "temporary_session_expired");
         if let Some((url, tok, rtok, did)) = creds {
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
                     CloudClient::new(&url).logout(&tok, rtok.as_deref(), Some(&did)),
@@ -887,7 +887,7 @@ pub async fn list_official_relay_nodes(
     let (_, verified) = CloudClient::new(&url).list_official_relay_nodes(&tok).await?;
     let warm_url = url.clone();
     let warm_certs = verified.clone();
-    tokio::spawn(async move {
+    crate::spawn_bg(async move {
         kuku_remote::warmup_nearest_official_relay_nodes(&warm_url, warm_certs).await;
     });
     Ok(verified)
@@ -2377,7 +2377,7 @@ pub async fn request_desktop_permission(
             #[cfg(feature = "role-agent")]
             state.agent_backend.stop_lan_listener();
             let ui = state.ui_port();
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 ui.mark_quitting();
                 ui.close_or_destroy_all_windows();
@@ -2653,7 +2653,7 @@ async fn download_and_install_app_update_outer(
     // cleanly by `JoinHandle` instead of dropping caller IPC resolvers at 0%.
     let ui_for_task = Arc::clone(&ui);
     let base_for_task = base.clone();
-    let join_res = tokio::spawn(async move {
+    let join_res = crate::spawn_bg(async move {
         Box::pin(download_and_install_app_update_inner(
             ui_for_task,
             base_for_task,

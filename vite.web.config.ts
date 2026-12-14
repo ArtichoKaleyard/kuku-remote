@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 
 const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VERSION_PATH = [
@@ -55,7 +56,7 @@ export default defineConfig({
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  plugins: [react(), tailwindcss(), kukuWebRemotePlugin()],
+  plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuWebRemotePlugin()],
   clearScreen: false,
   worker: {
     format: "es",

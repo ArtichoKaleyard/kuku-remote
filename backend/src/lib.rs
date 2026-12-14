@@ -29,7 +29,48 @@ pub mod win_vdd;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+static GLOBAL_BACKEND_RT_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+static FALLBACK_BACKEND_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// Registers the host application's Tokio runtime handle (Tauri async runtime or `cpui` runtime)
+/// so synchronous or main-thread callbacks in `kuku-remote-backend` can spawn async tasks safely.
+pub fn register_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = GLOBAL_BACKEND_RT_HANDLE.set(handle);
+}
+
+/// Returns the active Tokio runtime handle without panicking when invoked from a non-Tokio thread
+/// (such as OS main/UI threads, Tauri `.setup()`, or synchronous WebView command handlers).
+pub fn runtime_handle() -> tokio::runtime::Handle {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        return h;
+    }
+    if let Some(h) = GLOBAL_BACKEND_RT_HANDLE.get() {
+        return h.clone();
+    }
+    FALLBACK_BACKEND_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("kuku-backend-rt")
+                .enable_all()
+                .build()
+                .expect("failed to build fallback kuku-remote-backend Tokio runtime")
+        })
+        .handle()
+        .clone()
+}
+
+/// Spawns a background future onto the registered or active Tokio runtime without panicking when
+/// called off-runtime.
+pub fn spawn_bg<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime_handle().spawn(fut)
+}
 
 use kuku_proto::{
     AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri,
@@ -873,11 +914,11 @@ impl RemoteAppState {
                     let _ = cli.release_target_slot(&tid);
                 }
                 let slot = binding.slot;
-                tokio::spawn(async move {
+                crate::spawn_bg(async move {
                     let _ = cli.unsubscribe_stream_slot(slot).await;
                 });
             } else if !other_slot0 {
-                tokio::spawn(async move {
+                crate::spawn_bg(async move {
                     let _ = cli.unsubscribe_stream().await;
                 });
             }
@@ -1329,7 +1370,7 @@ impl RemoteAppState {
                 let _ = cli.release_target_slot(&tid);
             }
             let slot = binding.slot;
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 let _ = cli.unsubscribe_stream_slot(slot).await;
             });
         }
@@ -2510,4 +2551,57 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_bg_works_from_non_tokio_thread_without_panic() {
+        let res = std::thread::spawn(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _jh = crate::spawn_bg(async move {
+                let _ = tx.send(42u32);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("spawn_bg task should complete off-runtime")
+        })
+        .join()
+        .expect("bare OS thread must not panic in spawn_bg");
+        assert_eq!(res, 42);
+    }
+
+    #[test]
+    fn frame_ws_and_startup_helpers_do_not_panic_from_bare_os_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-rt-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let dir_clone = dir.clone();
+
+        std::thread::spawn(move || {
+            let state = RemoteAppState::with_data_dir_headless_mcp(dir_clone.clone());
+
+            let port = crate::frame_ws::spawn_frame_ws_server(
+                Arc::clone(&state.clients),
+                state.frame_ws_tickets.clone(),
+            );
+            assert_ne!(port, 0, "frame_ws should bind loopback port off-runtime");
+
+            crate::ota_updater::spawn_background_ui_ota_prefetch(
+                dir_clone,
+                kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned(),
+                "macos-aarch64",
+            );
+
+            state.detach_window_display_slots_async("main");
+            let _ = crate::ops::expire_temporary_session(&state);
+        })
+        .join()
+        .expect("startup/session helpers must not panic on bare OS thread");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

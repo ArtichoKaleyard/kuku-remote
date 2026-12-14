@@ -115,10 +115,10 @@ function NineDotGesturePad({ onComplete, errorFlash, surface = "dark" }: Gesture
   const activeRingFill = errorFlash
     ? "rgba(239, 68, 68, 0.16)"
     : isCard
-    ? "color-mix(in srgb, var(--foreground) 16%, transparent)"
+    ? "rgba(100, 116, 139, 0.18)"
     : "rgba(255,255,255,0.2)";
   const idleRingFill = isCard
-    ? "color-mix(in srgb, var(--foreground) 7%, transparent)"
+    ? "rgba(100, 116, 139, 0.09)"
     : "rgba(255, 255, 255, 0.06)";
   const idleRingStroke = isCard
     ? "rgba(100, 116, 139, 0.52)"

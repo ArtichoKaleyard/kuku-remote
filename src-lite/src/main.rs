@@ -899,6 +899,7 @@ fn main() -> Result<(), cpui::Error> {
     let rt = Arc::new(
         Runtime::new().unwrap_or_else(|e| panic!("failed to start Tokio runtime: {e}")),
     );
+    kuku_remote_backend::register_runtime_handle(rt.handle().clone());
     let _rt_guard = rt.enter();
 
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();

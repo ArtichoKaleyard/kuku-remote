@@ -258,8 +258,9 @@ impl UiPort for LiteUiPort {
         let remain_ms = expires_at_ms
             .saturating_sub(kuku_remote::now_epoch_ms())
             .max(5_000);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
-        tokio::spawn(async move {
+        kuku_remote_backend::spawn_bg(async move {
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
             ticker.tick().await;
             loop {

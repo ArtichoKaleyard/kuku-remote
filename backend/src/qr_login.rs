@@ -379,7 +379,7 @@ pub async fn start_desktop_qr_challenge(
     );
 
     let slot_bg = Arc::clone(&shared_slot);
-    tokio::spawn(async move {
+    crate::spawn_bg(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(185);
         loop {
             tokio::select! {
@@ -394,7 +394,7 @@ pub async fn start_desktop_qr_challenge(
                     let slot_conn = Arc::clone(&slot_bg);
                     let exp_id = expected_id.clone();
                     let exp_nonce = expected_nonce.clone();
-                    tokio::spawn(async move {
+                    crate::spawn_bg(async move {
                         let mut buf = vec![0u8; 128 * 1024];
                         let mut read_len = 0usize;
                         let mut header_end = None;

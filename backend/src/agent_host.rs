@@ -934,7 +934,7 @@ impl LocalAgentHostBackend {
         {
             android_jni_bridge::register_android_backend(self);
             let backend = Arc::clone(self);
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 let mut last_rgba_seq = 0i64;
                 let mut last_h264_seq = 0i64;
                 let mut status_tick = 0u32;
@@ -1101,7 +1101,7 @@ impl LocalAgentHostBackend {
         {
             let _ = ui;
             let watchdog_backend = Arc::clone(self);
-            tokio::spawn(async move {
+            crate::spawn_bg(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let now = now_epoch_ms();
@@ -3346,7 +3346,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             );
             if let Some(timer_weak) = self.self_weak.read().ok().and_then(|g| g.clone()) {
                 let timer_req_id = req_id.clone();
-                tokio::spawn(async move {
+                crate::spawn_bg(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(30_100)).await;
                     if let Some(this) = timer_weak.upgrade() {
                         this.expire_manual_approval(&timer_req_id);
@@ -5595,7 +5595,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let data_dir = self.host_data_dir.clone();
         let cloud_base_url = self.current_cloud_base_url();
-        tokio::spawn(async move {
+        crate::spawn_bg(async move {
             let res =
                 crate::ota_updater::remote_check_host_self_update(&data_dir, &cloud_base_url)
                     .await;
@@ -5624,7 +5624,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let data_dir = self.host_data_dir.clone();
         let cloud_base_url = self.current_cloud_base_url();
         let target_ver = target_version.map(str::to_owned);
-        tokio::spawn(async move {
+        crate::spawn_bg(async move {
             let res = crate::ota_updater::remote_trigger_host_self_update(
                 ui_opt,
                 agent_backend,

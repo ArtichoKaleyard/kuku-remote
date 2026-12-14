@@ -1321,27 +1321,25 @@ impl PortMappingCoordinator {
                 let ui_trailing = Arc::clone(&ui_handle);
                 let hid_trailing = host_id.clone();
                 let throttle_trailing = Arc::clone(&throttle);
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        tokio::time::sleep(EVENT_THROTTLE_WINDOW).await;
-                        let emit = if let Ok(mut st) = throttle_trailing.lock() {
-                            if st.pending_hosts.remove(&hid_trailing) {
-                                st.last_emit_at.insert(hid_trailing.clone(), Instant::now());
-                                true
-                            } else {
-                                false
-                            }
+                crate::spawn_bg(async move {
+                    tokio::time::sleep(EVENT_THROTTLE_WINDOW).await;
+                    let emit = if let Ok(mut st) = throttle_trailing.lock() {
+                        if st.pending_hosts.remove(&hid_trailing) {
+                            st.last_emit_at.insert(hid_trailing.clone(), Instant::now());
+                            true
                         } else {
                             false
-                        };
-                        if emit {
-                            ui_trailing.emit_json(
-                                EVENT_NAME_STATE_CHANGED,
-                                serde_json::json!({ "host_id": hid_trailing }),
-                            );
                         }
-                    });
-                }
+                    } else {
+                        false
+                    };
+                    if emit {
+                        ui_trailing.emit_json(
+                            EVENT_NAME_STATE_CHANGED,
+                            serde_json::json!({ "host_id": hid_trailing }),
+                        );
+                    }
+                });
             }
         }))
     }

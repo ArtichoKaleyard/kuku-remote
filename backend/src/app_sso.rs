@@ -120,7 +120,7 @@ async fn spawn_desktop_wakeup_listener(
     let remain_ms = expires_at_ms.saturating_sub(now_epoch_ms()).max(5_000);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(remain_ms);
 
-    tokio::spawn(async move {
+    crate::spawn_bg(async move {
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -132,7 +132,7 @@ async fn spawn_desktop_wakeup_listener(
                 acc = listener.accept() => {
                     let Ok((mut sock, _)) = acc else { continue; };
                     let ui_clone = Arc::clone(&ui);
-                    tokio::spawn(async move {
+                    crate::spawn_bg(async move {
                         let mut buf = [0u8; 2048];
                         let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
                         let body = r#"{"ok":true}"#;

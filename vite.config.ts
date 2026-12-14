@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -48,7 +49,7 @@ function kukuUiEntryManifestPlugin(): Plugin {
 export default defineConfig(async () => ({
   base: "./",
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  plugins: [react(), tailwindcss(), kukuUiEntryManifestPlugin()],
+  plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
   clearScreen: false,
   build: {
     target: ["es2020", "safari14", "chrome87"],

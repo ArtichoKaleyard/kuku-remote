@@ -357,7 +357,7 @@ fn spawn_video_pump(
         })
         .ok();
 
-    tokio::spawn(async move {
+    kuku_remote_backend::spawn_bg(async move {
         let active_frames = Arc::clone(&client.frames);
         let mut seq_rx = active_frames.subscribe_seq();
         let mut disc_rx = client.subscribe_disconnect();

@@ -143,8 +143,9 @@ impl ui_port::UiPort for TauriUiPort {
         let remain_ms = expires_at_ms
             .saturating_sub(kuku_remote::now_epoch_ms())
             .max(5_000);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
             ticker.tick().await;
             loop {
@@ -1711,6 +1712,8 @@ pub fn run() {
         }
         return;
     }
+
+    kuku_remote_backend::register_runtime_handle(tauri::async_runtime::handle().inner().clone());
 
     #[cfg(not(mobile))]
     {
