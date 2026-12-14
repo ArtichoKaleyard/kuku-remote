@@ -547,6 +547,9 @@ jobs:
     if: needs.gate-and-ui.outputs.want_core_linux_arm64 == 'true'
     runs-on: ubuntu-24.04-arm
     container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Bootstrap Ubuntu 22.04 container prerequisites & Tauri dependencies
         run: |
@@ -555,6 +558,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates \
             curl \
+            wget \
             git \
             xz-utils \
             gzip \
