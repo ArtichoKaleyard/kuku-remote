@@ -61,6 +61,8 @@ export default defineConfig({
     format: "es",
   },
   build: {
+    cssMinify: "lightningcss",
+    cssTarget: ["safari14", "chrome87"],
     outDir: "dist-web",
     emptyOutDir: true,
     rollupOptions: {

@@ -53,6 +53,7 @@ export default defineConfig(async () => ({
   build: {
     target: ["es2020", "safari14", "chrome87"],
     cssTarget: ["safari14", "chrome87"],
+    cssMinify: "lightningcss",
     rollupOptions: {
       output: {
         manualChunks(id) {

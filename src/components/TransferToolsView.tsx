@@ -323,6 +323,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     <div
       ref={paneDomRef}
       className="kr-fm-pane"
+      data-device-picker={disabled && devicePicker ? "" : undefined}
       data-side={side}
       style={{ position: "relative" }}
       onDragEnter={handleDragEnter}

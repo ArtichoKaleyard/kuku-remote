@@ -435,7 +435,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 [data-slot=dialog-overlay]:has(+.ku-decision) { z-index:94; }
 .ku-decision { z-index:95; display:flex; flex-direction:column; max-height:calc(100dvh - 32px);
   padding:0; gap:0; overflow:hidden; overflow-wrap:anywhere; }
-.ku-decision-body { display:grid; grid-template-columns:minmax(0,1fr); padding:22px; gap:14px; overflow-y:auto; min-height:0; }
+.ku-decision-body { position:relative; display:grid; grid-template-columns:minmax(0,1fr); padding:22px; gap:14px; overflow-y:auto; min-height:0; }
 .ku-decision-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; padding:16px 22px;
   border-top:1px solid var(--border); overflow:auto; max-height:50dvh; flex-shrink:0; }
 .ku-decision-actions button { min-height:34px; height:auto; white-space:normal; line-height:1.4;
@@ -452,7 +452,6 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-display-choice [data-slot=toggle-group] { max-width:100%; }
 .ku-display-choice button { min-height:34px; height:auto; white-space:normal; flex-shrink:1; }
 .ku-decision [data-state=on] { color:var(--primary-foreground); background:var(--primary); }
-.ku-decision-body:has(>button.absolute) { position:relative; }
 
 
 @media (max-width:520px),(max-height:680px) {
@@ -529,7 +528,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   background:var(--muted-foreground); border-radius:50%; margin-inline-end:5px; }
 .ku-mobile-dashboard .kr-status-pill.online::before { background:var(--online,#16a34a); }
 .ku-mobile-dashboard .ku-row-more { min-width:40px; height:40px; padding:0; color:var(--muted-foreground); }
-.ku-mobile-dashboard:has(.kr-swipe-row,.kr-host-group) .ku-device-no-results { display:none; }
+.ku-mobile-dashboard > .kr-phone-grid:not(:empty) ~ .ku-device-no-results,
+.ku-mobile-dashboard > .kr-host-group ~ .ku-device-no-results { display:none; }
 @media(max-width:355px) {
   .ku-mobile-header .ku-mobile-action, .ku-mobile-header .kr-mobile-avatar-btn { width:36px; }
   .ku-mobile-device-bar [data-host-privacy] { font-size:11px; }
@@ -554,7 +554,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 
 .ku-me-subbar.kr-me-subbar { background:var(--background); border-bottom:1px solid var(--border); }
 
-.kr-is-mobile .ku-transfer .kr-fm-pane:has(.ku-transfer-dest) { height:auto; max-height:50dvh; min-height:190px; }
+.kr-is-mobile .ku-transfer .kr-fm-pane[data-device-picker] { height:auto; max-height:50dvh; min-height:190px; }
 .kr-is-mobile .ku-transfer-dest { padding:16px; gap:12px; }
 .kr-is-mobile .ku-transfer-choices { text-align:left; width:100%; }
 .kr-is-mobile .ku-transfer-choices > h3 { font-size:17px; }
@@ -894,3 +894,19 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-pref-choice[data-slot=button][aria-pressed=false] { color:var(--muted-foreground); }
 .ku-pref-choice[data-slot=button][aria-pressed=true] { color:var(--foreground); background:var(--background);
   border-color:var(--input); font-weight:600; box-shadow:var(--shadow-xs); }
+
+/* Browsers before individual transforms still need centered dialogs and
+   a moving switch thumb. Use the same Tailwind offsets as the native form. */
+@supports not (translate: 1px) {
+  .-translate-x-1\/2, .-translate-y-1\/2, [data-slot=switch-thumb] {
+    transform: translate(var(--tw-translate-x, 0px), var(--tw-translate-y, 0px));
+  }
+  @media (max-width: 600px) {
+    .ku-device-sheet[data-slot=dialog-content] { transform: translateX(-50%); }
+  }
+}
+@supports not (color: color-mix(in srgb, black, white)) {
+  :root[data-theme] { --bg-subtle: var(--muted); }
+  .ku-nav-action[aria-current="page"] { background: var(--sidebar-accent); }
+  .ku-transfer .kr-fm-row { border-bottom: 1px solid var(--border); }
+}
