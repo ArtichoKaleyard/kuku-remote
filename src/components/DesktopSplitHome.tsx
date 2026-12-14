@@ -60,7 +60,6 @@ export interface DesktopSplitHomeProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   themePrefs: ThemePreferencesV2;
-  onChangeThemePrefs: (next: ThemePreferencesV2) => void;
   deviceMetaMap: DeviceUserMetaMap;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
