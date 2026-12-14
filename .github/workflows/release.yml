@@ -502,8 +502,8 @@ jobs:
 
           $objsZip = Join-Path $dlDir "YY-Thunks-1.2.3-Objs.zip"
           $libZip  = Join-Path $dlDir "YY-Thunks-1.2.3-Lib.zip"
-          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-1.2.3-Objs.zip" -OutFile $objsZip
-          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-1.2.3-Lib.zip" -OutFile $libZip
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Objs.zip" -OutFile $objsZip
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Lib.zip" -OutFile $libZip
 
           Expand-Archive -Path $objsZip -DestinationPath (Join-Path $dlDir "objs") -Force
           Expand-Archive -Path $libZip  -DestinationPath (Join-Path $dlDir "lib")  -Force
