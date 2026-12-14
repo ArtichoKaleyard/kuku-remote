@@ -56,8 +56,6 @@ jobs:
       want_macos_x64_lite: ${{ steps.meta.outputs.want_macos_x64_lite }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-tags: true
 
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
