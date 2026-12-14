@@ -35,6 +35,7 @@
 :root[data-base-color] [data-slot=button][data-variant=default].bg-primary:not(:disabled):hover {
   background-image:none;
   background-color:var(--ku-primary-hover);
+  color:var(--primary-foreground);
 }
 html, body, #root { font-family: var(--ku-font); }
 button:not(:disabled), [role="menuitem"]:not([data-disabled]) { cursor: pointer; }

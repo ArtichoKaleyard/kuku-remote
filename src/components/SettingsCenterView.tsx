@@ -531,10 +531,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const mobileBackRef = useRef<HTMLButtonElement>(null);
   const lastMobilePage = useRef<SettingsMenuSection | null>(null);
   useEffect(() => {
-    if (!isMobile || !lastMobilePage.current) return;
+    if (!isMobile) {
+      lastMobilePage.current = null;
+      return;
+    }
     if (mobileSubpage) {
+      // Remember the displayed page for both menu taps and direct navigation.
+      lastMobilePage.current = mobileSubpage;
       mobileBackRef.current?.focus({ preventScroll: true });
-    } else {
+    } else if (lastMobilePage.current) {
       mobileHubRef.current?.querySelector<HTMLButtonElement>(
         '[data-mobile-setting="' + lastMobilePage.current + '"]'
       )?.focus();
@@ -543,7 +548,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [isMobile, mobileSubpage]);
 
   const openMobileSubpage = (sec: SettingsMenuSection) => {
-    lastMobilePage.current = sec;
     triggerHapticSafe("light");
     setActiveMenu(sec);
     setMobileSubpage(sec);
