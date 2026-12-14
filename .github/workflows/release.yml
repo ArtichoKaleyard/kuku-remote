@@ -746,6 +746,7 @@ jobs:
   build-linux-lite:
     name: Linux Lite (${{ matrix.arch }} · Ubuntu 20.04 / glibc 2.31)
     needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_linux_lite == 'true' || needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -758,7 +759,6 @@ jobs:
             deb_arch: arm64
             runs_on: ubuntu-24.04-arm
             want_flag: want_linux_arm64_lite
-    if: needs.gate-and-ui.outputs[matrix.want_flag] == 'true'
     runs-on: ${{ matrix.runs_on }}
     container: ubuntu:20.04
     defaults:
@@ -766,6 +766,7 @@ jobs:
         shell: bash
     steps:
       - name: Bootstrap Ubuntu 20.04 (glibc 2.31) Lite build deps
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
         run: |
           set -euo pipefail
           apt-get update
@@ -777,8 +778,10 @@ jobs:
           git config --global --add safe.directory '*'
 
       - uses: actions/checkout@v4
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
 
       - name: Configure Git credentials for private sibling repos (if configured)
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
         env:
           KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
         run: |
@@ -788,12 +791,15 @@ jobs:
           fi
 
       - uses: dtolnay/rust-toolchain@stable
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
 
       - uses: Swatinem/rust-cache@v2
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
         with:
           key: linux-lite-2004-${{ matrix.arch }}
 
       - name: Build KuKu Remote Lite (${{ matrix.arch }}) & Verify <= GLIBC 2.31
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
         run: |
           set -euo pipefail
           VER="${{ needs.gate-and-ui.outputs.version }}"
@@ -813,6 +819,7 @@ jobs:
           rm -rf "$LITE_STAGE"
 
       - uses: actions/upload-artifact@v4
+        if: (matrix.arch == 'x64' && needs.gate-and-ui.outputs.want_linux_lite == 'true') || (matrix.arch == 'arm64' && needs.gate-and-ui.outputs.want_linux_arm64_lite == 'true')
         with:
           name: release-linux-lite-${{ matrix.arch }}
           path: out/*

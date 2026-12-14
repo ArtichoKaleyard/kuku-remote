@@ -598,34 +598,35 @@ mod platform_imp {
         const MOD2_MASK: c_uint = 1 << 4;
 
         #[repr(C)]
+        #[derive(Clone, Copy)]
         struct XKeyEvent {
-            type_: c_int,
-            serial: c_ulong,
-            send_event: c_int,
-            display: *mut c_void,
-            window: c_ulong,
-            root: c_ulong,
-            subwindow: c_ulong,
-            time: c_ulong,
-            x: c_int,
-            y: c_int,
-            x_root: c_int,
-            y_root: c_int,
+            _type: c_int,
+            _serial: c_ulong,
+            _send_event: c_int,
+            _display: *mut c_void,
+            _window: c_ulong,
+            _root: c_ulong,
+            _subwindow: c_ulong,
+            _time: c_ulong,
+            _x: c_int,
+            _y: c_int,
+            _x_root: c_int,
+            _y_root: c_int,
             state: c_uint,
             keycode: c_uint,
-            same_screen: c_int,
+            _same_screen: c_int,
         }
 
         #[repr(C)]
         union XEvent {
             type_: c_int,
             xkey: XKeyEvent,
-            pad: [c_long_pad; 24],
+            _pad: [CLongPad; 24],
         }
         #[cfg(target_pointer_width = "64")]
-        type c_long_pad = i64;
+        type CLongPad = i64;
         #[cfg(target_pointer_width = "32")]
-        type c_long_pad = i32;
+        type CLongPad = i32;
 
         #[repr(C)]
         struct PollFd {

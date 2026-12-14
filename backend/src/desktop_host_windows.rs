@@ -3953,7 +3953,7 @@ fn try_adopt_attached_virtual_windows_output(
             return true;
         };
         let low = desc.to_ascii_lowercase();
-        if low.contains("uu remote")
+        !(low.contains("uu remote")
             || low.contains("uuremote")
             || low.contains("uu_vdd")
             || low.contains("uuvdd")
@@ -3964,11 +3964,7 @@ fn try_adopt_attached_virtual_windows_output(
             || low.contains("sunlogin")
             || low.contains("oray")
             || low.contains("anydesk")
-            || low.contains("rustdesk")
-        {
-            return false;
-        }
-        true
+            || low.contains("rustdesk"))
     };
     let candidate = adapters
         .iter()
