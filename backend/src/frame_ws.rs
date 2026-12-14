@@ -10,9 +10,9 @@ pub use kuku_remote::frame_ws::{
     spawn_frame_ws_server_on_handle, try_decode_client_ws_frame,
 };
 
-/// Spawns the localhost binary WebSocket frame & input server on `127.0.0.1:0` using Tauri's Tokio
-/// runtime handle and returns the bound port.
+/// Spawns the localhost binary WebSocket frame & input server on `127.0.0.1:0` on the current
+/// Tokio runtime handle and returns the bound port.
 pub fn spawn_frame_ws_server(clients: ClientsMap, tickets: FrameWsTicketStore) -> u16 {
-    let handle = tauri::async_runtime::handle();
-    spawn_frame_ws_server_on_handle(handle.inner(), clients, tickets)
+    let handle = tokio::runtime::Handle::current();
+    spawn_frame_ws_server_on_handle(&handle, clients, tickets)
 }

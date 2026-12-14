@@ -172,6 +172,23 @@ export interface SelfHostedRelayNode {
   updated_at_ms?: number;
 }
 
+export type ConnectionRouteMode = "p2p_first" | "force_relay";
+
+export type RelayTransportMode = "auto" | "tcp_ws_only";
+
+export type DeviceRouteModeOverride = "inherit" | "p2p_first" | "force_relay";
+
+export interface BossKeyStatusView {
+  enabled: boolean;
+  shortcut: string;
+  registered: boolean;
+  hidden: boolean;
+  muteAudio: boolean;
+  hideTray: boolean;
+  errorCode?: string | null;
+  backend: string;
+}
+
 export interface UiPreferencesView {
   language?: string | null;
   theme?: string | null;
@@ -181,6 +198,13 @@ export interface UiPreferencesView {
   preferred_self_hosted_relay_id?: string | null;
   relay_sync_enabled?: boolean;
   relay_sync_include_keys?: boolean;
+  boss_key_enabled?: boolean;
+  boss_key_shortcut?: string;
+  boss_key_mute_audio?: boolean;
+  boss_key_hide_tray?: boolean;
+  connection_route_mode?: ConnectionRouteMode | string;
+  relay_transport_mode?: RelayTransportMode | string;
+  relay_disable_dscp?: boolean;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -843,6 +867,11 @@ export interface AgentHostStatusView {
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
   active_port_mapping_streams?: number;
+  custom_p2p_port?: number;
+  external_wan_host?: string | null;
+  external_wan_port?: number;
+  enable_local_upnp?: boolean;
+  upnp_mapped_addr?: string | null;
 }
 
 export interface TrustedControllerEntry {
@@ -1269,4 +1298,45 @@ export interface EphemeralTunnelInfo {
   bytes_rx: number;
   created_at_ms: number;
   expires_at_ms?: number | null;
+}
+
+export interface StageTabEntry {
+  hostId: string;
+  targetId: string;
+  title: string;
+}
+
+export interface StageWindowTabsPayload {
+  windowLabel: string;
+  tabs: StageTabEntry[];
+  activeIndex: number;
+  dedicatedSlot: boolean;
+}
+
+export interface StageWindowSummary {
+  windowLabel: string;
+  activeHostId: string;
+  activeTitle: string;
+  tabs: StageTabEntry[];
+  dedicatedSlot: boolean;
+}
+
+export interface StageTabDropProbeResult {
+  targetWindowLabel: string | null;
+  targetWindowTitle: string | null;
+  insertIndex: number | null;
+  canDetach: boolean;
+}
+
+export interface StageTabDropActionResult {
+  action: "merged" | "detached" | "none";
+  targetWindowLabel: string | null;
+}
+
+export interface StageTabMergeHoverEvent {
+  active: boolean;
+  sourceWindowLabel?: string | null;
+  hostId?: string | null;
+  title?: string | null;
+  insertIndex?: number | null;
 }

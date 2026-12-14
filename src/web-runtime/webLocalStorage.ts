@@ -82,6 +82,13 @@ export interface WebUiPreferences {
   preferred_self_hosted_relay_id: string | null;
   relay_sync_enabled: boolean;
   relay_sync_include_keys: boolean;
+  boss_key_enabled: boolean;
+  boss_key_shortcut: string;
+  boss_key_mute_audio: boolean;
+  boss_key_hide_tray: boolean;
+  connection_route_mode: "p2p_first" | "force_relay";
+  relay_transport_mode: "auto" | "tcp_ws_only";
+  relay_disable_dscp: boolean;
 }
 
 export interface WebPrivateCloudConfig {
@@ -271,6 +278,19 @@ export function loadWebUiPreferences(): WebUiPreferences {
         : null,
     relay_sync_enabled: Boolean(parsed?.relay_sync_enabled),
     relay_sync_include_keys: Boolean(parsed?.relay_sync_include_keys),
+    boss_key_enabled: Boolean(parsed?.boss_key_enabled),
+    boss_key_shortcut:
+      typeof parsed?.boss_key_shortcut === "string" && parsed.boss_key_shortcut.trim()
+        ? parsed.boss_key_shortcut.trim()
+        : "Ctrl+Alt+Q",
+    boss_key_mute_audio:
+      typeof parsed?.boss_key_mute_audio === "boolean" ? parsed.boss_key_mute_audio : true,
+    boss_key_hide_tray: Boolean(parsed?.boss_key_hide_tray),
+    connection_route_mode:
+      parsed?.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first",
+    relay_transport_mode:
+      parsed?.relay_transport_mode === "tcp_ws_only" ? "tcp_ws_only" : "auto",
+    relay_disable_dscp: Boolean(parsed?.relay_disable_dscp),
   };
 }
 
@@ -306,6 +326,38 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
       partial.relay_sync_include_keys !== undefined
         ? Boolean(partial.relay_sync_include_keys)
         : cur.relay_sync_include_keys,
+    boss_key_enabled:
+      partial.boss_key_enabled !== undefined
+        ? Boolean(partial.boss_key_enabled)
+        : cur.boss_key_enabled,
+    boss_key_shortcut:
+      partial.boss_key_shortcut !== undefined && partial.boss_key_shortcut.trim()
+        ? partial.boss_key_shortcut.trim()
+        : cur.boss_key_shortcut,
+    boss_key_mute_audio:
+      partial.boss_key_mute_audio !== undefined
+        ? Boolean(partial.boss_key_mute_audio)
+        : cur.boss_key_mute_audio,
+    boss_key_hide_tray:
+      partial.boss_key_hide_tray !== undefined
+        ? Boolean(partial.boss_key_hide_tray)
+        : cur.boss_key_hide_tray,
+    connection_route_mode:
+      partial.connection_route_mode !== undefined
+        ? partial.connection_route_mode === "force_relay"
+          ? "force_relay"
+          : "p2p_first"
+        : cur.connection_route_mode,
+    relay_transport_mode:
+      partial.relay_transport_mode !== undefined
+        ? partial.relay_transport_mode === "tcp_ws_only"
+          ? "tcp_ws_only"
+          : "auto"
+        : cur.relay_transport_mode,
+    relay_disable_dscp:
+      partial.relay_disable_dscp !== undefined
+        ? Boolean(partial.relay_disable_dscp)
+        : cur.relay_disable_dscp,
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;

@@ -1,0 +1,395 @@
+//! Account, QR/App-SSO login, and Mesh Devices view for `kuku-remote-lite`.
+
+use std::sync::Arc;
+
+use cpui::{Color, IconName, Rect, Ui};
+use kuku_remote_backend::ops;
+use qrcode::QrCode;
+
+use crate::state::{LiteAppState, LiteMsg, Tab};
+use crate::ui_remote::{classify_mesh_device, render_grouped_mesh_devices, DeviceStatus};
+
+pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
+    let lang = state.lang;
+    let backend = Arc::clone(&state.backend);
+    let account = state.account.clone();
+    let connecting = state.is_busy("remote_connect");
+    let theme = ui.theme();
+
+    // Poll active QR login challenge periodically while pending
+    if let Some(ref qr) = state.qr_challenge
+        && qr.status == "pending"
+    {
+        let now = kuku_remote::now_epoch_ms();
+        if now.saturating_sub(state.last_qr_poll_at_ms) >= 1600 {
+            state.last_qr_poll_at_ms = now;
+            let qr_id = qr.qr_id.clone();
+            let b = Arc::clone(&backend);
+            state.spawn_backend(async move {
+                LiteMsg::QrChallenge(ops::poll_desktop_qr_login(qr_id, &b).await)
+            });
+        }
+    }
+
+    ui.column().w_fill().gap(14).children(|ui| {
+        if account.signed_in {
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::User).size(18).text_color(theme.accent);
+                        ui.heading(lang.pick("账号已登录", "Signed In"));
+                        ui.spacer();
+                        ui.badge(&account.policy.plan_id).primary();
+                        if account.cloud_online {
+                            ui.badge(lang.pick("云信令在线", "Cloud Online")).success();
+                        } else {
+                            ui.badge(lang.pick("离线/重连中", "Cloud Offline")).warning();
+                        }
+                    });
+                    ui.row()
+                        .w_fill()
+                        .p(12)
+                        .gap(12)
+                        .bg_muted()
+                        .rounded_md()
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                                ui.text(format!(
+                                    "{} ({})",
+                                    account.display_name.as_deref().unwrap_or("User"),
+                                    account.email.as_deref().unwrap_or("-")
+                                ))
+                                .font_semibold()
+                                .truncate();
+                                ui.text(format!(
+                                    "{}: {}",
+                                    lang.pick("云端服务器", "Cloud URL"),
+                                    account
+                                        .cloud_url
+                                        .as_deref()
+                                        .unwrap_or(kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL)
+                                ))
+                                .text_sm()
+                                .muted()
+                                .mono()
+                                .truncate();
+                            });
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button(lang.pick("刷新权限", "Refresh Policy"))
+                                    .icon(IconName::Refresh)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::AccountUpdated(
+                                            ops::refresh_cloud_policy(&b).await,
+                                        )
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick("退出登录", "Sign Out"))
+                                    .icon(IconName::LogOut)
+                                    .danger()
+                                    .small()
+                                    .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::AccountUpdated(ops::sign_out_account(&b).await)
+                                    });
+                                }
+                            });
+                        });
+                    if let Some(ref err) = account.cloud_error {
+                        ui.text(format!("{}: {err}", lang.pick("云端提示", "Cloud note")))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+            });
+        } else {
+            // Login / Register / QR / App-SSO Card (clean stacked fields, zero overflow)
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::LogIn).size(18).text_color(theme.accent);
+                        ui.heading(lang.pick("登录 KuKu 远控账号", "Sign In to KuKu Remote"));
+                    });
+
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(lang.pick("云端服务器地址", "Cloud URL")).text_sm().muted();
+                            ui.text_input(&mut state.cloud_url_input)
+                                .placeholder(kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL)
+                                .w_fill();
+                        });
+                        ui.row().w_fill().gap(10).children(|ui| {
+                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                                ui.text(lang.pick("账号邮箱", "Email")).text_sm().muted();
+                                ui.text_input(&mut state.email_input)
+                                    .placeholder("name@example.com")
+                                    .w_fill();
+                            });
+                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                                ui.text(lang.pick("登录密码", "Password")).text_sm().muted();
+                                ui.text_input(&mut state.password_input)
+                                    .placeholder("••••••")
+                                    .password()
+                                    .revealable()
+                                    .w_fill();
+                            });
+                        });
+                        ui.row().w_fill().gap(12).items_center().flex_wrap().children(|ui| {
+                            ui.row().w(240).gap(6).items_center().children(|ui| {
+                                ui.text(lang.pick("昵称:", "Name:")).text_sm().muted();
+                                ui.text_input(&mut state.display_name_input)
+                                    .placeholder(lang.pick("注册时可选", "Optional on sign up"))
+                                    .w_fill();
+                            });
+                            ui.switch(
+                                &mut state.temporary_trust_toggle,
+                                lang.pick("临时借用设备(退出不落盘)", "Temporary session"),
+                            );
+                        });
+                    });
+
+                    ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
+                        if ui
+                            .button(lang.pick("密码登录", "Sign In"))
+                            .icon(IconName::LogIn)
+                            .primary()
+                            .clicked()
+                        {
+                            let email = state.email_input.clone();
+                            let pwd = state.password_input.clone();
+                            let name = state.display_name_input.clone();
+                            let cloud = state.cloud_url_input.clone();
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::AccountUpdated(
+                                    ops::sign_in_pioneer_account(
+                                        email,
+                                        Some(pwd),
+                                        Some(name),
+                                        Some("login".to_owned()),
+                                        Some(cloud),
+                                        &b,
+                                    )
+                                    .await,
+                                )
+                            });
+                        }
+                        if ui
+                            .button(lang.pick("注册新账号", "Register"))
+                            .outline()
+                            .clicked()
+                        {
+                            let email = state.email_input.clone();
+                            let pwd = state.password_input.clone();
+                            let name = state.display_name_input.clone();
+                            let cloud = state.cloud_url_input.clone();
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::AccountUpdated(
+                                    ops::sign_in_pioneer_account(
+                                        email,
+                                        Some(pwd),
+                                        Some(name),
+                                        Some("register".to_owned()),
+                                        Some(cloud),
+                                        &b,
+                                    )
+                                    .await,
+                                )
+                            });
+                        }
+                        if ui
+                            .button(lang.pick("扫码登录", "QR Login"))
+                            .outline()
+                            .clicked()
+                        {
+                            let cloud = state.cloud_url_input.clone();
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::QrChallenge(
+                                    ops::start_desktop_qr_login(Some(cloud), &b).await,
+                                )
+                            });
+                        }
+                        if ui
+                            .button(lang.pick("浏览器 SSO 登录", "App SSO"))
+                            .outline()
+                            .clicked()
+                        {
+                            let cloud = state.cloud_url_input.clone();
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::AppSsoChallenge(
+                                    ops::start_control_app_sso_login(
+                                        None,
+                                        Some(cloud),
+                                        None,
+                                        &b,
+                                    )
+                                    .await,
+                                )
+                            });
+                        }
+                    });
+
+                    // Live QR code matrix canvas
+                    if let Some(qr) = state.qr_challenge.clone() {
+                        ui.separator();
+                        ui.row().gap(16).items_center().children(|ui| {
+                            if let Ok(code) = QrCode::new(qr.qr_uri.as_bytes()) {
+                                let width = code.width();
+                                let modules = code.to_colors();
+                                ui.canvas(148, 148).paint(|p| {
+                                    let (cw, ch) = p.size();
+                                    p.rect(Rect::new(0.0, 0.0, cw, ch), Color::hex(0xffffff));
+                                    let margin = 8.0_f32;
+                                    let cell = ((cw.min(ch) - margin * 2.0) / width as f32).max(1.0);
+                                    for (idx, color) in modules.iter().enumerate() {
+                                        if matches!(color, qrcode::Color::Dark) {
+                                            let r = idx / width;
+                                            let c = idx % width;
+                                            p.rect(
+                                                Rect::new(
+                                                    margin + c as f32 * cell,
+                                                    margin + r as f32 * cell,
+                                                    cell,
+                                                    cell,
+                                                ),
+                                                Color::hex(0x000000),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            ui.column().gap(6).children(|ui| {
+                                ui.text(format!(
+                                    "{}: {}",
+                                    lang.pick("二维码状态", "QR Status"),
+                                    qr.status
+                                ))
+                                .font_semibold();
+                                ui.text(lang.pick(
+                                    "请使用已登录的 KuKu 远控手机端扫描此二维码。",
+                                    "Scan with an authenticated KuKu Remote mobile client.",
+                                ))
+                                .text_sm()
+                                .muted();
+                                if ui
+                                    .button(lang.pick("关闭二维码", "Dismiss QR"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.qr_challenge = None;
+                                }
+                            });
+                        });
+                    }
+
+                    // Active App SSO status
+                    if let Some(sso) = state.app_sso_challenge.clone() {
+                        ui.separator();
+                        ui.row().gap(10).items_center().flex_wrap().children(|ui| {
+                            ui.badge(format!("SSO: {}", sso.status)).primary();
+                            ui.text(format!(
+                                "{}: {}",
+                                lang.pick("确认码", "Verification code"),
+                                sso.verification_code
+                            ));
+                            if ui
+                                .button(lang.pick("复制授权链接", "Copy URL"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                ui.copy_text(&sso.authorize_url);
+                                state.toast(lang.pick("已复制 SSO 链接", "SSO URL copied"), false);
+                            }
+                            if ui
+                                .button(lang.pick("取消", "Cancel"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                ops::cancel_control_app_sso_login();
+                                state.app_sso_challenge = None;
+                            }
+                        });
+                    }
+                });
+            });
+        }
+
+        // Mesh Devices List Card (every device includes a Connect button!)
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Monitor)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(format!(
+                        "{} ({})",
+                        lang.pick("账号下设备清单", "Account Mesh Devices"),
+                        state.mesh_nodes.len()
+                    ));
+                    ui.spacer();
+                    if ui
+                        .button(lang.pick("设备工作台", "Open Devices"))
+                        .icon(IconName::ArrowRight)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        state.tab = Tab::Remote;
+                    }
+                    if ui
+                        .button(lang.pick("刷新设备", "Refresh Devices"))
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        state.refresh_devices();
+                    }
+                });
+
+                if state.mesh_nodes.is_empty() {
+                    ui.text(lang.pick(
+                        "暂无已同步设备（登录后自动同步并可在此直接点击「连接控制」）。",
+                        "No mesh devices yet. Sign in to view and connect to your devices.",
+                    ))
+                    .text_sm()
+                    .muted();
+                } else {
+                    let mut nodes = state.mesh_nodes.clone();
+                    nodes.sort_by(|a, b| {
+                        let a_self = a.device_id == backend.device_id;
+                        let b_self = b.device_id == backend.device_id;
+                        let (a_st, _) = classify_mesh_device(a, a_self, &state.lan_peers);
+                        let (b_st, _) = classify_mesh_device(b, b_self, &state.lan_peers);
+                        let tier = |s: DeviceStatus| match s {
+                            DeviceStatus::OnlineReady => 0u8,
+                            DeviceStatus::LocalSelf => 1u8,
+                            DeviceStatus::OnlineHostPaused => 2u8,
+                            DeviceStatus::Offline => 3u8,
+                        };
+                        tier(a_st)
+                            .cmp(&tier(b_st))
+                            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                            .then_with(|| a.display_name.cmp(&b.display_name))
+                    });
+                    render_grouped_mesh_devices(state, ui, nodes, connecting);
+                }
+            });
+        });
+    });
+}

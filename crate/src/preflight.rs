@@ -37,6 +37,101 @@ pub enum LocalNatKind {
     Blocked,
 }
 
+/// Fine-grained NAT mapping classification modeled after EasyTier's hole-punching engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NatBehaviorKind {
+    #[default]
+    Unknown,
+    /// Public interface / 1:1 DMZ where external IP:port equals local IP:port.
+    OpenInternet,
+    /// Endpoint-independent Cone NAT (Full / Restricted / Port-Restricted).
+    Cone,
+    /// Symmetric NAT with predictable monotonically increasing port stride (`+1..=+64`).
+    SymmetricEasyInc,
+    /// Symmetric NAT with predictable monotonically decreasing port stride (`-64..=-1`).
+    SymmetricEasyDec,
+    /// Symmetric NAT with random / unpredictable external port allocation (requires Birthday Paradox).
+    SymmetricHard,
+    /// UDP egress blocked.
+    Blocked,
+}
+
+impl NatBehaviorKind {
+    pub fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::OpenInternet => "open",
+            Self::Cone => "cone",
+            Self::SymmetricEasyInc => "sym_inc",
+            Self::SymmetricEasyDec => "sym_dec",
+            Self::SymmetricHard => "sym_hard",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" | "open_internet" => Self::OpenInternet,
+            "cone" => Self::Cone,
+            "sym_inc" | "symmetric_easy_inc" => Self::SymmetricEasyInc,
+            "sym_dec" | "symmetric_easy_dec" => Self::SymmetricEasyDec,
+            "sym_hard" | "symmetric_hard" => Self::SymmetricHard,
+            "blocked" => Self::Blocked,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_symmetric(&self) -> bool {
+        matches!(
+            self,
+            Self::SymmetricEasyInc | Self::SymmetricEasyDec | Self::SymmetricHard
+        )
+    }
+
+    pub fn is_easy_cone(&self) -> bool {
+        matches!(self, Self::OpenInternet | Self::Cone)
+    }
+}
+
+/// Whether the local NAT gateway loops back packets addressed to our own public `WAN IP:port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HairpinSupport {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+impl HairpinSupport {
+    pub fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Supported => "yes",
+            Self::Unsupported => "no",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yes" | "supported" | "true" | "1" => Self::Supported,
+            "no" | "unsupported" | "false" | "0" => Self::Unsupported,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Detailed NAT behavior + port stride + mapped WAN addresses discovered from STUN probes.
+#[derive(Debug, Clone, Default)]
+pub struct NatProbeReport {
+    pub behavior: NatBehaviorKind,
+    /// Signed port delta per new destination flow for `SymmetricEasyInc` / `SymmetricEasyDec`.
+    pub stride: i16,
+    pub mapped_addrs: Vec<SocketAddr>,
+    pub hairpin: HairpinSupport,
+}
+
 /// Cached result of [`execute_udp_preflight`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UdpPreflightReport {
@@ -93,6 +188,14 @@ pub fn invalidate_udp_preflight_cache() {
         }
     if let Some(lock) = STUN_SINGLEFLIGHT.get()
         && let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    if let Some(lock) = NAT_REPORT_CACHE.get()
+        && let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    if let Some(lock) = HAIRPIN_CACHE.get()
+        && let Ok(mut guard) = lock.write() {
             *guard = None;
         }
 }
@@ -197,7 +300,182 @@ pub fn classify_nat_from_observed_endpoints(observed: &[SocketAddr]) -> LocalNat
     }
 }
 
-fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<tokio::net::UdpSocket> {
+/// Sub-classifies NAT port allocation behavior from STUN observations ordered strictly by probe send
+/// sequence (`idx`), returning `(NatBehaviorKind, signed_stride)`.
+pub fn classify_nat_behavior(
+    observed_in_send_order: &[SocketAddr],
+    local_port: u16,
+    local_ips: &[IpAddr],
+) -> (NatBehaviorKind, i16) {
+    let indexed: Vec<(usize, SocketAddr)> =
+        observed_in_send_order.iter().copied().enumerate().collect();
+    classify_nat_behavior_indexed(&indexed, local_port, local_ips)
+}
+
+/// Classifies NAT mapping behavior using send-ordered `(probe_index, mapped_addr)` samples so
+/// missing intermediate STUN responses normalize port deltas by `(idx_b - idx_a)`.
+pub fn classify_nat_behavior_indexed(
+    observed: &[(usize, SocketAddr)],
+    local_port: u16,
+    local_ips: &[IpAddr],
+) -> (NatBehaviorKind, i16) {
+    let valid: Vec<(usize, SocketAddr)> = observed
+        .iter()
+        .copied()
+        .filter(|(_, sa)| !sa.ip().is_unspecified() && sa.port() > 0)
+        .collect();
+    if valid.is_empty() {
+        return (NatBehaviorKind::Unknown, 0);
+    }
+    if valid.len() == 1 {
+        let (_, sa) = valid[0];
+        if local_port > 0 && sa.port() == local_port && local_ips.contains(&sa.ip()) {
+            return (NatBehaviorKind::OpenInternet, 0);
+        }
+        return (NatBehaviorKind::Unknown, 0);
+    }
+
+    let (_, first) = valid[0];
+    if valid.iter().skip(1).all(|&(_, sa)| sa == first) {
+        if local_port > 0 && first.port() == local_port && local_ips.contains(&first.ip()) {
+            return (NatBehaviorKind::OpenInternet, 0);
+        }
+        return (NatBehaviorKind::Cone, 0);
+    }
+
+    let first_ip = first.ip();
+    if valid.iter().any(|(_, sa)| sa.ip() != first_ip) {
+        return (NatBehaviorKind::SymmetricHard, 0);
+    }
+
+    if valid.len() >= 3 {
+        let (i0, sa0) = valid[valid.len() - 3];
+        let (i1, sa1) = valid[valid.len() - 2];
+        let (i2, sa2) = valid[valid.len() - 1];
+        let span1 = i1.saturating_sub(i0).min(16) as i32;
+        let span2 = i2.saturating_sub(i1).min(16) as i32;
+        if span1 > 0 && span2 > 0 {
+            let p0 = i32::from(sa0.port());
+            let p1 = i32::from(sa1.port());
+            let p2 = i32::from(sa2.port());
+            let total_d1 = p1 - p0;
+            let total_d2 = p2 - p1;
+            let step1 = total_d1 / span1;
+            let step2 = total_d2 / span2;
+            let exact1 = (total_d1 % span1) == 0;
+            let exact2 = (total_d2 % span2) == 0;
+            if exact1
+                && exact2
+                && step1 != 0
+                && step2 != 0
+                && step1.signum() == step2.signum()
+                && step1.unsigned_abs() <= 64
+                && step2.unsigned_abs() <= 64
+                && (step2 - step1).unsigned_abs() <= 6
+            {
+                let eff = if step2.unsigned_abs() <= 32 {
+                    step2
+                } else {
+                    (step1 + step2) / 2
+                };
+                if eff > 0 {
+                    return (NatBehaviorKind::SymmetricEasyInc, eff as i16);
+                } else if eff < 0 {
+                    return (NatBehaviorKind::SymmetricEasyDec, eff as i16);
+                }
+            }
+        }
+        return (NatBehaviorKind::SymmetricHard, 0);
+    }
+
+    // Two samples on the same IPv4 with non-zero per-step port delta within [1..=32]
+    let (i0, sa0) = valid[0];
+    let (i1, sa1) = valid[1];
+    let span = i1.saturating_sub(i0).min(16) as i32;
+    if span > 0 {
+        let total_d = i32::from(sa1.port()) - i32::from(sa0.port());
+        if (total_d % span) == 0 {
+            let d1 = total_d / span;
+            if d1 != 0 && d1.unsigned_abs() <= 32 {
+                if d1 > 0 {
+                    return (NatBehaviorKind::SymmetricEasyInc, d1 as i16);
+                }
+                return (NatBehaviorKind::SymmetricEasyDec, d1 as i16);
+            }
+        }
+    }
+    (NatBehaviorKind::SymmetricHard, 0)
+}
+
+/// Generates predicted external ports for `SymmetricEasyInc` / `SymmetricEasyDec` NATs, including
+/// tight `±1` jitter neighbors on the first two steps to absorb concurrent OS background flows.
+pub fn generate_stride_predicted_ports(base_port: u16, stride: i16, count: usize) -> Vec<u16> {
+    if stride == 0 || stride.unsigned_abs() > 64 || count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count + 4);
+    let base = i32::from(base_port);
+    let delta = i32::from(stride);
+    for step in 1..=(count as i32) {
+        let pred = base + delta * step;
+        if (1024..=65535).contains(&pred) {
+            let p = pred as u16;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if step <= 2 {
+            for jitter in [-1i32, 1i32] {
+                let jp = pred + jitter;
+                if (1024..=65535).contains(&jp) {
+                    let p = jp as u16;
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Generates distinct pseudo-random UDP target ports (`1024..=65535`) for Birthday Paradox hole
+/// punching against `SymmetricHard` NATs, biasing ~70% into the peer's ephemeral allocation band.
+pub fn generate_birthday_probe_ports(observed_port_hint: Option<u16>, count: usize) -> Vec<u16> {
+    use rand::Rng;
+    use std::collections::HashSet;
+
+    if count == 0 {
+        return Vec::new();
+    }
+    let band_lo: u16 = match observed_port_hint {
+        Some(p) if p >= 49152 => 49152,
+        Some(p) if p >= 32768 => 32768,
+        Some(p) if p >= 10000 => 10000,
+        _ => 1024,
+    };
+    let mut rng = rand::rng();
+    let mut seen = HashSet::with_capacity(count);
+    let mut out = Vec::with_capacity(count);
+    let max_attempts = count.saturating_mul(8).max(64);
+    for attempt in 0..max_attempts {
+        if out.len() >= count {
+            break;
+        }
+        let use_band = band_lo > 1024 && (attempt % 10) < 7;
+        let p = if use_band {
+            rng.random_range(band_lo..=65535u16)
+        } else {
+            rng.random_range(1024..=65535u16)
+        };
+        if seen.insert(p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub(crate) fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<tokio::net::UdpSocket> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -463,6 +741,122 @@ static STUN_SINGLEFLIGHT: OnceLock<StunFlightSlot> = OnceLock::new();
 static STUN_FLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SELF_HOSTED_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 static OFFICIAL_RELAY_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+type NatReportCacheSlot = RwLock<Option<(u64, NatProbeReport, Instant)>>;
+type HairpinCacheSlot = RwLock<Option<(u64, IpAddr, HairpinSupport, Instant)>>;
+static NAT_REPORT_CACHE: OnceLock<NatReportCacheSlot> = OnceLock::new();
+static HAIRPIN_CACHE: OnceLock<HairpinCacheSlot> = OnceLock::new();
+
+pub fn cache_nat_behavior_report(nic_hash: u64, report: NatProbeReport) {
+    if let Ok(mut g) = NAT_REPORT_CACHE.get_or_init(|| RwLock::new(None)).write() {
+        *g = Some((nic_hash, report, Instant::now()));
+    }
+}
+
+pub fn cached_nat_behavior_report() -> Option<NatProbeReport> {
+    let cur_nic = crate::discovery::cached_or_compute_local_nic_hash();
+    let g = NAT_REPORT_CACHE.get()?.read().ok()?;
+    let (nic, rep, ts) = g.as_ref()?;
+    if *nic == cur_nic && ts.elapsed() < STUN_POSITIVE_CACHE_TTL {
+        Some(rep.clone())
+    } else {
+        None
+    }
+}
+
+pub fn cached_hairpin_support_for_ip(public_ip: IpAddr) -> HairpinSupport {
+    let cur_nic = crate::discovery::cached_or_compute_local_nic_hash();
+    let Some(lock) = HAIRPIN_CACHE.get() else {
+        return HairpinSupport::Unknown;
+    };
+    let Ok(g) = lock.read() else {
+        return HairpinSupport::Unknown;
+    };
+    if let Some((nic, ip, support, ts)) = g.as_ref()
+        && *nic == cur_nic
+        && *ip == public_ip
+        && ts.elapsed() < Duration::from_secs(120)
+    {
+        *support
+    } else {
+        HairpinSupport::Unknown
+    }
+}
+
+async fn probe_udp_hairpin_inner(
+    sock: &tokio::net::UdpSocket,
+    target_addr: SocketAddr,
+    timeout: Duration,
+) -> HairpinSupport {
+    let token: u64 = {
+        let r = rand::random::<u64>();
+        if r == 0 { 1 } else { r }
+    };
+    let pkt1 = crate::udp_stream::build_hole_punch_probe_with_token(rand::random(), token);
+    if sock.send_to(&pkt1, target_addr).await.is_err() {
+        return HairpinSupport::Unsupported;
+    }
+    let start = tokio::time::Instant::now();
+    let total_dur = timeout.clamp(Duration::from_millis(15), Duration::from_millis(250));
+    let deadline = start + total_dur;
+    let retry_at = start + (total_dur / 3).max(Duration::from_millis(10));
+    let mut retried = false;
+    let mut buf = [0u8; 256];
+    loop {
+        let step = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            _ = tokio::time::sleep_until(retry_at), if !retried && retry_at < deadline => Some(Err(())),
+            r = sock.recv_from(&mut buf) => Some(Ok(r)),
+        };
+        match step {
+            None => return HairpinSupport::Unsupported,
+            Some(Err(())) => {
+                retried = true;
+                let pkt2 = crate::udp_stream::build_hole_punch_probe_with_token(rand::random(), token);
+                let _ = sock.send_to(&pkt2, target_addr).await;
+            }
+            Some(Ok(Ok((n, _src)))) => {
+                if let Some(tok) = crate::udp_stream::parse_hole_punch_probe_token(&buf[..n])
+                    && tok == token
+                {
+                    return HairpinSupport::Supported;
+                }
+            }
+            Some(Ok(Err(e)))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.raw_os_error() == Some(10054) =>
+            {
+                continue;
+            }
+            Some(Ok(Err(_))) => return HairpinSupport::Unsupported,
+        }
+    }
+}
+
+/// Actively tests whether our NAT gateway loops UDP datagrams back to `mapped_addr` (hairpinning).
+/// Cached for 120s per `(nic_hash, public_ip)`; returns in `<2ms` when supported, `<=45ms` when not.
+pub async fn probe_udp_hairpin_on_socket(
+    sock: &tokio::net::UdpSocket,
+    mapped_addr: SocketAddr,
+    timeout: Duration,
+) -> HairpinSupport {
+    let IpAddr::V4(v4) = mapped_addr.ip() else {
+        return HairpinSupport::Unknown;
+    };
+    if !crate::portmap::is_routable_wan_ipv4(v4) || mapped_addr.port() == 0 {
+        return HairpinSupport::Unknown;
+    }
+    let cached = cached_hairpin_support_for_ip(mapped_addr.ip());
+    if cached != HairpinSupport::Unknown {
+        return cached;
+    }
+    let support = probe_udp_hairpin_inner(sock, mapped_addr, timeout).await;
+    let cur_nic = crate::discovery::cached_or_compute_local_nic_hash();
+    if let Ok(mut g) = HAIRPIN_CACHE.get_or_init(|| RwLock::new(None)).write() {
+        *g = Some((cur_nic, mapped_addr.ip(), support, Instant::now()));
+    }
+    support
+}
 
 /// Extracts `host:port` (supporting bracketed IPv6 `[::1]:17690`) from a `ws://` / `wss://`
 /// self-hosted relay URL when an explicit UDP/TCP port is present, so `kuku-relay`'s built-in
@@ -937,18 +1331,27 @@ pub async fn discover_stun_on_udp_socket_with_extra(
 }
 
 /// Discovers NAT-mapped `SocketAddr` candidates (including sequential port-stride predictions when
-/// `>= 2` distinct STUN servers reply within a brief `18ms` grace window after the first reply) on
-/// an EXISTING `tokio::net::UdpSocket`.
-pub async fn discover_stun_candidates_on_udp_socket_with_extra(
+/// Probes up to 6 independent STUN servers on an existing UDP socket and produces a structured
+/// [`NatProbeReport`] (fine-grained NAT behavior, signed stride, mapped addresses, and stride
+/// predictions), breaking immediately once `Cone` is confirmed or waiting up to 65ms for a 3rd
+/// observation whenever ports differ so `SymmetricEasyInc/Dec` vs `SymmetricHard` is accurately split.
+pub async fn discover_stun_report_on_udp_socket_with_extra(
     sock: &tokio::net::UdpSocket,
     extra_stun_server: Option<&str>,
     timeout: Duration,
-) -> Vec<SocketAddr> {
+) -> NatProbeReport {
     let prof = crate::net_profile::active_network_profile();
+    let u_preflight = execute_udp_preflight();
+    if u_preflight.state == UdpPreflightState::Blocked {
+        return NatProbeReport {
+            behavior: NatBehaviorKind::Blocked,
+            ..Default::default()
+        };
+    }
     if (!prof.enable_stun_discovery && extra_stun_server.is_none())
-        || !execute_udp_preflight().allows_punch_with_intranet(extra_stun_server.is_some())
+        || !u_preflight.allows_punch_with_intranet(extra_stun_server.is_some())
     {
-        return Vec::new();
+        return NatProbeReport::default();
     }
 
     let mut extra_resolved: Option<SocketAddr> = None;
@@ -988,7 +1391,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
         targets
     };
     if stun_targets.is_empty() {
-        return Vec::new();
+        return NatProbeReport::default();
     }
     let mut sent_reqs: Vec<(SocketAddr, [u8; 12], [u8; 20])> =
         Vec::with_capacity(stun_targets.len().min(6));
@@ -1000,14 +1403,14 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
         }
     }
     if sent_reqs.is_empty() {
-        return Vec::new();
+        return NatProbeReport::default();
     }
     let hard_deadline = tokio::time::Instant::now()
         + timeout.clamp(Duration::from_millis(55), Duration::from_millis(500));
     let retransmit_at = tokio::time::Instant::now() + Duration::from_millis(90);
     let mut retransmitted = false;
     let mut current_deadline = hard_deadline;
-    let mut observed: Vec<(usize, SocketAddr)> = Vec::with_capacity(sent_reqs.len());
+    let mut observed: Vec<(usize, SocketAddr, bool)> = Vec::with_capacity(sent_reqs.len());
     let mut buf = [0u8; 256];
     loop {
         enum StunWaitStep {
@@ -1025,7 +1428,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
             StunWaitStep::Retransmit => {
                 retransmitted = true;
                 for (idx, (addr, _, req)) in sent_reqs.iter().enumerate() {
-                    if !observed.iter().any(|(i, _)| *i == idx) {
+                    if !observed.iter().any(|(i, _, _)| *i == idx) {
                         let _ = sock.send_to(req, *addr).await;
                     }
                 }
@@ -1050,7 +1453,7 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
             && !mapped.ip().is_unspecified()
             && (!mapped.ip().is_loopback() || allow_loopback)
             && mapped.port() > 0
-            && !observed.iter().any(|(i, _)| *i == idx)
+            && !observed.iter().any(|(i, _, _)| *i == idx)
         {
             if let IpAddr::V4(v4) = mapped.ip()
                 && crate::portmap::is_routable_wan_ipv4(v4)
@@ -1061,41 +1464,87 @@ pub async fn discover_stun_candidates_on_udp_socket_with_extra(
                     recorded_at: Instant::now(),
                 });
             }
-            observed.push((idx, mapped));
-            if sent_reqs.len() <= 1 || observed.len() >= 2 {
+            observed.push((idx, mapped, retransmitted));
+            if sent_reqs.len() <= 1 || observed.len() >= 3 {
                 break;
             }
-            // Wait at most 18ms for a 2nd independent STUN observation to detect 5G Symmetric stride
-            current_deadline =
-                hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(18));
+            if observed.len() == 1 {
+                // Wait at most 18ms for a 2nd independent STUN observation (or longer if 1st came very early)
+                current_deadline =
+                    hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(24));
+            } else if observed.len() == 2 {
+                // If both STUN servers match (`Cone`), finish immediately; if ports differ, give up to
+                // 65ms (within hard_deadline) for a 3rd server to verify Inc/Dec stride vs Hard random!
+                if observed[0].1 == observed[1].1 {
+                    break;
+                }
+                current_deadline =
+                    hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(65));
+            }
         }
     }
     if observed.is_empty() {
-        return Vec::new();
+        return NatProbeReport::default();
     }
-    observed.sort_by_key(|(idx, _)| *idx);
-    let mut out: Vec<SocketAddr> = Vec::with_capacity(4);
-    for (_, sa) in &observed {
+    observed.sort_by_key(|(idx, _, _)| *idx);
+    let ordered_addrs: Vec<SocketAddr> = observed.iter().map(|(_, sa, _)| *sa).collect();
+    let mut indexed_for_stride: Vec<(usize, SocketAddr)> = observed
+        .iter()
+        .filter(|(_, _, is_retx)| !*is_retx)
+        .map(|&(idx, sa, _)| (idx, sa))
+        .collect();
+    if indexed_for_stride.len() < 2 {
+        indexed_for_stride = observed.iter().map(|&(idx, sa, _)| (idx, sa)).collect();
+    }
+    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    let local_ips: Vec<IpAddr> = crate::discovery::detect_local_lan_ips(0)
+        .into_iter()
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .collect();
+    let (behavior, stride) =
+        classify_nat_behavior_indexed(&indexed_for_stride, local_port, &local_ips);
+
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(8);
+    for sa in &ordered_addrs {
         if !out.contains(sa) {
             out.push(*sa);
         }
     }
-    if observed.len() >= 2 && observed[0].1.ip() == observed[1].1.ip() {
-        let p0 = i32::from(observed[0].1.port());
-        let p1 = i32::from(observed[1].1.port());
-        let delta = p1 - p0;
-        if delta != 0 && delta.abs() <= 16 {
-            let ip = observed[1].1.ip();
-            let pred = p1 + delta;
-            if (1024..=65535).contains(&pred) {
-                let cand = SocketAddr::new(ip, pred as u16);
-                if !out.contains(&cand) {
-                    out.push(cand);
-                }
+    if stride != 0
+        && let Some(&last_sa) = ordered_addrs.last()
+    {
+        for p in generate_stride_predicted_ports(last_sa.port(), stride, 3) {
+            let cand = SocketAddr::new(last_sa.ip(), p);
+            if !out.contains(&cand) {
+                out.push(cand);
             }
         }
     }
-    out
+    let hairpin = ordered_addrs
+        .first()
+        .map(|sa| cached_hairpin_support_for_ip(sa.ip()))
+        .unwrap_or(HairpinSupport::Unknown);
+    let report = NatProbeReport {
+        behavior,
+        stride,
+        mapped_addrs: out,
+        hairpin,
+    };
+    let cur_nic = crate::discovery::cached_or_compute_local_nic_hash();
+    cache_nat_behavior_report(cur_nic, report.clone());
+    report
+}
+
+/// Probes multiple independent STUN servers (adding at most a brief grace window if
+/// `>= 2` distinct STUN servers reply) on an EXISTING `tokio::net::UdpSocket`.
+pub async fn discover_stun_candidates_on_udp_socket_with_extra(
+    sock: &tokio::net::UdpSocket,
+    extra_stun_server: Option<&str>,
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    discover_stun_report_on_udp_socket_with_extra(sock, extra_stun_server, timeout)
+        .await
+        .mapped_addrs
 }
 
 async fn run_stun_probe_once(
@@ -1371,5 +1820,144 @@ mod tests {
             registered_official_relay_stun_servers()
                 .contains(&format!("relay-hk.kukuvm.com:{}", kuku_proto::RELAY_DEFAULT_NODE_PORT))
         );
+    }
+
+    #[test]
+    fn classify_nat_behavior_distinguishes_open_cone_inc_dec_and_hard() {
+        let pub_ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let lan_ip: IpAddr = "192.168.1.50".parse().unwrap();
+
+        assert_eq!(
+            classify_nat_behavior(&[], 40000, &[lan_ip]),
+            (NatBehaviorKind::Unknown, 0)
+        );
+        assert_eq!(
+            classify_nat_behavior(
+                &[SocketAddr::new(pub_ip, 40000)],
+                40000,
+                &[pub_ip],
+            ),
+            (NatBehaviorKind::OpenInternet, 0)
+        );
+        assert_eq!(
+            classify_nat_behavior(
+                &[
+                    SocketAddr::new(pub_ip, 45123),
+                    SocketAddr::new(pub_ip, 45123),
+                ],
+                40000,
+                &[lan_ip],
+            ),
+            (NatBehaviorKind::Cone, 0)
+        );
+        assert_eq!(
+            classify_nat_behavior(
+                &[
+                    SocketAddr::new(pub_ip, 40000),
+                    SocketAddr::new(pub_ip, 40002),
+                    SocketAddr::new(pub_ip, 40004),
+                ],
+                40000,
+                &[lan_ip],
+            ),
+            (NatBehaviorKind::SymmetricEasyInc, 2)
+        );
+        assert_eq!(
+            classify_nat_behavior(
+                &[
+                    SocketAddr::new(pub_ip, 40010),
+                    SocketAddr::new(pub_ip, 40007),
+                    SocketAddr::new(pub_ip, 40004),
+                ],
+                40000,
+                &[lan_ip],
+            ),
+            (NatBehaviorKind::SymmetricEasyDec, -3)
+        );
+        assert_eq!(
+            classify_nat_behavior(
+                &[
+                    SocketAddr::new(pub_ip, 40000),
+                    SocketAddr::new(pub_ip, 51234),
+                    SocketAddr::new(pub_ip, 21000),
+                ],
+                40000,
+                &[lan_ip],
+            ),
+            (NatBehaviorKind::SymmetricHard, 0)
+        );
+    }
+
+    #[test]
+    fn stride_and_birthday_port_generators_respect_bounds_and_uniqueness() {
+        let inc = generate_stride_predicted_ports(40000, 3, 4);
+        assert!(!inc.is_empty());
+        assert!(inc.contains(&40003));
+        assert!(inc.contains(&40006));
+        let mut inc_unique = std::collections::HashSet::new();
+        for &p in &inc {
+            assert!((1024..=65535).contains(&p));
+            assert!(inc_unique.insert(p));
+        }
+
+        let dec = generate_stride_predicted_ports(40000, -4, 4);
+        assert!(dec.contains(&39996));
+        assert!(dec.contains(&39992));
+        for &p in &dec {
+            assert!((1024..=65535).contains(&p));
+        }
+
+        let low_clamp = generate_stride_predicted_ports(1026, -4, 3);
+        for &p in &low_clamp {
+            assert!((1024..=65535).contains(&p));
+        }
+        let high_clamp = generate_stride_predicted_ports(65533, 5, 3);
+        for &p in &high_clamp {
+            assert!((1024..=65535).contains(&p));
+        }
+
+        let bday = generate_birthday_probe_ports(Some(45000), 192);
+        assert_eq!(bday.len(), 192);
+        let uniq: std::collections::HashSet<u16> = bday.iter().copied().collect();
+        assert_eq!(uniq.len(), 192);
+        assert!(bday.iter().all(|&p| (1024..=65535).contains(&p)));
+    }
+
+    #[tokio::test]
+    async fn probe_udp_hairpin_detects_loopback_support_and_timeout_unsupported() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback udp socket");
+        let self_addr = sock.local_addr().unwrap();
+        assert_eq!(
+            probe_udp_hairpin_inner(&sock, self_addr, Duration::from_millis(80)).await,
+            HairpinSupport::Supported
+        );
+
+        let silent_sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent sink udp socket");
+        let sink_addr = silent_sink.local_addr().unwrap();
+        assert_eq!(
+            probe_udp_hairpin_inner(&sock, sink_addr, Duration::from_millis(35)).await,
+            HairpinSupport::Unsupported
+        );
+    }
+
+    #[test]
+    fn classify_nat_behavior_indexed_handles_probe_gaps_and_min_stride_safely() {
+        let pub_ip: IpAddr = "1.0.0.42".parse().unwrap();
+        let lan_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        // Probe #1 timed out, #0, #2, #3 returned -> delta between #0 and #2 is 2 steps (+4 total = +2/step)
+        let gapped = [
+            (0usize, SocketAddr::new(pub_ip, 40000)),
+            (2usize, SocketAddr::new(pub_ip, 40004)),
+            (3usize, SocketAddr::new(pub_ip, 40006)),
+        ];
+        assert_eq!(
+            classify_nat_behavior_indexed(&gapped, 40000, &[lan_ip]),
+            (NatBehaviorKind::SymmetricEasyInc, 2)
+        );
+        assert!(generate_stride_predicted_ports(40000, i16::MIN, 4).is_empty());
     }
 }

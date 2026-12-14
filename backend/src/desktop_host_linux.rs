@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn fnv1a_str_id(input: &str) -> u64 {
+pub fn fnv1a_str_id(input: &str) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -53,7 +53,7 @@ pub(crate) fn fnv1a_str_id(input: &str) -> u64 {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn is_virtual_connector_name(name: &str) -> bool {
+pub fn is_virtual_connector_name(name: &str) -> bool {
     let up = name.trim().to_ascii_uppercase();
     up.starts_with("VIRTUAL")
         || up.starts_with("DUMMY")
@@ -64,7 +64,7 @@ pub(crate) fn is_virtual_connector_name(name: &str) -> bool {
 /// Parses an `xrandr` geometry token such as `2560x1440+1920+0`, `1920x1080-1920-200`,
 /// or `2560/597x1440/336+0+0` into `(width, height, origin_x, origin_y)`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_xrandr_geometry_token(token: &str) -> Option<(u32, u32, i32, i32)> {
+pub fn parse_xrandr_geometry_token(token: &str) -> Option<(u32, u32, i32, i32)> {
     let clean = token.trim();
     let (w_part, rest_after_x) = clean.split_once('x')?;
     let w_digits = w_part.split('/').next()?;
@@ -130,7 +130,7 @@ fn parse_refresh_rate_from_mode_line(trimmed: &str) -> Option<u32> {
 /// - Sorts deterministically with primary output first, then `(origin_x, origin_y, connector_name)`,
 /// - Assigns stable `display-0`, `display-1`, ... target IDs.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
+pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
     struct RawParsedOutput {
         connector: String,
         width: u32,
@@ -244,7 +244,7 @@ pub(crate) fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
 /// Parses `(connector_name, status_txt, modes_txt)` tuples from `/sys/class/drm/card*-*` into
 /// deterministic side-by-side `DesktopMonitorInfo` entries when `xrandr` / Xlib are unavailable.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<DesktopMonitorInfo> {
+pub fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<DesktopMonitorInfo> {
     let mut connected: Vec<(String, u32, u32, u32)> = Vec::new();
     for (raw_name, status, modes) in entries {
         if !status.trim().eq_ignore_ascii_case("connected") {
@@ -328,7 +328,7 @@ pub(crate) fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> 
 /// Pure binary Netpbm `P6` (`RGB24` / `RGB48`) parser converting `grim -t ppm -` output directly
 /// into tightly packed `RGBA8888` without any PNG/JPEG codec dependency.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if ppm.len() < 11 || &ppm[0..2] != b"P6" || !ppm[2].is_ascii_whitespace() && ppm[2] != b'#' {
         return Err("invalid PPM P6 magic header".into());
     }
@@ -440,7 +440,7 @@ pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), St
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct X11RasterFormat {
+pub struct X11RasterFormat {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
@@ -452,7 +452,7 @@ pub(crate) struct X11RasterFormat {
 /// Converts a strided X11 `ZPixmap` buffer (`32-bpp` `BGRX`/`RGBX`, `24-bpp`, or `16-bpp` `RGB565`)
 /// into tightly packed `RGBA8888` (`alpha = 255`), reusing `dst`'s heap allocation across frames.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn swizzle_bgra_to_rgba_into(
+pub fn swizzle_bgra_to_rgba_into(
     src: &[u8],
     fmt: X11RasterFormat,
     dst: &mut Vec<u8>,
@@ -588,14 +588,14 @@ pub(crate) fn swizzle_bgra_to_rgba_into(
 /// Computes a 64-bit dirty-grid + full-scanline frame digest so unchanged static frames skip
 /// redundant downstream compression while even a 1-pixel terminal cursor blink is detected.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
+pub fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
     let base = super::fast_hash_frame_u64(rgba);
     base ^ ((u64::from(width) << 32) | u64::from(height))
 }
 
 /// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to standard X11 `KeySym` (`<X11/keysymdef.h>`).
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
+pub fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
     let ks = match usage {
         0x04..=0x1D => 0x0061 + u32::from(usage - 0x04), // XK_a .. XK_z
         0x1E..=0x26 => 0x0031 + u32::from(usage - 0x1E), // XK_1 .. XK_9
@@ -669,7 +669,7 @@ pub(crate) fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
 /// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to Linux `<linux/input-event-codes.h>` `KEY_*`
 /// codes for pure-Wayland `ydotool` fallback injection.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
+pub fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
     let ev = match usage {
         0x04 => 30, // KEY_A
         0x05 => 48, // KEY_B
@@ -778,7 +778,7 @@ pub(crate) fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
 /// Maps printable ASCII characters & control chars to `(evdev_keycode, needs_shift)` so
 /// `TextCommit` can inject ASCII text directly through `/dev/uinput` without external tools.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn ascii_char_to_linux_evdev(ch: char) -> Option<(u16, bool)> {
+pub fn ascii_char_to_linux_evdev(ch: char) -> Option<(u16, bool)> {
     let pair = match ch {
         '\n' | '\r' => (28, false),       // KEY_ENTER
         '\t' => (15, false),              // KEY_TAB
@@ -834,7 +834,7 @@ pub(crate) fn ascii_char_to_linux_evdev(ch: char) -> Option<(u16, bool)> {
 /// Maps normalized `0..=65535` monitor-local coordinates onto the compositor's global `0..=65535`
 /// `EV_ABS` (`ABS_X`, `ABS_Y`) desktop bounding box across single- and multi-monitor layouts.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn map_monitor_point_to_uinput_abs(
+pub fn map_monitor_point_to_uinput_abs(
     monitor: &DesktopMonitorInfo,
     all_monitors: &[DesktopMonitorInfo],
     norm_x: i32,
@@ -872,7 +872,7 @@ pub(crate) fn map_monitor_point_to_uinput_abs(
 /// also exports `DISPLAY`), where Wayland capture (`grim`) and `/dev/uinput` are Tier 1 and
 /// XWayland's rootless black root window must never be captured.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn should_prefer_uinput_first(
+pub fn should_prefer_uinput_first(
     xdg_session_type: Option<&str>,
     has_wayland: bool,
     _has_x11: bool,
@@ -893,7 +893,7 @@ pub(crate) fn should_prefer_uinput_first(
 /// Surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok` (i.e. neither XTest, `/dev/uinput`,
 /// nor `ydotool`/`xdotool` is available).
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn format_linux_permission_hint(
+pub fn format_linux_permission_hint(
     has_gui: bool,
     is_wayland: bool,
     _has_x11: bool,
@@ -937,7 +937,7 @@ pub(crate) fn format_linux_permission_hint(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) mod uinput_abi {
+pub mod uinput_abi {
     use super::c_long;
 
     pub const UINPUT_MAX_NAME_SIZE: usize = 80;
@@ -1049,7 +1049,7 @@ pub(crate) mod uinput_abi {
 /// Maps printable ASCII characters & control chars to `(base_x11_keysym, needs_shift)` so
 /// `TextCommit` can inject ASCII text directly through `XTest` even without `xdotool`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn ascii_char_to_x11_keysym(ch: char) -> Option<(u32, bool)> {
+pub fn ascii_char_to_x11_keysym(ch: char) -> Option<(u32, bool)> {
     let pair = match ch {
         '\n' | '\r' => (0xFF0D, false),
         '\t' => (0xFF09, false),
@@ -1098,7 +1098,7 @@ pub(crate) fn ascii_char_to_x11_keysym(ch: char) -> Option<(u32, bool)> {
 /// Maps Xcursor / XFixes cursor names (`xterm`, `hand2`, `sb_h_double_arrow`, `watch`, etc.)
 /// to `CursorShapeKind`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn classify_xfixes_cursor_name(raw_name: &str) -> Option<CursorShapeKind> {
+pub fn classify_xfixes_cursor_name(raw_name: &str) -> Option<CursorShapeKind> {
     let n = raw_name.trim().to_ascii_lowercase();
     if n.is_empty() {
         return None;
@@ -1139,7 +1139,7 @@ pub(crate) fn classify_xfixes_cursor_name(raw_name: &str) -> Option<CursorShapeK
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_loginctl_locked_hint(raw: &str) -> Option<bool> {
+pub fn parse_loginctl_locked_hint(raw: &str) -> Option<bool> {
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -1804,7 +1804,7 @@ fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_hyprctl_monitors_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
+pub fn parse_hyprctl_monitors_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return Vec::new();
     };
@@ -1880,7 +1880,7 @@ pub(crate) fn parse_hyprctl_monitors_json(raw_json: &str) -> Vec<DesktopMonitorI
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
+pub fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return Vec::new();
     };
@@ -4424,7 +4424,7 @@ fn spawn_fire_and_forget(bin: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
     if !dx.is_finite() || !dy.is_finite() {
         return (0, 0);
     }
@@ -4497,7 +4497,7 @@ pub(crate) fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, 
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn validate_linux_sys_power_state(
+pub fn validate_linux_sys_power_state(
     power_state_raw: &str,
     power_disk_raw: Option<&str>,
     hibernate: bool,
@@ -6072,7 +6072,7 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_linux_clipboard_uris(raw: &str, is_gnome_copied_files: bool) -> (bool, Vec<String>) {
+pub fn parse_linux_clipboard_uris(raw: &str, is_gnome_copied_files: bool) -> (bool, Vec<String>) {
     let mut paths = Vec::new();
     let mut is_cut = false;
     for (idx, line) in raw.lines().enumerate() {
@@ -6110,7 +6110,7 @@ pub(crate) fn parse_linux_clipboard_uris(raw: &str, is_gnome_copied_files: bool)
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn encode_file_uri(local_path: &str) -> String {
+pub fn encode_file_uri(local_path: &str) -> String {
     let mut out = String::from("file://");
     for &b in local_path.as_bytes() {
         let keep = b.is_ascii_alphanumeric()
@@ -7099,9 +7099,13 @@ pub fn set_privacy_blackout(enabled: bool) {
     #[cfg(target_os = "linux")]
     {
         if cfg!(test) || !has_x11_env() {
+            if enabled {
+                super::set_blackout_cursor_cloak(false);
+            }
             return;
         }
         if enabled && list_monitors().is_empty() {
+            super::set_blackout_cursor_cloak(false);
             return;
         }
         let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));

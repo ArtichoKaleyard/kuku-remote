@@ -1482,6 +1482,55 @@ pub fn permission_status() -> DesktopPermissionStatus {
     }
 }
 
+pub fn request_screen_capture_tcc_once() {
+    if cfg!(test) {
+        return;
+    }
+    if unsafe { kuku_macos_probe_screen_capture_live() != 0 } {
+        return;
+    }
+    let _ = unsafe { kuku_macos_request_screen_capture() };
+}
+
+fn warn_macos_capture_blocked_throttled(reason: &str) {
+    static LAST_WARN_AT: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let mu = LAST_WARN_AT.get_or_init(|| std::sync::Mutex::new(None));
+    let should_emit = if let Ok(mut g) = mu.lock() {
+        let now = std::time::Instant::now();
+        if g.is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_secs(30)) {
+            *g = Some(now);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if should_emit {
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.capture", reason);
+    }
+}
+
+unsafe fn start_macos_capture_checked(
+    display_id: u32,
+    max_w: u32,
+    max_h: u32,
+    fps: u32,
+    mark_primary: i32,
+) -> i32 {
+    let rc = unsafe { kuku_macos_capture_start_ex(display_id, max_w, max_h, fps, mark_primary) };
+    if rc < 0 {
+        if rc == -4 {
+            request_screen_capture_tcc_once();
+        }
+        warn_macos_capture_blocked_throttled(&format!(
+            "macOS screen capture start failed (display_id={display_id}, rc={rc})"
+        ));
+    }
+    rc
+}
+
 pub fn request_permission(kind: &str) -> bool {
     match kind {
         "screen" | "capture" => {
@@ -1674,7 +1723,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
             let did = m.native_id as u32;
             unsafe {
                 if kuku_macos_capture_is_active_for_display(did) == 0 {
-                    let _ = kuku_macos_capture_start_ex(
+                    let _ = start_macos_capture_checked(
                         did,
                         1920,
                         1200,
@@ -1862,7 +1911,7 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
     for m in &active_mons {
         let did = m.native_id as u32;
         let rc = unsafe {
-            kuku_macos_capture_start_ex(did, 1920, 1200, comp_fps, i32::from(m.is_primary))
+            start_macos_capture_checked(did, 1920, 1200, comp_fps, i32::from(m.is_primary))
         };
         if rc == 0 {
             started_any = true;
@@ -2043,7 +2092,7 @@ fn ensure_capture_alive_if_permitted() {
             } else {
                 60
             };
-            let _ = kuku_macos_capture_start_ex(target_did, 1920, 1200, fps, 1);
+            let _ = start_macos_capture_checked(target_did, 1920, 1200, fps, 1);
             return;
         }
         if kuku_macos_capture_is_active() != 0 || kuku_macos_preflight_screen_capture() == 0 {
@@ -2061,13 +2110,16 @@ fn ensure_capture_alive_if_permitted() {
         } else {
             (CGMainDisplayID(), 60)
         };
-        let _ = kuku_macos_capture_start_ex(did, 1920, 1200, fps, 1);
+        let _ = start_macos_capture_checked(did, 1920, 1200, fps, 1);
     }
 }
 
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     if cfg!(test) {
         return false;
+    }
+    if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
+        request_screen_capture_tcc_once();
     }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
     let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
@@ -2087,7 +2139,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
                 (u64::from(did) << 32) | u64::from(desired_fps),
                 std::sync::atomic::Ordering::Release,
             );
-            return unsafe { kuku_macos_capture_start_ex(did, 1920, 1200, desired_fps, 1) == 0 };
+            return unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) == 0 };
         }
         return false;
     }
@@ -2102,7 +2154,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
         (u64::from(did) << 32) | u64::from(desired_fps),
         std::sync::atomic::Ordering::Release,
     );
-    let rc = unsafe { kuku_macos_capture_start_ex(did, 1920, 1200, desired_fps, 1) };
+    let rc = unsafe { start_macos_capture_checked(did, 1920, 1200, desired_fps, 1) };
     rc == 0
 }
 
@@ -3078,9 +3130,9 @@ pub fn dispatch_input(
                 }
                 TrackpadGestureKind::SwitchSpace => {
                     if *value < -0.05 {
-                        tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL);
+                        tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_LCTRL);
                     } else if *value > 0.05 {
-                        tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL);
+                        tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_LCTRL);
                     }
                 }
                 TrackpadGestureKind::LookupQuickLook => {
@@ -4059,11 +4111,11 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 Ok("triggered macOS Launchpad".into())
             }
             "space_left" => {
-                tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL);
+                tap_macos_combo(0x7B, K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_LCTRL);
                 Ok("switched to previous macOS Space".into())
             }
             "space_right" => {
-                tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL);
+                tap_macos_combo(0x7C, K_CG_EVENT_FLAG_CONTROL | K_CG_NX_DEVICE_LCTRL);
                 Ok("switched to next macOS Space".into())
             }
             "input_source_switch" => {
@@ -4201,6 +4253,11 @@ pub fn set_privacy_blackout(enabled: bool) {
     unsafe {
         kuku_macos_set_privacy_blackout(if enabled { 1 } else { 0 });
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kuku_macos_on_blackout_emergency_exit() {
+    super::force_clear_all_cursor_cloak();
 }
 
 #[cfg(test)]

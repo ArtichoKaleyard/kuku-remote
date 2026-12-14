@@ -1,0 +1,30 @@
+[package]
+name = "kuku-remote-lite"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "Lightweight CPU-rendered KuKu Remote desktop host & management app (Windows 7+ / no WebView2 / Linux no WebKitGTK)"
+
+[[bin]]
+name = "kuku-remote-lite"
+path = "src/main.rs"
+
+[features]
+default = ["h264-decode"]
+h264-decode = ["dep:openh264"]
+community-build = ["kuku-remote-backend/community-build"]
+
+[dependencies]
+kuku-remote-backend = { path = "../backend" }
+kuku-remote.workspace = true
+kuku-proto.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+qrcode = { version = "0.14", default-features = false }
+openh264 = { version = "0.9", optional = true }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }

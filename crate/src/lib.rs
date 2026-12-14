@@ -14,6 +14,7 @@ pub mod frame_ws;
 pub mod h264_vt;
 pub mod mcp_core;
 pub mod net_profile;
+pub mod p2p_config;
 pub mod portmap;
 pub mod preflight;
 pub mod pty;
@@ -73,7 +74,7 @@ pub use client::{
     KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
     RemoteCapturedSnapshot, cancel_pending_auth, current_connect_attempt_id,
     is_current_connect_auto_reconnect, set_auth_pending_notifier, submit_pending_auth,
-    with_auto_reconnect_connect, with_connect_attempt_id,
+    with_auto_reconnect_connect, with_connect_attempt_id, with_relay_transport_override,
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
@@ -90,7 +91,7 @@ pub use cloud::{
     save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
     set_active_cloud_lease, set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey,
     smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
-    smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
+    smart_connect_mesh_node_with_options, smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
     spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
     trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
 };

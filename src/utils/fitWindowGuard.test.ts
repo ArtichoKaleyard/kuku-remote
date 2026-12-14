@@ -1,0 +1,122 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  computeFullscreenTargetDimensions,
+  FitOscillationGuard,
+} from "./fitWindowGuard.ts";
+
+await describe("computeFullscreenTargetDimensions", async () => {
+  await it("normalizes fullscreen viewport height even when a 38px top bar is pinned on 2560x1440", () => {
+    const res = computeFullscreenTargetDimensions({
+      isFullscreen: true,
+      wrapW: 2560,
+      wrapH: 1402,
+      scrW: 2560,
+      scrH: 1440,
+      isCssRotated: false,
+    });
+    assert.deepEqual(res, { width: 2560, height: 1440, needsSettleRetry: false });
+  });
+
+  await it("flags settle retry while fullscreen transition is still animating from windowed size", () => {
+    const res = computeFullscreenTargetDimensions({
+      isFullscreen: true,
+      wrapW: 1600,
+      wrapH: 900,
+      scrW: 2560,
+      scrH: 1440,
+      isCssRotated: false,
+    });
+    assert.deepEqual(res, { width: 2560, height: 1440, needsSettleRetry: true });
+  });
+
+  await it("returns raw wrap dimensions outside fullscreen", () => {
+    const res = computeFullscreenTargetDimensions({
+      isFullscreen: false,
+      wrapW: 1280,
+      wrapH: 720,
+      scrW: 2560,
+      scrH: 1440,
+      isCssRotated: false,
+    });
+    assert.deepEqual(res, { width: 1280, height: 720, needsSettleRetry: false });
+  });
+
+  await it("stops retrying after settleAttempt >= 4 and returns actual secondary-monitor dimensions", () => {
+    const res = computeFullscreenTargetDimensions({
+      isFullscreen: true,
+      wrapW: 1920,
+      wrapH: 1080,
+      scrW: 2560,
+      scrH: 1440,
+      isCssRotated: false,
+      settleAttempt: 4,
+    });
+    assert.deepEqual(res, { width: 1920, height: 1080, needsSettleRetry: false });
+  });
+});
+
+await describe("FitOscillationGuard", async () => {
+  await it("trips when an external app repeatedly reverts 2K back to 1080p", () => {
+    const guard = new FitOscillationGuard();
+    const key = "h1::disp-1";
+
+    guard.recordApplied(key, 2560, 1440, 1_000);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 1_200), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    // First reversion after grace period -> count = 1 (not tripped yet)
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 2_200), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    // KuKu re-applies 2K, external app reverts to 1080p again -> trips circuit breaker
+    guard.recordApplied(key, 2560, 1440, 2_500);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 3_600), {
+      tripped: true,
+      justTripped: true,
+    });
+    assert.equal(guard.isTripped(key), true);
+
+    guard.reset(key);
+    assert.equal(guard.isTripped(key), false);
+  });
+
+  await it("does not trip when allowHiDpi2x is true and host reports 2x framebuffer resolution", () => {
+    const guard = new FitOscillationGuard();
+    const key = "mac-1::display-0";
+
+    guard.recordApplied(key, 1440, 900, 1_000, true);
+    assert.deepEqual(guard.observeHostResolution(key, 2880, 1800, 2_200), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    guard.recordApplied(key, 1440, 900, 2_500, true);
+    assert.deepEqual(guard.observeHostResolution(key, 2880, 1800, 3_600), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+  });
+});

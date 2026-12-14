@@ -26,6 +26,8 @@ export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
 
 export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">;
 
+export type DesktopStageWindowMode = "tabs" | "separate";
+
 export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
 
 export type MobileNativeOrientationCommand =
@@ -91,6 +93,16 @@ export interface StageShortcutPreferences {
   stageFloatingBallEnabled: boolean;
   /** Normalized vertical position ratio (`[0.12, 0.86]`) of the collapsed mobile top HUD edge reveal tab, avoiding `y=0` browser/app close buttons. */
   mobileTopHudRailRatio: number;
+  /** Desktop control window mode: `"tabs"` (Chrome-style multi-tab single window) or `"separate"` (independent window per device). */
+  desktopStageWindowMode: DesktopStageWindowMode;
+  /** Keep the main devices/settings window open independently (`true`), or auto-hide it into a toggle button on the remote control bar (`false`). */
+  desktopSeparateStageWindow: boolean;
+  /** Show bottom prompt banner when files are copied locally or remotely (`true` default; disable permanently via banner button or Settings). */
+  clipboardFilePromptEnabled: boolean;
+  /** Default to enabling host privacy blackout automatically when entering a graphical remote session (`false` default). */
+  defaultPrivacyBlackoutOnConnect: boolean;
+  /** Default to locking the remote host screen when disconnecting a remote session (`false` default). */
+  defaultLockHostOnDisconnect: boolean;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -120,6 +132,11 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   stageTopBarPullTabRatio: 0.5,
   stageFloatingBallEnabled: false,
   mobileTopHudRailRatio: 0.26,
+  desktopStageWindowMode: "tabs",
+  desktopSeparateStageWindow: true,
+  clipboardFilePromptEnabled: true,
+  defaultPrivacyBlackoutOnConnect: false,
+  defaultLockHostOnDisconnect: false,
 };
 
 function getStorageSafe(): Storage | null {
@@ -210,6 +227,16 @@ export function normalizeStageNonLockedTopBarMode(
   fallback: StageNonLockedTopBarMode = DEFAULT_STAGE_SHORTCUT_PREFS.stageTopBarPrevMode
 ): StageNonLockedTopBarMode {
   if (val === "auto" || val === "pinned" || val === "auto_hide") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeDesktopStageWindowMode(
+  val: unknown,
+  fallback: DesktopStageWindowMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
+): DesktopStageWindowMode {
+  if (val === "tabs" || val === "separate") {
     return val;
   }
   return fallback;
@@ -486,6 +513,26 @@ function normalizeStageShortcutPreferences(
       0.86,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileTopHudRailRatio
     ),
+    desktopStageWindowMode: normalizeDesktopStageWindowMode(
+      parsed.desktopStageWindowMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
+    ),
+    desktopSeparateStageWindow:
+      typeof parsed.desktopSeparateStageWindow === "boolean"
+        ? parsed.desktopSeparateStageWindow
+        : DEFAULT_STAGE_SHORTCUT_PREFS.desktopSeparateStageWindow,
+    clipboardFilePromptEnabled:
+      typeof parsed.clipboardFilePromptEnabled === "boolean"
+        ? parsed.clipboardFilePromptEnabled
+        : DEFAULT_STAGE_SHORTCUT_PREFS.clipboardFilePromptEnabled,
+    defaultPrivacyBlackoutOnConnect:
+      typeof parsed.defaultPrivacyBlackoutOnConnect === "boolean"
+        ? parsed.defaultPrivacyBlackoutOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultPrivacyBlackoutOnConnect,
+    defaultLockHostOnDisconnect:
+      typeof parsed.defaultLockHostOnDisconnect === "boolean"
+        ? parsed.defaultLockHostOnDisconnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultLockHostOnDisconnect,
   };
 }
 
@@ -604,6 +651,29 @@ export function saveStageShortcutPreferences(
             current.mobileTopHudRailRatio
           )
         : current.mobileTopHudRailRatio,
+    desktopStageWindowMode:
+      patch.desktopStageWindowMode !== undefined
+        ? normalizeDesktopStageWindowMode(
+            patch.desktopStageWindowMode,
+            current.desktopStageWindowMode
+          )
+        : current.desktopStageWindowMode,
+    desktopSeparateStageWindow:
+      patch.desktopSeparateStageWindow !== undefined
+        ? Boolean(patch.desktopSeparateStageWindow)
+        : current.desktopSeparateStageWindow,
+    clipboardFilePromptEnabled:
+      patch.clipboardFilePromptEnabled !== undefined
+        ? Boolean(patch.clipboardFilePromptEnabled)
+        : current.clipboardFilePromptEnabled,
+    defaultPrivacyBlackoutOnConnect:
+      patch.defaultPrivacyBlackoutOnConnect !== undefined
+        ? Boolean(patch.defaultPrivacyBlackoutOnConnect)
+        : current.defaultPrivacyBlackoutOnConnect,
+    defaultLockHostOnDisconnect:
+      patch.defaultLockHostOnDisconnect !== undefined
+        ? Boolean(patch.defaultLockHostOnDisconnect)
+        : current.defaultLockHostOnDisconnect,
   };
   const storage = getStorageSafe();
   if (storage) {
@@ -859,4 +929,155 @@ export function saveStageDisplayPreferences(
     );
   }
   return resolved;
+}
+
+// ---- Per-Host Remembered Privacy Blackout & Auto-Lock Preferences ----
+
+export interface StageHostPrivacyPreferences {
+  blackoutEnabled?: boolean;
+  lockHostOnExit?: boolean;
+  updatedAtMs: number;
+}
+
+export interface ResolvedHostPrivacyPreferences {
+  blackoutEnabled: boolean;
+  lockHostOnExit: boolean;
+  hasBlackoutOverride: boolean;
+  hasLockOnExitOverride: boolean;
+}
+
+export const STAGE_PRIVACY_PREFS_STORAGE_KEY = "kuku.remote.hostPrivacyPrefs.v1";
+export const STAGE_PRIVACY_PREFS_SYNC_EVENT = "kuku-stage-privacy-prefs-changed";
+const MAX_STAGE_PRIVACY_HOST_ENTRIES = 128;
+
+function normalizeHostPrivacyEntry(raw: unknown): StageHostPrivacyPreferences | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const entry: StageHostPrivacyPreferences = {
+    updatedAtMs:
+      typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs) && obj.updatedAtMs > 0
+        ? Math.round(obj.updatedAtMs)
+        : 0,
+  };
+  if (typeof obj.blackoutEnabled === "boolean") {
+    entry.blackoutEnabled = obj.blackoutEnabled;
+  }
+  if (typeof obj.lockHostOnExit === "boolean") {
+    entry.lockHostOnExit = obj.lockHostOnExit;
+  }
+  if (entry.blackoutEnabled === undefined && entry.lockHostOnExit === undefined) {
+    return null;
+  }
+  return entry;
+}
+
+export function loadHostPrivacyPreferencesMap(): Record<string, StageHostPrivacyPreferences> {
+  const storage = getStorageSafe();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(STAGE_PRIVACY_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, StageHostPrivacyPreferences> = {};
+    for (const [rawHostId, rawEntry] of Object.entries(parsed)) {
+      const hid = rawHostId.trim();
+      if (!hid) continue;
+      const normalized = normalizeHostPrivacyEntry(rawEntry);
+      if (normalized) {
+        result[hid] = normalized;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function resolveHostPrivacyPreferences(
+  hostId?: string | null,
+  globalPrefs?: Pick<
+    StageShortcutPreferences,
+    "defaultPrivacyBlackoutOnConnect" | "defaultLockHostOnDisconnect"
+  >
+): ResolvedHostPrivacyPreferences {
+  const defaultBlackout = Boolean(globalPrefs?.defaultPrivacyBlackoutOnConnect);
+  const defaultLock = Boolean(globalPrefs?.defaultLockHostOnDisconnect);
+  const hid = hostId?.trim() || "";
+  if (!hid) {
+    return {
+      blackoutEnabled: defaultBlackout,
+      lockHostOnExit: defaultLock,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: false,
+    };
+  }
+  const map = loadHostPrivacyPreferencesMap();
+  const entry = map[hid];
+  const hasBlackoutOverride = typeof entry?.blackoutEnabled === "boolean";
+  const hasLockOnExitOverride = typeof entry?.lockHostOnExit === "boolean";
+  return {
+    blackoutEnabled: hasBlackoutOverride ? Boolean(entry?.blackoutEnabled) : defaultBlackout,
+    lockHostOnExit: hasLockOnExitOverride ? Boolean(entry?.lockHostOnExit) : defaultLock,
+    hasBlackoutOverride,
+    hasLockOnExitOverride,
+  };
+}
+
+export function saveHostPrivacyPreference(
+  hostId: string,
+  patch: { blackoutEnabled?: boolean; lockHostOnExit?: boolean },
+  nowMs: number = Date.now()
+): StageHostPrivacyPreferences {
+  const hid = hostId.trim();
+  const safeNow = Number.isFinite(nowMs) ? Math.round(nowMs) : Date.now();
+  const map = loadHostPrivacyPreferencesMap();
+  const existing = (hid ? map[hid] : undefined) ?? { updatedAtMs: safeNow };
+  const nextEntry: StageHostPrivacyPreferences = {
+    ...(typeof existing.blackoutEnabled === "boolean"
+      ? { blackoutEnabled: existing.blackoutEnabled }
+      : {}),
+    ...(typeof existing.lockHostOnExit === "boolean"
+      ? { lockHostOnExit: existing.lockHostOnExit }
+      : {}),
+    ...(typeof patch.blackoutEnabled === "boolean"
+      ? { blackoutEnabled: patch.blackoutEnabled }
+      : {}),
+    ...(typeof patch.lockHostOnExit === "boolean"
+      ? { lockHostOnExit: patch.lockHostOnExit }
+      : {}),
+    updatedAtMs: safeNow,
+  };
+  if (hid) {
+    map[hid] = nextEntry;
+    const entries = Object.entries(map);
+    let nextMap = map;
+    if (entries.length > MAX_STAGE_PRIVACY_HOST_ENTRIES) {
+      entries.sort((a, b) => {
+        if (a[0] === hid) return -1;
+        if (b[0] === hid) return 1;
+        return b[1].updatedAtMs - a[1].updatedAtMs;
+      });
+      nextMap = {};
+      for (const [k, v] of entries.slice(0, MAX_STAGE_PRIVACY_HOST_ENTRIES)) {
+        nextMap[k] = v;
+      }
+    }
+    const storage = getStorageSafe();
+    if (storage) {
+      try {
+        storage.setItem(STAGE_PRIVACY_PREFS_STORAGE_KEY, JSON.stringify(nextMap));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(
+        new CustomEvent(STAGE_PRIVACY_PREFS_SYNC_EVENT, {
+          detail: { hostId: hid, prefs: nextEntry },
+        })
+      );
+    }
+  }
+  return nextEntry;
 }

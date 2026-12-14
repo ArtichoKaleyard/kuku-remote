@@ -3,7 +3,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
-import { capturePointerSafe, copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import {
+  capturePointerSafe,
+  copyTextSafe,
+  getCurrentWindowLabel,
+  isWebControllerRuntime,
+  remoteApi,
+} from "../api/remote";
 import { KrSelect } from "./KrSelect";
 import type {
   AccountSessionView,
@@ -14,8 +20,18 @@ import type {
   RemoteDisplayModesView,
   RemoteHostUpdateStatus,
   RemoteTargetSummary,
+  StageTabDropActionResult,
+  StageTabDropProbeResult,
+  StageTabEntry,
+  StageTabMergeHoverEvent,
+  StageWindowSummary,
   StreamQualityPreset,
 } from "../types/remote";
+import {
+  computeReorderInsertIndex,
+  hasCrossedDragThreshold,
+  shouldDetachDraggedTab,
+} from "../utils/stageTabDrag";
 import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
@@ -65,6 +81,34 @@ export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   account: AccountSessionView | null;
   singleWindowMode: boolean;
+  separateStageWindow?: boolean;
+  mainWindowVisible?: boolean;
+  hosts?: ConnectedHostView[];
+  stageWindowLabel?: string;
+  stageHostTabs?: StageTabEntry[];
+  stageHostActiveIndex?: number;
+  isDedicatedSlotWindow?: boolean;
+  stageMergeHover?: StageTabMergeHoverEvent | null;
+  onSelectHostTab?: (entry: StageTabEntry) => void;
+  onCloseHostTab?: (entry: StageTabEntry) => void;
+  onReorderHostTab?: (fromIndex: number, toIndex: number) => void;
+  onDetachHostTab?: (entry: StageTabEntry, dropX?: number, dropY?: number) => void;
+  onProbeStageTabDrag?: (
+    hostId: string,
+    clientX: number,
+    clientY: number,
+    tabTitle?: string | null
+  ) => Promise<StageTabDropProbeResult>;
+  onCompleteStageTabDrop?: (
+    hostId: string,
+    targetId: string | null,
+    clientX: number,
+    clientY: number,
+    allowDetach: boolean
+  ) => Promise<StageTabDropActionResult>;
+  onCancelStageTabDrag?: () => void;
+  onMergeWindowIntoCurrent?: (windowLabel: string) => void;
+  onMergeAllWindowsIntoCurrent?: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
   isOneToOneFullscreen?: boolean;
@@ -281,6 +325,28 @@ function formatTabTitle(
   });
 }
 
+function isDesktopHostOrTarget(
+  host: ConnectedHostView | null | undefined,
+  target: RemoteTargetSummary | null | undefined
+): boolean {
+  if (target?.capabilities.desktop) return true;
+  const nk = target?.capabilities.node_kind;
+  if (
+    nk === "windows_desktop" ||
+    nk === "mac_os_desktop" ||
+    nk === "linux_desktop" ||
+    nk === "harmony_os_desktop" ||
+    nk === "linux_server"
+  ) {
+    return true;
+  }
+  if (nk === "android_device" || nk === "harmony_os_mobile" || nk === "kuku_vm_instance") {
+    return false;
+  }
+  const plat = (host?.host_platform || "").toLowerCase();
+  return plat.includes("win") || plat.includes("mac") || plat.includes("linux");
+}
+
 // Local toolbar navigation, including both edges of a slider keystroke,
 // belongs to this control rather than the video canvas.
 function containPanelNavigation(event: React.KeyboardEvent) {
@@ -297,6 +363,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     t,
     account,
     singleWindowMode,
+    separateStageWindow = true,
+    mainWindowVisible = false,
+    hosts = [],
+    stageWindowLabel,
+    stageHostTabs = [],
+    stageHostActiveIndex = 0,
+    isDedicatedSlotWindow = false,
+    stageMergeHover = null,
+    onSelectHostTab,
+    onCloseHostTab,
+    onReorderHostTab,
+    onDetachHostTab,
+    onProbeStageTabDrag,
+    onCompleteStageTabDrop,
+    onCancelStageTabDrag,
+    onMergeWindowIntoCurrent,
+    onMergeAllWindowsIntoCurrent,
     isFullscreen,
     onToggleFullscreen,
     isOneToOneFullscreen = false,
@@ -459,6 +542,56 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }>({ active: false, moved: false, startX: 0, startY: 0, startRight: 18, startTop: 88 });
   const sessionStartRef = useRef<number>(Date.now());
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const tabsTrackRef = useRef<HTMLDivElement | null>(null);
+  const [openStageWindows, setOpenStageWindows] = useState<StageWindowSummary[]>([]);
+  const [tabDragUi, setTabDragUi] = useState<{
+    hostId: string;
+    targetId: string;
+    title: string;
+    fromIndex: number;
+    insertIndex: number;
+    curX: number;
+    curY: number;
+    tornOut: boolean;
+    probeResult: StageTabDropProbeResult | null;
+  } | null>(null);
+  const tabDragRef = useRef<{
+    active: boolean;
+    dragging: boolean;
+    pointerId: number;
+    hostId: string;
+    targetId: string;
+    title: string;
+    fromIndex: number;
+    insertIndex: number;
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+    tornOut: boolean;
+    lastProbeAt: number;
+    probeInFlight: boolean;
+    probeResult: StageTabDropProbeResult | null;
+    wasHoveringRemote: boolean;
+  }>({
+    active: false,
+    dragging: false,
+    pointerId: -1,
+    hostId: "",
+    targetId: "",
+    title: "",
+    fromIndex: 0,
+    insertIndex: 0,
+    startX: 0,
+    startY: 0,
+    curX: 0,
+    curY: 0,
+    tornOut: false,
+    lastProbeAt: 0,
+    probeInFlight: false,
+    probeResult: null,
+    wasHoveringRemote: false,
+  });
 
   const isMacClient =
     typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
@@ -950,6 +1083,58 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     };
   }, [openMenu, isOverlayMode, hoverTopOverlay, relativeMouseLocked]);
 
+  useEffect(() => {
+    if (!singleWindowMode || isDedicatedSlotWindow || openMenu !== "switcher") {
+      return;
+    }
+    let cancelled = false;
+    void remoteApi
+      .listOpenStageWindows()
+      .then((list) => {
+        if (!cancelled) {
+          setOpenStageWindows(Array.isArray(list) ? list : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOpenStageWindows([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openMenu, singleWindowMode, isDedicatedSlotWindow, stageHostTabs]);
+
+  useEffect(() => {
+    if (!tabDragUi) return;
+    const onDragKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        tabDragRef.current.active = false;
+        tabDragRef.current.dragging = false;
+        setTabDragUi(null);
+        void onCancelStageTabDrag?.();
+      }
+    };
+    window.addEventListener("keydown", onDragKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onDragKeyDown, true);
+    };
+  }, [tabDragUi, onCancelStageTabDrag]);
+
+  const useHostTabMode = Boolean(
+    singleWindowMode && !isDedicatedSlotWindow && stageHostTabs.length >= 1
+  );
+  const currentWindowLabel = stageWindowLabel || getCurrentWindowLabel();
+  const otherStageWindows = openStageWindows.filter(
+    (w) => w.windowLabel && w.windowLabel !== currentWindowLabel
+  );
+  const safeHostTabActiveIndex =
+    stageHostTabs.length > 0
+      ? Math.max(0, Math.min(stageHostTabs.length - 1, stageHostActiveIndex))
+      : 0;
+
   const tabs: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = (() => {
     if (!activeHost) return [];
     if (activeHost.targets.length > 0) {
@@ -1132,7 +1317,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         `${host.host_name} · ${targetLabel}`,
         undefined,
         undefined,
-        true
+        true,
+        false
       )
       .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
   };
@@ -1399,8 +1585,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           <div className="kr-pro-topbar-left">
             <Button variant="ghost" size="xs"
               type="button"
-              className="kr-pro-user-chip"
-              title={t("stage.proBackToDevicesTitle")}
+              className={`kr-pro-user-chip${
+                singleWindowMode && !separateStageWindow && mainWindowVisible
+                  ? " is-console-open"
+                  : ""
+              }`}
+              title={
+                singleWindowMode && !separateStageWindow
+                  ? mainWindowVisible
+                    ? t("stage.proHideMainConsoleTitle")
+                    : t("stage.proToggleMainConsoleTitle")
+                  : t("stage.proBackToDevicesTitle")
+              }
+              aria-pressed={
+                singleWindowMode && !separateStageWindow ? mainWindowVisible : undefined
+              }
               onClick={onBackToDevices}
             >
               {!singleWindowMode && (
@@ -1417,6 +1616,22 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <polyline points="15 18 9 12 15 6" />
                 </svg>
               )}
+              {singleWindowMode && !separateStageWindow && (
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                  <line x1="9" y1="4" x2="9" y2="20" />
+                </svg>
+              )}
               <span className="kr-pro-user-chip-text">{controllerLabel}</span>
               <span className="kr-pro-brand-dot" aria-hidden="true">
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
@@ -1425,9 +1640,331 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               </span>
             </Button>
 
-            {/* Browser-style Display Tabs */}
-            <div className="kr-pro-tabs-track" role="tablist">
-              {tabs.map(({ host, target }) => {
+            {/* Browser-style Display Tabs / Chrome-style Multi-Host Tabs */}
+            <div
+              ref={tabsTrackRef}
+              className="kr-pro-tabs-track"
+              role="tablist"
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              {useHostTabMode
+                ? stageHostTabs.map((entry, idx) => {
+                    const matchedHost =
+                      hosts.find((h) => h.host_id === entry.hostId) ??
+                      (activeHost?.host_id === entry.hostId ? activeHost : null);
+                    const matchedTarget =
+                      matchedHost?.targets.find((tg) => tg.id === entry.targetId) ??
+                      (activeHost?.host_id === entry.hostId && activeTarget?.id === entry.targetId
+                        ? activeTarget
+                        : null) ??
+                      matchedHost?.targets[0] ??
+                      null;
+                    const isSelected = idx === safeHostTabActiveIndex;
+                    const tabDesktop = isDesktopHostOrTarget(matchedHost, matchedTarget);
+                    const hostName =
+                      matchedHost?.host_name?.trim() ||
+                      entry.title.split(" · ")[0]?.trim() ||
+                      entry.hostId;
+                    const showDisplayBadge = Boolean(
+                      matchedHost && matchedHost.targets.length > 1 && matchedTarget
+                    );
+                    const displayBadge =
+                      showDisplayBadge && matchedTarget
+                        ? formatDisplayShortName(t, matchedTarget)
+                        : "";
+                    const fullTabTitle = displayBadge ? `${hostName} (${displayBadge})` : hostName;
+                    const statusTone: "green" | "amber" | "red" = matchedHost?.connected
+                      ? isSelected && streamStale
+                        ? "amber"
+                        : "green"
+                      : matchedHost && !matchedHost.connected
+                      ? "red"
+                      : "amber";
+                    const showDetachBtn = stageHostTabs.length > 1;
+                    const isDraggedTab = Boolean(tabDragUi && tabDragUi.fromIndex === idx);
+                    const isDropBefore = Boolean(
+                      tabDragUi &&
+                        !tabDragUi.tornOut &&
+                        tabDragUi.insertIndex !== tabDragUi.fromIndex &&
+                        tabDragUi.insertIndex < tabDragUi.fromIndex &&
+                        tabDragUi.insertIndex === idx
+                    );
+                    const isDropAfter = Boolean(
+                      tabDragUi &&
+                        !tabDragUi.tornOut &&
+                        tabDragUi.insertIndex !== tabDragUi.fromIndex &&
+                        tabDragUi.insertIndex > tabDragUi.fromIndex &&
+                        tabDragUi.insertIndex === idx
+                    );
+                    return (
+                      <div
+                        key={`${entry.hostId}:${idx}`}
+                        data-stage-tab-idx={idx}
+                        role="tab"
+                        aria-selected={isSelected}
+                        title={fullTabTitle}
+                        className={`kr-pro-tab kr-pro-host-tab${isSelected ? " active" : ""}${
+                          isDraggedTab ? " is-dragging" : ""
+                        }${isDropBefore ? " is-drop-before" : ""}${
+                          isDropAfter ? " is-drop-after" : ""
+                        }`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          if (e.pointerType === "mouse" && e.button !== 0) return;
+                          const targetEl = e.target as HTMLElement | null;
+                          if (targetEl?.closest(".kr-pro-tab-close, .kr-pro-tab-detach")) {
+                            return;
+                          }
+                          e.preventDefault();
+                          capturePointerSafe(e.currentTarget, e.pointerId);
+                          tabDragRef.current = {
+                            active: true,
+                            dragging: false,
+                            pointerId: e.pointerId,
+                            hostId: entry.hostId,
+                            targetId: entry.targetId,
+                            title: fullTabTitle,
+                            fromIndex: idx,
+                            insertIndex: idx,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            curX: e.clientX,
+                            curY: e.clientY,
+                            tornOut: false,
+                            lastProbeAt: 0,
+                            probeInFlight: false,
+                            probeResult: null,
+                            wasHoveringRemote: false,
+                          };
+                        }}
+                        onPointerMove={(e) => {
+                          const g = tabDragRef.current;
+                          if (!g.active || g.pointerId !== e.pointerId) return;
+                          g.curX = e.clientX;
+                          g.curY = e.clientY;
+                          if (!g.dragging) {
+                            if (!hasCrossedDragThreshold(g.startX, g.startY, e.clientX, e.clientY)) {
+                              return;
+                            }
+                            g.dragging = true;
+                          }
+                          const trackEl = tabsTrackRef.current;
+                          const trackRect = trackEl?.getBoundingClientRect() ?? null;
+                          const tornOut = shouldDetachDraggedTab({
+                            startX: g.startX,
+                            startY: g.startY,
+                            curX: e.clientX,
+                            curY: e.clientY,
+                            trackRect,
+                          });
+                          g.tornOut = tornOut;
+                          if (!tornOut) {
+                            if (g.wasHoveringRemote) {
+                              g.wasHoveringRemote = false;
+                              g.probeResult = null;
+                              void onCancelStageTabDrag?.();
+                            }
+                            const tabNodes = trackEl
+                              ? Array.from(
+                                  trackEl.querySelectorAll<HTMLElement>("[data-stage-tab-idx]")
+                                )
+                              : [];
+                            const rects = tabNodes.map((node) => node.getBoundingClientRect());
+                            g.insertIndex = computeReorderInsertIndex(
+                              e.clientX,
+                              rects,
+                              g.fromIndex
+                            );
+                          } else {
+                            g.wasHoveringRemote = true;
+                            const now = performance.now();
+                            if (
+                              onProbeStageTabDrag &&
+                              !g.probeInFlight &&
+                              now - g.lastProbeAt >= 40
+                            ) {
+                              g.lastProbeAt = now;
+                              g.probeInFlight = true;
+                              void onProbeStageTabDrag(g.hostId, e.clientX, e.clientY, g.title)
+                                .then((res) => {
+                                  if (
+                                    tabDragRef.current.active &&
+                                    tabDragRef.current.pointerId === g.pointerId
+                                  ) {
+                                    tabDragRef.current.probeResult = res;
+                                    setTabDragUi((prev) =>
+                                      prev ? { ...prev, probeResult: res } : prev
+                                    );
+                                  }
+                                })
+                                .catch(() => {})
+                                .finally(() => {
+                                  tabDragRef.current.probeInFlight = false;
+                                });
+                            }
+                          }
+                          setTabDragUi({
+                            hostId: g.hostId,
+                            targetId: g.targetId,
+                            title: g.title,
+                            fromIndex: g.fromIndex,
+                            insertIndex: g.insertIndex,
+                            curX: g.curX,
+                            curY: g.curY,
+                            tornOut: g.tornOut,
+                            probeResult: g.probeResult,
+                          });
+                        }}
+                        onPointerUp={(e) => {
+                          const g = tabDragRef.current;
+                          if (!g.active || g.pointerId !== e.pointerId) return;
+                          g.active = false;
+                          const wasDragging = g.dragging;
+                          const wasTornOut = g.tornOut;
+                          const fromIdx = g.fromIndex;
+                          const insertIdx = g.insertIndex;
+                          const hostId = g.hostId;
+                          const targetId = g.targetId;
+                          g.dragging = false;
+                          setTabDragUi(null);
+                          try {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          } catch {
+                            // ignore
+                          }
+                          if (!wasDragging) {
+                            onSelectHostTab?.(entry);
+                            return;
+                          }
+                          if (!wasTornOut) {
+                            if (g.wasHoveringRemote) {
+                              void onCancelStageTabDrag?.();
+                            }
+                            if (insertIdx !== fromIdx) {
+                              onReorderHostTab?.(fromIdx, insertIdx);
+                            }
+                          } else {
+                            void onCompleteStageTabDrop?.(
+                              hostId,
+                              targetId,
+                              e.clientX,
+                              e.clientY,
+                              stageHostTabs.length > 1
+                            );
+                          }
+                        }}
+                        onPointerCancel={() => {
+                          const g = tabDragRef.current;
+                          if (!g.active) return;
+                          g.active = false;
+                          g.dragging = false;
+                          setTabDragUi(null);
+                          void onCancelStageTabDrag?.();
+                        }}
+                      >
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          type="button"
+                          className="kr-pro-tab-main"
+                          onClick={(e) => {
+                            if (e.detail === 0) {
+                              onSelectHostTab?.(entry);
+                            }
+                          }}
+                        >
+                          <span
+                            className={`kr-pro-tab-status-dot ${statusTone}`}
+                            aria-hidden="true"
+                          />
+                          {tabDesktop ? (
+                            <svg
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              style={{ flexShrink: 0, opacity: 0.78 }}
+                            >
+                              <rect x="2.5" y="4" width="19" height="13" rx="2" />
+                              <line x1="8" y1="20" x2="16" y2="20" />
+                              <line x1="12" y1="17" x2="12" y2="20" />
+                            </svg>
+                          ) : (
+                            <svg
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              style={{ flexShrink: 0, opacity: 0.78 }}
+                            >
+                              <rect x="6" y="2.5" width="12" height="19" rx="2.2" />
+                              <line x1="10" y1="18.5" x2="14" y2="18.5" />
+                            </svg>
+                          )}
+                          <span className="kr-pro-tab-title">{hostName}</span>
+                          {displayBadge && (
+                            <span className="kr-pro-tab-disp-badge">{displayBadge}</span>
+                          )}
+                        </Button>
+                        {showDetachBtn && (
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            type="button"
+                            className="kr-pro-tab-close kr-pro-tab-detach"
+                            title={t("stage.detachTabToWindowTitle")}
+                            aria-label={t("stage.detachTabToWindowTitle")}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDetachHostTab?.(entry);
+                            }}
+                          >
+                            <span style={{ fontSize: 10.5, lineHeight: 1, fontWeight: 700 }}>↗</span>
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          type="button"
+                          className="kr-pro-tab-close"
+                          title={t("stage.proCloseTabTitle")}
+                          aria-label={t("stage.proCloseTabTitle")}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCloseHostTab?.(entry);
+                          }}
+                        >
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                          >
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                          </svg>
+                        </Button>
+                      </div>
+                    );
+                  })
+                : tabs.map(({ host, target }) => {
                 const isSelected =
                   activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
                 const tabDesktop = Boolean(
@@ -1608,6 +2145,59 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
               {openMenu === "switcher" && (
                 <div className="kr-pro-popover" style={{ left: 0, top: 34, minWidth: 268 }}>
+                  {singleWindowMode && !isDedicatedSlotWindow && otherStageWindows.length > 0 && (
+                    <>
+                      <div className="kr-pro-popover-section-title">
+                        {t("stage.mergeWindowsSectionTitle")}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 6 }}>
+                        <Button
+                          variant="default"
+                          size="sm"
+                          type="button"
+                          className="kr-btn primary"
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%" }}
+                          onClick={() => {
+                            setOpenMenu("none");
+                            onMergeAllWindowsIntoCurrent?.();
+                          }}
+                        >
+                          <span>
+                            {t("stage.mergeAllWindowsBtn", { count: otherStageWindows.length })}
+                          </span>
+                        </Button>
+                        {otherStageWindows.map((win) => (
+                          <Button
+                            key={win.windowLabel}
+                            variant="ghost"
+                            size="xs"
+                            type="button"
+                            className="kr-pro-menu-item"
+                            onClick={() => {
+                              setOpenMenu("none");
+                              onMergeWindowIntoCurrent?.(win.windowLabel);
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {win.activeTitle || win.windowLabel}
+                            </span>
+                            <span style={{ fontSize: 11, opacity: 0.72, flexShrink: 0 }}>
+                              {win.tabs.length > 1
+                                ? t("stage.mergeWindowTabCount", { count: win.tabs.length })
+                                : t("stage.mergeWindowIntoHereBtn")}
+                            </span>
+                          </Button>
+                        ))}
+                      </div>
+                      <div className="kr-pro-divider" />
+                    </>
+                  )}
                   <div className="kr-pro-popover-section-title">
                     {t("stage.proSwitchTargetTitle")}
                   </div>
@@ -3792,6 +4382,41 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         </header>
       </div>
 
+      {stageMergeHover?.active && (
+        <div className="kr-tab-merge-dropzone" aria-live="polite">
+          <span className="kr-tab-merge-dropzone-pill">
+            {t("stage.tabMergeHoverBanner", {
+              title: stageMergeHover.title || stageMergeHover.hostId || "",
+            })}
+          </span>
+        </div>
+      )}
+
+      {tabDragUi && tabDragUi.tornOut && (
+        <div
+          className={`kr-tab-drag-ghost${
+            tabDragUi.probeResult?.targetWindowLabel ? " has-merge-target" : ""
+          }`}
+          style={{
+            left: Math.min(Math.max(8, tabDragUi.curX + 12), Math.max(8, viewportSize.w - 248)),
+            top: Math.min(Math.max(8, tabDragUi.curY + 12), Math.max(8, viewportSize.h - 56)),
+          }}
+        >
+          <span className="kr-tab-drag-ghost-title">{tabDragUi.title}</span>
+          <span className="kr-tab-drag-ghost-hint">
+            {tabDragUi.probeResult?.targetWindowLabel
+              ? t("stage.tabDragDropMergeHint", {
+                  target:
+                    tabDragUi.probeResult.targetWindowTitle ||
+                    tabDragUi.probeResult.targetWindowLabel,
+                })
+              : stageHostTabs.length > 1
+              ? t("stage.tabDragDropDetachHint")
+              : t("stage.tabDragOnlyOneHint")}
+          </span>
+        </div>
+      )}
+
       {/* KuKu Pro ViewMode Floating Top Bar (`ViewModeToolbarView`, §5.4) */}
       {viewOnlyMode && !viewBarHidden && activeHost && activeTarget && (
         <div
@@ -3843,6 +4468,33 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         >
           {floatingBallExpanded && (
             <div className="kr-pro-fb-bar">
+              {useHostTabMode &&
+                stageHostTabs.length > 1 &&
+                stageHostTabs.map((entry, idx) => {
+                  const matchedHost =
+                    hosts.find((h) => h.host_id === entry.hostId) ??
+                    (activeHost?.host_id === entry.hostId ? activeHost : null);
+                  const shortLabel =
+                    matchedHost?.host_name?.trim() ||
+                    entry.title.split(" · ")[0]?.trim() ||
+                    entry.hostId;
+                  const active = idx === safeHostTabActiveIndex;
+                  return (
+                    <Button
+                      key={`fb-tab:${entry.hostId}:${idx}`}
+                      variant="ghost"
+                      size="xs"
+                      type="button"
+                      className={`kr-pro-fb-item${active ? " active" : ""}`}
+                      onClick={() => {
+                        setFloatingBallExpanded(false);
+                        onSelectHostTab?.(entry);
+                      }}
+                    >
+                      <span>{shortLabel}</span>
+                    </Button>
+                  );
+                })}
               {isLockedHidden ? (
                 <Button variant="ghost" size="xs"
                   type="button"

@@ -229,7 +229,7 @@ pub async fn start_desktop_qr_challenge(
     let expires_at_ms = now + 180_000;
     let device_name = crate::resolve_local_device_name(&state.data_dir);
     let os_label = current_os_label().to_owned();
-    let node_kind = crate::commands::current_node_kind();
+    let node_kind = crate::ops::current_node_kind();
 
     // Try creating a Cloud-relayed QR ticket first (skip binding an ephemeral LAN TCP listener when
     // Compact QR v2 succeeds, and fall back gracefully to LAN v1 if offline or older server).
@@ -617,7 +617,7 @@ pub async fn poll_desktop_qr_challenge(
             && let Some(prev) = g.take() {
                 let _ = prev.shutdown_tx.send(true);
             }
-        let session = crate::commands::activate_logged_in_session(
+        let session = crate::ops::activate_logged_in_session(
             state,
             login_resp,
             login_cloud_url,
@@ -796,7 +796,7 @@ async fn try_refresh_qr_access_token(
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
-    crate::commands::persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    crate::ops::persist_account_respecting_trust_mode(&state.data_dir, &updated);
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "qr.login",

@@ -1457,6 +1457,32 @@ impl HostUdpSessionSlot {
 static ACTIVE_HOST_UDP_MUX: std::sync::OnceLock<std::sync::RwLock<Option<Weak<HostUdpMux>>>> =
     std::sync::OnceLock::new();
 
+/// Returns a strong handle to the currently active `HostUdpMux`, if bound.
+pub fn active_host_udp_mux() -> Option<Arc<HostUdpMux>> {
+    ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+}
+
+/// Returns `(NatBehaviorKind, signed_stride)` observed on the active `HostUdpMux`, if cached.
+pub fn active_host_nat_behavior() -> (crate::preflight::NatBehaviorKind, i16) {
+    active_host_udp_mux()
+        .map(|m| m.cached_nat_behavior())
+        .unwrap_or_else(|| {
+            crate::preflight::cached_nat_behavior_report()
+                .map(|r| (r.behavior, r.stride))
+                .unwrap_or((crate::preflight::NatBehaviorKind::Unknown, 0))
+        })
+}
+
+/// Returns cached hairpin support for the host's public WAN IPv4, if known.
+pub fn active_host_hairpin_support() -> crate::preflight::HairpinSupport {
+    cached_host_wan_ipv4()
+        .map(|v4| crate::preflight::cached_hairpin_support_for_ip(std::net::IpAddr::V4(v4)))
+        .unwrap_or(crate::preflight::HairpinSupport::Unknown)
+}
+
 /// Non-blocking 0ms read of the active `HostUdpMux`'s cached public WAN IPv4 (if any).
 pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
     let mux = ACTIVE_HOST_UDP_MUX
@@ -1513,19 +1539,77 @@ pub fn active_host_punch_towards_with_options(peer_addrs: &[String], allow_loopb
     active_host_punch_towards_with_token(peer_addrs, allow_loopback, 0);
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeerNatHint {
+    pub behavior: crate::preflight::NatBehaviorKind,
+    pub stride: i16,
+    pub hairpin: crate::preflight::HairpinSupport,
+}
+
+static HOST_BIRTHDAY_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static HOST_BIRTHDAY_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static HOST_LAST_BIRTHDAY_MS: AtomicU64 = AtomicU64::new(0);
+const HOST_BIRTHDAY_COOLDOWN_MS: u64 = 5_000;
+
+struct HostBirthdayFlightGuard;
+impl Drop for HostBirthdayFlightGuard {
+    fn drop(&mut self) {
+        HOST_BIRTHDAY_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn try_claim_host_birthday_flight() -> Option<HostBirthdayFlightGuard> {
+    let now_ms = HOST_BIRTHDAY_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last_ms = HOST_LAST_BIRTHDAY_MS.load(Ordering::Acquire);
+    if last_ms > 0 && now_ms.saturating_sub(last_ms) < HOST_BIRTHDAY_COOLDOWN_MS {
+        return None;
+    }
+    HOST_BIRTHDAY_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    HOST_LAST_BIRTHDAY_MS.store(now_ms, Ordering::Release);
+    Some(HostBirthdayFlightGuard)
+}
+
 pub fn active_host_punch_towards_with_token(
     peer_addrs: &[String],
     allow_loopback: bool,
     punch_token: u64,
 ) {
-    let mux = ACTIVE_HOST_UDP_MUX
-        .get()
-        .and_then(|lk| lk.read().ok())
-        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
-    if let Some(mux) = mux {
-        mux.punch_towards_peer_addrs_with_token(peer_addrs, allow_loopback, punch_token);
+    active_host_punch_towards_with_nat_hint(
+        peer_addrs,
+        allow_loopback,
+        punch_token,
+        PeerNatHint::default(),
+    );
+}
+
+pub fn active_host_punch_towards_with_nat_hint(
+    peer_addrs: &[String],
+    allow_loopback: bool,
+    punch_token: u64,
+    peer_hint: PeerNatHint,
+) {
+    if let Some(mux) = active_host_udp_mux() {
+        mux.punch_towards_peer_addrs_with_nat_hint(
+            peer_addrs,
+            allow_loopback,
+            punch_token,
+            peer_hint,
+        );
     }
 }
+
+type OutboundHandshakeIpMap =
+    Mutex<HashMap<std::net::IpAddr, Vec<(u64, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>)>>>;
+type CachedNatBehaviorSlot = Mutex<Option<(crate::preflight::NatBehaviorKind, i16, Instant)>>;
+static NEXT_HANDSHAKE_REG_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLIENT_STREAM_REG_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Shared UDP listener multiplexor bound alongside `KrpHostServer` on LAN or outbound to `kuku-relay`.
 pub struct HostUdpMux {
@@ -1541,7 +1625,13 @@ pub struct HostUdpMux {
     sessions: Mutex<HashMap<u64, Arc<HostUdpSessionSlot>>>,
     stream_acceptor: Option<Arc<crate::udp_stream::HostUdpStreamAcceptor>>,
     stun_waiters: Mutex<Vec<([u8; 12], tokio::sync::oneshot::Sender<SocketAddr>)>>,
+    outbound_punch_waiters: Mutex<HashMap<u64, mpsc::UnboundedSender<SocketAddr>>>,
+    #[allow(clippy::type_complexity)]
+    outbound_client_streams: Mutex<HashMap<SocketAddr, (u64, mpsc::UnboundedSender<Vec<u8>>)>>,
+    outbound_handshake_ips: OutboundHandshakeIpMap,
+    birthday_peer_sockets: Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>,
     cached_wan_udp: Mutex<Option<(Vec<String>, Instant)>>,
+    cached_nat_behavior: CachedNatBehaviorSlot,
     wan_probe_singleflight: tokio::sync::Mutex<()>,
 }
 
@@ -1743,7 +1833,9 @@ pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
     // Mark DSCP AF41 (`0x88`) so OS & Wi-Fi 802.11e WMM place KuKu media in the low-latency `AC_VI` queue
-    let _ = sock_ref.set_tos_v4(0x88);
+    if !crate::p2p_config::is_relay_dscp_disabled() {
+        let _ = sock_ref.set_tos_v4(0x88);
+    }
 }
 
 fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
@@ -1822,11 +1914,22 @@ impl HostUdpMux {
     }
 
     async fn send_datagram(&self, dgram: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
-        self.prepare_outbound_route(addr);
-        let sock = if addr.is_ipv6() {
-            self.socket_v6.as_ref().unwrap_or(&self.socket)
+        let birthday_sock = self
+            .birthday_peer_sockets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&addr).cloned());
+        let sock_ref: Arc<UdpSocket>;
+        let sock = if let Some(bs) = birthday_sock {
+            sock_ref = bs;
+            &sock_ref
         } else {
-            &self.socket
+            self.prepare_outbound_route(addr);
+            if addr.is_ipv6() {
+                self.socket_v6.as_ref().unwrap_or(&self.socket)
+            } else {
+                &self.socket
+            }
         };
         let res = match sock.try_send_to(dgram, addr) {
             Ok(n) => Ok(n),
@@ -1902,7 +2005,12 @@ impl HostUdpMux {
             sessions: Mutex::new(HashMap::new()),
             stream_acceptor: Some(acceptor),
             stun_waiters: Mutex::new(Vec::new()),
+            outbound_punch_waiters: Mutex::new(HashMap::new()),
+            outbound_client_streams: Mutex::new(HashMap::new()),
+            outbound_handshake_ips: Mutex::new(HashMap::new()),
+            birthday_peer_sockets: Mutex::new(HashMap::new()),
             cached_wan_udp: Mutex::new(None),
+            cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
         Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
@@ -2051,20 +2159,23 @@ impl HostUdpMux {
         }
 
         let mut waiter_set = tokio::task::JoinSet::new();
-        for (_, rx) in rx_chans {
+        for (idx, (_, rx)) in rx_chans.into_iter().enumerate() {
             let wait_dur = timeout.clamp(Duration::from_millis(55), Duration::from_millis(250));
-            waiter_set.spawn(async move { tokio::time::timeout(wait_dur, rx).await.ok()?.ok() });
+            waiter_set.spawn(async move {
+                let mapped = tokio::time::timeout(wait_dur, rx).await.ok()?.ok()?;
+                Some((idx, mapped))
+            });
         }
-        let mut observed: Vec<SocketAddr> = Vec::new();
+        let mut observed: Vec<(usize, SocketAddr)> = Vec::new();
         while let Some(joined) = waiter_set.join_next().await {
-            if let Ok(Some(mapped)) = joined
+            if let Ok(Some((idx, mapped))) = joined
                 && let std::net::IpAddr::V4(v4) = mapped.ip()
                 && mapped.port() > 0
                 && !crate::ws::is_fake_tun_ipv4(mapped.ip())
                 && (crate::portmap::is_routable_wan_ipv4(v4)
                     || (allow_private_intranet && !v4.is_unspecified() && (!v4.is_loopback() || allow_loopback)))
             {
-                observed.push(mapped);
+                observed.push((idx, mapped));
             }
         }
         if let Ok(mut w) = self.stun_waiters.lock() {
@@ -2078,32 +2189,54 @@ impl HostUdpMux {
             }
             return Vec::new();
         }
+        observed.sort_by_key(|(idx, _)| *idx);
+        let ordered: Vec<SocketAddr> = observed.iter().map(|(_, sa)| *sa).collect();
+
+        let local_ips: Vec<std::net::IpAddr> = crate::discovery::detect_local_lan_ips(0)
+            .into_iter()
+            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            .collect();
+        let (nat_behavior, stride) = crate::preflight::classify_nat_behavior_indexed(
+            &observed,
+            self.local_port,
+            &local_ips,
+        );
+        if !bypass_public_cache {
+            if let Ok(mut g) = self.cached_nat_behavior.lock() {
+                *g = Some((nat_behavior, stride, Instant::now()));
+            }
+            let nic_hash = crate::discovery::cached_or_compute_local_nic_hash();
+            crate::preflight::cache_nat_behavior_report(
+                nic_hash,
+                crate::preflight::NatProbeReport {
+                    behavior: nat_behavior,
+                    stride,
+                    mapped_addrs: ordered.clone(),
+                    hairpin: ordered
+                        .first()
+                        .map(|sa| crate::preflight::cached_hairpin_support_for_ip(sa.ip()))
+                        .unwrap_or(crate::preflight::HairpinSupport::Unknown),
+                },
+            );
+        }
 
         let mut out: Vec<String> = Vec::new();
-        for addr in &observed {
+        for addr in &ordered {
             let u = format!("udp://{addr}");
             if !out.contains(&u) {
                 out.push(u);
             }
         }
-        // Sequential Port-Stride Prediction for predictable-stride Symmetric NATs:
-        // When >= 2 distinct STUN servers observe the same public IPv4 with sequential port stride
-        // `1 <= |delta| <= 16`, predict the next 2 external ports (`last + delta`, `last + 2*delta`)!
-        if observed.len() >= 2 && observed[0].ip() == observed[1].ip() {
-            let p0 = i32::from(observed[0].port());
-            let p1 = i32::from(observed[1].port());
-            let delta = p1 - p0;
-            if delta != 0 && delta.abs() <= 16 {
-                let ip = observed[1].ip();
-                let base_p = i32::from(observed.last().unwrap().port());
-                for step in [1i32, 2i32] {
-                    let pred = base_p + delta * step;
-                    if (1024..=65535).contains(&pred) {
-                        let cand = format!("udp://{ip}:{pred}");
-                        if !out.contains(&cand) {
-                            out.push(cand);
-                        }
-                    }
+        // Sequential Port-Stride Prediction for predictable-stride Symmetric NATs (`SymmetricEasyInc/Dec`):
+        // Using true send-ordered STUN observations prevents arrival-race sign inversion.
+        if stride != 0
+            && let Some(&last_sa) = ordered.last()
+        {
+            let ip = last_sa.ip();
+            for pred in crate::preflight::generate_stride_predicted_ports(last_sa.port(), stride, 3) {
+                let cand = format!("udp://{ip}:{pred}");
+                if !out.contains(&cand) {
+                    out.push(cand);
                 }
             }
         }
@@ -2114,6 +2247,18 @@ impl HostUdpMux {
             *g = Some((out.clone(), Instant::now()));
         }
         out
+    }
+
+    pub fn cached_nat_behavior(&self) -> (crate::preflight::NatBehaviorKind, i16) {
+        if let Ok(g) = self.cached_nat_behavior.lock()
+            && let Some((behavior, stride, ts)) = *g
+            && ts.elapsed() < Duration::from_secs(180)
+        {
+            return (behavior, stride);
+        }
+        crate::preflight::cached_nat_behavior_report()
+            .map(|r| (r.behavior, r.stride))
+            .unwrap_or((crate::preflight::NatBehaviorKind::Unknown, 0))
     }
 
     pub fn punch_towards_peer_addrs(&self, peer_addrs: &[String]) {
@@ -2134,7 +2279,23 @@ impl HostUdpMux {
         allow_loopback: bool,
         punch_token: u64,
     ) {
-        let targets = collect_host_udp_punch_targets(peer_addrs, allow_loopback);
+        self.punch_towards_peer_addrs_with_nat_hint(
+            peer_addrs,
+            allow_loopback,
+            punch_token,
+            PeerNatHint::default(),
+        );
+    }
+
+    pub fn punch_towards_peer_addrs_with_nat_hint(
+        &self,
+        peer_addrs: &[String],
+        allow_loopback: bool,
+        punch_token: u64,
+        peer_hint: PeerNatHint,
+    ) {
+        let targets =
+            collect_host_udp_punch_targets_with_hint(peer_addrs, allow_loopback, Some(peer_hint));
         if targets.is_empty() {
             return;
         }
@@ -2143,6 +2304,7 @@ impl HostUdpMux {
         let is_wildcard = self.is_wildcard_listener;
         let pinned_v4 = Arc::clone(&self.pinned_v4_if);
         let pinned_v6 = Arc::clone(&self.pinned_v6_if);
+        let targets_for_waves = targets.clone();
         tokio::spawn(async move {
             const PUNCH_SCHEDULE_MS: [u64; 10] = [0, 30, 80, 160, 300, 500, 800, 1200, 1700, 2200];
             let base_nonce = rand::random::<u64>();
@@ -2157,7 +2319,7 @@ impl HostUdpMux {
                     base_nonce.wrapping_add(wave as u64),
                     punch_token,
                 );
-                for &dst in &targets {
+                for &dst in &targets_for_waves {
                     match dst.ip() {
                         std::net::IpAddr::V6(v6) => {
                             if let Some(ref s6) = sock6 {
@@ -2177,6 +2339,231 @@ impl HostUdpMux {
                 }
             }
         });
+
+        // EasyTier Birthday Paradox complementary punching for SymmetricHard NATs:
+        if punch_token == 0 {
+            return;
+        }
+        let wan_v4_targets: Vec<SocketAddr> = targets
+            .iter()
+            .copied()
+            .filter(|sa| {
+                matches!(sa.ip(), std::net::IpAddr::V4(v4) if crate::portmap::is_routable_wan_ipv4(v4))
+            })
+            .collect();
+        if wan_v4_targets.is_empty() {
+            return;
+        }
+        let (local_nat, _) = self.cached_nat_behavior();
+        let peer_is_hard = peer_hint.behavior == crate::preflight::NatBehaviorKind::SymmetricHard;
+        let local_is_hard = local_nat == crate::preflight::NatBehaviorKind::SymmetricHard;
+
+        if peer_is_hard
+            && !local_is_hard
+            && local_nat != crate::preflight::NatBehaviorKind::Blocked
+            && let Some(flight_guard) = try_claim_host_birthday_flight()
+        {
+            // Peer has random ports (`SymmetricHard`): spray K distinct pseudo-random ports from our
+            // single `HostUdpMux` socket (5 paced waves of 64 packets) so peer's multi-socket pool collides.
+            const BDAY_SPRAY_PORTS: usize = if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
+                192
+            } else {
+                320
+            };
+            let hint_sa = wan_v4_targets[0];
+            let spray_ports =
+                crate::preflight::generate_birthday_probe_ports(Some(hint_sa.port()), BDAY_SPRAY_PORTS);
+            let spray_sock = Arc::clone(&self.socket);
+            let pinned_spray = Arc::clone(&self.pinned_v4_if);
+            let is_wc = self.is_wildcard_listener;
+            tokio::spawn(async move {
+                let _guard = flight_guard;
+                let std::net::IpAddr::V4(v4) = hint_sa.ip() else {
+                    return;
+                };
+                if is_wc {
+                    route_wildcard_v4_socket_for_dest(&spray_sock, &pinned_spray, v4);
+                }
+                for (wave_idx, chunk) in spray_ports.chunks(64).enumerate() {
+                    if wave_idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                    let pkt = crate::udp_stream::build_hole_punch_probe_with_token(
+                        rand::random(),
+                        punch_token,
+                    );
+                    for &p in chunk {
+                        let dst = SocketAddr::new(std::net::IpAddr::V4(v4), p);
+                        let _ = spray_sock.send_to(&pkt, dst).await;
+                    }
+                }
+            });
+        } else if local_is_hard
+            && !peer_is_hard
+            && let Some(acceptor) = self.stream_acceptor.as_ref().map(Arc::clone)
+            && let Some(flight_guard) = try_claim_host_birthday_flight()
+        {
+            // Local host has random ports (`SymmetricHard`) and Peer is Cone / Easy Stride:
+            // Open M ephemeral UDP sockets (capped conservatively for macOS/mobile FD budgets), bypass
+            // TUN VPNs, punch peer WAN targets, then keep ONLY the single winning socket alive while
+            // aborting losers and releasing `HostBirthdayFlightGuard` immediately once matched.
+            const BDAY_SOCK_COUNT: usize = if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_env = "ohos"
+            )) {
+                32
+            } else {
+                64
+            };
+            let peer_targets: Vec<SocketAddr> = wan_v4_targets.into_iter().take(4).collect();
+            let weak_mux = ACTIVE_HOST_UDP_MUX
+                .get()
+                .and_then(|lock| lock.read().ok().and_then(|g| g.clone()));
+            tokio::spawn(async move {
+                let mut set: tokio::task::JoinSet<Option<(Arc<UdpSocket>, SocketAddr, u64)>> =
+                    tokio::task::JoinSet::new();
+                for _ in 0..BDAY_SOCK_COUNT {
+                    let Some(sock) = crate::preflight::bind_physical_or_any_v4_udp_socket(0) else {
+                        continue;
+                    };
+                    let bs = Arc::new(sock);
+                    let targets_c = peer_targets.clone();
+                    let acc_c = Arc::clone(&acceptor);
+                    set.spawn(async move {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+                        let wave2_at = tokio::time::Instant::now() + Duration::from_millis(40);
+                        let mut wave2_sent = false;
+                        let pkt1 = crate::udp_stream::build_hole_punch_probe_with_token(
+                            rand::random(),
+                            punch_token,
+                        );
+                        for &dst in &targets_c {
+                            let _ = bs.send_to(&pkt1, dst).await;
+                        }
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            let step = tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => None,
+                                _ = tokio::time::sleep_until(wave2_at), if !wave2_sent => Some(Err(true)),
+                                r = bs.recv_from(&mut buf) => Some(Ok(r)),
+                            };
+                            match step {
+                                None => return None,
+                                Some(Err(true)) => {
+                                    wave2_sent = true;
+                                    let pkt2 = crate::udp_stream::build_hole_punch_probe_with_token(
+                                        rand::random(),
+                                        punch_token,
+                                    );
+                                    for &dst in &targets_c {
+                                        let _ = bs.send_to(&pkt2, dst).await;
+                                    }
+                                }
+                                Some(Err(false)) => continue,
+                                Some(Ok(Ok((n, src)))) => {
+                                    if let Some(tok) =
+                                        crate::udp_stream::parse_hole_punch_probe_token(&buf[..n])
+                                        && tok == punch_token
+                                    {
+                                        let ack_pkt =
+                                            crate::udp_stream::build_hole_punch_probe_with_token(
+                                                rand::random(),
+                                                punch_token,
+                                            );
+                                        let _ = bs.send_to(&ack_pkt, src).await;
+                                        continue;
+                                    }
+                                    if let Some(cid) =
+                                        crate::udp_stream::extract_stream_syn_conn_id(&buf[..n])
+                                    {
+                                        acc_c.handle_datagram_with_options(&buf[..n], src, &bs, false);
+                                        if acc_c.is_stream_active(cid) {
+                                            return Some((bs, src, cid));
+                                        }
+                                        continue;
+                                    }
+                                    acc_c.handle_datagram_with_options(&buf[..n], src, &bs, false);
+                                }
+                                Some(Ok(Err(e)))
+                                    if e.kind() == std::io::ErrorKind::ConnectionReset
+                                        || e.raw_os_error() == Some(10054) =>
+                                {
+                                    continue;
+                                }
+                                Some(Ok(Err(_))) => return None,
+                            }
+                        }
+                    });
+                }
+
+                let mut winner: Option<(Arc<UdpSocket>, SocketAddr, u64)> = None;
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(Some(win)) = joined {
+                        winner = Some(win);
+                        break;
+                    }
+                }
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                drop(flight_guard);
+
+                let Some((win_sock, initial_src, cid)) = winner else {
+                    return;
+                };
+                if let Some(mux_live) = weak_mux.as_ref().and_then(|w| w.upgrade()) {
+                    mux_live.register_birthday_peer_socket(initial_src, Arc::clone(&win_sock));
+                }
+                let mut registered_peers: Vec<SocketAddr> = vec![initial_src];
+                let mut buf = [0u8; 2048];
+                loop {
+                    let idle = tokio::time::sleep(Duration::from_secs(30));
+                    let recv = tokio::select! {
+                        _ = idle => break,
+                        r = win_sock.recv_from(&mut buf) => r,
+                    };
+                    match recv {
+                        Ok((n, src)) => {
+                            if !registered_peers.contains(&src)
+                                && let Some(mux_live) = weak_mux.as_ref().and_then(|w| w.upgrade())
+                            {
+                                mux_live.register_birthday_peer_socket(src, Arc::clone(&win_sock));
+                                registered_peers.push(src);
+                            }
+                            let pkt = &mut buf[..n];
+                            if pkt.len() >= 16
+                                && pkt[0..2] == KRP_UDP_MAGIC
+                                && crate::udp_stream::is_udp_stream_packet_kind(pkt[2])
+                            {
+                                acceptor.handle_datagram_with_options(pkt, src, &win_sock, false);
+                            } else if let Some(mux_live) =
+                                weak_mux.as_ref().and_then(|w| w.upgrade())
+                            {
+                                mux_live
+                                    .dispatch_authenticated_krp_udp(pkt, n, src, &win_sock, false)
+                                    .await;
+                            }
+                            if !acceptor.is_stream_active(cid) {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ConnectionReset
+                                || e.raw_os_error() == Some(10054) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(mux_live) = weak_mux.as_ref().and_then(|w| w.upgrade()) {
+                    for p in registered_peers {
+                        mux_live.unregister_birthday_peer_socket(p, &win_sock);
+                    }
+                }
+            });
+        }
     }
 
     /// Creates an outbound UDP fast-path socket towards a `kuku-relay` server (`17690/udp`),
@@ -2192,6 +2579,11 @@ impl HostUdpMux {
         relay_ws_url: &str,
         relay_caps: Option<&kuku_proto::RelayTransportCapabilities>,
     ) -> Option<Arc<Self>> {
+        if crate::p2p_config::active_relay_transport_mode()
+            == crate::p2p_config::RelayTransportMode::TcpWsOnly
+        {
+            return None;
+        }
         if relay_caps.is_some_and(|c| !c.supports_udp_fast) {
             return None;
         }
@@ -2286,7 +2678,12 @@ impl HostUdpMux {
             sessions: Mutex::new(HashMap::new()),
             stream_acceptor: None,
             stun_waiters: Mutex::new(Vec::new()),
+            outbound_punch_waiters: Mutex::new(HashMap::new()),
+            outbound_client_streams: Mutex::new(HashMap::new()),
+            outbound_handshake_ips: Mutex::new(HashMap::new()),
+            birthday_peer_sockets: Mutex::new(HashMap::new()),
             cached_wan_udp: Mutex::new(None),
+            cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
         // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
@@ -2309,6 +2706,104 @@ impl HostUdpMux {
         });
         Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
         Some(mux)
+    }
+
+    pub fn socket_for_peer(&self, peer: SocketAddr) -> Arc<UdpSocket> {
+        if peer.is_ipv6()
+            && let Some(ref v6) = self.socket_v6
+        {
+            return Arc::clone(v6);
+        }
+        Arc::clone(&self.socket)
+    }
+
+    pub fn register_outbound_punch_waiter(
+        &self,
+        punch_token: u64,
+    ) -> mpsc::UnboundedReceiver<SocketAddr> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.outbound_punch_waiters.lock() {
+            g.retain(|_, ch| !ch.is_closed());
+            g.insert(punch_token, tx);
+        }
+        rx
+    }
+
+    pub fn unregister_outbound_punch_waiter(&self, punch_token: u64) {
+        if let Ok(mut g) = self.outbound_punch_waiters.lock() {
+            g.remove(&punch_token);
+        }
+    }
+
+    pub fn register_birthday_peer_socket(&self, peer: SocketAddr, sock: Arc<UdpSocket>) {
+        if let Ok(mut g) = self.birthday_peer_sockets.lock() {
+            if g.len() >= 128 {
+                g.clear();
+            }
+            g.insert(peer, sock);
+        }
+    }
+
+    pub fn unregister_birthday_peer_socket(&self, peer: SocketAddr, sock: &Arc<UdpSocket>) {
+        if let Ok(mut g) = self.birthday_peer_sockets.lock()
+            && g.get(&peer).is_some_and(|cur| Arc::ptr_eq(cur, sock))
+        {
+            g.remove(&peer);
+        }
+    }
+
+    pub fn register_outbound_handshake_ip(
+        &self,
+        peer_ip: std::net::IpAddr,
+    ) -> (u64, mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>) {
+        let reg_id = NEXT_HANDSHAKE_REG_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.outbound_handshake_ips.lock() {
+            for entries in g.values_mut() {
+                entries.retain(|(_, ch)| !ch.is_closed());
+            }
+            g.retain(|_, entries| !entries.is_empty());
+            g.entry(peer_ip).or_default().push((reg_id, tx));
+        }
+        (reg_id, rx)
+    }
+
+    pub fn unregister_outbound_handshake_ip(&self, peer_ip: std::net::IpAddr, reg_id: u64) {
+        if let Ok(mut g) = self.outbound_handshake_ips.lock()
+            && let Some(entries) = g.get_mut(&peer_ip)
+        {
+            entries.retain(|(id, _)| *id != reg_id);
+            if entries.is_empty() {
+                g.remove(&peer_ip);
+            }
+        }
+    }
+
+    pub fn register_outbound_client_stream(
+        &self,
+        peer: SocketAddr,
+    ) -> (u64, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let reg_id = NEXT_CLIENT_STREAM_REG_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.outbound_client_streams.lock() {
+            g.retain(|_, (_, ch)| !ch.is_closed());
+            g.insert(peer, (reg_id, tx));
+        }
+        (reg_id, rx)
+    }
+
+    pub fn unregister_outbound_client_stream(&self, peer: SocketAddr, reg_id: u64) {
+        if let Ok(mut g) = self.outbound_client_streams.lock()
+            && g.get(&peer).is_some_and(|(id, _)| *id == reg_id)
+        {
+            g.remove(&peer);
+        }
+    }
+
+    pub async fn send_raw_to(&self, dst: SocketAddr, pkt: &[u8]) -> std::io::Result<usize> {
+        let sock = self.socket_for_peer(dst);
+        self.prepare_outbound_route(dst);
+        sock.send_to(pkt, dst).await
     }
 
     fn spawn_rx_loop_on_socket(mux: &Arc<Self>, rx_sock: Arc<UdpSocket>) {
@@ -2364,10 +2859,57 @@ impl HostUdpMux {
                         && pkt[0..2] == KRP_UDP_MAGIC
                         && crate::udp_stream::is_udp_stream_packet_kind(pkt[2])
                     {
-                        if let Some(ref acc) = mux_rx.stream_acceptor {
+                        if let Some(tok) = crate::udp_stream::parse_hole_punch_probe_token(pkt)
+                            && tok != 0
+                            && let Some(tx) = mux_rx
+                                .outbound_punch_waiters
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&tok).cloned())
+                        {
+                            let _ = tx.send(peer);
+                        }
+                        if pkt[2] == crate::udp_stream::UDP_PKT_HOLE_PUNCH
+                            || pkt[3] == 1
+                        {
+                            let waiters: Vec<_> = mux_rx
+                                .outbound_handshake_ips
+                                .lock()
+                                .ok()
+                                .and_then(|g| {
+                                    g.get(&peer.ip())
+                                        .map(|entries| entries.iter().map(|(_, tx)| tx.clone()).collect())
+                                })
+                                .unwrap_or_default();
+                            for tx in waiters {
+                                let _ = tx.send((peer, pkt.to_vec()));
+                            }
+                            if pkt[3] == 1
+                                && let Some(tx) = mux_rx
+                                    .outbound_client_streams
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&peer).map(|(_, tx)| tx.clone()))
+                            {
+                                let _ = tx.send(pkt.to_vec());
+                                continue;
+                            }
+                        }
+                        if pkt[3] != 1
+                            && let Some(ref acc) = mux_rx.stream_acceptor
+                        {
                             mux_rx.prepare_outbound_route(peer);
                             acc.handle_datagram(pkt, peer, &rx_sock);
                         }
+                        continue;
+                    }
+                    if let Some(tx) = mux_rx
+                        .outbound_client_streams
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&peer).map(|(_, tx)| tx.clone()))
+                        && tx.send(pkt.to_vec()).is_ok()
+                    {
                         continue;
                     }
                     if pkt.len() >= 20
@@ -2376,90 +2918,105 @@ impl HostUdpMux {
                     {
                         continue;
                     }
-                    let Some(sid) = peek_datagram_session_id(pkt) else {
-                        continue;
-                    };
-                    let slot = mux_rx
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&sid).cloned());
-                    let Some(slot) = slot else {
-                        continue;
-                    };
-                    let Some((kind, plain, wire_seq, is_newest_seq)) =
-                        slot.cipher.open_datagram_in_place_detailed(DIR_CLIENT_TO_HOST, pkt)
-                    else {
-                        continue;
-                    };
-                    if let Some(ref m) = mux_rx.relay_meter {
-                        m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
-                    slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
-                    match kind {
-                        UDP_PKT_PROBE => {
-                            if plain.len() >= 9 {
-                                if plain[8] != 0 {
-                                    slot.rx_confirmed.store(true, Ordering::Relaxed);
-                                } else if is_newest_seq && !had_recent_flow {
-                                    // Only clear `rx_confirmed` when the channel has genuinely stalled;
-                                    // never tear down a live UDP stream on reordered or duplicate probes!
-                                    slot.rx_confirmed.store(false, Ordering::Relaxed);
-                                }
-                            } else if plain.len() >= 8 {
-                                // Legacy 8-byte probe client (`44B` wire)
-                                slot.rx_confirmed.store(true, Ordering::Relaxed);
-                            } else {
-                                continue;
-                            }
-                            let ack_plain = &plain[..plain.len().min(UDP_PROBE_PLAIN_LEN)];
-                            if let Ok(ack) = slot
-                                .cipher
-                                .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
-                            {
-                                mux_rx.prepare_outbound_route(peer);
-                                if rx_sock.try_send_to(&ack, peer).is_err() {
-                                    let _ = rx_sock.send_to(&ack, peer).await;
-                                }
-                            }
-                        }
-                        UDP_PKT_CTRL_INPUT => {
-                            slot.rx_confirmed.store(true, Ordering::Relaxed);
-                            let _ = slot.inbound_tx.send(plain.to_vec());
-                        }
-                        UDP_PKT_VIDEO_NACK => {
-                            slot.rx_confirmed.store(true, Ordering::Relaxed);
-                            if let Some((fseq, indices)) = decode_video_nack_payload(plain) {
-                                let now = Instant::now();
-                                let mut rtx_pkts: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
-                                if let Ok(mut cache) = slot.rtx_cache.lock() {
-                                    for idx in indices {
-                                        if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now)
-                                            && let Ok(dgram) = slot.cipher.seal_datagram(
-                                                UDP_PKT_VIDEO_RTX,
-                                                DIR_HOST_TO_CLIENT,
-                                                &frag_plain,
-                                            ) {
-                                                rtx_pkts.push(dgram);
-                                            }
-                                    }
-                                }
-                                if !rtx_pkts.is_empty() {
-                                    mux_rx.prepare_outbound_route(peer);
-                                }
-                                for dgram in rtx_pkts {
-                                    if rx_sock.try_send_to(&dgram, peer).is_err() {
-                                        let _ = rx_sock.send_to(&dgram, peer).await;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    mux_rx
+                        .dispatch_authenticated_krp_udp(pkt, n, peer, &rx_sock, true)
+                        .await;
                 }
             }
         });
+    }
+
+    async fn dispatch_authenticated_krp_udp(
+        &self,
+        pkt: &mut [u8],
+        n: usize,
+        peer: SocketAddr,
+        rx_sock: &Arc<UdpSocket>,
+        use_route_hook: bool,
+    ) {
+        let Some(sid) = peek_datagram_session_id(pkt) else {
+            return;
+        };
+        let slot = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&sid).cloned());
+        let Some(slot) = slot else {
+            return;
+        };
+        let Some((kind, plain, wire_seq, is_newest_seq)) =
+            slot.cipher.open_datagram_in_place_detailed(DIR_CLIENT_TO_HOST, pkt)
+        else {
+            return;
+        };
+        if let Some(ref m) = self.relay_meter {
+            m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
+        slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
+        match kind {
+            UDP_PKT_PROBE => {
+                if plain.len() >= 9 {
+                    if plain[8] != 0 {
+                        slot.rx_confirmed.store(true, Ordering::Relaxed);
+                    } else if is_newest_seq && !had_recent_flow {
+                        // Only clear `rx_confirmed` when the channel has genuinely stalled;
+                        // never tear down a live UDP stream on reordered or duplicate probes!
+                        slot.rx_confirmed.store(false, Ordering::Relaxed);
+                    }
+                } else if plain.len() >= 8 {
+                    // Legacy 8-byte probe client (`44B` wire)
+                    slot.rx_confirmed.store(true, Ordering::Relaxed);
+                } else {
+                    return;
+                }
+                let ack_plain = &plain[..plain.len().min(UDP_PROBE_PLAIN_LEN)];
+                if let Ok(ack) = slot
+                    .cipher
+                    .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
+                {
+                    if use_route_hook {
+                        self.prepare_outbound_route(peer);
+                    }
+                    if rx_sock.try_send_to(&ack, peer).is_err() {
+                        let _ = rx_sock.send_to(&ack, peer).await;
+                    }
+                }
+            }
+            UDP_PKT_CTRL_INPUT => {
+                slot.rx_confirmed.store(true, Ordering::Relaxed);
+                let _ = slot.inbound_tx.send(plain.to_vec());
+            }
+            UDP_PKT_VIDEO_NACK => {
+                slot.rx_confirmed.store(true, Ordering::Relaxed);
+                if let Some((fseq, indices)) = decode_video_nack_payload(plain) {
+                    let now = Instant::now();
+                    let mut rtx_pkts: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
+                    if let Ok(mut cache) = slot.rtx_cache.lock() {
+                        for idx in indices {
+                            if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now)
+                                && let Ok(dgram) = slot.cipher.seal_datagram(
+                                    UDP_PKT_VIDEO_RTX,
+                                    DIR_HOST_TO_CLIENT,
+                                    &frag_plain,
+                                ) {
+                                    rtx_pkts.push(dgram);
+                                }
+                        }
+                    }
+                    if use_route_hook && !rtx_pkts.is_empty() {
+                        self.prepare_outbound_route(peer);
+                    }
+                    for dgram in rtx_pkts {
+                        if rx_sock.try_send_to(&dgram, peer).is_err() {
+                            let _ = rx_sock.send_to(&dgram, peer).await;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn register_session(
@@ -2534,9 +3091,18 @@ impl HostUdpMux {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn collect_host_udp_punch_targets(
     peer_addrs: &[String],
     allow_loopback: bool,
+) -> Vec<SocketAddr> {
+    collect_host_udp_punch_targets_with_hint(peer_addrs, allow_loopback, None)
+}
+
+pub(crate) fn collect_host_udp_punch_targets_with_hint(
+    peer_addrs: &[String],
+    allow_loopback: bool,
+    peer_hint: Option<PeerNatHint>,
 ) -> Vec<SocketAddr> {
     let mut primary: Vec<SocketAddr> = Vec::new();
     for raw in peer_addrs.iter().take(16) {
@@ -2555,6 +3121,37 @@ pub(crate) fn collect_host_udp_punch_targets(
                 break;
             }
         }
+    }
+
+    let explicit_stride = peer_hint.and_then(|h| {
+        if matches!(
+            h.behavior,
+            crate::preflight::NatBehaviorKind::SymmetricEasyInc
+                | crate::preflight::NatBehaviorKind::SymmetricEasyDec
+        ) && h.stride != 0
+            && h.stride.unsigned_abs() <= 64
+        {
+            Some(h.stride)
+        } else {
+            None
+        }
+    });
+
+    let mut targets = primary.clone();
+    if let Some(stride) = explicit_stride {
+        for sa in &primary {
+            if let std::net::IpAddr::V4(v4) = sa.ip()
+                && crate::portmap::is_routable_wan_ipv4(v4)
+            {
+                for p in crate::preflight::generate_stride_predicted_ports(sa.port(), stride, 6) {
+                    let cand = SocketAddr::new(std::net::IpAddr::V4(v4), p);
+                    if targets.len() < 24 && !targets.contains(&cand) {
+                        targets.push(cand);
+                    }
+                }
+            }
+        }
+        return targets;
     }
 
     let mut stride_ips: Vec<std::net::Ipv4Addr> = Vec::new();
@@ -2577,12 +3174,11 @@ pub(crate) fn collect_host_udp_punch_targets(
         }
     }
 
-    let mut targets = primary.clone();
     for sa in primary {
         if let std::net::IpAddr::V4(v4) = sa.ip()
             && stride_ips.contains(&v4)
         {
-            for delta in [1i32, -1i32, 2i32] {
+            for delta in [1i32, -1i32, 2i32, -2i32] {
                 let p = i32::from(sa.port()) + delta;
                 if (1024..=65535).contains(&p) {
                     let neighbor = SocketAddr::new(std::net::IpAddr::V4(v4), p as u16);
@@ -3323,5 +3919,65 @@ mod tests {
         assert_eq!(t2[1], "203.0.113.10:40002".parse().unwrap());
         assert!(t2.contains(&"203.0.113.10:40001".parse().unwrap()));
         assert!(!t2.contains(&"203.0.113.10:55000".parse().unwrap()));
+    }
+
+    #[test]
+    fn host_udp_punch_expands_negative_and_explicit_strides() {
+        let wan_only = vec!["udp://203.0.113.10:40020".to_owned()];
+        let hint = PeerNatHint {
+            behavior: crate::preflight::NatBehaviorKind::SymmetricEasyDec,
+            stride: -4,
+            hairpin: crate::preflight::HairpinSupport::Unknown,
+        };
+        let targets = collect_host_udp_punch_targets_with_hint(&wan_only, false, Some(hint));
+        assert_eq!(targets[0], "203.0.113.10:40020".parse().unwrap());
+        assert!(targets.contains(&"203.0.113.10:40016".parse().unwrap()));
+        assert!(targets.contains(&"203.0.113.10:40012".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn outbound_client_stream_unregister_does_not_clobber_newer_registration() {
+        let (mux, _accept_rx) = HostUdpMux::bind_matching_with_streams(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .expect("bind HostUdpMux on loopback");
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind peer udp");
+        let peer_addr = peer_sock.local_addr().expect("peer local addr");
+        let mux_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            mux.local_port,
+        );
+
+        let (reg_a, mut rx_a) = mux.register_outbound_client_stream(peer_addr);
+        let (reg_b, mut rx_b) = mux.register_outbound_client_stream(peer_addr);
+        assert_ne!(reg_a, reg_b);
+
+        // Stale cleanup of stream A must NOT remove stream B for the same peer SocketAddr.
+        mux.unregister_outbound_client_stream(peer_addr, reg_a);
+
+        // Build a synthetic KRP-UDP non-stream packet (e.g., UDP_PKT_PROBE_ACK = 0x02) from peer_sock.
+        let mut dgram = vec![0u8; 24];
+        dgram[0..2].copy_from_slice(&KRP_UDP_MAGIC);
+        dgram[2] = UDP_PKT_PROBE_ACK;
+        peer_sock
+            .send_to(&dgram, mux_addr)
+            .expect("send synthetic datagram to mux");
+
+        let received = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+            .await
+            .expect("stream B recv timed out")
+            .expect("stream B channel closed unexpectedly");
+        assert_eq!(received, dgram);
+        assert!(rx_a.try_recv().is_err());
+
+        // Unregistering with the matching reg_b cleans up the slot cleanly.
+        mux.unregister_outbound_client_stream(peer_addr, reg_b);
+        assert!(
+            mux.outbound_client_streams
+                .lock()
+                .expect("lock")
+                .is_empty()
+        );
     }
 }

@@ -43,6 +43,7 @@ const MAX_TX_BUF_BYTES: usize = 512 * 1024;
 const MAX_RX_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGS: usize = 96;
 const MAX_HOST_UDP_STREAMS: usize = 64;
+pub const HOLE_PUNCH_WIRE_LEN: usize = 20;
 const IDLE_DEAD_TIMEOUT: Duration = Duration::from_secs(35);
 const UNACKED_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -90,8 +91,11 @@ pub fn build_hole_punch_probe_with_token(nonce: u64, punch_token: u64) -> [u8; 2
 /// Extracts the 8-byte `punch_token` (`[12..20]`) from a `UDP_PKT_HOLE_PUNCH` (`0x15`) datagram.
 #[inline]
 pub fn parse_hole_punch_probe_token(pkt: &[u8]) -> Option<u64> {
-    if pkt.len() >= FIN_WIRE_LEN && pkt[0..2] == KRP_UDP_MAGIC && pkt[2] == UDP_PKT_HOLE_PUNCH {
-        let raw: [u8; 8] = pkt[12..20].try_into().ok()?;
+    if pkt.len() >= HOLE_PUNCH_WIRE_LEN
+        && pkt.get(0..2) == Some(&KRP_UDP_MAGIC)
+        && pkt.get(2).copied() == Some(UDP_PKT_HOLE_PUNCH)
+    {
+        let raw: [u8; 8] = pkt.get(12..20)?.try_into().ok()?;
         Some(u64::from_le_bytes(raw))
     } else {
         None
@@ -148,12 +152,47 @@ pub fn take_punched_client_socket_with_token(
     Some((taken, tok))
 }
 
+#[allow(clippy::type_complexity)]
+static PUNCHED_MUX_CLIENTS: OnceLock<
+    Mutex<Vec<(SocketAddr, Arc<crate::udp_fast::HostUdpMux>, Option<u64>, Instant)>>,
+> = OnceLock::new();
+
+pub fn stash_punched_mux_client(
+    peer: SocketAddr,
+    mux: Arc<crate::udp_fast::HostUdpMux>,
+    punch_token: Option<u64>,
+) {
+    let pool = PUNCHED_MUX_CLIENTS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = pool.lock() {
+        g.retain(|(p, _, _, ts)| *p != peer && ts.elapsed() < Duration::from_secs(12));
+        if g.len() >= 32 {
+            g.remove(0);
+        }
+        g.push((peer, mux, punch_token, Instant::now()));
+    }
+}
+
+pub fn take_punched_mux_client(
+    peer: SocketAddr,
+) -> Option<(Arc<crate::udp_fast::HostUdpMux>, Option<u64>)> {
+    let pool = PUNCHED_MUX_CLIENTS.get()?;
+    let mut g = pool.lock().ok()?;
+    g.retain(|(_, _, _, ts)| ts.elapsed() < Duration::from_secs(12));
+    let pos = g
+        .iter()
+        .position(|(p, _, _, _)| *p == peer)
+        .or_else(|| g.iter().position(|(p, _, _, _)| p.ip() == peer.ip()))?;
+    let (_, taken, tok, _) = g.remove(pos);
+    Some((taken, tok))
+}
+
 /// Shared UDP socket demultiplexer for a `udp://` client session: routes `0x10..=0x14` stream
 /// packets to `UdpReliableStream` AND `0x01..=0x0B` `KRP-UDP` media/input/probe datagrams to
 /// `KrpRemoteClient`'s zero-HOL fast-path over the **exact same NAT-punched UDP 4-tuple**!
 pub struct SharedClientUdpTransport {
     pub socket: Arc<UdpSocket>,
     pub peer_addr: SocketAddr,
+    pub is_shared_mux: bool,
     fast_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
 }
 
@@ -861,6 +900,20 @@ struct HostActiveStreamSlot {
     tx: mpsc::UnboundedSender<(SocketAddr, InboundSegEvent)>,
 }
 
+/// Extracts the `conn_id` from an inbound `UDP_PKT_STREAM_SYN` segment if valid.
+pub fn extract_stream_syn_conn_id(pkt: &[u8]) -> Option<u64> {
+    if pkt.len() < SYN_WIRE_LEN
+        || pkt[0..2] != KRP_UDP_MAGIC
+        || pkt[2] != UDP_PKT_STREAM_SYN
+        || pkt[3] != DIR_C2H
+    {
+        return None;
+    }
+    let cid_bytes = <[u8; 8]>::try_from(&pkt[4..12]).ok()?;
+    let cid = u64::from_le_bytes(cid_bytes);
+    if cid == 0 { None } else { Some(cid) }
+}
+
 /// Host-side stateless-cookie-guarded `UdpReliableStream` acceptor attached to `HostUdpMux`.
 pub struct HostUdpStreamAcceptor {
     cookie_secret: [u8; 32],
@@ -870,6 +923,13 @@ pub struct HostUdpStreamAcceptor {
 }
 
 impl HostUdpStreamAcceptor {
+    pub fn is_stream_active(&self, conn_id: u64) -> bool {
+        self.streams
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(&conn_id))
+    }
+
     pub fn new() -> (Arc<Self>, mpsc::Receiver<(UdpReliableStream, SocketAddr)>) {
         Self::new_with_route_hook(None)
     }
@@ -905,6 +965,16 @@ impl HostUdpStreamAcceptor {
     }
 
     pub fn handle_datagram(self: &Arc<Self>, pkt: &[u8], peer: SocketAddr, rx_sock: &Arc<UdpSocket>) {
+        self.handle_datagram_with_options(pkt, peer, rx_sock, true);
+    }
+
+    pub fn handle_datagram_with_options(
+        self: &Arc<Self>,
+        pkt: &[u8],
+        peer: SocketAddr,
+        rx_sock: &Arc<UdpSocket>,
+        run_route_hook: bool,
+    ) {
         if pkt.len() < FIN_WIRE_LEN || pkt[0..2] != KRP_UDP_MAGIC {
             return;
         }
@@ -927,7 +997,9 @@ impl HostUdpStreamAcceptor {
             let cookie_len = pkt[12] as usize;
             if cookie_len != 12 || pkt[16..28] != expected_cookie {
                 let challenge = encode_syn_ack_packet(conn_id, false, &expected_cookie);
-                if let Some(ref hook) = self.route_hook {
+                if run_route_hook
+                    && let Some(ref hook) = self.route_hook
+                {
                     hook(peer);
                 }
                 let _ = rx_sock.try_send_to(&challenge, peer);
@@ -940,7 +1012,9 @@ impl HostUdpStreamAcceptor {
                 .ok()
                 .is_some_and(|m| m.contains_key(&conn_id));
             let ack = encode_syn_ack_packet(conn_id, true, &expected_cookie);
-            if let Some(ref hook) = self.route_hook {
+            if run_route_hook
+                && let Some(ref hook) = self.route_hook
+            {
                 hook(peer);
             }
             let _ = rx_sock.try_send_to(&ack, peer);
@@ -970,7 +1044,11 @@ impl HostUdpStreamAcceptor {
                 false,
                 Arc::clone(rx_sock),
                 peer_state,
-                self.route_hook.clone(),
+                if run_route_hook {
+                    self.route_hook.clone()
+                } else {
+                    None
+                },
                 Arc::clone(&io),
                 Arc::clone(&wake),
                 seg_rx,
@@ -1015,6 +1093,9 @@ pub async fn connect_udp_reliable_stream(
     peer_addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<UdpReliableStream> {
+    if let Some((mux, punch_tok)) = take_punched_mux_client(peer_addr) {
+        return connect_udp_reliable_stream_over_mux(mux, peer_addr, punch_tok, timeout).await;
+    }
     let (sock, used_punched_sock, expected_punch_token) =
         if let Some((punched, punch_tok)) = take_punched_client_socket_with_token(peer_addr) {
             // Keep stashed punched sockets UNCONNECTED (`is_connected_sock = false`) so the OS kernel
@@ -1031,7 +1112,7 @@ pub async fn connect_udp_reliable_stream(
         let _ = s2.set_reuse_address(true);
         #[cfg(unix)]
         let _ = s2.set_reuse_port(true);
-        if peer_addr.is_ipv4() {
+        if peer_addr.is_ipv4() && !crate::p2p_config::is_relay_dscp_disabled() {
             let _ = s2.set_tos_v4(0x88); // DSCP AF41 low-latency video/interactive WMM priority
         }
         let bind_any: SocketAddr = if peer_addr.is_ipv6() {
@@ -1111,7 +1192,7 @@ pub async fn connect_udp_reliable_stream(
                 conn_id,
                 expected_punch_token.unwrap_or(0),
             );
-            for delta in [1i32, -1i32, 2i32] {
+            for delta in [1i32, -1i32, 2i32, -2i32] {
                 let cand_port = i32::from(peer_addr.port()) + delta;
                 if (1024..=65535).contains(&cand_port) {
                     let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
@@ -1306,6 +1387,201 @@ pub async fn connect_udp_reliable_stream(
     let shared_udp = Arc::new(SharedClientUdpTransport {
         socket: sock,
         peer_addr: latched_peer,
+        is_shared_mux: false,
+        fast_rx: Mutex::new(Some(fast_rx)),
+    });
+
+    Ok(UdpReliableStream {
+        io,
+        driver_wake: wake,
+        peer_addr: latched_peer,
+        shared_client_udp: Some(shared_udp),
+    })
+}
+
+/// Dials an outbound `UdpReliableStream` over the local `HostUdpMux` socket (reusing the host's
+/// manually forwarded / UPnP-mapped UDP port for bidirectional P2P across Symmetric NAT / CGNAT).
+pub async fn connect_udp_reliable_stream_over_mux(
+    mux: Arc<crate::udp_fast::HostUdpMux>,
+    peer_addr: SocketAddr,
+    expected_punch_token: Option<u64>,
+    timeout: Duration,
+) -> io::Result<UdpReliableStream> {
+    struct HandshakeIpGuard {
+        mux: Arc<crate::udp_fast::HostUdpMux>,
+        ip: std::net::IpAddr,
+        reg_id: u64,
+    }
+    impl Drop for HandshakeIpGuard {
+        fn drop(&mut self) {
+            self.mux
+                .unregister_outbound_handshake_ip(self.ip, self.reg_id);
+        }
+    }
+
+    let (reg_id, mut hs_rx) = mux.register_outbound_handshake_ip(peer_addr.ip());
+    let _hs_guard = HandshakeIpGuard {
+        mux: Arc::clone(&mux),
+        ip: peer_addr.ip(),
+        reg_id,
+    };
+
+    let mut conn_id = rand::random::<u64>();
+    if conn_id == 0 {
+        conn_id = 1;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut cookie: Option<[u8; 12]> = None;
+    let mut pre_established_pkts: Vec<Vec<u8>> = Vec::new();
+    let mut established = false;
+    let mut latched_peer = peer_addr;
+    let mut prflx_latched = false;
+    let allow_stride_probes = match peer_addr.ip() {
+        std::net::IpAddr::V4(v4) => crate::ws::is_public_unicast_ipv4(v4),
+        std::net::IpAddr::V6(_) => false,
+    };
+
+    while tokio::time::Instant::now() < deadline && !established {
+        let syn = encode_syn_packet(conn_id, cookie.as_ref());
+        let _ = mux.send_raw_to(latched_peer, &syn).await;
+        if allow_stride_probes && !prflx_latched && cookie.is_none() {
+            let punch_probe =
+                build_hole_punch_probe_with_token(conn_id, expected_punch_token.unwrap_or(0));
+            for delta in [1i32, -1i32, 2i32, -2i32] {
+                let cand_port = i32::from(peer_addr.port()) + delta;
+                if (1024..=65535).contains(&cand_port) {
+                    let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
+                    let _ = mux.send_raw_to(neighbor, &punch_probe).await;
+                    let _ = mux.send_raw_to(neighbor, &syn).await;
+                }
+            }
+        }
+        let step_wait = Duration::from_millis(if cookie.is_some() { 55 } else { 45 })
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if step_wait.is_zero() {
+            break;
+        }
+        let step_end = tokio::time::Instant::now() + step_wait;
+        while tokio::time::Instant::now() < step_end {
+            let rem = step_end.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Some((src, pkt))) = tokio::time::timeout(rem, hs_rx.recv()).await else {
+                break;
+            };
+            if let Some(pkt_tok) = parse_hole_punch_probe_token(&pkt) {
+                let tok_ok = match (pkt_tok, expected_punch_token) {
+                    (tok, Some(exp)) if tok != 0 => tok == exp,
+                    (0, _) => src.ip() == peer_addr.ip(),
+                    _ => false,
+                };
+                if tok_ok && (!prflx_latched || latched_peer != src) {
+                    if latched_peer != src {
+                        cookie = None;
+                    }
+                    latched_peer = src;
+                    prflx_latched = true;
+                    let syn_now = encode_syn_packet(conn_id, cookie.as_ref());
+                    let _ = mux.send_raw_to(latched_peer, &syn_now).await;
+                }
+                continue;
+            }
+            if pkt.len() < FIN_WIRE_LEN || pkt[0..2] != KRP_UDP_MAGIC {
+                continue;
+            }
+            if pkt[2] == UDP_PKT_STREAM_SYN_ACK && pkt.len() >= SYN_WIRE_LEN && pkt[3] == DIR_H2C {
+                let got_cid = u64::from_le_bytes(pkt[4..12].try_into().unwrap());
+                if got_cid != conn_id {
+                    continue;
+                }
+                latched_peer = src;
+                prflx_latched = true;
+                if pkt[12] == 1 {
+                    let mut c = [0u8; 12];
+                    c.copy_from_slice(&pkt[16..28]);
+                    cookie = Some(c);
+                    break;
+                } else if pkt[12] == 2 {
+                    let ack0 = encode_ack_packet(DIR_C2H, conn_id, 0, 0, 0);
+                    let _ = mux.send_raw_to(latched_peer, &ack0).await;
+                    established = true;
+                    break;
+                }
+            } else if pkt[2] == UDP_PKT_STREAM_DATA && pkt[3] == DIR_H2C {
+                latched_peer = src;
+                prflx_latched = true;
+                pre_established_pkts.push(pkt);
+                established = true;
+                break;
+            }
+        }
+    }
+
+    if !established {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("UDP P2P mux stream handshake timed out ({peer_addr})"),
+        ));
+    }
+
+    let (client_stream_reg_id, mut mux_rx) = mux.register_outbound_client_stream(latched_peer);
+    let sock = mux.socket_for_peer(latched_peer);
+    let io = Arc::new(Mutex::new(StreamIoShared::new()));
+    let wake = Arc::new(Notify::new());
+    let peer_state = Arc::new(Mutex::new(latched_peer));
+    let (seg_tx, seg_rx) = mpsc::unbounded_channel();
+    let (fast_tx, fast_rx) = mpsc::unbounded_channel();
+
+    for early in pre_established_pkts {
+        if let Some(ev) = parse_inbound_seg_event(&early, DIR_H2C, conn_id) {
+            let _ = seg_tx.send((latched_peer, ev));
+        }
+    }
+
+    let io_for_rx = Arc::clone(&io);
+    let mux_for_rx = Arc::clone(&mux);
+    tokio::spawn(async move {
+        loop {
+            if io_for_rx.lock().ok().is_some_and(|g| g.closed) {
+                break;
+            }
+            let pkt = match tokio::time::timeout(Duration::from_millis(500), mux_rx.recv()).await {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+            if pkt.len() >= 16 && pkt[0..2] == KRP_UDP_MAGIC {
+                if is_udp_stream_packet_kind(pkt[2]) {
+                    if let Some(ev) = parse_inbound_seg_event(&pkt, DIR_H2C, conn_id) {
+                        let _ = seg_tx.send((latched_peer, ev));
+                    }
+                } else {
+                    let _ = fast_tx.send(pkt);
+                }
+            }
+        }
+        mux_for_rx.unregister_outbound_client_stream(latched_peer, client_stream_reg_id);
+    });
+
+    let mux_for_cleanup = Arc::clone(&mux);
+    spawn_stream_driver(
+        conn_id,
+        DIR_C2H,
+        false,
+        Arc::clone(&sock),
+        peer_state,
+        None,
+        Arc::clone(&io),
+        Arc::clone(&wake),
+        seg_rx,
+        Some(Box::new(move || {
+            mux_for_cleanup.unregister_outbound_client_stream(latched_peer, client_stream_reg_id);
+        })),
+    );
+
+    let shared_udp = Arc::new(SharedClientUdpTransport {
+        socket: sock,
+        peer_addr: latched_peer,
+        is_shared_mux: true,
         fast_rx: Mutex::new(Some(fast_rx)),
     });
 
@@ -1596,6 +1872,139 @@ mod tests {
                 assert_eq!(payload.len(), 1080);
             }
             other => panic!("expected legacy 1080B Data segment to parse, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_udp_mux_catches_outbound_hole_punch_and_completes_bidirectional_stream() {
+        let (mux_a, mut _accept_a) = crate::udp_fast::HostUdpMux::bind_matching_with_streams(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .expect("bind HostUdpMux A");
+        let port_a = mux_a.local_port;
+
+        let peer_b_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_b_addr = peer_b_std.local_addr().unwrap();
+        peer_b_std.set_nonblocking(true).unwrap();
+        let peer_b_sock = Arc::new(UdpSocket::from_std(peer_b_std).unwrap());
+        let (acc_b, mut accept_b_rx) = HostUdpStreamAcceptor::new();
+        let acc_b_c = Arc::clone(&acc_b);
+        let sock_b_c = Arc::clone(&peer_b_sock);
+        let rx_b = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock_b_c.recv_from(&mut buf).await {
+                acc_b_c.handle_datagram(&buf[..n], peer, &sock_b_c);
+            }
+        });
+
+        let token = 0xCAFE_BABE_1234_5678u64;
+        let mut punch_waiter = mux_a.register_outbound_punch_waiter(token);
+
+        let punch_pkt = build_hole_punch_probe_with_token(42, token);
+        peer_b_sock
+            .send_to(
+                &punch_pkt,
+                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port_a),
+            )
+            .await
+            .expect("send hole punch to HostUdpMux");
+
+        let latched = tokio::time::timeout(Duration::from_secs(1), punch_waiter.recv())
+            .await
+            .expect("waiter timeout")
+            .expect("waiter closed");
+        assert_eq!(latched, peer_b_addr);
+        mux_a.unregister_outbound_punch_waiter(token);
+
+        let host_task = tokio::spawn(async move {
+            let (mut h_stream, peer) = accept_b_rx.recv().await.expect("accept from mux");
+            assert_eq!(peer.port(), port_a);
+            let mut buf = [0u8; 64];
+            let n = h_stream.read(&mut buf).await.unwrap();
+            h_stream.write_all(&buf[..n]).await.unwrap();
+            h_stream.shutdown().await.unwrap();
+        });
+
+        let mut c_stream = connect_udp_reliable_stream_over_mux(
+            Arc::clone(&mux_a),
+            latched,
+            Some(token),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("connect over shared HostUdpMux");
+        assert!(c_stream.shared_client_udp().is_some_and(|s| s.is_shared_mux));
+        c_stream.write_all(b"bidirectional-p2p-mux").await.unwrap();
+        c_stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        c_stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"bidirectional-p2p-mux");
+
+        host_task.await.unwrap();
+        rx_b.abort();
+    }
+
+    #[tokio::test]
+    async fn birthday_socket_accepts_stream_through_host_acceptor_and_tracks_active() {
+        let host_sock = Arc::new(
+            UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host acceptor udp socket"),
+        );
+        let host_addr = host_sock.local_addr().unwrap();
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let captured_cid = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let captured_cid_rx = Arc::clone(&captured_cid);
+        let host_sock_rx = Arc::clone(&host_sock);
+        let acceptor_rx = Arc::clone(&acceptor);
+        let rx_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                if let Ok((n, src)) = host_sock_rx.recv_from(&mut buf).await {
+                    if let Some(cid) = extract_stream_syn_conn_id(&buf[..n]) {
+                        captured_cid_rx.store(cid, std::sync::atomic::Ordering::Release);
+                    }
+                    acceptor_rx.handle_datagram(&buf[..n], src, &host_sock_rx);
+                }
+            }
+        });
+
+        let host_echo_task = tokio::spawn(async move {
+            let (mut h_stream, _peer) = accept_rx.recv().await.expect("accept client stream");
+            let mut buf = [0u8; 64];
+            let n = h_stream.read(&mut buf).await.unwrap();
+            h_stream.write_all(&buf[..n]).await.unwrap();
+            h_stream.shutdown().await.unwrap();
+        });
+
+        let mut c_stream = connect_udp_reliable_stream(host_addr, Duration::from_secs(2))
+            .await
+            .expect("connect to host acceptor");
+        let cid = captured_cid.load(std::sync::atomic::Ordering::Acquire);
+        assert_ne!(cid, 0, "extract_stream_syn_conn_id should capture conn_id");
+        assert!(acceptor.is_stream_active(cid));
+
+        c_stream.write_all(b"birthday-syn-ok").await.unwrap();
+        c_stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        c_stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"birthday-syn-ok");
+
+        host_echo_task.await.unwrap();
+        rx_task.abort();
+    }
+
+    #[test]
+    fn parse_hole_punch_probe_token_rejects_truncated_16_to_19_byte_packets() {
+        let valid = build_hole_punch_probe_with_token(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff01);
+        assert_eq!(parse_hole_punch_probe_token(&valid), Some(0x99aa_bbcc_ddee_ff01));
+        for len in 0..HOLE_PUNCH_WIRE_LEN {
+            assert_eq!(
+                parse_hole_punch_probe_token(&valid[..len]),
+                None,
+                "truncated {len}-byte hole punch probe must safely return None without panicking"
+            );
         }
     }
 }

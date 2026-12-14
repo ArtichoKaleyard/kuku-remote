@@ -811,7 +811,9 @@ pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let sock_ref = socket2::SockRef::from(stream);
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
+    if !crate::p2p_config::is_relay_dscp_disabled() {
+        let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
+    }
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));

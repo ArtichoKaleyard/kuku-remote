@@ -10,7 +10,7 @@ use kuku_proto::EntitlementPolicy;
 use kuku_remote::client::{PortForwardMode, TunnelOrigin};
 use kuku_remote::{KrpRemoteClient, LocalPortForwardInfo, now_epoch_ms};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter as _};
+use crate::ui_port::UiPort;
 
 const RULES_FILE_NAME: &str = "port_mapping_rules.json";
 const MAX_TOMBSTONES: usize = 128;
@@ -524,9 +524,9 @@ impl PortMappingCoordinator {
         host_id: &str,
         client: Option<Arc<KrpRemoteClient>>,
         policy: &EntitlementPolicy,
-        app: Option<&AppHandle>,
+        ui: Option<&Arc<dyn UiPort>>,
     ) -> Vec<PortMappingRuleRuntimeView> {
-        self.reconcile_host_with_trigger(host_id, client, policy, app, false)
+        self.reconcile_host_with_trigger(host_id, client, policy, ui, false)
             .await
     }
 
@@ -535,7 +535,7 @@ impl PortMappingCoordinator {
         host_id: &str,
         client: Option<Arc<KrpRemoteClient>>,
         policy: &EntitlementPolicy,
-        app: Option<&AppHandle>,
+        ui: Option<&Arc<dyn UiPort>>,
         is_auto_connect: bool,
     ) -> Vec<PortMappingRuleRuntimeView> {
         let hid = host_id.trim().to_owned();
@@ -559,8 +559,8 @@ impl PortMappingCoordinator {
         let Some(cli) = active_client else {
             self.clear_host_failures(&host_rules);
             let all_clients = self.snapshot_clients(None);
-            if let Some(a) = app {
-                self.emit_state_changed_immediate(a, &hid);
+            if let Some(u) = ui {
+                self.emit_state_changed_immediate(u, &hid);
             }
             return self.list_runtime_views(Some(&hid), &all_clients);
         };
@@ -638,8 +638,8 @@ impl PortMappingCoordinator {
                     self.clear_rule_failure(&rule.rule_id);
                 }
             }
-            if let Some(a) = app {
-                self.emit_state_changed_immediate(a, &hid);
+            if let Some(u) = ui {
+                self.emit_state_changed_immediate(u, &hid);
             }
             return self.list_runtime_views(Some(&hid), &all_clients);
         }
@@ -656,8 +656,8 @@ impl PortMappingCoordinator {
                     self.clear_rule_failure(&rule.rule_id);
                 }
             }
-            if let Some(a) = app {
-                self.emit_state_changed_immediate(a, &hid);
+            if let Some(u) = ui {
+                self.emit_state_changed_immediate(u, &hid);
             }
             return self.list_runtime_views(Some(&hid), &all_clients);
         }
@@ -737,7 +737,7 @@ impl PortMappingCoordinator {
                 policy.max_port_mapping_streams_per_host,
                 cap_resolution.max_concurrent_streams,
             );
-            let on_state_change = self.build_state_change_callback(app.cloned(), hid.clone());
+            let on_state_change = self.build_state_change_callback(ui.cloned(), hid.clone());
             let target_id = cap_resolution
                 .primary_target_id
                 .as_deref()
@@ -793,8 +793,8 @@ impl PortMappingCoordinator {
             }
         }
 
-        if let Some(a) = app {
-            self.emit_state_changed_immediate(a, &hid);
+        if let Some(u) = ui {
+            self.emit_state_changed_immediate(u, &hid);
         }
         let refreshed_clients = self.snapshot_clients(Some(&cli));
         self.list_runtime_views(Some(&hid), &refreshed_clients)
@@ -964,7 +964,7 @@ impl PortMappingCoordinator {
             .collect()
     }
 
-    pub fn on_host_disconnected(&self, host_id: &str, app: Option<&AppHandle>) {
+    pub fn on_host_disconnected(&self, host_id: &str, ui: Option<&Arc<dyn UiPort>>) {
         let hid = host_id.trim();
         if hid.is_empty() {
             return;
@@ -994,8 +994,8 @@ impl PortMappingCoordinator {
         if let Ok(mut manual) = self.session_manual_starts.lock() {
             manual.retain(|(h, _)| h != hid);
         }
-        if let Some(a) = app {
-            self.emit_state_changed_immediate(a, hid);
+        if let Some(u) = ui {
+            self.emit_state_changed_immediate(u, hid);
         }
     }
 
@@ -1277,12 +1277,12 @@ impl PortMappingCoordinator {
         out
     }
 
-    pub fn emit_state_changed_immediate(&self, app: &AppHandle, host_id: &str) {
+    pub fn emit_state_changed_immediate(&self, ui: &Arc<dyn UiPort>, host_id: &str) {
         if let Ok(mut st) = self.emit_throttle.lock() {
             st.last_emit_at.insert(host_id.to_owned(), Instant::now());
             st.pending_hosts.remove(host_id);
         }
-        let _ = app.emit(
+        ui.emit_json(
             EVENT_NAME_STATE_CHANGED,
             serde_json::json!({ "host_id": host_id }),
         );
@@ -1290,10 +1290,10 @@ impl PortMappingCoordinator {
 
     fn build_state_change_callback(
         &self,
-        app: Option<AppHandle>,
+        ui: Option<Arc<dyn UiPort>>,
         host_id: String,
     ) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let app_handle = app?;
+        let ui_handle = ui?;
         let throttle = Arc::clone(&self.emit_throttle);
         Some(Arc::new(move || {
             let now = Instant::now();
@@ -1313,12 +1313,12 @@ impl PortMappingCoordinator {
                 }
             }
             if should_emit_now {
-                let _ = app_handle.emit(
+                ui_handle.emit_json(
                     EVENT_NAME_STATE_CHANGED,
                     serde_json::json!({ "host_id": host_id }),
                 );
             } else if should_spawn_trailing {
-                let app_trailing = app_handle.clone();
+                let ui_trailing = Arc::clone(&ui_handle);
                 let hid_trailing = host_id.clone();
                 let throttle_trailing = Arc::clone(&throttle);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1335,7 +1335,7 @@ impl PortMappingCoordinator {
                             false
                         };
                         if emit {
-                            let _ = app_trailing.emit(
+                            ui_trailing.emit_json(
                                 EVENT_NAME_STATE_CHANGED,
                                 serde_json::json!({ "host_id": hid_trailing }),
                             );

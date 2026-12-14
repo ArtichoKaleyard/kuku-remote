@@ -26,14 +26,19 @@ import {
   DEFAULT_STAGE_DISPLAY_PREFS,
   DEFAULT_STAGE_SHORTCUT_PREFS,
   isDesktopTopBarEffectivelyPinned,
+  loadHostPrivacyPreferencesMap,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  normalizeDesktopStageWindowMode,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
+  resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
+  saveHostPrivacyPreference,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  STAGE_PRIVACY_PREFS_STORAGE_KEY,
 } from "./stageViewportPreferences.ts";
 
 function installMockWindow(): Map<string, string> {
@@ -350,5 +355,136 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     const fallback = loadStageShortcutPreferences();
     assert.equal(fallback.mobilePcKeyboardLayout, "classic_2page");
     assert.equal(fallback.mobileImeShortcutBarStyle, "standard");
+  });
+
+  void it("defaults desktopStageWindowMode to tabs, normalizes safely, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.desktopStageWindowMode, "tabs");
+
+    assert.equal(normalizeDesktopStageWindowMode("tabs"), "tabs");
+    assert.equal(normalizeDesktopStageWindowMode("separate"), "separate");
+    assert.equal(normalizeDesktopStageWindowMode("bogus"), "tabs");
+    assert.equal(normalizeDesktopStageWindowMode(null, "separate"), "separate");
+
+    const separate = saveStageShortcutPreferences({ desktopStageWindowMode: "separate" });
+    assert.equal(separate.desktopStageWindowMode, "separate");
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "separate");
+
+    const backToTabs = saveStageShortcutPreferences({ desktopStageWindowMode: "tabs" });
+    assert.equal(backToTabs.desktopStageWindowMode, "tabs");
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "tabs");
+
+    // Corrupt stored value safely falls back to "tabs"
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ desktopStageWindowMode: 42 }));
+    assert.equal(loadStageShortcutPreferences().desktopStageWindowMode, "tabs");
+  });
+
+  void it("defaults desktopSeparateStageWindow to true and persists boolean toggles safely", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.desktopSeparateStageWindow, true);
+
+    const collapsed = saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(collapsed.desktopSeparateStageWindow, false);
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, false);
+
+    const restored = saveStageShortcutPreferences({ desktopSeparateStageWindow: true });
+    assert.equal(restored.desktopSeparateStageWindow, true);
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, true);
+
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ desktopSeparateStageWindow: "nope" }));
+    assert.equal(loadStageShortcutPreferences().desktopSeparateStageWindow, true);
+  });
+
+  void it("defaults clipboardFilePromptEnabled to true and persists boolean toggles safely", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.clipboardFilePromptEnabled, true);
+
+    const muted = saveStageShortcutPreferences({ clipboardFilePromptEnabled: false });
+    assert.equal(muted.clipboardFilePromptEnabled, false);
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, false);
+
+    const reenabled = saveStageShortcutPreferences({ clipboardFilePromptEnabled: true });
+    assert.equal(reenabled.clipboardFilePromptEnabled, true);
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, true);
+
+    store.set("kuku.remote.stagePrefs.v2", JSON.stringify({ clipboardFilePromptEnabled: 0 }));
+    assert.equal(loadStageShortcutPreferences().clipboardFilePromptEnabled, true);
+  });
+
+  void it("defaults global privacy blackout & auto-lock to false and resolves per-host overrides", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(initial.defaultPrivacyBlackoutOnConnect, false);
+    assert.equal(initial.defaultLockHostOnDisconnect, false);
+
+    // Per-host false override beats global true, and untouched host follows global defaults.
+    const savedGlobal = saveStageShortcutPreferences({
+      defaultPrivacyBlackoutOnConnect: true,
+      defaultLockHostOnDisconnect: true,
+    });
+    assert.equal(savedGlobal.defaultPrivacyBlackoutOnConnect, true);
+    assert.equal(savedGlobal.defaultLockHostOnDisconnect, true);
+
+    const untouched = resolveHostPrivacyPreferences("host-untouched", savedGlobal);
+    assert.deepEqual(untouched, {
+      blackoutEnabled: true,
+      lockHostOnExit: true,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: false,
+    });
+
+    // Partial per-host override on lockHostOnExit keeps blackout following global default.
+    saveHostPrivacyPreference("host-partial", { lockHostOnExit: false }, 1000);
+    const partialResolved = resolveHostPrivacyPreferences("host-partial", savedGlobal);
+    assert.deepEqual(partialResolved, {
+      blackoutEnabled: true,
+      lockHostOnExit: false,
+      hasBlackoutOverride: false,
+      hasLockOnExitOverride: true,
+    });
+
+    // Updating blackout on same host preserves existing lockHostOnExit override.
+    saveHostPrivacyPreference("host-partial", { blackoutEnabled: false }, 2000);
+    const bothOverridden = resolveHostPrivacyPreferences("host-partial", savedGlobal);
+    assert.deepEqual(bothOverridden, {
+      blackoutEnabled: false,
+      lockHostOnExit: false,
+      hasBlackoutOverride: true,
+      hasLockOnExitOverride: true,
+    });
+
+    // Per-host true override beats global false when global defaults are reset off.
+    const offGlobal = saveStageShortcutPreferences({
+      defaultPrivacyBlackoutOnConnect: false,
+      defaultLockHostOnDisconnect: false,
+    });
+    saveHostPrivacyPreference("host-office", { blackoutEnabled: true, lockHostOnExit: true }, 3000);
+    const officeResolved = resolveHostPrivacyPreferences("host-office", offGlobal);
+    assert.deepEqual(officeResolved, {
+      blackoutEnabled: true,
+      lockHostOnExit: true,
+      hasBlackoutOverride: true,
+      hasLockOnExitOverride: true,
+    });
+
+    // Malformed per-host storage falls back cleanly without throwing.
+    store.set(STAGE_PRIVACY_PREFS_STORAGE_KEY, "{broken-json");
+    assert.deepEqual(loadHostPrivacyPreferencesMap(), {});
+  });
+
+  void it("prunes per-host privacy preferences to 128 entries via LRU", () => {
+    installMockWindow();
+    for (let i = 0; i < 135; i++) {
+      saveHostPrivacyPreference(`host-${i}`, { blackoutEnabled: i % 2 === 0 }, i + 1);
+    }
+    const map = loadHostPrivacyPreferencesMap();
+    assert.equal(Object.keys(map).length, 128);
+    assert.equal(map["host-0"], undefined);
+    assert.equal(map["host-6"], undefined);
+    assert.equal(map["host-7"]?.blackoutEnabled, false);
+    assert.equal(map["host-134"]?.blackoutEnabled, true);
   });
 });

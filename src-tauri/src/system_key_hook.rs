@@ -10,8 +10,10 @@
 //! 2. **Zero lock inside `WH_KEYBOARD_LL`**: The Win32 hook callback executes exclusively on the
 //!    dedicated `"kuku-win-kbd-hook"` message-pump thread, reads only lock-free atomics
 //!    (`ARMED_COUNT` / `ARMED_TOP_HWNDS`), verifies foreground ownership (`GetForegroundWindow` +
-//!    `GetAncestor(GA_ROOT)` + `!IsIconic` + `OpenInputDesktop`), and forwards intercepted events
-//!    over a non-blocking bounded `SyncSender::try_send` so Windows `LowLevelHooksTimeout` is never hit.
+//!    `GetAncestor(GA_ROOT/GA_ROOTOWNER)` + parent/owner walk + `!IsIconic`; Windows natively
+//!    isolates `WH_KEYBOARD_LL` per desktop so secure desktops never invoke a Default-desktop hook),
+//!    and forwards intercepted events over a non-blocking bounded `SyncSender::try_send` so Windows
+//!    `LowLevelHooksTimeout` is never hit.
 //! 3. **Loopback anti-feedback**: Any event with `LLKHF_INJECTED` (`0x10`) or
 //!    `LLKHF_LOWER_IL_INJECTED` (`0x02`) from `SendInput` is passed straight to `CallNextHookEx`.
 //! 4. **Strict 1-to-1 key-up pairing**: A 256-bit `swallowed_vks` bitmap guarantees that every key
@@ -28,7 +30,7 @@ pub(crate) const LLKHF_INJECTED: u32 = 0x10;
 /// Tagged on KuKu's own Windows `SendInput` keyboard events so `WH_KEYBOARD_LL` skips only
 /// self-loopback while preserving OEM/vendor keyboard filter/remapper `LLKHF_INJECTED` Win keys.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const KUKU_SYNTHETIC_WIN_EXTRA_INFO: usize = 0x4B55_4B55;
+pub(crate) use kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO;
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
@@ -410,6 +412,7 @@ impl WinSystemKeyFilter {
         was
     }
 
+    #[cfg(test)]
     pub(crate) fn is_system_key_candidate(
         &self,
         vk_code: u32,
@@ -545,7 +548,6 @@ mod imp {
     const GA_ROOT: u32 = 2;
     const GA_ROOTOWNER: u32 = 3;
     const GW_OWNER: u32 = 4;
-    const DESKTOP_READOBJECTS: u32 = 0x0001;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
@@ -607,9 +609,10 @@ mod imp {
         fn GetForegroundWindow() -> *mut c_void;
         fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
         fn GetWindow(h_wnd: *mut c_void, u_cmd: u32) -> *mut c_void;
+        fn GetParent(h_wnd: *mut c_void) -> *mut c_void;
+        fn GetClassNameW(h_wnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
-        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
-        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(v_key: i32) -> i16;
     }
@@ -629,6 +632,20 @@ mod imp {
         mods: u8,
         caps_lock: bool,
         num_lock: bool,
+    }
+
+    enum HookWorkerMsg {
+        Key(HookEmitEvent),
+        DiagWinPassThrough {
+            vk: u32,
+            scan: u32,
+            flags: u32,
+            extra_info: usize,
+            fg_hwnd: isize,
+            matched_hwnd: isize,
+            armed_count: usize,
+            cb_count: u64,
+        },
     }
 
     static ARMED_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -661,8 +678,59 @@ mod imp {
     > = OnceLock::new();
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static LAST_HOOK_INSTALL_MS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
-    static EMIT_TX: OnceLock<SyncSender<HookEmitEvent>> = OnceLock::new();
+    static EMIT_TX: OnceLock<SyncSender<HookWorkerMsg>> = OnceLock::new();
+
+    fn query_hwnd_class_and_pid(hwnd_val: isize) -> (String, u32) {
+        if hwnd_val == 0 {
+            return (String::from("<null>"), 0);
+        }
+        let hwnd = hwnd_val as *mut c_void;
+        let mut buf = [0u16; 128];
+        let mut pid: u32 = 0;
+        let cls = unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+            } else {
+                String::from("<unknown>")
+            }
+        };
+        (cls, pid)
+    }
+
+    fn format_armed_hwnds_hex() -> String {
+        let mut out = String::new();
+        for slot in &ARMED_TOP_HWNDS {
+            let v = slot.load(Ordering::Acquire);
+            if v != 0 {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                use std::fmt::Write as _;
+                let _ = write!(out, "0x{:x}", v as usize);
+            }
+        }
+        if out.is_empty() {
+            String::from("none")
+        } else {
+            out
+        }
+    }
+
+    fn try_claim_diag_window(slot: &AtomicU64, now_ms: u64, min_interval_ms: u64) -> bool {
+        let prev = slot.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < min_interval_ms {
+            return false;
+        }
+        slot.compare_exchange(prev, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
 
     fn monotonic_ms() -> u64 {
         static START: OnceLock<Instant> = OnceLock::new();
@@ -698,18 +766,6 @@ mod imp {
             }
         };
         Some(top as isize)
-    }
-
-    #[inline]
-    fn current_input_desktop_is_default() -> bool {
-        unsafe {
-            let h_desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-            if h_desk.is_null() {
-                return false;
-            }
-            let _ = CloseDesktop(h_desk);
-            true
-        }
     }
 
     #[inline]
@@ -753,14 +809,23 @@ mod imp {
         {
             return Some(m);
         }
-        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
-        if !owner.is_null()
-            && owner != hwnd
-            && owner != root
-            && owner != root_owner
-            && let Some(m) = find_non_iconic_armed_slot(owner)
-        {
-            return Some(m);
+        // Walk up to 8 parent/owner hops so WebView2 child HWNDs, IME overlays, or nested
+        // owned popups (including under `--disable-direct-composition`) resolve reliably.
+        let mut cur = hwnd;
+        for _ in 0..8 {
+            let parent = unsafe { GetParent(cur) };
+            let next = if !parent.is_null() && parent != cur {
+                parent
+            } else {
+                unsafe { GetWindow(cur, GW_OWNER) }
+            };
+            if next.is_null() || next == cur {
+                break;
+            }
+            if let Some(m) = find_non_iconic_armed_slot(next) {
+                return Some(m);
+            }
+            cur = next;
         }
         None
     }
@@ -843,7 +908,7 @@ mod imp {
         let caps_lock = unsafe { (GetKeyState(0x14) & 1) != 0 };
         let num_lock = unsafe { (GetKeyState(0x90) & 1) != 0 };
         for (code, mods) in releases {
-            let _ = tx.try_send(HookEmitEvent {
+            let _ = tx.try_send(HookWorkerMsg::Key(HookEmitEvent {
                 target_top_hwnd: target_hwnd,
                 code,
                 down: false,
@@ -851,7 +916,7 @@ mod imp {
                 mods,
                 caps_lock,
                 num_lock,
-            });
+            }));
         }
     }
 
@@ -863,6 +928,11 @@ mod imp {
         if n_code != HC_ACTION || l_param == 0 {
             return unsafe { CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param) };
         }
+        let cb_count = HOOK_CALLBACK_COUNT
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let now_ms = monotonic_ms();
+        LAST_CALLBACK_MS.store(now_ms, Ordering::Relaxed);
         let is_down = match w_param {
             WM_KEYDOWN | WM_SYSKEYDOWN => true,
             WM_KEYUP | WM_SYSKEYUP => false,
@@ -870,29 +940,32 @@ mod imp {
         };
 
         let kb = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
+        let canon_vk = super::canonical_win_vk(kb.vk_code, kb.scan_code, kb.flags);
         let fg_hwnd = active_armed_foreground_hwnd();
+        if fg_hwnd.is_some() && (kb.flags & crate::system_key_hook::LLKHF_INJECTED) == 0 {
+            let os_mods = query_async_os_modifiers();
+            let boss_mods = u8::from((os_mods & (MOD_LCTRL | MOD_RCTRL)) != 0)
+                | (u8::from((os_mods & (MOD_LALT | MOD_RALT)) != 0) << 1)
+                | (u8::from((os_mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0) << 2)
+                | (u8::from((os_mods & (MOD_LWIN | MOD_RWIN)) != 0) << 3);
+            if crate::boss_key::check_win_vk_boss_key(canon_vk, boss_mods, is_down)
+                || crate::boss_key::check_win_vk_boss_key(kb.vk_code, boss_mods, is_down)
+            {
+                return 1;
+            }
+        }
 
         let (swallow, emit_opt) = unsafe {
             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
             if fg_hwnd.is_some() {
                 sync_unswallowed_os_modifiers(filter);
             }
-            let effective_focused = if fg_hwnd.is_some() {
-                if is_down
-                    && filter.is_system_key_candidate(
-                        kb.vk_code,
-                        kb.scan_code,
-                        kb.flags,
-                        kb.dw_extra_info,
-                    )
-                {
-                    current_input_desktop_is_default()
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
+            // Windows strictly isolates `WH_KEYBOARD_LL` per desktop (`WinSta0\Default` vs
+            // `WinSta0\Winlogon`), so a hook installed on the default desktop is never invoked
+            // on UAC/Lock-Screen secure desktops. Avoid calling `OpenInputDesktop` on the hot
+            // path, which can silently fail closed under EDR/AV desktop-ACL hooks or burn
+            // `LowLevelHooksTimeout` budget.
+            let effective_focused = fg_hwnd.is_some();
             filter.process_key(
                 kb.vk_code,
                 kb.scan_code,
@@ -910,7 +983,7 @@ mod imp {
             {
                 let caps_lock = unsafe { (GetKeyState(0x14) & 1) != 0 };
                 let num_lock = unsafe { (GetKeyState(0x90) & 1) != 0 };
-                let _ = tx.try_send(HookEmitEvent {
+                let _ = tx.try_send(HookWorkerMsg::Key(HookEmitEvent {
                     target_top_hwnd: target_hwnd,
                     code,
                     down: is_down,
@@ -918,6 +991,24 @@ mod imp {
                     mods,
                     caps_lock,
                     num_lock,
+                }));
+            }
+        } else if !swallow && is_down && matches!(canon_vk, 0x5B | 0x5C) {
+            let armed_count = ARMED_COUNT.load(Ordering::Acquire);
+            if armed_count > 0
+                && try_claim_diag_window(&LAST_WIN_PASS_DIAG_MS, now_ms, 2_000)
+                && let Some(tx) = EMIT_TX.get()
+            {
+                let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                    vk: kb.vk_code,
+                    scan: kb.scan_code,
+                    flags: kb.flags,
+                    extra_info: kb.dw_extra_info,
+                    fg_hwnd: raw_fg,
+                    matched_hwnd: fg_hwnd.unwrap_or(0),
+                    armed_count,
+                    cb_count,
                 });
             }
         }
@@ -936,42 +1027,69 @@ mod imp {
         }
 
         let _ = EMIT_TX.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<HookEmitEvent>(256);
+            let (tx, rx) = mpsc::sync_channel::<HookWorkerMsg>(256);
             let _ = std::thread::Builder::new()
                 .name("kuku-win-kbd-emit".into())
                 .spawn(move || {
-                    while let Ok(ev) = rx.recv() {
-                        let mut win_opt = armed_windows_map().lock().ok().and_then(|map| {
-                            map.values()
-                                .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
-                                .map(|(_, w)| w.clone())
-                        });
-                        if win_opt.is_none() && !ev.down {
-                            win_opt = release_fallback_windows_map().lock().ok().and_then(|map| {
-                                map.values()
-                                    .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
-                                    .map(|(_, w)| w.clone())
-                            });
-                        }
-                        if let Some(win) = win_opt {
-                            let label = win.label().to_owned();
-                            let payload = NativeSystemKeyPayload {
-                                window_label: label.clone(),
-                                code: ev.code,
-                                down: ev.down,
-                                repeat: ev.repeat,
-                                ctrl: (ev.mods & (MOD_LCTRL | MOD_RCTRL)) != 0,
-                                shift: (ev.mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0,
-                                alt: (ev.mods & (MOD_LALT | MOD_RALT)) != 0,
-                                meta: (ev.mods & (MOD_LWIN | MOD_RWIN)) != 0,
-                                caps_lock: ev.caps_lock,
-                                num_lock: ev.num_lock,
-                            };
-                            let _ = win.emit_to(
-                                tauri::EventTarget::webview_window(&label),
-                                "native-system-key-event",
-                                payload,
-                            );
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            HookWorkerMsg::Key(ev) => {
+                                let mut win_opt = armed_windows_map().lock().ok().and_then(|map| {
+                                    map.values()
+                                        .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
+                                        .map(|(_, w)| w.clone())
+                                });
+                                if win_opt.is_none() && !ev.down {
+                                    win_opt =
+                                        release_fallback_windows_map().lock().ok().and_then(|map| {
+                                            map.values()
+                                                .find(|(hwnd, _)| *hwnd == ev.target_top_hwnd)
+                                                .map(|(_, w)| w.clone())
+                                        });
+                                }
+                                if let Some(win) = win_opt {
+                                    let label = win.label().to_owned();
+                                    let payload = NativeSystemKeyPayload {
+                                        window_label: label.clone(),
+                                        code: ev.code,
+                                        down: ev.down,
+                                        repeat: ev.repeat,
+                                        ctrl: (ev.mods & (MOD_LCTRL | MOD_RCTRL)) != 0,
+                                        shift: (ev.mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0,
+                                        alt: (ev.mods & (MOD_LALT | MOD_RALT)) != 0,
+                                        meta: (ev.mods & (MOD_LWIN | MOD_RWIN)) != 0,
+                                        caps_lock: ev.caps_lock,
+                                        num_lock: ev.num_lock,
+                                    };
+                                    let _ = win.emit_to(
+                                        tauri::EventTarget::webview_window(&label),
+                                        "native-system-key-event",
+                                        payload,
+                                    );
+                                }
+                            }
+                            HookWorkerMsg::DiagWinPassThrough {
+                                vk,
+                                scan,
+                                flags,
+                                extra_info,
+                                fg_hwnd,
+                                matched_hwnd,
+                                armed_count,
+                                cb_count,
+                            } => {
+                                let (fg_class, fg_pid) = query_hwnd_class_and_pid(fg_hwnd);
+                                let self_pid = std::process::id();
+                                let armed_hwnds = format_armed_hwnds_hex();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "input.keyhook",
+                                    &format!(
+                                        "WH_KEYBOARD_LL Win key passed through unswallowed vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count}",
+                                        fg_hwnd as usize, matched_hwnd as usize
+                                    ),
+                                );
+                            }
                         }
                     }
                 });
@@ -1025,11 +1143,40 @@ mod imp {
                     if msg.message == WM_APP_REFRESH_HOOK {
                         if ARMED_COUNT.load(Ordering::Acquire) > 0 {
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
+                            let now_ms = monotonic_ms();
+                            if msg.w_param == 1 {
+                                let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
+                                let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+                                let last_cb_age_ms = if last_cb_ms == 0 {
+                                    u64::MAX
+                                } else {
+                                    now_ms.saturating_sub(last_cb_ms)
+                                };
+                                if (cb_count == 0 || last_cb_age_ms >= 3_000)
+                                    && try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 3_000)
+                                {
+                                    let raw_fg = GetForegroundWindow() as isize;
+                                    let (fg_class, fg_pid) = query_hwnd_class_and_pid(raw_fg);
+                                    let self_pid = std::process::id();
+                                    let armed_hwnds = format_armed_hwnds_hex();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "input.keyhook",
+                                        &format!(
+                                            "WH_KEYBOARD_LL refresh requested (rearm/leak) hook_active={} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} armed={} armed_hwnds=[{armed_hwnds}]",
+                                            !active_hook.is_null(),
+                                            if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
+                                            raw_fg as usize,
+                                            ARMED_COUNT.load(Ordering::Acquire),
+                                        ),
+                                    );
+                                }
+                            }
                             if active_hook.is_null() {
                                 filter.seed_os_modifiers(query_async_os_modifiers());
                                 active_hook = try_install_low_level_keyboard_hook();
                             } else if !filter.has_any_swallowed()
-                                && monotonic_ms()
+                                && now_ms
                                     .saturating_sub(LAST_HOOK_INSTALL_MS.load(Ordering::Acquire))
                                     >= 300
                             {
@@ -1124,10 +1271,11 @@ mod imp {
             return Ok(enabled);
         }
         let label = window.label().to_owned();
-        let count = {
+        let (was_already_armed, count) = {
             let mut map = armed_windows_map()
                 .lock()
                 .map_err(|_| "armed_windows_map poisoned".to_owned())?;
+            let existed = map.contains_key(&label);
             if enabled {
                 let Some(top_hwnd) = resolve_top_hwnd(window) else {
                     kuku_proto::record_diag(
@@ -1144,14 +1292,18 @@ mod imp {
             } else {
                 map.remove(&label);
             }
-            refresh_atomic_armed_hwnds_locked(&map)
+            (existed, refresh_atomic_armed_hwnds_locked(&map))
         };
 
         if count > 0 || HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
             let tid = ensure_hook_workers_started();
             if tid != 0 {
                 unsafe {
-                    let _ = PostThreadMessageW(tid, WM_APP_SYNC_HOOK, usize::from(count > 0), 0);
+                    if enabled && was_already_armed {
+                        let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 1, 0);
+                    } else {
+                        let _ = PostThreadMessageW(tid, WM_APP_SYNC_HOOK, usize::from(count > 0), 0);
+                    }
                 }
             }
         }
@@ -1388,7 +1540,6 @@ impl MacSystemKeyFilter {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         self.phys_mods = 0;
         self.swallowed_kcs = [0; 4];
@@ -1404,8 +1555,27 @@ impl MacSystemKeyFilter {
             != 0
     }
 
-    /// Drains all keys still marked in `swallowed_kcs` (for example when capture is disarmed
-    /// while `Command` is held) so synthetic key-up releases can be emitted before reset.
+    /// Drains all non-modifier keys still marked in `swallowed_kcs` (compensating for AppKit
+    /// dropping `NSEventTypeKeyUp` during `Command` chords in local-monitor fallback) without
+    /// altering held modifier bits in `phys_mods`.
+    pub(crate) fn drain_swallowed_non_modifier_releases(&mut self) -> Vec<(&'static str, u8)> {
+        let mut releases = Vec::new();
+        for kc in 0usize..256usize {
+            if modifier_bit_for_macos_keycode(kc as u16) == 0
+                && Self::clear_bit(&mut self.swallowed_kcs, kc)
+            {
+                Self::clear_bit(&mut self.held_kcs, kc);
+                if let Some(code) = macos_keycode_to_dom_code(kc as u16) {
+                    releases.push((code, self.phys_mods));
+                }
+            }
+        }
+        releases
+    }
+
+    /// Drains all keys still marked in `swallowed_kcs` (for example when capture is disarmed or
+    /// focus leaves the stage while `Command` is held) and resets `held_kcs` / `phys_mods` so no
+    /// stale un-swallowed key state survives into the next focused interaction.
     pub(crate) fn drain_swallowed_releases(&mut self) -> Vec<(&'static str, u8)> {
         let mut releases = Vec::new();
         for kc in 0usize..256usize {
@@ -1418,6 +1588,7 @@ impl MacSystemKeyFilter {
                 }
             }
         }
+        self.reset();
         releases
     }
 
@@ -1624,6 +1795,7 @@ mod imp {
             trackpad_enabled: i32,
         );
         fn kuku_macos_clear_window_input_capture(ns_window_ptr: usize);
+        fn kuku_macos_refresh_window_focus(ns_window_ptr: usize);
     }
 
     struct MacWindowCaptureEntry {
@@ -1681,10 +1853,51 @@ mod imp {
         is_down: i32,
         is_repeat: i32,
         cg_modifier_flags: u64,
-        _from_cgevent_tap: i32,
+        from_cgevent_tap: i32,
     ) -> i32 {
+        if from_cgevent_tap == 2 && mac_keycode == 0xFFFF && is_down == 0 {
+            let Ok(mut filter) = mac_key_filter().lock() else {
+                return 0;
+            };
+            let releases = filter.drain_swallowed_releases();
+            drop(filter);
+            if !releases.is_empty()
+                && ns_window_ptr != 0
+                && let Some(tx) = MAC_EMIT_TX.get()
+            {
+                for (code, mods) in releases {
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: false,
+                        repeat: false,
+                        mods,
+                        caps_lock: false,
+                    });
+                }
+            }
+            return 0;
+        }
+        if ns_window_ptr != 0
+            && is_repeat == 0
+            && crate::boss_key::check_mac_keycode_boss_key(
+                mac_keycode,
+                cg_modifier_flags,
+                is_down != 0,
+            )
+        {
+            return 1;
+        }
         let Ok(mut filter) = mac_key_filter().lock() else {
             return 0;
+        };
+        let dropped_non_mods = if from_cgevent_tap == 0
+            && is_down == 0
+            && matches!(mac_keycode, 0x36 | 0x37)
+        {
+            filter.drain_swallowed_non_modifier_releases()
+        } else {
+            Vec::new()
         };
         let stage_focused = ns_window_ptr != 0;
         let (swallow, emit_opt) = filter.process_key(
@@ -1696,19 +1909,31 @@ mod imp {
         );
         drop(filter);
 
-        if let Some((code, repeat, mods)) = emit_opt
+        if (!dropped_non_mods.is_empty() || emit_opt.is_some())
             && ns_window_ptr != 0
             && let Some(tx) = MAC_EMIT_TX.get()
         {
             let caps_lock = (cg_modifier_flags & 0x0001_0000) != 0;
-            let _ = tx.try_send(MacEmitEvent::Key {
-                ns_win: ns_window_ptr,
-                code,
-                down: is_down != 0,
-                repeat,
-                mods,
-                caps_lock,
-            });
+            for (code, mods) in dropped_non_mods {
+                let _ = tx.try_send(MacEmitEvent::Key {
+                    ns_win: ns_window_ptr,
+                    code,
+                    down: false,
+                    repeat: false,
+                    mods,
+                    caps_lock,
+                });
+            }
+            if let Some((code, repeat, mods)) = emit_opt {
+                let _ = tx.try_send(MacEmitEvent::Key {
+                    ns_win: ns_window_ptr,
+                    code,
+                    down: is_down != 0,
+                    repeat,
+                    mods,
+                    caps_lock,
+                });
+            }
         }
         i32::from(swallow)
     }
@@ -1786,7 +2011,7 @@ mod imp {
                                 });
                                 if let Some((label, win)) = target {
                                     let payload = NativeSystemKeyPayload {
-                                        window_label: label,
+                                        window_label: label.clone(),
                                         code,
                                         down,
                                         repeat,
@@ -1797,7 +2022,11 @@ mod imp {
                                         caps_lock,
                                         num_lock: true,
                                     };
-                                    let _ = win.emit("native-system-key-event", payload);
+                                    let _ = win.emit_to(
+                                        tauri::EventTarget::webview_window(&label),
+                                        "native-system-key-event",
+                                        payload,
+                                    );
                                 }
                             }
                             MacEmitEvent::DirectKey {
@@ -1810,7 +2039,7 @@ mod imp {
                                 caps_lock,
                             } => {
                                 let payload = NativeSystemKeyPayload {
-                                    window_label: label,
+                                    window_label: label.clone(),
                                     code,
                                     down,
                                     repeat,
@@ -1821,7 +2050,11 @@ mod imp {
                                     caps_lock,
                                     num_lock: true,
                                 };
-                                let _ = window.emit("native-system-key-event", payload);
+                                let _ = window.emit_to(
+                                    tauri::EventTarget::webview_window(&label),
+                                    "native-system-key-event",
+                                    payload,
+                                );
                             }
                             MacEmitEvent::Trackpad {
                                 ns_win,
@@ -1841,7 +2074,7 @@ mod imp {
                                 });
                                 if let Some((label, win)) = target {
                                     let payload = NativeTrackpadGesturePayload {
-                                        window_label: label,
+                                        window_label: label.clone(),
                                         kind,
                                         phase,
                                         value,
@@ -1850,7 +2083,11 @@ mod imp {
                                         client_x,
                                         client_y,
                                     };
-                                    let _ = win.emit("native-trackpad-gesture-event", payload);
+                                    let _ = win.emit_to(
+                                        tauri::EventTarget::webview_window(&label),
+                                        "native-trackpad-gesture-event",
+                                        payload,
+                                    );
                                 }
                             }
                         }
@@ -1953,7 +2190,19 @@ mod imp {
         update_window_flags(window, None, Some(enabled))
     }
 
-    pub fn on_window_focused(_window_label: &str) {}
+    pub fn on_window_focused(window_label: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let ns_win = mac_windows_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(window_label.trim()).map(|entry| entry.ns_win))
+            .unwrap_or(0);
+        unsafe {
+            kuku_macos_refresh_window_focus(ns_win);
+        }
+    }
 
     pub fn clear_window_capture(window_label: &str) {
         if cfg!(test) {
@@ -2034,7 +2283,19 @@ mod imp {
         Ok(enabled)
     }
 
-    pub fn on_window_focused(_window_label: &str) {}
+    pub fn on_window_focused(window_label: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let ns_win = mac_windows_map()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(window_label.trim()).map(|entry| entry.ns_win))
+            .unwrap_or(0);
+        unsafe {
+            kuku_macos_refresh_window_focus(ns_win);
+        }
+    }
 
     pub fn clear_window_capture(_window_label: &str) {
         if !cfg!(test) {
@@ -2528,5 +2789,59 @@ mod tests {
         assert_eq!(mf.process_key(0x00, 0, true, false, true), (false, None));
         assert_eq!(mf.process_key(0x00, 0, false, false, true), (false, None));
         assert!(!mf.has_any_swallowed());
+    }
+
+    #[test]
+    fn mac_unfocused_command_and_local_monitor_dropped_arrow_keyup_recover_cleanly() {
+        let mut f = MacSystemKeyFilter::new();
+
+        // 1. User holds Left Command (`0x37`) while unfocused, then focus returns and stage resigns:
+        //    un-swallowed `held_kcs` must be cleared by `drain_swallowed_releases()`.
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, false),
+            (false, None)
+        );
+        assert_eq!(f.drain_swallowed_releases(), Vec::new());
+
+        // Next focused `Cmd + ArrowLeft` (`0x37` + `0x7B`) MUST swallow cleanly.
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x7B, 0x0010_0008, true, false, true),
+            (true, Some(("ArrowLeft", false, MOD_LWIN)))
+        );
+
+        // 2. Simulate AppKit local-monitor fallback dropping `ArrowLeft` KeyUp while Command is down:
+        //    releasing `0x37` first drains `ArrowLeft`, then releases `MetaLeft`.
+        assert_eq!(
+            f.drain_swallowed_non_modifier_releases(),
+            vec![("ArrowLeft", MOD_LWIN)]
+        );
+        assert_eq!(
+            f.process_key(0x37, 0, false, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // Subsequent `Cmd + ArrowRight` (`0x7C`) must NOT be marked `repeat: true` or stuck.
+        assert_eq!(
+            f.process_key(0x37, 0x0010_0008, true, false, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x7C, 0x0010_0008, true, false, true),
+            (true, Some(("ArrowRight", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.drain_swallowed_non_modifier_releases(),
+            vec![("ArrowRight", MOD_LWIN)]
+        );
+        assert_eq!(
+            f.process_key(0x37, 0, false, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
     }
 }

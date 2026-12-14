@@ -1,9 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
@@ -56,6 +58,8 @@ typedef struct {
     BOOL _fpsExplicitlySet;
     SCStream *_stream;
     SCContentFilter *_activeFilter;
+    void *_legacyCgStream;
+    dispatch_source_t _legacyFallbackTimer;
     NSSet<NSNumber *> *_excludedWindowIds;
     uint64_t _lastExclusionCheckNs;
     uint64_t _lastPollNs;
@@ -101,6 +105,7 @@ typedef struct {
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
 - (BOOL)encodePixelBuffer:(CVPixelBufferRef)imageBuf forceKey:(BOOL)forceKey wantHevc:(BOOL)wantHevc targetFps:(uint32_t)targetFps desiredBps:(uint32_t)desiredBps;
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream;
+- (void)ingestLegacyPixelBuffer:(CVPixelBufferRef)imageBuf;
 - (void)teardownVtSession;
 @end
 
@@ -164,6 +169,37 @@ static void kuku_compute_scstream_dims(
     if (h < 240) h = 240;
     *outW = w;
     *outH = h;
+}
+
+typedef const void *KukuCGDisplayStreamRef;
+typedef void (^KukuCGDisplayStreamFrameHandler)(
+    int32_t status,
+    uint64_t displayTime,
+    IOSurfaceRef _Nullable frameSurface,
+    const void * _Nullable updateRef
+);
+typedef KukuCGDisplayStreamRef _Nullable (*KukuCGDisplayStreamCreateFn)(
+    uint32_t display,
+    size_t outputWidth,
+    size_t outputHeight,
+    int32_t pixelFormat,
+    CFDictionaryRef _Nullable properties,
+    dispatch_queue_t queue,
+    KukuCGDisplayStreamFrameHandler _Nullable handler
+);
+typedef int32_t (*KukuCGDisplayStreamOpFn)(KukuCGDisplayStreamRef stream);
+
+static void kuku_stop_legacy_cgstream(void * _Nullable streamPtr, dispatch_source_t _Nullable fallbackTimer) {
+    if (streamPtr != NULL) {
+        KukuCGDisplayStreamOpFn stopFn = (KukuCGDisplayStreamOpFn)dlsym(RTLD_DEFAULT, "CGDisplayStreamStop");
+        if (stopFn != NULL) {
+            stopFn((KukuCGDisplayStreamRef)streamPtr);
+        }
+        CFRelease((CFTypeRef)streamPtr);
+    }
+    if (fallbackTimer != nil) {
+        dispatch_source_cancel(fallbackTimer);
+    }
 }
 
 static inline BOOL kuku_macos_at_least(NSInteger major) {
@@ -457,6 +493,8 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _fpsExplicitlySet = NO;
         _stream = nil;
         _activeFilter = nil;
+        _legacyCgStream = NULL;
+        _legacyFallbackTimer = nil;
         _excludedWindowIds = nil;
         _lastExclusionCheckNs = 0;
         _lastPollNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1047,9 +1085,70 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         _active = NO;
         _stream = nil;
         _activeFilter = nil;
+        _legacyCgStream = NULL;
+        _legacyFallbackTimer = nil;
         _excludedWindowIds = nil;
     }
     os_unfair_lock_unlock(&_lock);
+}
+
+- (void)ingestLegacyPixelBuffer:(CVPixelBufferRef)imageBuf {
+    if (!imageBuf) {
+        return;
+    }
+    size_t w = CVPixelBufferGetWidth(imageBuf);
+    size_t h = CVPixelBufferGetHeight(imageBuf);
+    if (w == 0 || h == 0) {
+        return;
+    }
+    os_unfair_lock_lock(&_lock);
+    if (!_active || (_legacyCgStream == NULL && _legacyFallbackTimer == nil)) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    CVPixelBufferRef prevPb = _lastPixelBuf;
+    _lastPixelBuf = CVPixelBufferRetain(imageBuf);
+    BOOL wantH264 = _preferH264;
+    BOOL wantHevc = _preferHevc;
+    BOOL forceKey = _forceKeyframe || (_h264Count == 0 && wantH264);
+    BOOL haveRgbaYet = (_seq > 0);
+    if (forceKey) {
+        _forceKeyframe = NO;
+    }
+    uint32_t desiredBps = _desiredBitrateBps;
+    uint32_t targetFps = _targetFps;
+    uint64_t rgbaSubUntilNs = _rgbaSubscriberUntilNs;
+    os_unfair_lock_unlock(&_lock);
+    if (prevPb) {
+        CVPixelBufferRelease(prevPb);
+    }
+
+    BOOL h264Encoded = NO;
+    if (wantH264) {
+        h264Encoded = [self encodePixelBuffer:imageBuf forceKey:forceKey wantHevc:wantHevc targetFps:targetFps desiredBps:desiredBps];
+    }
+
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t nowTick = mach_continuous_time();
+    BOOL needRgbaCopy = !h264Encoded || !haveRgbaYet || (nowNs < rgbaSubUntilNs);
+    if (!needRgbaCopy && (nowTick - _lastRgbaCopyTick > 48000000ULL)) {
+        needRgbaCopy = YES;
+    }
+    if (needRgbaCopy) {
+        _lastRgbaCopyTick = nowTick;
+        [self copyPixelBufferToRgbaCache:imageBuf];
+    }
+
+    dispatch_semaphore_t sigSem = nil;
+    os_unfair_lock_lock(&_lock);
+    if (_firstFrameSem != nil && (_h264Count > 0 || _seq > 0)) {
+        sigSem = _firstFrameSem;
+        _firstFrameSem = nil;
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (sigSem) {
+        dispatch_semaphore_signal(sigSem);
+    }
 }
 
 @end
@@ -1514,7 +1613,35 @@ static volatile int gLegacyDefaultsCleaned = 0;
 static CFAbsoluteTime gLastA11yPromptAt = 0.0;
 static CFAbsoluteTime gLastSckStartFailAt = 0.0;
 
+static BOOL kuku_is_sck_permission_denied_error(NSError * _Nullable error) {
+    if (!error) {
+        return NO;
+    }
+    NSString *domain = error.domain;
+    NSInteger code = error.code;
+    // `SCStreamErrorDomain` (@"com.apple.ScreenCaptureKit.SCStreamErrorDomain"):
+    // -3801 (`SCStreamErrorUserDeclined`), -3802 (`SCStreamErrorFailedToStart`).
+    if ([domain isEqualToString:@"com.apple.ScreenCaptureKit.SCStreamErrorDomain"]
+        && (code == -3801 || code == -3802)) {
+        return YES;
+    }
+    if (code == -3801) {
+        return YES;
+    }
+    NSString *desc = error.localizedDescription;
+    if (desc && ([desc localizedCaseInsensitiveContainsString:@"declined"]
+        || [desc localizedCaseInsensitiveContainsString:@"permission"]
+        || [desc localizedCaseInsensitiveContainsString:@"not authorized"]
+        || [desc localizedCaseInsensitiveContainsString:@"screen recording"])) {
+        return YES;
+    }
+    return NO;
+}
+
 static void kuku_apply_stream_output_locked(KukuMacCaptureOutput *cap, BOOL refreshImmediateFrame) {
+    if (!(@available(macOS 12.3, *))) {
+        return;
+    }
     if (!cap || !cap->_active || cap->_stream == nil) {
         return;
     }
@@ -1597,16 +1724,22 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
         return;
     }
     SCStream *oldStream = nil;
+    void *oldLegacyStream = NULL;
+    dispatch_source_t oldFallbackTimer = nil;
     CVPixelBufferRef oldPb = NULL;
     dispatch_semaphore_t pendingSem = nil;
     os_unfair_lock_lock(&cap->_lock);
     cap->_streamGen += 1;
     oldStream = cap->_stream;
+    oldLegacyStream = cap->_legacyCgStream;
+    oldFallbackTimer = cap->_legacyFallbackTimer;
     oldPb = cap->_lastPixelBuf;
     pendingSem = cap->_firstFrameSem;
     cap->_lastPixelBuf = NULL;
     cap->_stream = nil;
     cap->_activeFilter = nil;
+    cap->_legacyCgStream = NULL;
+    cap->_legacyFallbackTimer = nil;
     cap->_excludedWindowIds = nil;
     cap->_filterRefreshPending = NO;
     cap->_firstFrameSem = nil;
@@ -1630,6 +1763,7 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
     if (oldStream) {
         [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
+    kuku_stop_legacy_cgstream(oldLegacyStream, oldFallbackTimer);
 }
 
 static void kuku_reap_idle_secondary_captures(void) {
@@ -2033,7 +2167,7 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
 }
 
 static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap) {
-    if (!cap) {
+    if (!cap || !(@available(macOS 12.3, *))) {
         return;
     }
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -2170,7 +2304,8 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         os_unfair_lock_lock(&cap->_lock);
         cap->_lastPollNs = nowNs;
-        BOOL alreadySame = (cap->_active && cap->_stream != nil);
+        BOOL alreadySame = (cap->_active
+            && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil));
         os_unfair_lock_unlock(&cap->_lock);
         if (alreadySame) {
             kuku_ensure_dedicated_audio_started_async(resolvedId);
@@ -2195,16 +2330,22 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
 
         // Tear down any stale stream on THIS display's slot cleanly with generation fencing
         SCStream *oldStream = nil;
+        void *oldLegacyStream = NULL;
+        dispatch_source_t oldFallbackTimer = nil;
         CVPixelBufferRef oldPb = NULL;
         dispatch_semaphore_t staleSem = nil;
         os_unfair_lock_lock(&cap->_lock);
         uint64_t myGen = ++cap->_streamGen;
         oldStream = cap->_stream;
+        oldLegacyStream = cap->_legacyCgStream;
+        oldFallbackTimer = cap->_legacyFallbackTimer;
         oldPb = cap->_lastPixelBuf;
         staleSem = cap->_firstFrameSem;
         cap->_lastPixelBuf = NULL;
         cap->_stream = nil;
         cap->_activeFilter = nil;
+        cap->_legacyCgStream = NULL;
+        cap->_legacyFallbackTimer = nil;
         cap->_excludedWindowIds = nil;
         cap->_filterRefreshPending = NO;
         cap->_firstFrameSem = nil;
@@ -2231,41 +2372,221 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         if (oldStream) {
             [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
         }
+        kuku_stop_legacy_cgstream(oldLegacyStream, oldFallbackTimer);
 
-        __block int resultCode = -2;
-        __block SCStream *startedStream = nil;
-        __block SCContentFilter *startedFilter = nil;
-        __block SCStreamConfiguration *startedCfg = nil;
-        dispatch_semaphore_t firstFrameSem = dispatch_semaphore_create(0);
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        if (@available(macOS 12.3, *)) {
+            __block int resultCode = -2;
+            __block SCStream *startedStream = nil;
+            __block SCContentFilter *startedFilter = nil;
+            __block SCStreamConfiguration *startedCfg = nil;
+            dispatch_semaphore_t firstFrameSem = dispatch_semaphore_create(0);
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
-        // Query `onScreenWindowsOnly:NO` so borderless `NSWindowSharingNone` / staged `alpha=0`
-        // privacy blackout curtains (`KuKuPrivacyCurtain`) and `"KuKu 远程安全提示"` banners are
-        // ALWAYS returned in `content.windows` and excluded from `SCContentFilter` right from frame 0!
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:NO
-                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-            if (error || !content || content.displays.count == 0) {
-                resultCode = -3;
-                dispatch_semaphore_signal(sem);
+            // Query `onScreenWindowsOnly:NO` so borderless `NSWindowSharingNone` / staged `alpha=0`
+            // privacy blackout curtains (`KuKuPrivacyCurtain`) and `"KuKu 远程安全提示"` banners are
+            // ALWAYS returned in `content.windows` and excluded from `SCContentFilter` right from frame 0!
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:NO
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                if (error || !content || content.displays.count == 0) {
+                    if (kuku_is_sck_permission_denied_error(error)) {
+                        gScreenCaptureConfirmed = 0;
+                        resultCode = -4;
+                    } else {
+                        resultCode = -3;
+                    }
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                SCDisplay *target = nil;
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == resolvedId) {
+                        target = d;
+                        break;
+                    }
+                }
+                if (!target) {
+                    target = content.displays.firstObject;
+                }
+
+                uint32_t srcW = (uint32_t)target.width;
+                uint32_t srcH = (uint32_t)target.height;
+                // Query native Retina backing pixel dimensions (`2x` HiDPI) so 1280x800 / 1440x900 / 1512x982
+                // Retina displays stream razor-sharp 1920x1200+ pixels instead of blurry 1x logical points.
+                CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(target.displayID);
+                if (dmode != NULL) {
+                    size_t pxW = CGDisplayModeGetPixelWidth(dmode);
+                    size_t pxH = CGDisplayModeGetPixelHeight(dmode);
+                    CGDisplayModeRelease(dmode);
+                    if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
+                        srcW = (uint32_t)pxW;
+                        srcH = (uint32_t)pxH;
+                    }
+                }
+                if (srcW == 0) srcW = 1280;
+                if (srcH == 0) srcH = 720;
+
+                os_unfair_lock_lock(&cap->_lock);
+                uint32_t activeShortCap = cap->_maxShortEdge;
+                BOOL preferHevc = cap->_preferHevc;
+                uint32_t preconfiguredFps = cap->_fpsExplicitlySet ? cap->_targetFps : 0;
+                os_unfair_lock_unlock(&cap->_lock);
+
+                uint32_t outW = srcW;
+                uint32_t outH = srcH;
+                kuku_compute_scstream_dims(srcW, srcH, activeShortCap, preferHevc, &outW, &outH);
+
+                uint32_t clampedFps = preconfiguredFps >= 10 ? preconfiguredFps : fps;
+                if (clampedFps < 10) clampedFps = 10;
+                if (clampedFps > 144) clampedFps = 144;
+
+                NSSet<NSNumber *> *matchedExcludedIds = nil;
+                NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedExcludedIds);
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                SCStreamConfiguration *cfg = kuku_build_scstream_config(outW, outH, clampedFps, showCursor);
+
+                SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
+                NSError *addErr = nil;
+                if (![stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:cap->_sampleQueue error:&addErr]) {
+                    if (kuku_is_sck_permission_denied_error(addErr)) {
+                        gScreenCaptureConfirmed = 0;
+                    }
+                    resultCode = -4;
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+
+                // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
+                // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block
+                // runs, `ingestScreenSampleBuffer:fromStream:` accepts and encodes it immediately!
+                os_unfair_lock_lock(&cap->_lock);
+                if (cap->_streamGen == myGen) {
+                    cap->_stream = stream;
+                    cap->_activeFilter = filter;
+                    cap->_excludedWindowIds = matchedExcludedIds;
+                    cap->_lastExclusionCheckNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    cap->_firstFrameSem = firstFrameSem;
+                    cap->_displayId = target.displayID;
+                    cap->_srcDisplayW = srcW;
+                    cap->_srcDisplayH = srcH;
+                    cap->_configuredOutW = outW;
+                    cap->_configuredOutH = outH;
+                    if (!cap->_fpsExplicitlySet) {
+                        cap->_targetFps = clampedFps;
+                    }
+                    cap->_active = YES;
+                    cap->_forceKeyframe = YES;
+                    cap->_idleSettleLeft = 2;
+                }
+                os_unfair_lock_unlock(&cap->_lock);
+
+                [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
+                    if (startErr) {
+                        os_unfair_lock_lock(&cap->_lock);
+                        if (cap->_streamGen == myGen) {
+                            cap->_active = NO;
+                            cap->_stream = nil;
+                            cap->_activeFilter = nil;
+                            cap->_excludedWindowIds = nil;
+                            cap->_firstFrameSem = nil;
+                        }
+                        os_unfair_lock_unlock(&cap->_lock);
+                        if (kuku_is_sck_permission_denied_error(startErr)) {
+                            gScreenCaptureConfirmed = 0;
+                            resultCode = -4;
+                        } else {
+                            resultCode = -5;
+                        }
+                    } else {
+                        gScreenCaptureConfirmed = 1;
+                        BOOL superseded = NO;
+                        os_unfair_lock_lock(&cap->_lock);
+                        if (cap->_streamGen != myGen) {
+                            superseded = YES;
+                        }
+                        os_unfair_lock_unlock(&cap->_lock);
+                        if (superseded) {
+                            [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+                            resultCode = -5;
+                        } else {
+                            startedStream = stream;
+                            startedFilter = filter;
+                            startedCfg = cfg;
+                            resultCode = 0;
+                            kuku_ensure_dedicated_audio_started_async(target.displayID);
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+            }];
+
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
+            if (resultCode != 0) {
+                os_unfair_lock_lock(&gPermProbeLock);
+                gLastSckStartFailAt = CFAbsoluteTimeGetCurrent();
+                os_unfair_lock_unlock(&gPermProbeLock);
+                finalCode = resultCode;
                 return;
             }
-            SCDisplay *target = nil;
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == resolvedId) {
-                    target = d;
-                    break;
+
+            os_unfair_lock_lock(&gPermProbeLock);
+            gLastSckStartFailAt = 0.0;
+            os_unfair_lock_unlock(&gPermProbeLock);
+
+            // Wait up to 35ms for `SCStream` to deliver & hardware-encode its initial IDR frame.
+            // If the macOS desktop is 100% motionless (`SCFrameStatusIdle` / 0 dirty rects), fall back
+            // immediately to `SCScreenshotManager` so reconnects ALWAYS emit an initial IDR in <50ms!
+            long gotInitial = dispatch_semaphore_wait(
+                firstFrameSem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC))
+            );
+            if (gotInitial != 0 && startedFilter != nil && startedCfg != nil && startedStream != nil) {
+                os_unfair_lock_lock(&cap->_lock);
+                if (cap->_firstFrameSem == firstFrameSem) {
+                    cap->_firstFrameSem = nil;
+                }
+                BOOL needShot = (cap->_active && cap->_streamGen == myGen && cap->_lastPixelBuf == NULL);
+                os_unfair_lock_unlock(&cap->_lock);
+
+                if (needShot) {
+                    if (kuku_macos_at_least(14)) {
+                        dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
+                        kuku_capture_single_shot_if_available(startedFilter, startedCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                            if (!shotErr && sample != NULL) {
+                                CFRetain(sample);
+                                dispatch_sync(cap->_sampleQueue, ^{
+                                    [cap ingestScreenSampleBuffer:sample fromStream:startedStream];
+                                });
+                                CFRelease(sample);
+                            }
+                            dispatch_semaphore_signal(shotSem);
+                        });
+                        dispatch_semaphore_wait(shotSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)));
+                    }
                 }
             }
-            if (!target) {
-                target = content.displays.firstObject;
+
+            finalCode = 0;
+        } else {
+            // macOS 11.0 Big Sur – 12.2 Monterey legacy path via CoreGraphics `CGDisplayStream` (`dlsym`).
+            KukuCGDisplayStreamCreateFn createFn = (KukuCGDisplayStreamCreateFn)dlsym(
+                RTLD_DEFAULT,
+                "CGDisplayStreamCreateWithDispatchQueue"
+            );
+            KukuCGDisplayStreamOpFn startFn = (KukuCGDisplayStreamOpFn)dlsym(
+                RTLD_DEFAULT,
+                "CGDisplayStreamStart"
+            );
+            if (!createFn || !startFn) {
+                finalCode = -6;
+                return;
             }
 
-            uint32_t srcW = (uint32_t)target.width;
-            uint32_t srcH = (uint32_t)target.height;
-            // Query native Retina backing pixel dimensions (`2x` HiDPI) so 1280x800 / 1440x900 / 1512x982
-            // Retina displays stream razor-sharp 1920x1200+ pixels instead of blurry 1x logical points.
-            CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(target.displayID);
+            CGRect bounds = CGDisplayBounds(resolvedId);
+            uint32_t srcW = bounds.size.width >= 64.0 ? (uint32_t)llround(bounds.size.width) : 1280u;
+            uint32_t srcH = bounds.size.height >= 64.0 ? (uint32_t)llround(bounds.size.height) : 720u;
+            CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(resolvedId);
             if (dmode != NULL) {
                 size_t pxW = CGDisplayModeGetPixelWidth(dmode);
                 size_t pxH = CGDisplayModeGetPixelHeight(dmode);
@@ -2275,8 +2596,6 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     srcH = (uint32_t)pxH;
                 }
             }
-            if (srcW == 0) srcW = 1280;
-            if (srcH == 0) srcH = 720;
 
             os_unfair_lock_lock(&cap->_lock);
             uint32_t activeShortCap = cap->_maxShortEdge;
@@ -2290,33 +2609,60 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
 
             uint32_t clampedFps = preconfiguredFps >= 10 ? preconfiguredFps : fps;
             if (clampedFps < 10) clampedFps = 10;
-            if (clampedFps > 144) clampedFps = 144;
+            if (clampedFps > 120) clampedFps = 120;
 
-            NSSet<NSNumber *> *matchedExcludedIds = nil;
-            NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedExcludedIds);
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
             BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-            SCStreamConfiguration *cfg = kuku_build_scstream_config(outW, outH, clampedFps, showCursor);
+            CFStringRef *keyShowCursorPtr = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCGDisplayStreamShowCursor");
+            CFStringRef *keyMinTimePtr = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCGDisplayStreamMinimumFrameTime");
+            CFStringRef *keyDepthPtr = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCGDisplayStreamQueueDepth");
+            NSMutableDictionary *props = [NSMutableDictionary dictionary];
+            if (keyShowCursorPtr && *keyShowCursorPtr) {
+                props[(__bridge NSString *)*keyShowCursorPtr] = @(showCursor);
+            }
+            if (keyMinTimePtr && *keyMinTimePtr) {
+                props[(__bridge NSString *)*keyMinTimePtr] = @(1.0 / (double)clampedFps);
+            }
+            if (keyDepthPtr && *keyDepthPtr) {
+                props[(__bridge NSString *)*keyDepthPtr] = @5;
+            }
 
-            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
-            NSError *addErr = nil;
-            if (![stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:cap->_sampleQueue error:&addErr]) {
-                resultCode = -4;
-                dispatch_semaphore_signal(sem);
+            dispatch_semaphore_t firstFrameSem = dispatch_semaphore_create(0);
+            __weak KukuMacCaptureOutput *weakCap = cap;
+            KukuCGDisplayStreamRef legacyStream = createFn(
+                resolvedId,
+                (size_t)outW,
+                (size_t)outH,
+                (int32_t)kCVPixelFormatType_32BGRA,
+                (__bridge CFDictionaryRef)props,
+                cap->_sampleQueue,
+                ^(int32_t status, uint64_t displayTime, IOSurfaceRef _Nullable frameSurface, const void * _Nullable updateRef) {
+                    (void)displayTime;
+                    (void)updateRef;
+                    if (status != 0 || frameSurface == NULL) {
+                        return;
+                    }
+                    KukuMacCaptureOutput *strongCap = weakCap;
+                    if (!strongCap) {
+                        return;
+                    }
+                    CVPixelBufferRef pb = NULL;
+                    if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, frameSurface, NULL, &pb) == kCVReturnSuccess && pb != NULL) {
+                        [strongCap ingestLegacyPixelBuffer:pb];
+                        CVPixelBufferRelease(pb);
+                    }
+                }
+            );
+            if (legacyStream == NULL) {
+                finalCode = -6;
                 return;
             }
 
-            // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
-            // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block
-            // runs, `ingestScreenSampleBuffer:fromStream:` accepts and encodes it immediately!
             os_unfair_lock_lock(&cap->_lock);
             if (cap->_streamGen == myGen) {
-                cap->_stream = stream;
-                cap->_activeFilter = filter;
-                cap->_excludedWindowIds = matchedExcludedIds;
-                cap->_lastExclusionCheckNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                cap->_legacyCgStream = (void *)legacyStream;
                 cap->_firstFrameSem = firstFrameSem;
-                cap->_displayId = target.displayID;
+                cap->_displayId = resolvedId;
+                cap->_active = YES;
                 cap->_srcDisplayW = srcW;
                 cap->_srcDisplayH = srcH;
                 cap->_configuredOutW = outW;
@@ -2324,94 +2670,40 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 if (!cap->_fpsExplicitlySet) {
                     cap->_targetFps = clampedFps;
                 }
-                cap->_active = YES;
                 cap->_forceKeyframe = YES;
                 cap->_idleSettleLeft = 2;
+            } else {
+                CFRelease((CFTypeRef)legacyStream);
+                os_unfair_lock_unlock(&cap->_lock);
+                finalCode = -5;
+                return;
             }
             os_unfair_lock_unlock(&cap->_lock);
 
-            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
-                if (startErr) {
-                    os_unfair_lock_lock(&cap->_lock);
-                    if (cap->_streamGen == myGen) {
-                        cap->_active = NO;
-                        cap->_stream = nil;
-                        cap->_activeFilter = nil;
-                        cap->_excludedWindowIds = nil;
-                        cap->_firstFrameSem = nil;
-                    }
-                    os_unfair_lock_unlock(&cap->_lock);
-                    resultCode = -5;
-                } else {
-                    gScreenCaptureConfirmed = 1;
-                    BOOL superseded = NO;
-                    os_unfair_lock_lock(&cap->_lock);
-                    if (cap->_streamGen != myGen) {
-                        superseded = YES;
-                    }
-                    os_unfair_lock_unlock(&cap->_lock);
-                    if (superseded) {
-                        [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
-                        resultCode = -5;
-                    } else {
-                        startedStream = stream;
-                        startedFilter = filter;
-                        startedCfg = cfg;
-                        resultCode = 0;
-                        kuku_ensure_dedicated_audio_started_async(target.displayID);
-                    }
-                }
-                dispatch_semaphore_signal(sem);
-            }];
-        }];
+            if (startFn(legacyStream) != 0) {
+                os_unfair_lock_lock(&cap->_lock);
+                void *toStop = cap->_legacyCgStream;
+                cap->_legacyCgStream = NULL;
+                cap->_firstFrameSem = nil;
+                cap->_active = NO;
+                os_unfair_lock_unlock(&cap->_lock);
+                kuku_stop_legacy_cgstream(toStop, nil);
+                finalCode = -6;
+                return;
+            }
 
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
-        if (resultCode != 0) {
-            os_unfair_lock_lock(&gPermProbeLock);
-            gLastSckStartFailAt = CFAbsoluteTimeGetCurrent();
-            os_unfair_lock_unlock(&gPermProbeLock);
-            finalCode = resultCode;
-            return;
-        }
-
-        os_unfair_lock_lock(&gPermProbeLock);
-        gLastSckStartFailAt = 0.0;
-        os_unfair_lock_unlock(&gPermProbeLock);
-
-        // Wait up to 35ms for `SCStream` to deliver & hardware-encode its initial IDR frame.
-        // If the macOS desktop is 100% motionless (`SCFrameStatusIdle` / 0 dirty rects), fall back
-        // immediately to `SCScreenshotManager` so reconnects ALWAYS emit an initial IDR in <50ms!
-        long gotInitial = dispatch_semaphore_wait(
-            firstFrameSem,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC))
-        );
-        if (gotInitial != 0 && startedFilter != nil && startedCfg != nil && startedStream != nil) {
+            gScreenCaptureConfirmed = 1;
+            dispatch_semaphore_wait(
+                firstFrameSem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC))
+            );
             os_unfair_lock_lock(&cap->_lock);
             if (cap->_firstFrameSem == firstFrameSem) {
                 cap->_firstFrameSem = nil;
             }
-            BOOL needShot = (cap->_active && cap->_streamGen == myGen && cap->_lastPixelBuf == NULL);
             os_unfair_lock_unlock(&cap->_lock);
-
-            if (needShot) {
-                if (kuku_macos_at_least(14)) {
-                    dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
-                    kuku_capture_single_shot_if_available(startedFilter, startedCfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
-                        if (!shotErr && sample != NULL) {
-                            CFRetain(sample);
-                            dispatch_sync(cap->_sampleQueue, ^{
-                                [cap ingestScreenSampleBuffer:sample fromStream:startedStream];
-                            });
-                            CFRelease(sample);
-                        }
-                        dispatch_semaphore_signal(shotSem);
-                    });
-                    dispatch_semaphore_wait(shotSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)));
-                }
-            }
+            finalCode = 0;
         }
-
-        finalCode = 0;
     });
 
     return finalCode;
@@ -2554,38 +2846,40 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
             }
         }
         os_unfair_lock_unlock(&cap->_lock);
-        if (activeStream && targetW >= 240 && targetH >= 240) {
-            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-            SCStreamConfiguration *cfg = kuku_build_scstream_config(targetW, targetH, curFps, showCursor);
-            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
-                if (!err) {
-                    os_unfair_lock_lock(&cap->_lock);
-                    if (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream) {
-                        cap->_configuredOutW = targetW;
-                        cap->_configuredOutH = targetH;
+        if (@available(macOS 12.3, *)) {
+            if (activeStream && targetW >= 240 && targetH >= 240) {
+                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                SCStreamConfiguration *cfg = kuku_build_scstream_config(targetW, targetH, curFps, showCursor);
+                [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
+                    if (!err) {
+                        os_unfair_lock_lock(&cap->_lock);
+                        if (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream) {
+                            cap->_configuredOutW = targetW;
+                            cap->_configuredOutH = targetH;
+                        }
+                        os_unfair_lock_unlock(&cap->_lock);
+                        if (activeFilter != nil && kuku_macos_at_least(14)) {
+                            kuku_capture_single_shot_if_available(activeFilter, cfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
+                                if (!shotErr && sample != NULL) {
+                                    CFRetain(sample);
+                                    dispatch_async(cap->_sampleQueue, ^{
+                                        os_unfair_lock_lock(&cap->_lock);
+                                        BOOL sameGen = (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream);
+                                        if (sameGen) {
+                                            cap->_forceKeyframe = YES;
+                                        }
+                                        os_unfair_lock_unlock(&cap->_lock);
+                                        if (sameGen) {
+                                            [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
+                                        }
+                                        CFRelease(sample);
+                                    });
+                                }
+                            });
+                        }
                     }
-                    os_unfair_lock_unlock(&cap->_lock);
-                    if (activeFilter != nil && kuku_macos_at_least(14)) {
-                        kuku_capture_single_shot_if_available(activeFilter, cfg, ^(CMSampleBufferRef _Nullable sample, NSError * _Nullable shotErr) {
-                            if (!shotErr && sample != NULL) {
-                                CFRetain(sample);
-                                dispatch_async(cap->_sampleQueue, ^{
-                                    os_unfair_lock_lock(&cap->_lock);
-                                    BOOL sameGen = (cap->_active && cap->_streamGen == expectedGen && cap->_stream == activeStream);
-                                    if (sameGen) {
-                                        cap->_forceKeyframe = YES;
-                                    }
-                                    os_unfair_lock_unlock(&cap->_lock);
-                                    if (sameGen) {
-                                        [cap ingestScreenSampleBuffer:sample fromStream:activeStream];
-                                    }
-                                    CFRelease(sample);
-                                });
-                            }
-                        });
-                    }
-                }
-            }];
+                }];
+            }
         }
     }
 }
@@ -2618,10 +2912,12 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
             }
         }
         os_unfair_lock_unlock(&cap->_lock);
-        if (activeStream && curW >= 240 && curH >= 240) {
-            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-            SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, fps, showCursor);
-            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        if (@available(macOS 12.3, *)) {
+            if (activeStream && curW >= 240 && curH >= 240) {
+                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, fps, showCursor);
+                [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+            }
         }
     }
 }
@@ -2690,10 +2986,12 @@ void kuku_macos_capture_wake(uint32_t wake_fps) {
         os_unfair_lock_lock(&cap->_vtLock);
         cap->_lastVtEncodeNs = 0;
         os_unfair_lock_unlock(&cap->_vtLock);
-        if (activeStream && curW >= 240 && curH >= 240) {
-            BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
-            SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, wake_fps, showCursor);
-            [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+        if (@available(macOS 12.3, *)) {
+            if (activeStream && curW >= 240 && curH >= 240) {
+                BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, wake_fps, showCursor);
+                [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+            }
         }
     }
 }
@@ -2738,10 +3036,11 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
         os_unfair_lock_unlock(&cap->_lock);
         if (refreshed) {
             kuku_schedule_cached_idr(cap, 0);
-            if (canQuerySck && activeStream != nil && targetDisplayId != 0) {
-                [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                           onScreenWindowsOnly:NO
-                                                             completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+            if (@available(macOS 12.3, *)) {
+                if (canQuerySck && activeStream != nil && targetDisplayId != 0) {
+                    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                               onScreenWindowsOnly:NO
+                                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
                     if (error || !content || content.displays.count == 0) {
                         return;
                     }
@@ -2829,6 +3128,7 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                         }
                     }];
                 }];
+                }
             }
         }
     }
@@ -3271,7 +3571,7 @@ int kuku_macos_capture_is_active_for_display(uint32_t display_id) {
         return 0;
     }
     os_unfair_lock_lock(&cap->_lock);
-    int act = (cap->_active && cap->_stream != nil) ? 1 : 0;
+    int act = (cap->_active && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil)) ? 1 : 0;
     os_unfair_lock_unlock(&cap->_lock);
     return act;
 }
@@ -3280,7 +3580,7 @@ int kuku_macos_capture_is_active(void) {
     NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
     for (KukuMacCaptureOutput *cap in allCaps) {
         os_unfair_lock_lock(&cap->_lock);
-        BOOL act = (cap->_active && cap->_stream != nil);
+        BOOL act = (cap->_active && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil));
         os_unfair_lock_unlock(&cap->_lock);
         if (act) {
             return 1;
@@ -4425,6 +4725,8 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
     }];
 }
 
+extern void kuku_macos_on_blackout_emergency_exit(void);
+
 static void kuku_macos_apply_blackout_on_main(BOOL enable) {
     @autoreleasepool {
         os_unfair_lock_lock(&gBlackoutLock);
@@ -4541,11 +4843,13 @@ static void kuku_macos_apply_blackout_on_main(BOOL enable) {
         id gMon = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent * _Nonnull ev) {
             if (isExitShortcut(ev)) {
                 kuku_macos_set_privacy_blackout(0);
+                kuku_macos_on_blackout_emergency_exit();
             }
         }];
         id lMon = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent * _Nullable(NSEvent * _Nonnull ev) {
             if (isExitShortcut(ev)) {
                 kuku_macos_set_privacy_blackout(0);
+                kuku_macos_on_blackout_emergency_exit();
                 return nil;
             }
             return ev;
@@ -6149,6 +6453,11 @@ static CGEventRef kuku_mac_cgevent_tap_callback(
             atomic_store_explicit(&gMacCgTapActive, 0, memory_order_release);
         }
         pthread_mutex_unlock(&gMacCgTapThreadMutex);
+        KukuMacKeyHookCallback cb = atomic_load_explicit(&gMacKeyCb, memory_order_acquire);
+        if (cb != NULL) {
+            uintptr_t lastWin = atomic_load_explicit(&gMacLastSysKeyWindowPtr, memory_order_acquire);
+            cb(lastWin, 0xFFFF, 0, 0, 0, 2);
+        }
         return event;
     }
 
@@ -6374,12 +6683,18 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
             atomic_store_explicit(&gMacAppIsActive, 0, memory_order_release);
             atomic_store_explicit(&gMacKeyWindowPtr, 0, memory_order_release);
             kuku_mac_reset_indirect_touches();
+            KukuMacKeyHookCallback cb = atomic_load_explicit(&gMacKeyCb, memory_order_acquire);
+            if (cb != NULL) {
+                uintptr_t lastWin = atomic_exchange_explicit(&gMacLastSysKeyWindowPtr, 0, memory_order_acq_rel);
+                cb(lastWin, 0xFFFF, 0, 0, 0, 2);
+            }
         }];
 
         gMacWinDidBecomeKeyObs = [nc addObserverForName:NSWindowDidBecomeKeyNotification
                                                  object:nil
                                                   queue:[NSOperationQueue mainQueue]
                                              usingBlock:^(NSNotification *note) {
+            atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
             atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)note.object, memory_order_release);
         }];
 
@@ -6391,6 +6706,14 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
             uintptr_t expected = resigned;
             atomic_compare_exchange_strong(&gMacKeyWindowPtr, &expected, (uintptr_t)(__bridge void *)[NSApp keyWindow]);
             kuku_mac_reset_indirect_touches();
+            int sk = 0;
+            kuku_mac_lookup_window_flags(resigned, &sk, NULL);
+            if (sk) {
+                KukuMacKeyHookCallback cb = atomic_load_explicit(&gMacKeyCb, memory_order_acquire);
+                if (cb != NULL) {
+                    cb(resigned, 0xFFFF, 0, 0, 0, 2);
+                }
+            }
         }];
     }
 
@@ -6646,6 +6969,9 @@ void kuku_macos_set_window_input_capture(
             if (sysCount > 0 || tpCount > 0) {
                 kuku_mac_ensure_appkit_monitors_on_main();
             }
+            atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
+            NSWindow *curKw = [NSApp keyWindow];
+            atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)curKw, memory_order_release);
             // Verify window pointer still exists in `[NSApp windows]` before dereferencing!
             for (NSWindow *candidate in [NSApp windows]) {
                 if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr) {
@@ -6658,6 +6984,41 @@ void kuku_macos_set_window_input_capture(
                     }
                     break;
                 }
+            }
+            int liveSys = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
+            kuku_mac_sync_cgevent_tap_state(liveSys);
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        uiBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), uiBlock);
+    }
+}
+
+void kuku_macos_refresh_window_focus(uintptr_t ns_window_ptr) {
+    dispatch_block_t uiBlock = ^{
+        @autoreleasepool {
+            int sysCount = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
+            int tpCount = atomic_load_explicit(&gMacTrackpadArmedCount, memory_order_acquire);
+            if (sysCount > 0 || tpCount > 0) {
+                kuku_mac_ensure_appkit_monitors_on_main();
+            }
+            atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
+            NSWindow *curKw = [NSApp keyWindow];
+            uintptr_t resolvedKw = (uintptr_t)(__bridge void *)curKw;
+            if (resolvedKw == 0 && ns_window_ptr != 0) {
+                for (NSWindow *candidate in [NSApp windows]) {
+                    if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr && [candidate isKeyWindow]) {
+                        resolvedKw = ns_window_ptr;
+                        break;
+                    }
+                }
+            }
+            atomic_store_explicit(&gMacKeyWindowPtr, resolvedKw, memory_order_release);
+            if (sysCount > 0) {
+                kuku_mac_sync_cgevent_tap_state(sysCount);
             }
         }
     };
@@ -6689,4 +7050,408 @@ void kuku_macos_clear_window_input_capture(uintptr_t ns_window_ptr) {
     atomic_compare_exchange_strong(&gMacLastSysKeyWindowPtr, &expectedLast, 0);
 
     kuku_mac_sync_cgevent_tap_state(sysCount);
+}
+
+// ---------------------------------------------------------------------------
+// Global Boss Key via Carbon RegisterEventHotKey (works without Accessibility)
+// ---------------------------------------------------------------------------
+
+typedef void (*KukuMacBossKeyCallback)(void);
+static _Atomic(KukuMacBossKeyCallback) gMacBossKeyCb = NULL;
+static EventHotKeyRef gMacBossHotKeyRef = NULL;
+static EventHandlerRef gMacBossEventHandlerRef = NULL;
+
+static OSStatus kuku_mac_boss_hotkey_handler(
+    EventHandlerCallRef nextHandler,
+    EventRef theEvent,
+    void *userData
+) {
+    (void)nextHandler;
+    (void)userData;
+    EventHotKeyID hkId;
+    if (GetEventParameter(
+            theEvent,
+            kEventParamDirectObject,
+            typeEventHotKeyID,
+            NULL,
+            sizeof(hkId),
+            NULL,
+            &hkId
+        ) == noErr) {
+        if (hkId.signature == 'KUKU' && hkId.id == 1) {
+            KukuMacBossKeyCallback cb =
+                atomic_load_explicit(&gMacBossKeyCb, memory_order_acquire);
+            if (cb != NULL) {
+                cb();
+            }
+        }
+    }
+    return noErr;
+}
+
+void kuku_macos_set_boss_key_callback(KukuMacBossKeyCallback cb) {
+    atomic_store_explicit(&gMacBossKeyCb, cb, memory_order_release);
+}
+
+int32_t kuku_macos_register_boss_hotkey(uint32_t keycode, uint32_t carbon_mods) {
+    __block OSStatus result = noErr;
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (gMacBossHotKeyRef != NULL) {
+                UnregisterEventHotKey(gMacBossHotKeyRef);
+                gMacBossHotKeyRef = NULL;
+            }
+            if (gMacBossEventHandlerRef == NULL) {
+                EventTypeSpec spec;
+                spec.eventClass = kEventClassKeyboard;
+                spec.eventKind = kEventHotKeyPressed;
+                InstallApplicationEventHandler(
+                    &kuku_mac_boss_hotkey_handler,
+                    1,
+                    &spec,
+                    NULL,
+                    &gMacBossEventHandlerRef
+                );
+            }
+            EventHotKeyID hkId;
+            hkId.signature = 'KUKU';
+            hkId.id = 1;
+            result = RegisterEventHotKey(
+                keycode,
+                carbon_mods,
+                hkId,
+                GetApplicationEventTarget(),
+                0,
+                &gMacBossHotKeyRef
+            );
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return (int32_t)result;
+}
+
+void kuku_macos_unregister_boss_hotkey(void) {
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (gMacBossHotKeyRef != NULL) {
+                UnregisterEventHotKey(gMacBossHotKeyRef);
+                gMacBossHotKeyRef = NULL;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Borderless Fullscreen with True Local Menu Bar & Dock Suppression
+// ---------------------------------------------------------------------------
+
+#define KUKU_MAC_MAX_BORDERLESS_FS_WINDOWS 32
+
+@interface KukuMacBorderlessFsState : NSObject
+@property (nonatomic, assign) NSRect frame;
+@property (nonatomic, assign) NSWindowStyleMask styleMask;
+@property (nonatomic, assign) BOOL movable;
+@property (nonatomic, assign) BOOL hasShadow;
+@property (nonatomic, assign) NSWindowLevel level;
+@property (nonatomic, assign) NSWindowCollectionBehavior collectionBehavior;
+@property (nonatomic, assign) BOOL titlebarAppearsTransparent;
+@property (nonatomic, assign) NSWindowTitleVisibility titleVisibility;
+@end
+
+@implementation KukuMacBorderlessFsState
+@end
+
+static os_unfair_lock gMacBorderlessFsPtrLock = OS_UNFAIR_LOCK_INIT;
+static uintptr_t gMacBorderlessFsPtrs[KUKU_MAC_MAX_BORDERLESS_FS_WINDOWS];
+static NSMutableDictionary<NSNumber *, KukuMacBorderlessFsState *> *gMacBorderlessFsStates = nil;
+static BOOL gMacBorderlessFsHasBaseOpts = NO;
+static NSApplicationPresentationOptions gMacBorderlessFsBaseOpts = NSApplicationPresentationDefault;
+static BOOL gMacBorderlessFsObsInstalled = NO;
+
+static void kuku_mac_borderless_fs_ptr_set(uintptr_t ptr, int present) {
+    if (ptr == 0) return;
+    os_unfair_lock_lock(&gMacBorderlessFsPtrLock);
+    int foundIdx = -1;
+    int freeIdx = -1;
+    for (int i = 0; i < KUKU_MAC_MAX_BORDERLESS_FS_WINDOWS; i++) {
+        if (gMacBorderlessFsPtrs[i] == ptr) {
+            foundIdx = i;
+            break;
+        }
+        if (freeIdx < 0 && gMacBorderlessFsPtrs[i] == 0) {
+            freeIdx = i;
+        }
+    }
+    if (present) {
+        if (foundIdx < 0 && freeIdx >= 0) {
+            gMacBorderlessFsPtrs[freeIdx] = ptr;
+        }
+    } else if (foundIdx >= 0) {
+        gMacBorderlessFsPtrs[foundIdx] = 0;
+    }
+    os_unfair_lock_unlock(&gMacBorderlessFsPtrLock);
+}
+
+static NSWindow *kuku_mac_find_live_window_on_main(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr == 0) return nil;
+    for (NSWindow *candidate in [NSApp windows]) {
+        if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr) {
+            return candidate;
+        }
+    }
+    return nil;
+}
+
+static void kuku_mac_apply_presentation_options_on_main(NSApplicationPresentationOptions opts) {
+    @try {
+        [NSApp setPresentationOptions:opts];
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+static void kuku_mac_sync_borderless_fs_presentation_on_main(void) {
+    if (!NSApp) return;
+    NSWindow *kw = [NSApp keyWindow];
+    if (kw != nil && (([kw styleMask] & NSWindowStyleMaskFullScreen) != 0)) {
+        // Never overwrite AppKit presentation options while any window is in a native Space.
+        return;
+    }
+
+    uintptr_t kwPtr = (uintptr_t)(__bridge void *)kw;
+    BOOL shouldHideLocalChrome = NO;
+    if ([NSApp isActive] &&
+        ![NSApp isHidden] &&
+        kw != nil &&
+        [kw isVisible] &&
+        ![kw isMiniaturized] &&
+        gMacBorderlessFsStates != nil) {
+        NSNumber *key = @((unsigned long long)kwPtr);
+        if (gMacBorderlessFsStates[key] != nil) {
+            shouldHideLocalChrome = YES;
+        }
+    }
+
+    if (shouldHideLocalChrome) {
+        if (!gMacBorderlessFsHasBaseOpts) {
+            NSApplicationPresentationOptions cur = [NSApp presentationOptions];
+            cur &= ~(NSApplicationPresentationFullScreen
+                     | NSApplicationPresentationHideMenuBar
+                     | NSApplicationPresentationAutoHideMenuBar
+                     | NSApplicationPresentationHideDock
+                     | NSApplicationPresentationAutoHideDock
+                     | NSApplicationPresentationAutoHideToolbar);
+            gMacBorderlessFsBaseOpts = cur;
+            gMacBorderlessFsHasBaseOpts = YES;
+        }
+        kuku_mac_apply_presentation_options_on_main(
+            NSApplicationPresentationHideMenuBar | NSApplicationPresentationHideDock
+        );
+    } else if (gMacBorderlessFsHasBaseOpts) {
+        kuku_mac_apply_presentation_options_on_main(gMacBorderlessFsBaseOpts);
+        if (gMacBorderlessFsStates == nil || [gMacBorderlessFsStates count] == 0) {
+            gMacBorderlessFsHasBaseOpts = NO;
+            gMacBorderlessFsBaseOpts = NSApplicationPresentationDefault;
+        }
+    }
+}
+
+static void kuku_mac_ensure_borderless_fs_observers_on_main(void) {
+    if (gMacBorderlessFsObsInstalled) return;
+    gMacBorderlessFsObsInstalled = YES;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSOperationQueue *mq = [NSOperationQueue mainQueue];
+
+    void (^resync)(NSNotification *) = ^(__unused NSNotification *note) {
+        kuku_mac_sync_borderless_fs_presentation_on_main();
+    };
+    [nc addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:mq usingBlock:resync];
+    [nc addObserverForName:NSWindowDidResignKeyNotification object:nil queue:mq usingBlock:resync];
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:mq usingBlock:resync];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:mq usingBlock:resync];
+    [nc addObserverForName:NSApplicationDidHideNotification object:nil queue:mq usingBlock:resync];
+
+    [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil
+                     queue:mq
+                usingBlock:^(__unused NSNotification *note) {
+        if (!gMacBorderlessFsStates || [gMacBorderlessFsStates count] == 0) return;
+        for (NSNumber *key in [gMacBorderlessFsStates allKeys]) {
+            uintptr_t ptr = (uintptr_t)[key unsignedLongLongValue];
+            NSWindow *w = kuku_mac_find_live_window_on_main(ptr);
+            if (!w) {
+                kuku_mac_borderless_fs_ptr_set(ptr, 0);
+                [gMacBorderlessFsStates removeObjectForKey:key];
+                continue;
+            }
+            NSScreen *scr = [w screen] ?: [NSScreen mainScreen];
+            if (scr) {
+                [w setFrame:[scr frame] display:YES];
+            }
+        }
+        kuku_mac_sync_borderless_fs_presentation_on_main();
+    }];
+
+    [nc addObserverForName:NSWindowWillCloseNotification
+                    object:nil
+                     queue:mq
+                usingBlock:^(NSNotification *note) {
+        uintptr_t ptr = (uintptr_t)(__bridge void *)note.object;
+        if (ptr == 0) return;
+        kuku_mac_borderless_fs_ptr_set(ptr, 0);
+        if (gMacBorderlessFsStates) {
+            [gMacBorderlessFsStates removeObjectForKey:@((unsigned long long)ptr)];
+        }
+        kuku_mac_sync_borderless_fs_presentation_on_main();
+    }];
+}
+
+int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
+    if (ns_window_ptr == 0) return 0;
+    __block int result = 0;
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (!gMacBorderlessFsStates) {
+                gMacBorderlessFsStates = [[NSMutableDictionary alloc] init];
+            }
+            NSNumber *key = @((unsigned long long)ns_window_ptr);
+            NSWindow *win = kuku_mac_find_live_window_on_main(ns_window_ptr);
+
+            if (enabled) {
+                if (!win) {
+                    kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
+                    [gMacBorderlessFsStates removeObjectForKey:key];
+                    result = 0;
+                    return;
+                }
+                if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+                    result = 1;
+                    return;
+                }
+                NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
+                if (gMacBorderlessFsStates[key] != nil) {
+                    if (scr) {
+                        [win setFrame:[scr frame] display:YES];
+                    }
+                    kuku_mac_sync_borderless_fs_presentation_on_main();
+                    result = 1;
+                    return;
+                }
+
+                KukuMacBorderlessFsState *st = [[KukuMacBorderlessFsState alloc] init];
+                st.frame = [win frame];
+                st.styleMask = [win styleMask];
+                st.movable = [win isMovable];
+                st.hasShadow = [win hasShadow];
+                st.level = [win level];
+                st.collectionBehavior = [win collectionBehavior];
+                st.titlebarAppearsTransparent = [win titlebarAppearsTransparent];
+                st.titleVisibility = [win titleVisibility];
+
+                kuku_mac_ensure_borderless_fs_observers_on_main();
+                gMacBorderlessFsStates[key] = st;
+                kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 1);
+
+                NSResponder *fr = [win firstResponder];
+                [win setStyleMask:NSWindowStyleMaskBorderless];
+                [win setHasShadow:NO];
+                [win setMovable:NO];
+                if (scr) {
+                    [win setFrame:[scr frame] display:YES];
+                }
+                [win makeKeyAndOrderFront:nil];
+                if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
+                    [win makeFirstResponder:fr];
+                }
+                atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
+                atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                kuku_mac_sync_borderless_fs_presentation_on_main();
+                result = 1;
+            } else {
+                KukuMacBorderlessFsState *st = gMacBorderlessFsStates[key];
+                [gMacBorderlessFsStates removeObjectForKey:key];
+                kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
+                kuku_mac_sync_borderless_fs_presentation_on_main();
+
+                if (st && win && (([win styleMask] & NSWindowStyleMaskFullScreen) == 0)) {
+                    NSResponder *fr = [win firstResponder];
+                    [win setStyleMask:st.styleMask];
+                    [win setTitlebarAppearsTransparent:st.titlebarAppearsTransparent];
+                    [win setTitleVisibility:st.titleVisibility];
+                    [win setHasShadow:st.hasShadow];
+                    [win setMovable:st.movable];
+                    [win setLevel:st.level];
+                    [win setCollectionBehavior:st.collectionBehavior];
+                    [win setFrame:st.frame display:YES];
+                    [win makeKeyAndOrderFront:nil];
+                    if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
+                        [win makeFirstResponder:fr];
+                    }
+                    atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                }
+                result = 0;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return result;
+}
+
+int kuku_macos_is_borderless_fullscreen(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr == 0) return 0;
+    int found = 0;
+    os_unfair_lock_lock(&gMacBorderlessFsPtrLock);
+    for (int i = 0; i < KUKU_MAC_MAX_BORDERLESS_FS_WINDOWS; i++) {
+        if (gMacBorderlessFsPtrs[i] == ns_window_ptr) {
+            found = 1;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gMacBorderlessFsPtrLock);
+    return found;
+}
+
+void kuku_macos_clear_borderless_fullscreen(uintptr_t ns_window_ptr) {
+    if (ns_window_ptr != 0) {
+        kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
+    }
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (ns_window_ptr != 0 && gMacBorderlessFsStates) {
+                [gMacBorderlessFsStates removeObjectForKey:@((unsigned long long)ns_window_ptr)];
+            }
+            kuku_mac_sync_borderless_fs_presentation_on_main();
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+void kuku_macos_sync_fullscreen_presentation(void) {
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            kuku_mac_sync_borderless_fs_presentation_on_main();
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
 }

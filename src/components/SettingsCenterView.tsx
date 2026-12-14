@@ -1,6 +1,6 @@
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Slider } from "@/components/ui/slider";
-import { ChevronDown, Cloud, Network, Route, type LucideIcon } from "lucide-react";
+import { ChevronDown, Cloud, EyeOff, Network, Route, type LucideIcon } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
@@ -36,8 +36,10 @@ import {
   OFFICIAL_RELAY_OVERRIDE_ID,
   type AccountSessionView,
   type AgentHostStatusView,
+  type BossKeyStatusView,
   type BuildFlavorInfo,
   type ConnectedHostView,
+  type ConnectionRouteMode,
   type DesktopPermissionStatus,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
@@ -51,10 +53,12 @@ import {
   type PublicChangelogEntry,
   type RelayConnectionMode,
   type RelayLinkMode,
+  type RelayTransportMode,
   type RemoteMcpGatewayStatus,
   type SecurityAuditRecord,
   type SelfHostedRelayNode,
   type TrustedControllerEntry,
+  type UiPreferencesView,
   type WindowsPreloginStatus,
   type VirtualDisplayHostStatus,
 } from "../types/remote";
@@ -82,6 +86,7 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  type DesktopStageWindowMode,
   type MacWinKeymapMode,
   type MobileStageOrientationMode,
   type SmartClipboardWindowMinutes,
@@ -263,6 +268,36 @@ function formatDynamicTokenDisplay(raw: string): string {
   return clean;
 }
 
+let bossKeyRecordingActive = false;
+
+export function isBossKeyRecordingActive(): boolean {
+  return bossKeyRecordingActive;
+}
+
+function isMobileClientPlatform(flavorInfo?: BuildFlavorInfo | null): boolean {
+  if (
+    flavorInfo?.os_platform === "macos" ||
+    flavorInfo?.os_platform === "windows" ||
+    flavorInfo?.os_platform === "linux"
+  ) {
+    return false;
+  }
+  if (
+    flavorInfo?.os_platform === "android" ||
+    flavorInfo?.os_platform === "ios" ||
+    flavorInfo?.os_platform === "harmonyos"
+  ) {
+    return true;
+  }
+  if (typeof window === "undefined") return false;
+  return (
+    isIosClient() ||
+    /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(
+      navigator.userAgent
+    )
+  );
+}
+
 function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen }: {
   icon: LucideIcon;
   title: string;
@@ -270,7 +305,22 @@ function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen }: 
   children: ReactNode;
   defaultOpen?: boolean;
 }) {
-  return <Collapsible defaultOpen={defaultOpen} className="rounded-xl border border-border">
+  const [open, setOpen] = useState(Boolean(defaultOpen));
+  const userToggledRef = useRef(false);
+  const prevDefaultOpenRef = useRef(Boolean(defaultOpen));
+
+  useEffect(() => {
+    const nextDefault = Boolean(defaultOpen);
+    if (!prevDefaultOpenRef.current && nextDefault && !userToggledRef.current) {
+      setOpen(true);
+    }
+    prevDefaultOpenRef.current = nextDefault;
+  }, [defaultOpen]);
+
+  return <Collapsible open={open} onOpenChange={(next) => {
+    userToggledRef.current = true;
+    setOpen(next);
+  }} className="rounded-xl border border-border">
     <CollapsibleTrigger asChild>
       <Button type="button" variant="ghost" className="group h-auto w-full justify-start gap-4 rounded-xl px-5 py-5 text-left whitespace-normal">
         <Icon className="size-5 text-muted-foreground" />
@@ -536,6 +586,24 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
   const [preferOfficialRelayOnly, setPreferOfficialRelayOnly] = useState(false);
+  const [connectionRouteMode, setConnectionRouteMode] = useState<ConnectionRouteMode>("p2p_first");
+  const [relayTransportMode, setRelayTransportMode] = useState<RelayTransportMode>("auto");
+  const [relayDisableDscp, setRelayDisableDscp] = useState(false);
+  const [bossKeyEnabled, setBossKeyEnabled] = useState(false);
+  const [bossKeyShortcut, setBossKeyShortcut] = useState("Ctrl+Alt+Q");
+  const [bossKeyMuteAudio, setBossKeyMuteAudio] = useState(true);
+  const [bossKeyHideTray, setBossKeyHideTray] = useState(false);
+  const [bossKeyStatus, setBossKeyStatus] = useState<BossKeyStatusView | null>(null);
+  const [bossKeyRecording, setBossKeyRecording] = useState(false);
+  const bossKeyRecordingRef = useRef(false);
+  const [customP2pPortDraft, setCustomP2pPortDraft] = useState("");
+  const [externalWanHostDraft, setExternalWanHostDraft] = useState("");
+  const [externalWanPortDraft, setExternalWanPortDraft] = useState("");
+  const [enableLocalUpnpDraft, setEnableLocalUpnpDraft] = useState(false);
+  const [p2pDirty, setP2pDirty] = useState(false);
+  const [p2pSaving, setP2pSaving] = useState(false);
+  const [p2pError, setP2pError] = useState<string | null>(null);
+  const [p2pSavedNotice, setP2pSavedNotice] = useState(false);
   const [proxyMode, setProxyMode] = useState<NetworkProxyMode>("system");
   const [proxyCustomUrl, setProxyCustomUrl] = useState("");
   const [proxyControlPlaneOnly, setProxyControlPlaneOnly] = useState(true);
@@ -656,19 +724,327 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     t,
   ]);
 
+  const applyUiPrefsToState = useCallback((prefs?: UiPreferencesView | null) => {
+    if (!prefs) return;
+    setPreferOfficialRelayOnly(Boolean(prefs.prefer_official_relay_only));
+    setConnectionRouteMode(
+      prefs.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
+    );
+    setRelayTransportMode(
+      prefs.relay_transport_mode === "tcp_ws_only" ? "tcp_ws_only" : "auto"
+    );
+    setRelayDisableDscp(Boolean(prefs.relay_disable_dscp));
+    setBossKeyEnabled(Boolean(prefs.boss_key_enabled));
+    if (typeof prefs.boss_key_shortcut === "string" && prefs.boss_key_shortcut.trim()) {
+      setBossKeyShortcut(prefs.boss_key_shortcut.trim());
+    }
+    setBossKeyMuteAudio(prefs.boss_key_mute_audio !== false);
+    setBossKeyHideTray(Boolean(prefs.boss_key_hide_tray));
+  }, []);
+
+  const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
+
+  const refreshBossKeyStatus = useCallback(() => {
+    if (isNativeMobilePlatform || isWebControllerRuntime()) return;
+    void remoteApi
+      .getBossKeyStatus()
+      .then((st) => {
+        if (st) setBossKeyStatus(st);
+      })
+      .catch(() => {});
+  }, [isNativeMobilePlatform]);
+
   useEffect(() => {
     void remoteApi
       .getUiPreferences()
       .then((prefs) => {
-        setPreferOfficialRelayOnly(Boolean(prefs?.prefer_official_relay_only));
+        applyUiPrefsToState(prefs);
       })
       .catch(() => {});
+    refreshBossKeyStatus();
+  }, [applyUiPrefsToState, refreshBossKeyStatus]);
+
+  useEffect(() => {
+    if (activeMenu === "general") {
+      refreshBossKeyStatus();
+    } else if (bossKeyRecordingRef.current) {
+      bossKeyRecordingActive = false;
+      bossKeyRecordingRef.current = false;
+      setBossKeyRecording(false);
+      void remoteApi.setBossKeyRecording(false).catch(() => {});
+    }
+  }, [activeMenu, refreshBossKeyStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (bossKeyRecordingRef.current) {
+        bossKeyRecordingActive = false;
+        bossKeyRecordingRef.current = false;
+        void remoteApi.setBossKeyRecording(false).catch(() => {});
+      }
+    };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlistenPrefs: (() => void) | null = null;
+    let unlistenBoss: (() => void) | null = null;
+    void listenHostEvent<UiPreferencesView>("kuku-ui-preferences-updated", (ev) => {
+      if (!active || !ev?.payload) return;
+      applyUiPrefsToState(ev.payload);
+      refreshBossKeyStatus();
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenPrefs = fn;
+    });
+    if (!isNativeMobilePlatform && !isWebControllerRuntime()) {
+      void listenHostEvent<{ hidden?: boolean }>("kuku-boss-key-state", () => {
+        if (!active) return;
+        refreshBossKeyStatus();
+      }).then((fn) => {
+        if (!active) fn();
+        else unlistenBoss = fn;
+      });
+    }
+    return () => {
+      active = false;
+      unlistenPrefs?.();
+      unlistenBoss?.();
+    };
+  }, [applyUiPrefsToState, isNativeMobilePlatform, refreshBossKeyStatus]);
+
+  useEffect(() => {
+    if (p2pDirty || !agentHostStatus) return;
+    setCustomP2pPortDraft(
+      agentHostStatus.custom_p2p_port && agentHostStatus.custom_p2p_port > 0
+        ? String(agentHostStatus.custom_p2p_port)
+        : ""
+    );
+    setExternalWanHostDraft(agentHostStatus.external_wan_host ?? "");
+    setExternalWanPortDraft(
+      agentHostStatus.external_wan_port && agentHostStatus.external_wan_port > 0
+        ? String(agentHostStatus.external_wan_port)
+        : ""
+    );
+    setEnableLocalUpnpDraft(Boolean(agentHostStatus.enable_local_upnp));
+  }, [agentHostStatus, p2pDirty]);
 
   const handleTogglePreferOfficialRelayOnly = useCallback((next: boolean) => {
     setPreferOfficialRelayOnly(next);
     void remoteApi.syncUiPreferences(null, null, next).catch(() => {});
   }, []);
+
+  const handleSaveRouteAndRelayPrefs = useCallback(
+    async (patch: {
+      connectionRouteMode?: ConnectionRouteMode;
+      relayTransportMode?: RelayTransportMode;
+      relayDisableDscp?: boolean;
+    }) => {
+      if (patch.connectionRouteMode !== undefined) {
+        setConnectionRouteMode(patch.connectionRouteMode);
+      }
+      if (patch.relayTransportMode !== undefined) {
+        setRelayTransportMode(patch.relayTransportMode);
+      }
+      if (patch.relayDisableDscp !== undefined) {
+        setRelayDisableDscp(patch.relayDisableDscp);
+      }
+      try {
+        const updated = await remoteApi.syncUiPreferences(patch);
+        applyUiPrefsToState(updated);
+        onShowToast?.(t("relayQoS.savedToast"));
+      } catch (err) {
+        onShowToast?.(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyUiPrefsToState, onShowToast, t]
+  );
+
+  const handleSaveBossKeyPrefs = useCallback(
+    async (patch: {
+      bossKeyEnabled?: boolean;
+      bossKeyShortcut?: string;
+      bossKeyMuteAudio?: boolean;
+      bossKeyHideTray?: boolean;
+    }) => {
+      if (patch.bossKeyEnabled !== undefined) setBossKeyEnabled(patch.bossKeyEnabled);
+      if (patch.bossKeyShortcut !== undefined) setBossKeyShortcut(patch.bossKeyShortcut);
+      if (patch.bossKeyMuteAudio !== undefined) setBossKeyMuteAudio(patch.bossKeyMuteAudio);
+      if (patch.bossKeyHideTray !== undefined) setBossKeyHideTray(patch.bossKeyHideTray);
+      try {
+        const updated = await remoteApi.syncUiPreferences(patch);
+        applyUiPrefsToState(updated);
+        refreshBossKeyStatus();
+      } catch (err) {
+        onShowToast?.(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyUiPrefsToState, onShowToast, refreshBossKeyStatus]
+  );
+
+  const handleStartBossKeyRecording = useCallback(() => {
+    bossKeyRecordingActive = true;
+    bossKeyRecordingRef.current = true;
+    setBossKeyRecording(true);
+    void remoteApi.setBossKeyRecording(true).catch(() => {});
+  }, []);
+
+  const handleStopBossKeyRecording = useCallback(() => {
+    if (!bossKeyRecordingRef.current && !bossKeyRecordingActive) return;
+    bossKeyRecordingActive = false;
+    bossKeyRecordingRef.current = false;
+    setBossKeyRecording(false);
+    void remoteApi.setBossKeyRecording(false).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!bossKeyRecording) {
+      bossKeyRecordingActive = false;
+      return;
+    }
+    bossKeyRecordingActive = true;
+    const handler = (ev: KeyboardEvent) => {
+      if (!bossKeyRecordingRef.current) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+
+      if (
+        ev.code === "ControlLeft" ||
+        ev.code === "ControlRight" ||
+        ev.code === "AltLeft" ||
+        ev.code === "AltRight" ||
+        ev.code === "ShiftLeft" ||
+        ev.code === "ShiftRight" ||
+        ev.code === "MetaLeft" ||
+        ev.code === "MetaRight" ||
+        ev.code === "OSLeft" ||
+        ev.code === "OSRight" ||
+        ev.code === "CapsLock" ||
+        ev.code === "NumLock"
+      ) {
+        return;
+      }
+
+      if (!ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey && ev.key === "Escape") {
+        handleStopBossKeyRecording();
+        return;
+      }
+
+      const mods: string[] = [];
+      const onMac =
+        desktopPermissions?.platform === "macos" || flavorInfo?.os_platform === "macos";
+      if (ev.ctrlKey) mods.push("Ctrl");
+      if (ev.altKey) mods.push("Alt");
+      if (ev.shiftKey) mods.push("Shift");
+      if (ev.metaKey) mods.push(onMac ? "Cmd" : "Win");
+      if (mods.length === 0) {
+        onShowToast?.(t("bossKey.errRequiresModifier"));
+        return;
+      }
+
+      let mainKey = "";
+      if (/^Key[A-Z]$/.test(ev.code)) {
+        mainKey = ev.code.slice(3);
+      } else if (/^Digit[0-9]$/.test(ev.code)) {
+        mainKey = ev.code.slice(5);
+      } else if (/^F([1-9]|1[0-2])$/.test(ev.code)) {
+        mainKey = ev.code;
+      } else if (
+        [
+          "Space",
+          "Tab",
+          "Escape",
+          "Backquote",
+          "Minus",
+          "Equal",
+          "BracketLeft",
+          "BracketRight",
+          "Backslash",
+          "Semicolon",
+          "Quote",
+          "Comma",
+          "Period",
+          "Slash",
+        ].includes(ev.code)
+      ) {
+        mainKey = ev.code;
+      } else if (/^[a-zA-Z0-9]$/.test(ev.key)) {
+        mainKey = ev.key.toUpperCase();
+      } else {
+        onShowToast?.(t("bossKey.errUnsupportedKey"));
+        return;
+      }
+
+      const nextShortcut = [...mods, mainKey].join("+");
+      handleStopBossKeyRecording();
+      void handleSaveBossKeyPrefs({
+        bossKeyEnabled: true,
+        bossKeyShortcut: nextShortcut,
+      });
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => {
+      window.removeEventListener("keydown", handler, true);
+      bossKeyRecordingActive = false;
+      if (bossKeyRecordingRef.current) {
+        bossKeyRecordingRef.current = false;
+        setBossKeyRecording(false);
+      }
+      void remoteApi.setBossKeyRecording(false).catch(() => {});
+    };
+  }, [
+    bossKeyRecording,
+    desktopPermissions?.platform,
+    flavorInfo?.os_platform,
+    handleSaveBossKeyPrefs,
+    handleStopBossKeyRecording,
+    onShowToast,
+    t,
+  ]);
+
+  const handleSaveP2pPortSettings = useCallback(async () => {
+    setP2pError(null);
+    setP2pSavedNotice(false);
+    const parsePortField = (raw: string): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "0") return 0;
+      if (!/^\d+$/.test(trimmed)) return null;
+      const num = Number(trimmed);
+      if (!Number.isInteger(num) || num < 1024 || num > 65535) return null;
+      return num;
+    };
+    const localPort = parsePortField(customP2pPortDraft);
+    const extPort = parsePortField(externalWanPortDraft);
+    if (localPort === null || extPort === null) {
+      setP2pError(t("p2pPort.invalidPortErr"));
+      return;
+    }
+    setP2pSaving(true);
+    try {
+      await remoteApi.updateP2pPortSettings({
+        customP2pPort: localPort,
+        externalWanHost: externalWanHostDraft.trim() || null,
+        externalWanPort: extPort,
+        enableLocalUpnp: enableLocalUpnpDraft,
+      });
+      setP2pDirty(false);
+      setP2pSavedNotice(true);
+      onRefreshAgentStatus();
+      onShowToast?.(t("p2pPort.savedToast"));
+    } catch (err) {
+      setP2pError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setP2pSaving(false);
+    }
+  }, [
+    customP2pPortDraft,
+    enableLocalUpnpDraft,
+    externalWanHostDraft,
+    externalWanPortDraft,
+    onRefreshAgentStatus,
+    onShowToast,
+    t,
+  ]);
   const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
   const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
   const [mcpEmergencyPaused, setMcpEmergencyPaused] = useState(false);
@@ -756,10 +1132,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [vddMsg, setVddMsg] = useState<string | null>(null);
 
   const isMacDesktop =
-    !isMobile &&
+    !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "macos" || flavorInfo?.os_platform === "macos");
   const isWinDesktop =
-    !isMobile &&
+    !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "windows" || flavorInfo?.os_platform === "windows");
   const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
 
@@ -2943,6 +3319,356 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
               </SettingsDisclosure>
+
+              {/* Connection Route & Anti-Carrier QoS Card */}
+              <SettingsDisclosure
+                icon={Route}
+                title={t("relayQoS.disclosureTitle")}
+                hint={t("relayQoS.disclosureHint")}
+                defaultOpen={
+                  connectionRouteMode === "force_relay" ||
+                  relayTransportMode === "tcp_ws_only" ||
+                  relayDisableDscp
+                }
+              >
+                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("relayQoS.routeModeTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
+                      {t("relayQoS.routeModeDesc")}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    {(
+                      [
+                        {
+                          mode: "p2p_first" as ConnectionRouteMode,
+                          title: t("relayQoS.routeP2pFirstTitle"),
+                          desc: t("relayQoS.routeP2pFirstDesc"),
+                        },
+                        {
+                          mode: "force_relay" as ConnectionRouteMode,
+                          title: t("relayQoS.routeForceRelayTitle"),
+                          desc: t("relayQoS.routeForceRelayDesc"),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = connectionRouteMode === opt.mode;
+                      return (
+                        <Button
+                          key={opt.mode}
+                          type="button"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          style={{
+                            height: "auto",
+                            padding: "9px 11px",
+                            justifyContent: "flex-start",
+                            textAlign: "left",
+                            whiteSpace: "normal",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: 2,
+                          }}
+                          onClick={() =>
+                            void handleSaveRouteAndRelayPrefs({ connectionRouteMode: opt.mode })
+                          }
+                        >
+                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
+                            {opt.desc}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("relayQoS.transportTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
+                      {t("relayQoS.transportDesc")}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    {(
+                      [
+                        {
+                          mode: "auto" as RelayTransportMode,
+                          title: t("relayQoS.transportAutoTitle"),
+                          desc: t("relayQoS.transportAutoDesc"),
+                        },
+                        {
+                          mode: "tcp_ws_only" as RelayTransportMode,
+                          title: t("relayQoS.transportTcpWsOnlyTitle"),
+                          desc: t("relayQoS.transportTcpWsOnlyDesc"),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = relayTransportMode === opt.mode;
+                      return (
+                        <Button
+                          key={opt.mode}
+                          type="button"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          style={{
+                            height: "auto",
+                            padding: "9px 11px",
+                            justifyContent: "flex-start",
+                            textAlign: "left",
+                            whiteSpace: "normal",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: 2,
+                          }}
+                          onClick={() =>
+                            void handleSaveRouteAndRelayPrefs({ relayTransportMode: opt.mode })
+                          }
+                        >
+                          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                          <span style={{ fontSize: 11, opacity: active ? 0.92 : 0.72, fontWeight: 400 }}>
+                            {opt.desc}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      paddingTop: 8,
+                      borderTop: "1px solid var(--border-subtle)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("relayQoS.disableDscpTitle")}
+                      </span>
+                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                        {t("relayQoS.disableDscpDesc")}
+                      </span>
+                    </span>
+                    <Switch
+                      checked={relayDisableDscp}
+                      onCheckedChange={(checked) =>
+                        void handleSaveRouteAndRelayPrefs({ relayDisableDscp: checked })
+                      }
+                    />
+                  </label>
+                </Card>
+              </SettingsDisclosure>
+
+              {/* Custom Bidirectional P2P Port & Manual Forwarding Card */}
+              {!isWebControllerRuntime() && agentHostStatus?.supported && (
+                <SettingsDisclosure
+                  icon={Network}
+                  title={t("p2pPort.disclosureTitle")}
+                  hint={t("p2pPort.disclosureHint")}
+                  defaultOpen={Boolean(
+                    (agentHostStatus.custom_p2p_port ?? 0) > 0 ||
+                      agentHostStatus.external_wan_host ||
+                      agentHostStatus.enable_local_upnp
+                  )}
+                >
+                  <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>
+                        {t("p2pPort.cardTitle")}
+                      </span>
+                      {agentHostStatus.listening && (
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {t("p2pPort.boundPortBadge", { port: agentHostStatus.krp_port || 17582 })}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      {t("p2pPort.bidirectionalDesc")}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                          {t("p2pPort.localPortLabel")}
+                        </span>
+                        <Input
+                          inputMode="numeric"
+                          value={customP2pPortDraft}
+                          onChange={(e) => {
+                            setCustomP2pPortDraft(e.target.value);
+                            setP2pDirty(true);
+                            setP2pError(null);
+                            setP2pSavedNotice(false);
+                          }}
+                          placeholder="17582"
+                          autoComplete="off"
+                        />
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("p2pPort.localPortHint")}
+                        </span>
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                          {t("p2pPort.externalPortLabel")}
+                        </span>
+                        <Input
+                          inputMode="numeric"
+                          value={externalWanPortDraft}
+                          onChange={(e) => {
+                            setExternalWanPortDraft(e.target.value);
+                            setP2pDirty(true);
+                            setP2pError(null);
+                            setP2pSavedNotice(false);
+                          }}
+                          placeholder={customP2pPortDraft.trim() || String(agentHostStatus.krp_port || 17582)}
+                          autoComplete="off"
+                        />
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("p2pPort.externalPortHint")}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                        {t("p2pPort.externalHostLabel")}
+                      </span>
+                      <Input
+                        value={externalWanHostDraft}
+                        onChange={(e) => {
+                          setExternalWanHostDraft(e.target.value);
+                          setP2pDirty(true);
+                          setP2pError(null);
+                          setP2pSavedNotice(false);
+                        }}
+                        placeholder={t("p2pPort.externalHostPlaceholder")}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("p2pPort.externalHostHint")}
+                      </span>
+                    </div>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        paddingTop: 6,
+                        borderTop: "1px solid var(--border-subtle)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("p2pPort.upnpToggleTitle")}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                          {t("p2pPort.upnpToggleDesc")}
+                        </span>
+                        {agentHostStatus.upnp_mapped_addr && (
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--online-text)",
+                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            }}
+                          >
+                            {t("p2pPort.upnpMappedActive", { addr: agentHostStatus.upnp_mapped_addr })}
+                          </span>
+                        )}
+                      </span>
+                      <Switch
+                        checked={enableLocalUpnpDraft}
+                        onCheckedChange={(checked) => {
+                          setEnableLocalUpnpDraft(checked);
+                          setP2pDirty(true);
+                          setP2pError(null);
+                          setP2pSavedNotice(false);
+                        }}
+                      />
+                    </label>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={p2pSaving}
+                        onClick={() => void handleSaveP2pPortSettings()}
+                      >
+                        {p2pSaving ? t("networkProxy.savingBtn") : t("p2pPort.saveBtn")}
+                      </Button>
+                      {p2pSavedNotice && !p2pError && (
+                        <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
+                          ✓ {t("p2pPort.savedToast")}
+                        </span>
+                      )}
+                    </div>
+
+                    {p2pError && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(239, 68, 68, 0.12)",
+                          border: "1px solid rgba(239, 68, 68, 0.35)",
+                          fontSize: 12,
+                          color: "#ef4444",
+                        }}
+                      >
+                        {p2pError}
+                      </div>
+                    )}
+                  </Card>
+                </SettingsDisclosure>
+              )}
             </>
           )}
 
@@ -3167,16 +3893,25 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         );
                       })()}
 
-                      {!agentHostStatus.listening && missingPerms.length > 0 && (
-                        <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
-                          {t(
-                            desktopTerminalReady
-                              ? "mcpHost.terminalOnlyPermHint"
-                              : "agentShield.permGateHint",
-                            {
-                              missing: missingPerms.join(missingSeparator),
-                            }
+                      {missingPerms.length > 0 && (
+                        <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.5, display: "flex", flexDirection: "column", gap: 3 }}>
+                          {isMacDesktop && !inputGranted && (
+                            <span style={{ fontWeight: 600 }}>{t("macosPerm.settingsA11yGuide")}</span>
                           )}
+                          <span>
+                            {t(
+                              agentHostStatus.listening
+                                ? isMacDesktop
+                                  ? "macosPerm.settingsActiveMissingHint"
+                                  : "agentShield.activeMissingHint"
+                                : desktopTerminalReady
+                                ? "mcpHost.terminalOnlyPermHint"
+                                : "agentShield.permGateHint",
+                              {
+                                missing: missingPerms.join(missingSeparator),
+                              }
+                            )}
+                          </span>
                         </div>
                       )}
 
@@ -5228,6 +5963,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDefaultBlackoutTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.prefDefaultBlackoutDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
+                      }}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDefaultLockOnExitTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.prefDefaultLockOnExitDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.defaultLockHostOnDisconnect}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ defaultLockHostOnDisconnect: checked });
+                      }}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                         {t("stage.smartClipPrefTitle")}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
@@ -5239,6 +6026,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onCheckedChange={(checked) =>
                         updateStagePrefs({ smartClipboardEnabled: checked })
                       }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.clipboardFilePromptPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.clipboardFilePromptPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
+                      }}
                     />
                   </label>
 
@@ -5672,9 +6485,89 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
+
+                  {!isMobile && !isWebControllerRuntime() && (() => {
+                    const currentWindowMode: DesktopStageWindowMode =
+                      stagePrefs.desktopStageWindowMode ?? "tabs";
+                    const windowModeOptions: Array<{
+                      mode: DesktopStageWindowMode;
+                      label: string;
+                    }> = [
+                      { mode: "tabs", label: t("stage.desktopWindowModeTabs") },
+                      { mode: "separate", label: t("stage.desktopWindowModeSeparate") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.desktopWindowModeTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.desktopWindowModeDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.desktopWindowModeTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {windowModeOptions.map((opt) => {
+                            const active = currentWindowMode === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({ desktopStageWindowMode: opt.mode });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("stage.desktopSeparateWindowTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                              {t("stage.desktopSeparateWindowDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={stagePrefs.desktopSeparateStageWindow}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ desktopSeparateStageWindow: checked });
+                            }}
+                          />
+                        </label>
+                      </div>
+                    );
+                  })()}
                 </div>
 
-                {!isMobile && (
+                {!isNativeMobilePlatform && (
                 <div
                   style={{
                     marginTop: 4,
@@ -5890,6 +6783,175 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
                     />
                   </label>
+
+                  {!isWebControllerRuntime() && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        paddingTop: 14,
+                        borderTop: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                                {t("bossKey.sectionTitle")}
+                              </span>
+                              {bossKeyEnabled && bossKeyStatus && (
+                                <Badge variant={bossKeyStatus.registered ? "secondary" : "destructive"}>
+                                  {bossKeyStatus.registered
+                                    ? t("bossKey.statusActive")
+                                    : bossKeyStatus.errorCode === "hotkey_conflict"
+                                    ? t("bossKey.statusConflict")
+                                    : bossKeyStatus.errorCode === "wayland_unsupported"
+                                    ? t("bossKey.statusWayland")
+                                    : t("bossKey.statusInactive")}
+                                </Badge>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                              {t("bossKey.sectionDesc")}
+                            </div>
+                          </div>
+                        </div>
+                        <Switch
+                          checked={bossKeyEnabled}
+                          onCheckedChange={(checked) =>
+                            void handleSaveBossKeyPrefs({ bossKeyEnabled: checked })
+                          }
+                        />
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          flexWrap: "wrap",
+                          padding: "9px 11px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("bossKey.shortcutLabel")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {bossKeyRecording
+                              ? t("bossKey.recorderPrompt")
+                              : t("bossKey.recorderIdleHint")}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <Button
+                            type="button"
+                            variant={bossKeyRecording ? "default" : "outline"}
+                            size="sm"
+                            style={{
+                              minWidth: 148,
+                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            }}
+                            onClick={(e) => {
+                              if (bossKeyRecording) {
+                                handleStopBossKeyRecording();
+                              } else {
+                                e.currentTarget.focus();
+                                handleStartBossKeyRecording();
+                              }
+                            }}
+                            onBlur={() => handleStopBossKeyRecording()}
+                          >
+                            {bossKeyRecording
+                              ? t("bossKey.recorderListening")
+                              : bossKeyStatus?.shortcut || bossKeyShortcut}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              !bossKeyEnabled ||
+                              (bossKeyStatus != null && !bossKeyStatus.registered)
+                            }
+                            onClick={() => {
+                              void remoteApi.triggerBossKey().catch(() => {});
+                            }}
+                          >
+                            {t("bossKey.testBtn")}
+                          </Button>
+                        </div>
+                      </div>
+
+                      {bossKeyEnabled &&
+                        bossKeyStatus &&
+                        !bossKeyStatus.registered &&
+                        bossKeyStatus.errorCode && (
+                          <div
+                            role="alert"
+                            className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                          >
+                            {bossKeyStatus.errorCode === "hotkey_conflict"
+                              ? t("bossKey.errConflict")
+                              : bossKeyStatus.errorCode === "wayland_unsupported"
+                              ? t("bossKey.errWayland")
+                              : bossKeyStatus.errorCode === "hotkey_backend_unavailable"
+                              ? t("bossKey.errBackendUnavailable")
+                              : bossKeyStatus.errorCode === "hotkey_backend_timeout"
+                              ? t("bossKey.errBackendTimeout")
+                              : bossKeyStatus.errorCode === "shortcut_requires_modifier"
+                              ? t("bossKey.errRequiresModifier")
+                              : bossKeyStatus.errorCode === "unsupported_shortcut_key"
+                              ? t("bossKey.errUnsupportedKey")
+                              : bossKeyStatus.errorCode}
+                          </div>
+                        )}
+
+                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("bossKey.muteAudioTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("bossKey.muteAudioDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={bossKeyMuteAudio}
+                            onCheckedChange={(checked) =>
+                              void handleSaveBossKeyPrefs({ bossKeyMuteAudio: checked })
+                            }
+                          />
+                        </label>
+
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("bossKey.hideTrayTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("bossKey.hideTrayDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={bossKeyHideTray}
+                            onCheckedChange={(checked) =>
+                              void handleSaveBossKeyPrefs({ bossKeyHideTray: checked })
+                            }
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               <WebLocalStateCard t={t} onAfterWipe={onSignOut} />

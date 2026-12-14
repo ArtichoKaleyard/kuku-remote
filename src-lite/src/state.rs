@@ -1,0 +1,702 @@
+//! Application state, bilingual localization helpers, and `UiPort` adapter for `kuku-remote-lite`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cpui::Waker;
+use kuku_proto::{
+    MeshNodeSummary, OfficialRelayNodeCert, SelfHostedRelayNode, TrustedControllerEntry,
+};
+use kuku_remote::system_proxy::NetworkProxyMode;
+use kuku_remote::{AppUpdateCheckView, DiscoveredPeer, SavedHostBookmark};
+use kuku_remote_backend::app_sso::AppSsoChallengeView;
+use kuku_remote_backend::autostart::MacosPreloginStatus;
+use kuku_remote_backend::desktop_host::DesktopPermissionStatus;
+use kuku_remote_backend::ops::{
+    self, NetworkProxySettingsView, NetworkProxyTestResult, PrivateCloudStatusView,
+};
+use kuku_remote_backend::ota_updater::AppUpdateProgressEvent;
+use kuku_remote_backend::qr_login::DesktopQrLoginChallengeView;
+use kuku_remote_backend::ui_port::UiPort;
+use kuku_remote_backend::win_service::WindowsPreloginStatus;
+use kuku_remote_backend::{
+    AccountSessionView, AgentHostStatusView, PendingControlApprovalView, RemoteAppState,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::remote_session::ActiveRemoteSession;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Lang::Zh => zh,
+            Lang::En => en,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Remote,
+    Host,
+    Account,
+    Relay,
+    Service,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectMode {
+    Direct,
+    Relay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFilter {
+    All,
+    Online,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingToast {
+    pub message: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug)]
+pub enum LiteMsg {
+    RefreshAll,
+    HostStatus(Result<AgentHostStatusView, String>),
+    AccountUpdated(Result<AccountSessionView, String>),
+    MeshNodes(Result<Vec<MeshNodeSummary>, String>),
+    QrChallenge(Result<DesktopQrLoginChallengeView, String>),
+    AppSsoChallenge(Result<AppSsoChallengeView, String>),
+    OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
+    PrivateCloud(Result<PrivateCloudStatusView, String>),
+    PrivateCloudPeers(Result<Vec<MeshNodeSummary>, String>),
+    ProxyTest(Result<NetworkProxyTestResult, String>),
+    DesktopPermissions(Result<DesktopPermissionStatus, String>),
+    MacosPrelogin(Result<MacosPreloginStatus, String>),
+    WindowsPrelogin(Result<WindowsPreloginStatus, String>),
+    UpdateCheck(Result<AppUpdateCheckView, String>),
+    UpdateProgress(AppUpdateProgressEvent),
+    UpdateInstallResult(Result<String, String>),
+    IncomingApproval(Option<PendingControlApprovalView>),
+    LanPeers(Vec<DiscoveredPeer>),
+    RemoteConnected(Result<ActiveRemoteSession, String>),
+    RemoteDisconnected {
+        host_id: String,
+        reason: String,
+    },
+    RemoteClipboardPulled(Result<String, String>),
+    ShowMainWindow,
+    RequestExit(i32),
+}
+
+/// Bridges backend UI events (`incoming-control-approval`, `app-update-progress`, SSO, tray)
+/// into the `cpui` message queue + `Waker`.
+pub struct LiteUiPort {
+    tx: UnboundedSender<LiteMsg>,
+    waker: Mutex<Option<Waker>>,
+    state: OnceLock<Arc<RemoteAppState>>,
+    window_open: AtomicBool,
+    window_visible: AtomicBool,
+    quitting: AtomicBool,
+}
+
+impl LiteUiPort {
+    pub fn new(tx: UnboundedSender<LiteMsg>, initially_visible: bool) -> Self {
+        Self {
+            tx,
+            waker: Mutex::new(None),
+            state: OnceLock::new(),
+            window_open: AtomicBool::new(initially_visible),
+            window_visible: AtomicBool::new(initially_visible),
+            quitting: AtomicBool::new(false),
+        }
+    }
+
+    pub fn bind_state(&self, state: Arc<RemoteAppState>) {
+        let _ = self.state.set(state);
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    pub fn set_window_visibility(&self, open: bool, visible: bool) {
+        self.window_open.store(open, Ordering::Relaxed);
+        self.window_visible.store(visible, Ordering::Relaxed);
+    }
+
+    fn send(&self, msg: LiteMsg) {
+        let _ = self.tx.send(msg);
+        if let Ok(guard) = self.waker.lock()
+            && let Some(w) = guard.as_ref()
+        {
+            w.wake();
+        }
+    }
+}
+
+impl UiPort for LiteUiPort {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        match event {
+            "incoming-control-approval" => {
+                let parsed = serde_json::from_value::<PendingControlApprovalView>(payload).ok();
+                self.send(LiteMsg::IncomingApproval(parsed));
+            }
+            "agent-host-guard-updated" | "agent-host-status-updated" => {
+                self.send(LiteMsg::RefreshAll);
+            }
+            "account-sso-approved" => {
+                if let Some(st) = self.state.get() {
+                    let acc = ops::get_account_session(st);
+                    self.send(LiteMsg::AccountUpdated(Ok(acc)));
+                }
+                self.send(LiteMsg::RefreshAll);
+            }
+            "app-update-progress" => {
+                let ev = AppUpdateProgressEvent {
+                    stage: payload
+                        .get("stage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    version: payload
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    downloaded_bytes: payload
+                        .get("downloadedBytes")
+                        .or_else(|| payload.get("downloaded_bytes"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    total_bytes: payload
+                        .get("totalBytes")
+                        .or_else(|| payload.get("total_bytes"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    percent: payload
+                        .get("percent")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(100) as u8,
+                    speed_bps: payload
+                        .get("speedBps")
+                        .or_else(|| payload.get("speed_bps"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    detail: payload
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                self.send(LiteMsg::UpdateProgress(ev));
+            }
+            _ => {}
+        }
+    }
+
+    fn request_exit(&self, code: i32) {
+        self.mark_quitting();
+        self.send(LiteMsg::RequestExit(code));
+    }
+
+    fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::Relaxed);
+    }
+
+    fn refresh_tray_and_guard(&self) {
+        self.send(LiteMsg::RefreshAll);
+    }
+
+    fn show_main_window(&self, _section: Option<&str>) {
+        self.send(LiteMsg::ShowMainWindow);
+    }
+
+    fn has_window(&self, label: &str) -> bool {
+        label == "main" && self.window_open.load(Ordering::Relaxed)
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        label == "main" && self.window_visible.load(Ordering::Relaxed)
+    }
+
+    fn close_or_destroy_all_windows(&self) {
+        self.mark_quitting();
+        self.set_window_visibility(false, false);
+        self.send(LiteMsg::RequestExit(0));
+    }
+
+    fn on_data_dir_ready(&self, _data_dir: &Path) {}
+
+    fn spawn_app_sso_poller(
+        &self,
+        ticket_id: String,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        expires_at_ms: u64,
+    ) {
+        let Some(state) = self.state.get().cloned() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.lock().ok().and_then(|g| g.clone());
+        let remain_ms = expires_at_ms
+            .saturating_sub(kuku_remote::now_epoch_ms())
+            .max(5_000);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = ticker.tick() => {
+                        if let Ok(res) = kuku_remote_backend::app_sso::poll_app_sso_flow(&state, &ticket_id).await {
+                            let done = res.status != "pending";
+                            let _ = tx.send(LiteMsg::AppSsoChallenge(Ok(res)));
+                            if let Some(w) = &waker {
+                                w.wake();
+                            }
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+        if let Some(st) = self.state.get() {
+            if stop_all {
+                let _ = ops::stop_all_agent_sessions_inner(st, reason);
+            } else {
+                let _ = ops::disconnect_active_agent_sessions_inner(st, reason);
+            }
+            self.send(LiteMsg::RefreshAll);
+        }
+    }
+
+    fn force_sign_out_state(&self, reason: &str) -> bool {
+        if let Some(st) = self.state.get() {
+            let acc = ops::force_sign_out_state(st, reason);
+            self.send(LiteMsg::AccountUpdated(Ok(acc)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn broadcast_ota_handoff(&self, new_version: &str, estimated_ms: u32) -> bool {
+        if let Some(st) = self.state.get() {
+            return kuku_remote_backend::ota_updater::broadcast_agent_handoff(
+                st,
+                new_version,
+                estimated_ms,
+            );
+        }
+        false
+    }
+
+    fn stop_host_network_handles(&self) {
+        if let Some(st) = self.state.get() {
+            kuku_remote_backend::ota_updater::stop_state_network_handles(st);
+        }
+    }
+
+    fn is_lite_shell(&self) -> bool {
+        true
+    }
+}
+
+/// Core mutable state owned by the single `cpui::App` instance.
+pub struct LiteAppState {
+    pub rt: Arc<Runtime>,
+    pub backend: Arc<RemoteAppState>,
+    pub ui_port: Arc<LiteUiPort>,
+    pub tx: UnboundedSender<LiteMsg>,
+    pub waker: Option<Waker>,
+
+    pub lang: Lang,
+    pub dark_mode: bool,
+    pub tab: Tab,
+    pub pending_toasts: Vec<PendingToast>,
+
+    // Live snapshots pulled from `kuku_remote_backend`
+    pub host_status: AgentHostStatusView,
+    pub trusted_controllers: Vec<TrustedControllerEntry>,
+    pub account: AccountSessionView,
+    pub mesh_nodes: Vec<MeshNodeSummary>,
+    pub official_relays: Vec<OfficialRelayNodeCert>,
+    pub self_hosted_relays: Vec<SelfHostedRelayNode>,
+    pub private_cloud: PrivateCloudStatusView,
+    pub private_cloud_peers: Vec<MeshNodeSummary>,
+    pub proxy_settings: NetworkProxySettingsView,
+    pub proxy_test_result: Option<NetworkProxyTestResult>,
+    pub permissions: Option<DesktopPermissionStatus>,
+    pub macos_prelogin: Option<MacosPreloginStatus>,
+    pub windows_prelogin: Option<WindowsPreloginStatus>,
+    pub update_check: Option<AppUpdateCheckView>,
+    pub update_progress: Option<AppUpdateProgressEvent>,
+    pub diag_snapshot: Option<kuku_proto::DiagnosticLogSnapshot>,
+
+    // Host tab inputs
+    pub device_name_input: String,
+    pub static_pin_input: String,
+    pub dynamic_token_toggle: bool,
+    pub manual_approval_toggle: bool,
+    pub same_account_verify_toggle: bool,
+    pub lan_only_toggle: bool,
+    pub allow_terminal_toggle: bool,
+    pub allow_power_toggle: bool,
+    pub mcp_allowed_toggle: bool,
+    pub mcp_exec_toggle: bool,
+    pub mcp_read_toggle: bool,
+    pub mcp_write_toggle: bool,
+
+    // Account tab inputs
+    pub email_input: String,
+    pub password_input: String,
+    pub display_name_input: String,
+    pub cloud_url_input: String,
+    pub temporary_trust_toggle: bool,
+    pub qr_challenge: Option<DesktopQrLoginChallengeView>,
+    pub app_sso_challenge: Option<AppSsoChallengeView>,
+    pub last_qr_poll_at_ms: u64,
+
+    // Relay & Proxy inputs
+    pub new_relay_name: String,
+    pub new_relay_url: String,
+    pub new_relay_token: String,
+    pub new_relay_pubkey: String,
+    pub new_relay_conn_mode: String,
+    pub new_relay_link_mode: String,
+    pub relay_bundle_input: String,
+    pub relay_passphrase_input: String,
+    pub private_cloud_url_input: String,
+    pub private_cloud_key_input: String,
+    pub proxy_mode_choice: usize,
+    pub proxy_custom_url_input: String,
+    pub proxy_control_only_toggle: bool,
+    pub proxy_bypass_input: String,
+
+    // Service tab inputs
+    pub launch_at_login_toggle: bool,
+    pub close_to_tray_toggle: bool,
+    /// Lite-only close-button preference (`false` = closing the main window exits cleanly;
+    /// `true` = minimize to tray on close when tray is available).
+    pub lite_hide_to_tray: bool,
+    pub silent_autostart_toggle: bool,
+    pub remember_hosting_toggle: bool,
+    pub diag_warn_only: bool,
+    pub busy_flags: HashMap<&'static str, bool>,
+
+    // Controller tab state & active viewer session
+    pub bookmarks: Vec<SavedHostBookmark>,
+    pub lan_peers: Vec<DiscoveredPeer>,
+    pub connect_mode: ConnectMode,
+    pub device_search_input: String,
+    pub device_filter: DeviceFilter,
+    pub direct_addr_input: String,
+    pub direct_pin_input: String,
+    pub peer_code_input: String,
+    pub selected_relay_idx: usize,
+    pub active_remote: Option<ActiveRemoteSession>,
+    pub prev_mouse_buttons: u8,
+    pub prev_mouse_norm: Option<(i32, i32)>,
+    pub remote_fullscreen: bool,
+}
+
+impl LiteAppState {
+    pub fn new(
+        rt: Arc<Runtime>,
+        backend: Arc<RemoteAppState>,
+        ui_port: Arc<LiteUiPort>,
+        tx: UnboundedSender<LiteMsg>,
+    ) -> Self {
+        let host_status = ops::get_agent_host_status_inner(&backend);
+        let account = ops::get_account_session(&backend);
+        let ui_prefs = ops::get_ui_preferences(&backend);
+        let dark_mode = ui_prefs.theme.as_deref() != Some("light");
+        let lang = match ui_prefs.language.as_deref() {
+            Some("en") | Some("en-US") => Lang::En,
+            _ => Lang::Zh,
+        };
+        let self_hosted_relays = ops::list_self_hosted_relays(&backend);
+        let private_cloud = ops::get_private_cloud_config(&backend);
+        let proxy_settings = ops::get_network_proxy_settings(&backend);
+        let proxy_mode_choice = match proxy_settings.mode {
+            NetworkProxyMode::System => 0,
+            NetworkProxyMode::Direct => 1,
+            NetworkProxyMode::Custom => 2,
+        };
+        let trusted_controllers = ops::list_trusted_controllers(&backend);
+        let bookmarks = kuku_remote_backend::load_bookmarks(&backend.data_dir);
+
+        Self {
+            rt,
+            backend: Arc::clone(&backend),
+            ui_port,
+            tx,
+            waker: None,
+            lang,
+            dark_mode,
+            tab: Tab::Remote,
+            pending_toasts: Vec::new(),
+
+            device_name_input: host_status.host_name.clone(),
+            static_pin_input: String::new(),
+            dynamic_token_toggle: host_status.dynamic_token_enabled,
+            manual_approval_toggle: host_status.manual_approval_enabled,
+            same_account_verify_toggle: host_status.require_verify_for_same_account,
+            lan_only_toggle: host_status.lan_only_mode,
+            allow_terminal_toggle: host_status.allow_remote_terminal,
+            allow_power_toggle: host_status.allow_guest_power_control,
+            mcp_allowed_toggle: host_status.mcp_allowed,
+            mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
+            mcp_read_toggle: host_status.mcp_allow_file_read,
+            mcp_write_toggle: host_status.mcp_allow_file_write,
+
+            email_input: account.email.clone().unwrap_or_default(),
+            password_input: String::new(),
+            display_name_input: account.display_name.clone().unwrap_or_default(),
+            cloud_url_input: account
+                .cloud_url
+                .clone()
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()),
+            temporary_trust_toggle: account.trust_mode == "temporary",
+            qr_challenge: None,
+            app_sso_challenge: None,
+            last_qr_poll_at_ms: 0,
+
+            new_relay_name: String::new(),
+            new_relay_url: String::new(),
+            new_relay_token: String::new(),
+            new_relay_pubkey: String::new(),
+            new_relay_conn_mode: "auto".to_owned(),
+            new_relay_link_mode: "hybrid".to_owned(),
+            relay_bundle_input: String::new(),
+            relay_passphrase_input: ops::get_relay_sync_passphrase(&backend).unwrap_or_default(),
+            private_cloud_url_input: private_cloud.ws_url.clone(),
+            private_cloud_key_input: String::new(),
+            proxy_mode_choice,
+            proxy_custom_url_input: proxy_settings.custom_url.clone(),
+            proxy_control_only_toggle: proxy_settings.control_plane_only,
+            proxy_bypass_input: proxy_settings.bypass_hosts.clone(),
+
+            launch_at_login_toggle: host_status.launch_at_login,
+            close_to_tray_toggle: host_status.close_to_tray,
+            lite_hide_to_tray: false,
+            silent_autostart_toggle: host_status.silent_autostart,
+            remember_hosting_toggle: host_status.remember_hosting_state,
+            diag_warn_only: false,
+
+            host_status,
+            trusted_controllers,
+            account,
+            mesh_nodes: Vec::new(),
+            official_relays: Vec::new(),
+            self_hosted_relays,
+            private_cloud,
+            private_cloud_peers: Vec::new(),
+            proxy_settings,
+            proxy_test_result: None,
+            permissions: None,
+            macos_prelogin: None,
+            windows_prelogin: None,
+            update_check: None,
+            update_progress: None,
+            diag_snapshot: None,
+            busy_flags: HashMap::new(),
+
+            bookmarks,
+            lan_peers: Vec::new(),
+            connect_mode: ConnectMode::Direct,
+            device_search_input: String::new(),
+            device_filter: DeviceFilter::All,
+            direct_addr_input: String::new(),
+            direct_pin_input: String::new(),
+            peer_code_input: String::new(),
+            selected_relay_idx: 0,
+            active_remote: None,
+            prev_mouse_buttons: 0,
+            prev_mouse_norm: None,
+            remote_fullscreen: false,
+        }
+    }
+
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.busy_flags.get(key).copied().unwrap_or(false)
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.pending_toasts.push(PendingToast {
+            message: msg.into(),
+            is_error,
+        });
+    }
+
+    pub fn spawn_backend<F>(&self, task: F)
+    where
+        F: Future<Output = LiteMsg> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let msg = task.await;
+            let _ = tx.send(msg);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn connect_mesh_node(&mut self, node: MeshNodeSummary) {
+        if self.is_busy("remote_connect") {
+            return;
+        }
+        let pin = (!self.direct_pin_input.trim().is_empty())
+            .then(|| self.direct_pin_input.trim().to_owned());
+        let b = Arc::clone(&self.backend);
+        let waker = self.waker.clone();
+        let tx = self.tx.clone();
+        self.busy_flags.insert("remote_connect", true);
+        self.spawn_backend(async move {
+            LiteMsg::RemoteConnected(
+                crate::remote_session::connect_mesh_node(node, pin, b, waker, tx).await,
+            )
+        });
+    }
+
+    pub fn connect_direct_addr(&mut self, addr: String, pin_override: Option<String>) {
+        if self.is_busy("remote_connect") {
+            return;
+        }
+        let pin = pin_override.or_else(|| {
+            (!self.direct_pin_input.trim().is_empty())
+                .then(|| self.direct_pin_input.trim().to_owned())
+        });
+        let b = Arc::clone(&self.backend);
+        let waker = self.waker.clone();
+        let tx = self.tx.clone();
+        self.busy_flags.insert("remote_connect", true);
+        self.spawn_backend(async move {
+            LiteMsg::RemoteConnected(
+                crate::remote_session::connect_direct(addr, pin, b, waker, tx).await,
+            )
+        });
+    }
+
+    pub fn apply_host_status(&mut self, st: AgentHostStatusView) {
+        if self.device_name_input.trim().is_empty() {
+            self.device_name_input = st.host_name.clone();
+        }
+        self.dynamic_token_toggle = st.dynamic_token_enabled;
+        self.manual_approval_toggle = st.manual_approval_enabled;
+        self.same_account_verify_toggle = st.require_verify_for_same_account;
+        self.lan_only_toggle = st.lan_only_mode;
+        self.allow_terminal_toggle = st.allow_remote_terminal;
+        self.allow_power_toggle = st.allow_guest_power_control;
+        self.mcp_allowed_toggle = st.mcp_allowed;
+        self.mcp_exec_toggle = st.mcp_allow_terminal_exec;
+        self.mcp_read_toggle = st.mcp_allow_file_read;
+        self.mcp_write_toggle = st.mcp_allow_file_write;
+        self.launch_at_login_toggle = st.launch_at_login;
+        self.close_to_tray_toggle = st.close_to_tray;
+        self.silent_autostart_toggle = st.silent_autostart;
+        self.remember_hosting_toggle = st.remember_hosting_state;
+        self.host_status = st;
+        self.trusted_controllers = ops::list_trusted_controllers(&self.backend);
+    }
+
+    pub fn refresh_all_async(&mut self) {
+        self.host_status = ops::get_agent_host_status_inner(&self.backend);
+        self.apply_host_status(self.host_status.clone());
+        self.account = ops::get_account_session(&self.backend);
+        self.self_hosted_relays = ops::list_self_hosted_relays(&self.backend);
+        self.private_cloud = ops::get_private_cloud_config(&self.backend);
+        self.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+            Some(120),
+            Some(self.diag_warn_only),
+        ));
+
+        let st = Arc::clone(&self.backend);
+        self.spawn_backend(async move {
+            LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
+        });
+        let st2 = Arc::clone(&self.backend);
+        self.spawn_backend(async move { LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await) });
+        let st3 = Arc::clone(&self.backend);
+        self.spawn_backend(async move {
+            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
+        });
+        if cfg!(target_os = "macos") {
+            self.spawn_backend(async move {
+                LiteMsg::MacosPrelogin(ops::get_macos_prelogin_status().await)
+            });
+        }
+        if cfg!(target_os = "windows") {
+            self.spawn_backend(async move {
+                LiteMsg::WindowsPrelogin(ops::get_windows_prelogin_status().await)
+            });
+        }
+        self.spawn_backend(async move {
+            LiteMsg::LanPeers(
+                kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
+            )
+        });
+        let _ = st;
+    }
+
+    pub fn refresh_devices(&self) {
+        let st = Arc::clone(&self.backend);
+        self.spawn_backend(async move { LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st).await) });
+        if self.private_cloud.enabled {
+            let st2 = Arc::clone(&self.backend);
+            self.spawn_backend(async move {
+                LiteMsg::PrivateCloudPeers(ops::list_private_cloud_peers(&st2).await)
+            });
+        }
+        self.scan_lan();
+    }
+
+    pub fn scan_lan(&self) {
+        self.spawn_backend(async move {
+            LiteMsg::LanPeers(
+                kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
+            )
+        });
+    }
+}
+
+pub fn short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 14 {
+        id.to_owned()
+    } else {
+        let head: String = chars[..8].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}…{tail}")
+    }
+}

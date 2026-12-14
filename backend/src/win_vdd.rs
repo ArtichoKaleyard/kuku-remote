@@ -44,10 +44,10 @@ pub const VDD_ARM64_SHA256: &str =
 /// so offline / intranet / headless Windows machines never fail waiting for internet downloads.
 #[cfg(any(target_os = "windows", test))]
 const BUNDLED_VDD_X64_ZIP: &[u8] =
-    include_bytes!("../windows/vdd/VirtualDisplayDriver-x64.Driver.Only.zip");
+    include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-x64.Driver.Only.zip");
 #[cfg(any(target_os = "windows", test))]
 const BUNDLED_VDD_ARM64_ZIP: &[u8] =
-    include_bytes!("../windows/vdd/VirtualDisplayDriver-ARM64.Driver.Only.zip");
+    include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-ARM64.Driver.Only.zip");
 
 #[cfg(any(target_os = "windows", test))]
 pub fn bundled_vdd_archive_bytes(arch: WindowsDriverArch) -> &'static [u8] {

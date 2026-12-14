@@ -256,7 +256,7 @@ pub fn apply_windows_prelogin_install_elevated(user_data_dir: &Path) -> Result<(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn stop_and_wait_windows_service_stopped(max_wait_ms: u64) -> bool {
+pub fn stop_and_wait_windows_service_stopped(max_wait_ms: u64) -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
         CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -308,7 +308,7 @@ pub(crate) fn stop_and_wait_windows_service_stopped(max_wait_ms: u64) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn start_and_wait_windows_service_running(max_wait_ms: u64) -> bool {
+pub fn start_and_wait_windows_service_running(max_wait_ms: u64) -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
@@ -748,7 +748,7 @@ pub fn run_headless_loginwindow_agent() {
         let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
 
         refresh_headless_session_if_needed(&state).await;
-        crate::commands::force_start_loginwindow_hosting(&state);
+        crate::ops::force_start_loginwindow_hosting(&state);
 
         #[cfg(feature = "role-agent")]
         let mut last_lan_addrs = state.agent_backend.lan_addrs_if_listening();
@@ -771,7 +771,7 @@ pub fn run_headless_loginwindow_agent() {
                     if need_rebind {
                         last_lan_addrs = cur_addrs;
                         refresh_headless_session_if_needed(&state).await;
-                        crate::commands::force_start_loginwindow_hosting(&state);
+                        crate::ops::force_start_loginwindow_hosting(&state);
                     }
                 }
             }
@@ -781,7 +781,7 @@ pub fn run_headless_loginwindow_agent() {
         crate::desktop_host::set_privacy_blackout(false);
         crate::desktop_host::restore_all_display_resolutions();
         crate::desktop_host::release_all_modifiers();
-        let _ = crate::commands::stop_all_agent_sessions_inner(&state, "user_session_takeover");
+        let _ = crate::ops::stop_all_agent_sessions_inner(&state, "user_session_takeover");
         let _ = fs::remove_file(&listening_flag);
         let _ = fs::remove_file(&yield_flag);
     });

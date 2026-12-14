@@ -5,12 +5,14 @@ members = [
     "web-wasm",
     "agent-cli",
     "cli",
+    "backend",
     "src-tauri",
+    "src-lite",
     "src-ohos",
 ]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 authors = ["Mxucc <128977511+Mxucc@users.noreply.github.com>"]
 

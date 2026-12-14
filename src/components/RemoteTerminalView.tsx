@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import type {
 } from "../types/remote";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
+import { terminalGridSize } from "../utils/terminalGrid";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
 import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Loader2, LockKeyhole, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -201,7 +203,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const runtimesRef = useRef<Map<string, AttachedPaneRuntime>>(new Map());
   const plainTailByTermRef = useRef<Map<string, string>>(new Map());
-  const primaryBoxRef = useRef<HTMLDivElement | null>(null);
+  const primaryGridRef = useRef<HTMLDivElement | null>(null);
+  const splitGridRef = useRef<HTMLDivElement | null>(null);
   const primaryInputRef = useRef<HTMLTextAreaElement | null>(null);
   const splitInputRef = useRef<HTMLTextAreaElement | null>(null);
   const busyOpeningRef = useRef<boolean>(false);
@@ -228,23 +231,17 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     [target.capabilities.node_kind, target.resolution, onSwitchToDesktopStage]
   );
 
+  const measureGrid = useCallback((grid: HTMLDivElement | null) => {
+    if (!grid) return null;
+    const style = getComputedStyle(grid);
+    return terminalGridSize(grid.getBoundingClientRect(), style, measureMonoCharWidth(parseFloat(style.fontSize)));
+  }, []);
+
   const computeGridDimensions = useCallback(
-    (splitActive: boolean): { cols: number; rows: number } => {
-      const box = primaryBoxRef.current;
-      if (!box) {
-        return isMobile ? { cols: 56, rows: 22 } : { cols: 110, rows: 32 };
-      }
-      const rect = box.getBoundingClientRect();
-      const fontSizePx = isMobile ? 12.5 : 13.5;
-      const charW = measureMonoCharWidth(fontSizePx);
-      const lineH = isMobile ? 17 : 19;
-      const usableW = Math.max(220, (splitActive ? rect.width / 2 - 12 : rect.width) - 24);
-      const usableH = Math.max(140, rect.height - 20);
-      const cols = Math.max(28, Math.min(300, Math.floor(usableW / charW)));
-      const rows = Math.max(8, Math.min(140, Math.floor(usableH / lineH)));
-      return { cols, rows };
-    },
-    [isMobile]
+    (intoSplit: boolean) =>
+      measureGrid((intoSplit && splitGridRef.current) || primaryGridRef.current) ??
+      (isMobile ? { cols: 56, rows: 22 } : { cols: 110, rows: 32 }),
+    [isMobile, measureGrid]
   );
 
   const hydrateAttachedSession = useCallback(
@@ -320,7 +317,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       busyOpeningRef.current = true;
       setBusyOpening(true);
       try {
-        const { cols, rows } = computeGridDimensions(intoSplit || Boolean(splitTermId));
+        const { cols, rows } = computeGridDimensions(intoSplit);
         const res = await remoteApi.openRemoteTerminal({
           hostId: host.host_id,
           targetId: target.id,
@@ -357,7 +354,6 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       hydrateAttachedSession,
       onShowToast,
       selectedShell,
-      splitTermId,
       t,
       target.id,
     ]
@@ -366,7 +362,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const handleAttachExisting = useCallback(
     async (termId: string, intoSplit = false, silentError = false): Promise<boolean> => {
       try {
-        const { cols, rows } = computeGridDimensions(intoSplit || Boolean(splitTermId));
+        const { cols, rows } = computeGridDimensions(intoSplit);
         const existingRt = runtimesRef.current.get(termId);
         const res = await remoteApi.attachRemoteTerminal({
           hostId: host.host_id,
@@ -400,7 +396,6 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       host.host_id,
       hydrateAttachedSession,
       onShowToast,
-      splitTermId,
       t,
       target.id,
     ]
@@ -687,23 +682,39 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     };
   }, [host.connected, host.host_id, activeTermId, splitTermId, lifecycleStage, handleAttachExisting]);
 
-  // Responsive PTY resize observer (`OP_TERM_RESIZE`), bound whenever `lifecycleStage === "ready"` mounts `primaryBoxRef`
+  // The PTY requires at least six rows. On shorter screens, keep the prompt
+  // visible even when the grid cannot shrink any further.
+  const followCompactCursor = useCallback((grid: HTMLDivElement, rt: AttachedPaneRuntime) => {
+    if (rt.engine.rows !== 6 && !grid.scrollTop) return;
+    const lineHeight = isMobile ? 17 : 19;
+    grid.scrollTop = rt.scrollOffset ? 0 : Math.max(0, (rt.engine.cursorRow + 1) * lineHeight + 16 - grid.clientHeight);
+  }, [isMobile]);
+
+  useLayoutEffect(() => {
+    for (const [tid, grid] of [[activeTermId, primaryGridRef.current], [splitTermId, splitGridRef.current]] as const) {
+      const rt = tid && runtimesRef.current.get(tid);
+      if (grid && rt && rt.engine.rows === 6) followCompactCursor(grid, rt);
+    }
+  });
+
+  // Each pane can have a different header height, even when their outer boxes match.
   useEffect(() => {
     if (lifecycleStage !== "ready") return;
-    const el = primaryBoxRef.current;
-    if (!el) return;
+    const panes = [
+      [activeTermId, primaryGridRef.current],
+      [splitTermId, splitGridRef.current],
+    ] as const;
     let debounce = 0;
     const syncPtySize = () => {
-      const curEl = primaryBoxRef.current;
-      if (!curEl) return;
-      const rect = curEl.getBoundingClientRect();
-      const pxW = Math.max(0, Math.round(splitTermId ? rect.width / 2 - 12 : rect.width));
-      const pxH = Math.max(0, Math.round(rect.height));
-      const { cols, rows } = computeGridDimensions(Boolean(splitTermId));
-      for (const tid of [activeTermId, splitTermId]) {
-        if (!tid) continue;
+      for (const [tid, grid] of panes) {
+        if (!tid || !grid) continue;
         const rt = runtimesRef.current.get(tid);
-        if (rt && rt.engine.resize(cols, rows)) {
+        const size = measureGrid(grid);
+        if (!rt || !size) continue;
+        const { cols, rows, pxW, pxH } = size;
+        const resized = rt.engine.resize(cols, rows);
+        followCompactCursor(grid, rt);
+        if (resized) {
           void remoteApi
             .resizeRemoteTerminal(host.host_id, rt.termNum, cols, rows, pxW, pxH)
             .catch(() => {});
@@ -717,12 +728,14 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       if (debounce) window.clearTimeout(debounce);
       debounce = window.setTimeout(syncPtySize, 80);
     });
-    ro.observe(el);
+    for (const [, grid] of panes) {
+      if (grid) ro.observe(grid);
+    }
     return () => {
       if (debounce) window.clearTimeout(debounce);
       ro.disconnect();
     };
-  }, [lifecycleStage, activeTermId, splitTermId, computeGridDimensions, host.host_id]);
+  }, [lifecycleStage, activeTermId, splitTermId, measureGrid, host.host_id, isMobile, followCompactCursor]);
 
   const sendTextToPane = useCallback(
     (pane: "primary" | "split", rawText: string) => {
@@ -1389,6 +1402,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
         {/* VT Grid with SGR mouse forwarding, proportional scroll & Alternate-Screen wheel forwarding */}
         <div
+          ref={pane === "split" ? splitGridRef : primaryGridRef}
           onMouseDown={(ev) => {
             if (!rt || !rt.engine.isMouseTrackingEnabled() || ev.shiftKey || ev.altKey) return;
             const rect = ev.currentTarget.getBoundingClientRect();
@@ -1396,7 +1410,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             const charW = measureMonoCharWidth(fontSizePx);
             const lineH = isMobile ? 17 : 19;
             const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-            const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+            const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
             const seq = rt.engine.encodeMouseEvent(ev.button, col, row, true);
             if (seq) {
               ev.preventDefault();
@@ -1411,7 +1425,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             const charW = measureMonoCharWidth(fontSizePx);
             const lineH = isMobile ? 17 : 19;
             const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-            const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+            const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
             const seq = rt.engine.encodeMouseEvent(ev.button, col, row, false);
             if (seq) {
               ev.preventDefault();
@@ -1427,7 +1441,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               const charW = measureMonoCharWidth(fontSizePx);
               const lineH = isMobile ? 17 : 19;
               const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-              const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+              const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
               const wheelDir = ev.deltaY < 0 ? "up" : "down";
               const seq = rt.engine.encodeMouseEvent(0, col, row, true, wheelDir);
               if (seq) {
@@ -1455,6 +1469,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           }}
           style={{
             flex: 1,
+            minHeight: 0,
             padding: "8px 12px",
             overflow: "hidden",
             fontFamily: TERM_FONT_STACK,
@@ -1733,7 +1748,6 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
           {/* Main Terminal Viewport (Single or Split) */}
           <div
-            ref={primaryBoxRef}
             style={{
               flex: 1,
               minHeight: 0,

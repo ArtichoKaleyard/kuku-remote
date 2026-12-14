@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# KuKu Remote Versioning Standard (X.Y.Z.BBBB):
-#   - Default (`--build`): increments ONLY the 4th-segment build number `BBBB` (+1),
+# KuKu Remote Versioning Standard (X.Y.Z.BBB, compatible with legacy X.Y.Z.BBBB):
+#   - Default (`--build`): increments ONLY the 3-digit build number `BBB` (+1),
 #     keeping `X.Y.Z` unchanged so workspace Cargo cache stays warm.
-#   - `--patch` / `--minor` / `--major` / `--set X.Y.Z.BBBB`: updates base SemVer when explicitly requested.
+#   - `--patch` / `--minor` / `--major` / `--set X.Y.Z.BBB`: updates base SemVer and resets `BBB=001` when explicitly requested.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION_FILE="$REPO_ROOT/VERSION"
@@ -12,10 +12,10 @@ CUR_VER="$(tr -d '[:space:]' < "$VERSION_FILE")"
 
 MODE="${1:---build}"
 if [[ "$MODE" == "--set" ]]; then
-  NEXT_VER="${2:?Usage: $0 [--build | --patch | --minor | --major | --set X.Y.Z.BBBB]}"
+  NEXT_VER="${2:?Usage: $0 [--build | --patch | --minor | --major | --set X.Y.Z.BBB]}"
 else
-  if [[ ! "$CUR_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]{4})$ ]]; then
-    echo "ERROR: Expected X.Y.Z.BBBB in VERSION, found '$CUR_VER'" >&2
+  if [[ ! "$CUR_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]{3,4})$ ]]; then
+    echo "ERROR: Expected X.Y.Z.BBB(B) in VERSION, found '$CUR_VER'" >&2
     exit 1
   fi
   MAJ=$((10#${BASH_REMATCH[1]}))
@@ -25,24 +25,24 @@ else
 
   case "$MODE" in
     --build|"")
-      if (( BLD > 9999 )); then
+      if (( BLD > 999 )); then
         PAT=$((PAT + 1))
         BLD=1
       fi
       ;;
-    --patch) PAT=$((PAT + 1)) ;;
-    --minor) MIN=$((MIN + 1)); PAT=0 ;;
-    --major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
+    --patch) PAT=$((PAT + 1)); BLD=1 ;;
+    --minor) MIN=$((MIN + 1)); PAT=0; BLD=1 ;;
+    --major) MAJ=$((MAJ + 1)); MIN=0; PAT=0; BLD=1 ;;
     *)
-      echo "ERROR: Unknown option '$MODE'. Usage: $0 [--build | --patch | --minor | --major | --set X.Y.Z.BBBB]" >&2
+      echo "ERROR: Unknown option '$MODE'. Usage: $0 [--build | --patch | --minor | --major | --set X.Y.Z.BBB]" >&2
       exit 1
       ;;
   esac
-  NEXT_VER="$(printf "%d.%d.%d.%04d" "$MAJ" "$MIN" "$PAT" "$BLD")"
+  NEXT_VER="$(printf "%d.%d.%d.%03d" "$MAJ" "$MIN" "$PAT" "$BLD")"
 fi
 
-if [[ ! "$NEXT_VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]{4})$ ]]; then
-  echo "ERROR: Invalid target version '$NEXT_VER' (must match X.Y.Z.BBBB)" >&2
+if [[ ! "$NEXT_VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]{3,4})$ ]]; then
+  echo "ERROR: Invalid target version '$NEXT_VER' (must match X.Y.Z.BBB or X.Y.Z.BBBB)" >&2
   exit 1
 fi
 NEXT_SEMVER="${BASH_REMATCH[1]}"

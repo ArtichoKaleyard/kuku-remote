@@ -12,8 +12,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["flavor-full"]
-role-controller = []
-role-agent = []
+role-controller = ["kuku-remote-backend/role-controller"]
+role-agent = ["kuku-remote-backend/role-agent"]
 # 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)
 flavor-controller = ["role-controller"]
 # 2. Website Lightweight Agent flavor (`com.kukuvm.remote.agent`)
@@ -22,7 +22,7 @@ flavor-agent = ["role-agent"]
 flavor-full = ["role-controller", "role-agent"]
 # 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
 #    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
-community-build = []
+community-build = ["kuku-remote-backend/community-build"]
 # Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -30,6 +30,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build.workspace = true
 
 [dependencies]
+kuku-remote-backend = { path = "../backend", default-features = false }
 kuku-core.workspace = true
 kuku-apk.workspace = true
 kuku-proto.workspace = true

@@ -2023,10 +2023,51 @@ export async function webInvoke<T>(
           typeof args.relaySyncIncludeKeys === "boolean"
             ? args.relaySyncIncludeKeys
             : undefined,
+        boss_key_enabled:
+          typeof args.bossKeyEnabled === "boolean" ? args.bossKeyEnabled : undefined,
+        boss_key_shortcut:
+          typeof args.bossKeyShortcut === "string" && args.bossKeyShortcut.trim()
+            ? args.bossKeyShortcut.trim()
+            : undefined,
+        boss_key_mute_audio:
+          typeof args.bossKeyMuteAudio === "boolean" ? args.bossKeyMuteAudio : undefined,
+        boss_key_hide_tray:
+          typeof args.bossKeyHideTray === "boolean" ? args.bossKeyHideTray : undefined,
+        connection_route_mode:
+          args.connectionRouteMode === "force_relay" || args.connectionRouteMode === "p2p_first"
+            ? args.connectionRouteMode
+            : undefined,
+        relay_transport_mode:
+          args.relayTransportMode === "tcp_ws_only" || args.relayTransportMode === "auto"
+            ? args.relayTransportMode
+            : undefined,
+        relay_disable_dscp:
+          typeof args.relayDisableDscp === "boolean" ? args.relayDisableDscp : undefined,
       });
       emitWebHostEvent("kuku-ui-preferences-updated", updated);
       return updated as unknown as T;
     }
+
+    case "get_boss_key_status":
+      return {
+        enabled: false,
+        shortcut: "Ctrl+Alt+Q",
+        registered: false,
+        hidden: false,
+        muteAudio: true,
+        hideTray: false,
+        errorCode: "web_unsupported",
+        backend: "web",
+      } as unknown as T;
+
+    case "set_boss_key_recording":
+      return undefined as unknown as T;
+
+    case "trigger_boss_key":
+      return false as unknown as T;
+
+    case "update_p2p_port_settings":
+      throw new Error("unsupported_in_web_controller");
 
     case "list_cloud_mesh_nodes": {
       const cur = loadWebAuthSession();

@@ -51,6 +51,12 @@ import {
 } from "../utils/lanTransport";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
+  DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDeviceRouteModeOverride,
+  setDeviceRouteModeOverride,
+  type DeviceRouteModeOverride,
+} from "../utils/deviceRouteOverride";
+import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
 } from "./WirelessSecondDisplayModal";
@@ -331,10 +337,30 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedOfficialNodeId = null,
   } = props;
 
+  const routeDeviceId =
+    selectedItem.kind === "connected"
+      ? selectedItem.host.host_id
+      : selectedItem.node.device_id;
   const [telemetry, setTelemetry] = useState<RemoteSystemTelemetry | null>(
     () => telemetryMemoryCache.get(selectedItem.deviceId) ?? null
   );
   const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
+    getDeviceRouteModeOverride(routeDeviceId)
+  );
+
+  useEffect(() => {
+    setRouteModeOverride(getDeviceRouteModeOverride(routeDeviceId));
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
+        .detail;
+      if (detail?.deviceId === routeDeviceId && detail.mode) {
+        setRouteModeOverride(detail.mode);
+      }
+    };
+    window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, handler);
+    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, handler);
+  }, [routeDeviceId]);
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState(0);
   const [remarkModalOpen, setRemarkModalOpen] = useState(false);
   const [remarkDraft, setRemarkDraft] = useState(selectedItem.remark ?? "");
@@ -932,6 +958,40 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
+            <div>
+              <dt>{t("bento.routeModeLabel")}</dt>
+              <dd>
+                <div className="inline-flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { mode: "inherit" as DeviceRouteModeOverride, label: t("bento.routeModeInherit") },
+                      { mode: "p2p_first" as DeviceRouteModeOverride, label: t("bento.routeModeP2p") },
+                      { mode: "force_relay" as DeviceRouteModeOverride, label: t("bento.routeModeForceRelay") },
+                    ] as const
+                  ).map((opt) => (
+                    <Button
+                      key={opt.mode}
+                      type="button"
+                      size="sm"
+                      variant={routeModeOverride === opt.mode ? "default" : "outline"}
+                      className="h-6 px-2 text-xs"
+                      aria-pressed={routeModeOverride === opt.mode}
+                      onClick={() => {
+                        setDeviceRouteModeOverride(routeDeviceId, opt.mode);
+                        setRouteModeOverride(opt.mode);
+                        onShowToast(
+                          selectedItem.kind === "connected"
+                            ? t("bento.routeModeSavedReconnectToast")
+                            : t("bento.routeModeSavedToast")
+                        );
+                      }}
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              </dd>
+            </div>
           </dl>
         </TabsContent>
         <TabsContent value="tools">

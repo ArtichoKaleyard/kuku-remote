@@ -17,6 +17,18 @@ struct RECT {
 
 #[repr(C)]
 #[allow(clippy::upper_case_acronyms)]
+#[allow(dead_code)]
+struct PAINTSTRUCT {
+    hdc: *mut c_void,
+    f_erase: i32,
+    rc_paint: RECT,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
 struct MONITORINFOEXW {
     cb_size: u32,
     rc_monitor: RECT,
@@ -108,9 +120,9 @@ const DI_NORMAL: u32 = 0x0003;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[allow(clippy::upper_case_acronyms)]
-pub(crate) struct POINT {
-    pub(crate) x: i32,
-    pub(crate) y: i32,
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
 }
 
 #[repr(C)]
@@ -193,7 +205,7 @@ struct GUITHREADINFO {
     rc_caret: RECT,
 }
 
-pub(crate) fn query_gui_thread_active_and_focus_hwnds(tid: u32) -> (*mut c_void, *mut c_void) {
+pub fn query_gui_thread_active_and_focus_hwnds(tid: u32) -> (*mut c_void, *mut c_void) {
     unsafe {
         let mut gti: GUITHREADINFO = zeroed();
         gti.cb_size = size_of::<GUITHREADINFO>() as u32;
@@ -404,6 +416,11 @@ unsafe extern "system" {
     fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
     fn GetWindowDisplayAffinity(hwnd: *mut c_void, pdw_affinity: *mut u32) -> i32;
     fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const RECT, b_erase: i32) -> i32;
+    fn UpdateWindow(hwnd: *mut c_void) -> i32;
+    fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PAINTSTRUCT) -> *mut c_void;
+    fn EndPaint(hwnd: *mut c_void, lp_paint: *const PAINTSTRUCT) -> i32;
+    fn FillRect(hdc: *mut c_void, lprc: *const RECT, hbr: *mut c_void) -> i32;
+    fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut RECT) -> i32;
     fn SetWindowPos(
         hwnd: *mut c_void,
         hwnd_insert_after: *mut c_void,
@@ -538,7 +555,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
     fn DeleteObject(ho: *mut c_void) -> i32;
-    fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn GetStockObject(i: i32) -> *mut c_void;
     fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
     fn GetDIBits(
         hdc: *mut c_void,
@@ -571,6 +588,7 @@ unsafe extern "system" {
     fn GlobalUnlock(h_mem: *mut c_void) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> *const c_void;
     fn GetCurrentProcess() -> *mut c_void;
     fn OpenProcess(
@@ -1291,14 +1309,30 @@ unsafe fn read_d3d11_mapped_to_rgba(
     Some((dst_w, dst_h, rgba))
 }
 
-fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
+fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
     let low = ad_name.to_ascii_lowercase();
-    if low.contains("parsec")
+    low.contains("parsec")
         || low.contains("sudovda")
         || low.contains("usb mobile")
         || low.contains("usb display")
         || low.contains("iddsampledriver")
-    {
+        || low.contains("uu remote")
+        || low.contains("uuremote")
+        || low.contains("uu_vdd")
+        || low.contains("uuvdd")
+        || low.contains("uu display")
+        || low.contains("netease")
+        || low.contains("gameviewer")
+        || low.contains("todesk")
+        || low.contains("sunlogin")
+        || low.contains("oray")
+        || low.contains("anydesk")
+        || low.contains("rustdesk")
+}
+
+fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
+    let low = ad_name.to_ascii_lowercase();
+    if is_third_party_remote_vdd_string(&low) {
         return false;
     }
     low.contains("mttvdd") || low.contains("virtual display driver")
@@ -1763,6 +1797,7 @@ struct WinDxgiDuplicator {
     saw_hw_pointer: bool,
     last_want_cursor: bool,
     emitted_initial: bool,
+    last_acquire_hr: i32,
 }
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
@@ -1784,6 +1819,10 @@ impl WinDxgiDuplicator {
         allow_cross_adapter_idd: bool,
         allow_software_warp: bool,
     ) -> Option<Self> {
+        // DXGI 1.2 Desktop Duplication requires Windows 8+ (build >= 9200).
+        if windows_build_number() < 9200 {
+            return None;
+        }
         use windows::core::Interface;
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{
@@ -1993,6 +2032,7 @@ impl WinDxgiDuplicator {
                 saw_hw_pointer: false,
                 last_want_cursor: init_want_cursor,
                 emitted_initial: false,
+                last_acquire_hr: 0,
             })
         }
     }
@@ -2141,6 +2181,7 @@ impl WinDxgiDuplicator {
                     if e.code() == DXGI_ERROR_ACCESS_LOST
                         || e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS =>
                 {
+                    self.last_acquire_hr = e.code().0;
                     let loss = if e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
                         || self.has_topology_or_bounds_changed()
                     {
@@ -2154,7 +2195,8 @@ impl WinDxgiDuplicator {
                     };
                     return (DxgiCaptureOutcome::FallbackGdi, loss, 0);
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.last_acquire_hr = e.code().0;
                     return (
                         DxgiCaptureOutcome::FallbackGdi,
                         DxgiLossReason::TransientError,
@@ -2343,7 +2385,9 @@ impl WinDxgiDuplicator {
 
 struct WinDxgiState {
     duplicator: Option<WinDxgiDuplicator>,
+    created_at: Option<std::time::Instant>,
     last_init_fail: Option<std::time::Instant>,
+    last_transient_log_ms: u64,
     loss_streak: u8,
     loss_monitor_id: String,
     prefer_wgc_monitor_id: Option<String>,
@@ -2352,6 +2396,15 @@ struct WinDxgiState {
     silent_stall_streak: u8,
     rebind_pending_log: bool,
     pending_post_stall_seed: bool,
+}
+
+fn dxgi_transient_fail_backoff(loss_streak: u8) -> std::time::Duration {
+    match loss_streak {
+        0 | 1 => std::time::Duration::from_secs(2),
+        2 => std::time::Duration::from_secs(5),
+        3 => std::time::Duration::from_secs(15),
+        _ => std::time::Duration::from_secs(30),
+    }
 }
 
 // ========================================================================
@@ -2434,7 +2487,7 @@ impl WinWgcCapturer {
             RO_INIT_MULTITHREADED, RoGetActivationFactory, RoInitialize,
         };
 
-        if monitor.native_id == 0 {
+        if monitor.native_id == 0 || windows_build_number() < 18362 {
             return None;
         }
         unsafe {
@@ -2976,11 +3029,19 @@ extern "system" fn topology_watch_wnd_proc(
         if prev_fp != 0 && prev_fp != cur_fp {
             on_win_display_topology_changed();
         }
-    } else if msg == WM_DISPLAYCHANGE
-        || msg == WM_DPICHANGED
-        || (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)
-    {
+    } else if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
         on_win_display_topology_changed();
+    } else if msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA {
+        if let Some(mc) = WIN_MONITOR_CACHE.get()
+            && let Ok(mut g) = mc.lock()
+        {
+            *g = None;
+        }
+        let cur_fp = current_win_monitor_topology_fingerprint();
+        let prev_fp = WIN_LAST_TOPOLOGY_FINGERPRINT.swap(cur_fp, Ordering::AcqRel);
+        if prev_fp != 0 && prev_fp != cur_fp {
+            on_win_display_topology_changed();
+        }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -3881,18 +3942,48 @@ fn try_adopt_attached_virtual_windows_output(
     }
 
     // Prefer a freshly hotplugged virtual output (`!before_attached_virtual.contains`), falling
-    // back to any attached virtual output not yet claimed in `WIN_ATTACHED_VIRTUAL_OUTPUTS`.
+    // back to any attached MttVDD/Parsec/SudoVDA virtual output not yet claimed in
+    // `WIN_ATTACHED_VIRTUAL_OUTPUTS` (never adopt third-party remote-app virtual displays like UU).
+    let details = enumerate_win_display_adapter_details();
+    let is_adoptable_virtual = |dev_name: &str| -> bool {
+        let Some((_, desc, _, _)) = details
+            .iter()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(dev_name))
+        else {
+            return true;
+        };
+        let low = desc.to_ascii_lowercase();
+        if low.contains("uu remote")
+            || low.contains("uuremote")
+            || low.contains("uu_vdd")
+            || low.contains("uuvdd")
+            || low.contains("uu display")
+            || low.contains("netease")
+            || low.contains("gameviewer")
+            || low.contains("todesk")
+            || low.contains("sunlogin")
+            || low.contains("oray")
+            || low.contains("anydesk")
+            || low.contains("rustdesk")
+        {
+            return false;
+        }
+        true
+    };
     let candidate = adapters
         .iter()
         .find(|(name, att, virt)| {
             *att && *virt
                 && !before_attached_virtual.contains(name)
                 && !already_tracked.contains(name)
+                && is_adoptable_virtual(name)
         })
         .or_else(|| {
-            adapters
-                .iter()
-                .find(|(name, att, virt)| *att && *virt && !already_tracked.contains(name))
+            adapters.iter().find(|(name, att, virt)| {
+                *att && *virt
+                    && !already_tracked.contains(name)
+                    && is_adoptable_virtual(name)
+            })
         })
         .map(|(name, _, _)| name.clone())?;
 
@@ -8151,7 +8242,9 @@ struct WinThreadLocalCaptureEngine {
 impl WinThreadLocalCaptureEngine {
     fn release_all(&mut self) {
         self.dxgi.duplicator = None;
+        self.dxgi.created_at = None;
         self.dxgi.last_init_fail = None;
+        self.dxgi.last_transient_log_ms = 0;
         self.dxgi.loss_streak = 0;
         self.dxgi.loss_monitor_id.clear();
         self.dxgi.prefer_wgc_monitor_id = None;
@@ -8206,7 +8299,7 @@ impl WinThreadLocalCaptureEngine {
             let fail_backoff = if in_switch_grace {
                 std::time::Duration::from_millis(35)
             } else {
-                std::time::Duration::from_secs(2)
+                dxgi_transient_fail_backoff(self.dxgi.loss_streak)
             };
             if self
                 .dxgi
@@ -8218,6 +8311,7 @@ impl WinThreadLocalCaptureEngine {
             self.dxgi.duplicator =
                 WinDxgiDuplicator::try_create(monitor, allow_cross_adapter_idd, false);
             if self.dxgi.duplicator.is_none() {
+                self.dxgi.created_at = None;
                 let switched_to_secure =
                     !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active();
                 if switched_to_secure {
@@ -8235,6 +8329,7 @@ impl WinThreadLocalCaptureEngine {
                 }
                 return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
             }
+            self.dxgi.created_at = Some(std::time::Instant::now());
             self.dxgi.last_init_fail = None;
             self.dxgi.last_frame_ms = win_monotonic_ms();
             self.dxgi.last_stall_probe_ms = 0;
@@ -8257,6 +8352,14 @@ impl WinThreadLocalCaptureEngine {
                 if let DxgiCaptureOutcome::Frame(fw, fh, _) = outcome {
                     self.dxgi.last_frame_ms = win_monotonic_ms();
                     self.dxgi.silent_stall_streak = 0;
+                    if self.dxgi.loss_streak > 0
+                        && self
+                            .dxgi
+                            .created_at
+                            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+                    {
+                        self.dxgi.loss_streak = 0;
+                    }
                     self.gdi.has_hash = false;
                     if self.dxgi.rebind_pending_log {
                         self.dxgi.rebind_pending_log = false;
@@ -8294,7 +8397,14 @@ impl WinThreadLocalCaptureEngine {
                 (outcome, DxgiLossReason::DesktopSwitched, 0, false)
             }
             DxgiLossReason::TransientError => {
+                let transient_hr = self
+                    .dxgi
+                    .duplicator
+                    .as_ref()
+                    .map(|d| d.last_acquire_hr)
+                    .unwrap_or(0);
                 self.dxgi.duplicator = None;
+                self.dxgi.created_at = None;
                 let in_switch_grace = self.is_in_desktop_switch_grace();
                 self.dxgi.last_init_fail = Some(std::time::Instant::now());
                 if !in_switch_grace {
@@ -8306,6 +8416,33 @@ impl WinThreadLocalCaptureEngine {
                     }
                     if !allow_cross_adapter_idd && self.dxgi.loss_streak >= 2 {
                         self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
+                    }
+                    // If WGC previously stalled (120s cooldown) but DXGI is also repeatedly losing
+                    // access on this display (e.g. GTX 1650 transient DXGI_ERROR_ACCESS_LOST),
+                    // release the WGC cooldown early (>=20s) so WGC gets a fresh retry instead of
+                    // thrashing DXGI <-> GDI for two full minutes.
+                    if self.dxgi.loss_streak >= 3
+                        && self.wgc.stalled_monitor.as_ref().is_some_and(|(id, ts)| {
+                            id == &monitor.id && ts.elapsed() >= std::time::Duration::from_secs(20)
+                        })
+                    {
+                        self.wgc.stalled_monitor = None;
+                    }
+                    let now_ms = win_monotonic_ms();
+                    if self.dxgi.last_transient_log_ms == 0
+                        || now_ms.saturating_sub(self.dxgi.last_transient_log_ms) >= 10_000
+                    {
+                        self.dxgi.last_transient_log_ms = now_ms;
+                        let next_backoff_s =
+                            dxgi_transient_fail_backoff(self.dxgi.loss_streak).as_secs();
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "video.capture",
+                            &format!(
+                                "windows DXGI transient loss on {} hr=0x{:08X} streak={} next_backoff={}s allow_cross={allow_cross_adapter_idd}",
+                                monitor.id, transient_hr as u32, self.dxgi.loss_streak, next_backoff_s
+                            ),
+                        );
                     }
                 }
                 (outcome, DxgiLossReason::TransientError, 0, false)
@@ -8892,7 +9029,9 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
     let mut eng = WinThreadLocalCaptureEngine {
         dxgi: WinDxgiState {
             duplicator: None,
+            created_at: None,
             last_init_fail: None,
+            last_transient_log_ms: 0,
             loss_streak: 0,
             loss_monitor_id: String::new(),
             prefer_wgc_monitor_id: None,
@@ -10969,7 +11108,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                         w_scan: scan,
                         dw_flags: KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE | ext,
                         time: 0,
-                        dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                        dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                     },
                 },
             });
@@ -10982,7 +11121,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                     w_scan: scan,
                     dw_flags: KEYEVENTF_KEYUP | ext,
                     time: 0,
-                    dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                    dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                 },
             },
         });
@@ -10997,7 +11136,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
                     w_scan: scan,
                     dw_flags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                    dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
                 },
             },
         });
@@ -11167,7 +11306,7 @@ fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
                     KEYEVENTF_UNICODE
                 },
                 time: 0,
-                dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
             },
         },
     }
@@ -11366,7 +11505,7 @@ fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
                 w_scan: scan,
                 dw_flags: flags,
                 time: 0,
-                dw_extra_info: crate::system_key_hook::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
+                dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
             },
         },
     }
@@ -11394,7 +11533,7 @@ fn send_vk_chord(vks: &[u16]) -> bool {
 }
 
 struct WinStdCursorsState {
-    table: [(usize, CursorShapeKind); 25],
+    table: [(usize, CursorShapeKind); 26],
     last_refresh_ms: u64,
 }
 
@@ -11406,7 +11545,7 @@ static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinCursorLru>
 static WIN_CURSOR_CLOAKED_FLAG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 25] {
+fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 26] {
     unsafe {
         [
             (LoadCursorW(ptr::null_mut(), 32512) as usize, CursorShapeKind::Default),    // IDC_ARROW
@@ -11424,6 +11563,7 @@ fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 25] {
             (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Wait),       // IDC_APPSTARTING
             (LoadCursorW(ptr::null_mut(), 32651) as usize, CursorShapeKind::Pointer),    // IDC_HELP
             (LoadCursorW(ptr::null_mut(), 32516) as usize, CursorShapeKind::NsResize),   // IDC_UPARROW
+            (LoadCursorW(ptr::null_mut(), 32631) as usize, CursorShapeKind::Default),    // OCR_PEN / HandWriting
             (LoadCursorW(ptr::null_mut(), 32671) as usize, CursorShapeKind::Pointer),    // IDC_PIN
             (LoadCursorW(ptr::null_mut(), 32672) as usize, CursorShapeKind::Pointer),    // IDC_PERSON
             (LoadCursorW(ptr::null_mut(), 32652) as usize, CursorShapeKind::NsResize),   // Autoscroll NS
@@ -11514,8 +11654,23 @@ const WIN_OCR_SLOTS: [u32; 16] = [
     32651, 32631, 32640,
 ];
 
-static WIN_BLANK_CURSOR_MASTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static WIN_CURSOR_CLOAKED: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinCursorCloakMode {
+    None,
+    Magnification,
+    SetSystemCursor,
+}
+
+enum WinMagCmd {
+    Hide(std::sync::mpsc::SyncSender<bool>),
+    Show(std::sync::mpsc::SyncSender<()>),
+}
+
+static WIN_BLANK_CURSOR_MASTER: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static WIN_CURSOR_CLOAKED_MODE: std::sync::Mutex<WinCursorCloakMode> =
+    std::sync::Mutex::new(WinCursorCloakMode::None);
+static WIN_MAG_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<WinMagCmd>>> =
+    std::sync::Mutex::new(None);
 static WIN_CURSOR_WATCHDOG_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
     std::sync::OnceLock::new();
 static WIN_HEADLESS_MOUSEKEYS_ORIG_FLAGS: std::sync::Mutex<Option<u32>> =
@@ -11736,7 +11891,7 @@ fn spawn_win_cursor_cloak_watchdog(lock_path: &std::path::Path, pid: u32) {
     }
     let escaped_lock = lock_path.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;if($p){{$p.WaitForExit()}};if(Test-Path -LiteralPath '{escaped_lock}'){{$c=Get-Content -LiteralPath '{escaped_lock}' -Raw -ErrorAction SilentlyContinue;if($c -match '^{pid}:'){{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class K{{[DllImport(\"user32.dll\")]public static extern bool SystemParametersInfo(uint a,uint b,IntPtr c,uint d);}}';[K]::SystemParametersInfo(0x0057,0,[IntPtr]::Zero,0)|Out-Null;Remove-Item -LiteralPath '{escaped_lock}' -Force -ErrorAction SilentlyContinue}}}}"
+        "$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;if($p){{$p.WaitForExit()}};if(Test-Path -LiteralPath '{escaped_lock}'){{$c=Get-Content -LiteralPath '{escaped_lock}' -Raw -ErrorAction SilentlyContinue;if($c -match '^{pid}:'){{try{{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class KM{{[DllImport(\"magnification.dll\")]public static extern bool MagInitialize();[DllImport(\"magnification.dll\")]public static extern bool MagUninitialize();[DllImport(\"magnification.dll\")]public static extern bool MagShowSystemCursor(bool s);}}';if([KM]::MagInitialize()){{[KM]::MagShowSystemCursor($true)|Out-Null;[KM]::MagUninitialize()|Out-Null}}}}catch{{}};Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class K{{[DllImport(\"user32.dll\")]public static extern bool SystemParametersInfo(uint a,uint b,IntPtr c,uint d);}}';[K]::SystemParametersInfo(0x0057,0,[IntPtr]::Zero,0)|Out-Null;Remove-Item -LiteralPath '{escaped_lock}' -Force -ErrorAction SilentlyContinue}}}}"
     );
     if let Ok(child) = std::process::Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
@@ -11767,6 +11922,150 @@ pub fn is_virtual_display_ready() -> bool {
     has_windows_virtual_display_driver()
 }
 
+fn win_mag_restore_cursor_once() {
+    unsafe {
+        let mod_name: Vec<u16> = "Magnification.dll\0".encode_utf16().collect();
+        let h_mod = LoadLibraryW(mod_name.as_ptr());
+        if h_mod.is_null() {
+            return;
+        }
+        let init_ptr = GetProcAddress(h_mod, c"MagInitialize".as_ptr());
+        let uninit_ptr = GetProcAddress(h_mod, c"MagUninitialize".as_ptr());
+        let show_ptr = GetProcAddress(h_mod, c"MagShowSystemCursor".as_ptr());
+        if !init_ptr.is_null() && !uninit_ptr.is_null() && !show_ptr.is_null() {
+            type MagInitFn = unsafe extern "system" fn() -> i32;
+            type MagShowFn = unsafe extern "system" fn(i32) -> i32;
+            let mag_init = std::mem::transmute::<*const c_void, MagInitFn>(init_ptr);
+            let mag_uninit = std::mem::transmute::<*const c_void, MagInitFn>(uninit_ptr);
+            let mag_show = std::mem::transmute::<*const c_void, MagShowFn>(show_ptr);
+            if mag_init() != 0 {
+                let _ = mag_show(1);
+                let _ = mag_uninit();
+            }
+        }
+        let _ = FreeLibrary(h_mod);
+    }
+}
+
+fn ensure_win_mag_worker_sender() -> Option<std::sync::mpsc::Sender<WinMagCmd>> {
+    let mut g = WIN_MAG_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = g.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<WinMagCmd>();
+    let spawned = std::thread::Builder::new()
+        .name("kuku-win-mag-cloak".into())
+        .spawn(move || {
+            type MagInitFn = unsafe extern "system" fn() -> i32;
+            type MagShowFn = unsafe extern "system" fn(i32) -> i32;
+            let mut h_mod: *mut c_void = ptr::null_mut();
+            let mut fns: Option<(MagInitFn, MagInitFn, MagShowFn)> = None;
+            let mut load_attempted = false;
+            let mut mag_initialized = false;
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WinMagCmd::Hide(reply) => {
+                        if !load_attempted {
+                            load_attempted = true;
+                            unsafe {
+                                let mod_name: Vec<u16> =
+                                    "Magnification.dll\0".encode_utf16().collect();
+                                h_mod = LoadLibraryW(mod_name.as_ptr());
+                                if !h_mod.is_null() {
+                                    let init_ptr =
+                                        GetProcAddress(h_mod, c"MagInitialize".as_ptr());
+                                    let uninit_ptr =
+                                        GetProcAddress(h_mod, c"MagUninitialize".as_ptr());
+                                    let show_ptr =
+                                        GetProcAddress(h_mod, c"MagShowSystemCursor".as_ptr());
+                                    if !init_ptr.is_null()
+                                        && !uninit_ptr.is_null()
+                                        && !show_ptr.is_null()
+                                    {
+                                        fns = Some((
+                                            std::mem::transmute::<*const c_void, MagInitFn>(
+                                                init_ptr,
+                                            ),
+                                            std::mem::transmute::<*const c_void, MagInitFn>(
+                                                uninit_ptr,
+                                            ),
+                                            std::mem::transmute::<*const c_void, MagShowFn>(
+                                                show_ptr,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let mut ok = false;
+                        if let Some((mag_init, _mag_uninit, mag_show)) = fns {
+                            if !mag_initialized {
+                                mag_initialized = unsafe { mag_init() } != 0;
+                            }
+                            if mag_initialized {
+                                ok = unsafe { mag_show(0) } != 0;
+                            }
+                        }
+                        let _ = reply.send(ok);
+                    }
+                    WinMagCmd::Show(reply) => {
+                        if mag_initialized
+                            && let Some((_mag_init, mag_uninit, mag_show)) = fns
+                        {
+                            let _ = unsafe { mag_show(1) };
+                            let _ = unsafe { mag_uninit() };
+                            mag_initialized = false;
+                        }
+                        let _ = reply.send(());
+                    }
+                }
+            }
+
+            if mag_initialized
+                && let Some((_mag_init, mag_uninit, mag_show)) = fns
+            {
+                let _ = unsafe { mag_show(1) };
+                let _ = unsafe { mag_uninit() };
+            }
+            if !h_mod.is_null() {
+                let _ = unsafe { FreeLibrary(h_mod) };
+            }
+        })
+        .is_ok();
+    if !spawned {
+        return None;
+    }
+    *g = Some(tx.clone());
+    Some(tx)
+}
+
+fn try_win_mag_hide_cursor() -> bool {
+    let Some(tx) = ensure_win_mag_worker_sender() else {
+        return false;
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.send(WinMagCmd::Hide(reply_tx)).is_err() {
+        return false;
+    }
+    reply_rx
+        .recv_timeout(std::time::Duration::from_millis(800))
+        .unwrap_or(false)
+}
+
+fn restore_win_mag_cursor_if_started() {
+    let tx_opt = WIN_MAG_TX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(tx) = tx_opt {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(WinMagCmd::Show(reply_tx)).is_ok() {
+            let _ = reply_rx.recv_timeout(std::time::Duration::from_millis(800));
+        }
+    }
+}
+
 pub fn startup_recover_host_cursor_cloak() {
     if cfg!(test) {
         return;
@@ -11781,6 +12080,7 @@ pub fn startup_recover_host_cursor_cloak() {
             .unwrap_or(0);
         let cur_pid = std::process::id();
         if pid != cur_pid && !is_windows_pid_alive(pid) {
+            win_mag_restore_cursor_once();
             unsafe {
                 let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
             }
@@ -11794,38 +12094,18 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
     if cfg!(test) {
         return Ok(());
     }
-    // CRITICAL SAFETY: cache default system cursor handles BEFORE any SetSystemCursor override!
+    // CRITICAL SAFETY: cache default system cursor handles BEFORE any cursor cloak override!
     let _ = lookup_win_std_cursor(0, false);
 
-    let state = WIN_CURSOR_CLOAKED.get_or_init(|| std::sync::Mutex::new(false));
-    let mut cloaked = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mode = WIN_CURSOR_CLOAKED_MODE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let lock_path = win_cursor_cloak_lock_path();
 
     if hidden {
-        if *cloaked {
+        if *mode != WinCursorCloakMode::None {
             return Ok(());
         }
-        let master_usize = *WIN_BLANK_CURSOR_MASTER.get_or_init(|| unsafe {
-            let and_mask = [0xFFu8; 4];
-            let xor_mask = [0x00u8; 4];
-            CreateCursor(
-                ptr::null_mut(),
-                0,
-                0,
-                1,
-                1,
-                and_mask.as_ptr().cast(),
-                xor_mask.as_ptr().cast(),
-            ) as usize
-        });
-        let master = master_usize as *mut c_void;
-        if master.is_null() {
-            return Err(format!(
-                "WIN_CURSOR_CLOAK_FAILED: CreateCursor failed (err={})",
-                unsafe { GetLastError() }
-            ));
-        }
-
         if let Some(parent) = lock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -11836,6 +12116,55 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
             .unwrap_or(0);
         let _ = std::fs::write(&lock_path, format!("{pid}:{ts_ms}"));
         spawn_win_cursor_cloak_watchdog(&lock_path, pid);
+
+        // Primary: `Magnification.dll::MagShowSystemCursor(FALSE)` hides BOTH standard OCR
+        // system cursors AND custom app cursors while leaving `GetCursorInfo()` intact so the
+        // remote controller keeps seeing accurate cursor shapes.
+        if try_win_mag_hide_cursor() {
+            *mode = WinCursorCloakMode::Magnification;
+            WIN_CURSOR_CLOAKED_FLAG.store(true, Ordering::Release);
+            invalidate_win_cursor_caches(false);
+            return Ok(());
+        }
+
+        // Fallback: `SetSystemCursor` across `WIN_OCR_SLOTS` using a properly sized
+        // `SM_CXCURSOR x SM_CYCURSOR` monochrome transparent cursor.
+        let mut master_guard = WIN_BLANK_CURSOR_MASTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *master_guard == 0 {
+            const SM_CXCURSOR: i32 = 13;
+            const SM_CYCURSOR: i32 = 14;
+            let cx = unsafe { GetSystemMetrics(SM_CXCURSOR) }.max(32) as usize;
+            let cy = unsafe { GetSystemMetrics(SM_CYCURSOR) }.max(32) as usize;
+            let row_bytes = cx.div_ceil(16) * 2;
+            let mask_len = row_bytes * cy;
+            let and_mask = vec![0xFFu8; mask_len];
+            let xor_mask = vec![0x00u8; mask_len];
+            let created = unsafe {
+                let h_inst = GetModuleHandleW(ptr::null());
+                CreateCursor(
+                    h_inst,
+                    0,
+                    0,
+                    cx as i32,
+                    cy as i32,
+                    and_mask.as_ptr().cast(),
+                    xor_mask.as_ptr().cast(),
+                ) as usize
+            };
+            if created == 0 {
+                let err = unsafe { GetLastError() };
+                let _ = std::fs::remove_file(&lock_path);
+                kill_win_cursor_cloak_watchdog();
+                return Err(format!(
+                    "WIN_CURSOR_CLOAK_FAILED: CreateCursor({cx}x{cy}) failed (err={err})"
+                ));
+            }
+            *master_guard = created;
+        }
+        let master = *master_guard as *mut c_void;
+        drop(master_guard);
 
         let mut applied = 0usize;
         unsafe {
@@ -11856,18 +12185,23 @@ pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), Stri
             kill_win_cursor_cloak_watchdog();
             return Err("WIN_CURSOR_CLOAK_FAILED: SetSystemCursor failed for all OCR slots".into());
         }
-        *cloaked = true;
+        *mode = WinCursorCloakMode::SetSystemCursor;
         WIN_CURSOR_CLOAKED_FLAG.store(true, Ordering::Release);
         invalidate_win_cursor_caches(false);
     } else {
-        if *cloaked || lock_path.exists() {
+        if *mode == WinCursorCloakMode::Magnification || lock_path.exists() {
+            restore_win_mag_cursor_if_started();
+        }
+        if *mode == WinCursorCloakMode::SetSystemCursor || lock_path.exists() {
             unsafe {
                 let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
             }
+        }
+        if lock_path.exists() {
             let _ = std::fs::remove_file(&lock_path);
         }
         kill_win_cursor_cloak_watchdog();
-        *cloaked = false;
+        *mode = WinCursorCloakMode::None;
         WIN_CURSOR_CLOAKED_FLAG.store(false, Ordering::Release);
         invalidate_win_cursor_caches(true);
         if !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
@@ -12254,6 +12588,11 @@ pub fn current_cursor_shape() -> CursorShapeSync {
         }
 
         let mut base_sync = classify_win_cursor_handle_cached(ci.h_cursor, host_cloaked);
+        if host_cloaked && base_sync.shape == CursorShapeKind::Hidden {
+            base_sync.shape =
+                infer_cursor_shape_from_point_win32(ci.pt_screen_pos).unwrap_or(CursorShapeKind::Default);
+            base_sync.visible = true;
+        }
         if (ci.flags & 0x0000_0001) == 0 && base_sync.shape == CursorShapeKind::Default {
             if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed)
                 && GetSystemMetrics(SM_MOUSEPRESENT) == 0
@@ -12774,13 +13113,13 @@ struct WNDCLASSEXW {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 #[allow(clippy::upper_case_acronyms)]
-pub(crate) struct WINMSG {
-    pub(crate) hwnd: *mut c_void,
-    pub(crate) message: u32,
-    pub(crate) w_param: usize,
-    pub(crate) l_param: isize,
-    pub(crate) time: u32,
-    pub(crate) pt: POINT,
+pub struct WINMSG {
+    pub hwnd: *mut c_void,
+    pub message: u32,
+    pub w_param: usize,
+    pub l_param: isize,
+    pub time: u32,
+    pub pt: POINT,
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -13819,6 +14158,7 @@ static WIN_BLACKOUT_THREAD_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 const BLACKOUT_SWP_FLAGS: u32 = 0x0010 | 0x0040 | 0x0400; // SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING
+const BLACK_BRUSH: i32 = 4;
 
 unsafe fn sync_blackout_curtain_to_virtual_screen(hwnd: *mut c_void) -> (i32, i32, i32, i32) {
     let hwnd_topmost = (-1isize) as *mut c_void;
@@ -13829,6 +14169,7 @@ unsafe fn sync_blackout_curtain_to_virtual_screen(hwnd: *mut c_void) -> (i32, i3
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
         let _ = SetWindowPos(hwnd, hwnd_topmost, vx, vy, vw, vh, BLACKOUT_SWP_FLAGS);
         let _ = InvalidateRect(hwnd, ptr::null(), 1);
+        let _ = UpdateWindow(hwnd);
         (vx, vy, vw, vh)
     }
 }
@@ -13839,6 +14180,8 @@ extern "system" fn blackout_wnd_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    const WM_PAINT: u32 = 0x000F;
+    const WM_ERASEBKGND: u32 = 0x0014;
     const WM_SETTINGCHANGE: u32 = 0x001A;
     const WM_MOUSEACTIVATE: u32 = 0x0021;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
@@ -13851,6 +14194,33 @@ extern "system" fn blackout_wnd_proc(
         // Belt-and-suspenders click-through guarantee alongside `WS_EX_LAYERED | WS_EX_TRANSPARENT`.
         WM_NCHITTEST => return HTTRANSPARENT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE,
+        WM_ERASEBKGND => unsafe {
+            let hdc = wparam as *mut c_void;
+            let mut rc: RECT = zeroed();
+            if !hdc.is_null() && GetClientRect(hwnd, &mut rc) != 0 {
+                let black_brush = GetStockObject(BLACK_BRUSH);
+                if !black_brush.is_null() {
+                    let _ = FillRect(hdc, &rc, black_brush);
+                }
+            }
+            return 1;
+        },
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc = ps.rc_paint;
+                if rc.right <= rc.left || rc.bottom <= rc.top {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                let black_brush = GetStockObject(BLACK_BRUSH);
+                if !black_brush.is_null() {
+                    let _ = FillRect(hdc, &rc, black_brush);
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return 0;
+        },
         // Reposition synchronously (<1ms) across the full multi-monitor virtual desktop
         // (including negative secondary-monitor coordinates) on resolution / DPI / hotplug changes!
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => unsafe {
@@ -13907,18 +14277,24 @@ pub fn set_privacy_blackout(enabled: bool) {
                             "video.privacy",
                             "privacy blackout skipped inside RDP remote session",
                         );
+                        super::set_blackout_cursor_cloak(false);
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
                         break;
                     }
 
+                    const CS_VREDRAW: u32 = 0x0001;
+                    const CS_HREDRAW: u32 = 0x0002;
                     let h_inst = GetModuleHandleW(ptr::null());
                     let class_name: Vec<u16> = "KuKuPrivacyCurtainWnd\0".encode_utf16().collect();
                     let title: Vec<u16> = "KuKuPrivacyCurtain\0".encode_utf16().collect();
-                    let black_brush = CreateSolidBrush(0x0000_0000);
+                    // System stock BLACK_BRUSH is process-permanent and never deleted; using a
+                    // CreateSolidBrush handle in RegisterClassExW would become a dangling HBRUSH
+                    // once deleted on toggle-off because the window class persists across toggles.
+                    let black_brush = GetStockObject(BLACK_BRUSH);
                     let wc = WNDCLASSEXW {
                         cb_size: size_of::<WNDCLASSEXW>() as u32,
-                        style: 0,
+                        style: CS_HREDRAW | CS_VREDRAW,
                         lpfn_wnd_proc: blackout_wnd_proc,
                         cb_cls_extra: 0,
                         cb_wnd_extra: 0,
@@ -13970,9 +14346,7 @@ pub fn set_privacy_blackout(enabled: bool) {
                         ptr::null_mut(),
                     );
                     if hwnd.is_null() {
-                        if !black_brush.is_null() {
-                            let _ = DeleteObject(black_brush);
-                        }
+                        super::set_blackout_cursor_cloak(false);
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
                         break;
@@ -13992,9 +14366,6 @@ pub fn set_privacy_blackout(enabled: bool) {
                         // the curtain from capture or guarantee layered click-through; destroy the
                         // still-hidden HWND immediately so the remote stream is NEVER blinded.
                         let _ = DestroyWindow(hwnd);
-                        if !black_brush.is_null() {
-                            let _ = DeleteObject(black_brush);
-                        }
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
                             "video.privacy",
@@ -14004,10 +14375,19 @@ pub fn set_privacy_blackout(enabled: bool) {
                         );
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                        super::set_blackout_cursor_cloak(false);
                         break;
                     }
 
                     (vx, vy, vw, vh) = sync_blackout_curtain_to_virtual_screen(hwnd);
+                    super::set_blackout_cursor_cloak(true);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.privacy",
+                        &format!(
+                            "privacy blackout curtain active bounds=({vx},{vy},{vw}x{vh})"
+                        ),
+                    );
 
                     let mut msg: WINMSG = zeroed();
                     let mut tick: u32 = 0;
@@ -14023,6 +14403,7 @@ pub fn set_privacy_blackout(enabled: bool) {
                         let key_b = (GetAsyncKeyState(0x42) as u16 & 0x8000) != 0;
                         if ctrl && alt && shift && key_b {
                             WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                            super::force_clear_all_cursor_cloak();
                             break;
                         }
                         tick = tick.wrapping_add(1);
@@ -14042,28 +14423,31 @@ pub fn set_privacy_blackout(enabled: bool) {
                             let nw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
                             let nh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
                             if nx != vx || ny != vy || nw != vw || nh != vh {
-                                vx = nx;
-                                vy = ny;
-                                vw = nw;
-                                vh = nh;
+                                (vx, vy, vw, vh) = sync_blackout_curtain_to_virtual_screen(hwnd);
+                            } else {
+                                const SWP_NOSIZE_NOMOVE_FLAGS: u32 =
+                                    0x0001 | 0x0002 | 0x0010 | 0x0400; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSENDCHANGING
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    hwnd_topmost,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE_NOMOVE_FLAGS,
+                                );
                             }
-                            let _ = SetWindowPos(
-                                hwnd,
-                                hwnd_topmost,
-                                vx,
-                                vy,
-                                vw,
-                                vh,
-                                BLACKOUT_SWP_FLAGS,
-                            );
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
 
                     let _ = DestroyWindow(hwnd);
-                    if !black_brush.is_null() {
-                        let _ = DeleteObject(black_brush);
-                    }
+                    super::set_blackout_cursor_cloak(false);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.privacy",
+                        "privacy blackout curtain destroyed",
+                    );
                 }
                 WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
                 if !WIN_BLACKOUT_WANTED.load(Ordering::SeqCst)
@@ -14751,5 +15135,15 @@ mod win_unit_tests {
         // Physical monitor came back online: always tear down temporary auto-VDD
         assert!(!should_keep_auto_virtual_display_active(true, true, true, true));
         assert!(!should_keep_auto_virtual_display_active(true, false, true, true));
+    }
+
+    #[test]
+    fn dxgi_transient_fail_backoff_scales_exponentially_and_caps() {
+        assert_eq!(dxgi_transient_fail_backoff(0), std::time::Duration::from_secs(2));
+        assert_eq!(dxgi_transient_fail_backoff(1), std::time::Duration::from_secs(2));
+        assert_eq!(dxgi_transient_fail_backoff(2), std::time::Duration::from_secs(5));
+        assert_eq!(dxgi_transient_fail_backoff(3), std::time::Duration::from_secs(15));
+        assert_eq!(dxgi_transient_fail_backoff(4), std::time::Duration::from_secs(30));
+        assert_eq!(dxgi_transient_fail_backoff(25), std::time::Duration::from_secs(30));
     }
 }

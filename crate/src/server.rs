@@ -2886,15 +2886,60 @@ impl LossPliDedupState {
     }
 }
 
+/// Tracks sustained Relay UDP QoS degradation (ISP UDP policing / high jitter / loss) over a
+/// `2.5s` window so `server.rs` demotes choppy Relay UDP to multi-lane TCP/WSS without waiting
+/// for complete `1100ms` blackhole silence.
+#[derive(Default)]
+struct RelayUdpQosHealth {
+    window_start: Option<Instant>,
+    total_acks: u32,
+    degraded_acks: u32,
+}
+
+impl RelayUdpQosHealth {
+    fn record_ack(&mut self, ack: &VideoFrameAck, now: Instant) -> bool {
+        let start = *self.window_start.get_or_insert(now);
+        self.total_acks = self.total_acks.saturating_add(1);
+        if ack.has_udp_loss_hint() || ack.has_fec_recovered() || ack.jitter_ms >= 90 {
+            self.degraded_acks = self.degraded_acks.saturating_add(1);
+        }
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < Duration::from_millis(2500) {
+            return false;
+        }
+        if self.total_acks < 10 {
+            if elapsed >= Duration::from_millis(5000) {
+                self.window_start = Some(now);
+                self.total_acks = 0;
+                self.degraded_acks = 0;
+            }
+            return false;
+        }
+        let degraded = (self.degraded_acks.saturating_mul(100) / self.total_acks) >= 18;
+        self.window_start = Some(now);
+        self.total_acks = 0;
+        self.degraded_acks = 0;
+        degraded
+    }
+
+    fn reset(&mut self) {
+        self.window_start = None;
+        self.total_acks = 0;
+        self.degraded_acks = 0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_inbound_video_ack(
     ack: VideoFrameAck,
     from_tcp: bool,
+    is_relay: bool,
     now_ack: Instant,
     first_udp_sent_seq: &std::sync::atomic::AtomicU32,
     any_udp_frame_acked: &std::sync::atomic::AtomicBool,
     last_loss_pli_dedup: &mut LossPliDedupState,
     udp_loss_pli_window: &mut (Instant, u8),
+    relay_udp_qos_health: &mut RelayUdpQosHealth,
     udp_demote_strikes: &std::sync::atomic::AtomicU8,
     ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
     qos: &mut VideoQosController,
@@ -2935,15 +2980,32 @@ fn process_inbound_video_ack(
                 first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
                 let cooldown = if next_strikes <= 1 {
-                    Some(Duration::from_secs(25))
+                    Some(Duration::from_secs(20))
                 } else {
                     None
                 };
                 let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo { duration: cooldown });
                 last_loss_pli_dedup.reset();
+                relay_udp_qos_health.reset();
                 triggered_demote = true;
             }
         }
+    } else if is_relay
+        && any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
+        && relay_udp_qos_health.record_ack(&ack, now_ack)
+    {
+        udp_loss_pli_window.1 = 0;
+        any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
+        first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+        let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
+        let cooldown = if next_strikes <= 1 {
+            Some(Duration::from_secs(25))
+        } else {
+            None
+        };
+        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo { duration: cooldown });
+        last_loss_pli_dedup.reset();
+        triggered_demote = true;
     }
     let req_kf = ack.requests_keyframe();
     qos.on_ack(ack, now_ack);
@@ -4920,6 +4982,7 @@ async fn serve_krp_ws_stream(
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
     let mut last_loss_pli_dedup = LossPliDedupState::default();
+    let mut relay_udp_qos_health = RelayUdpQosHealth::default();
     let udp_demote_strikes = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let writer_udp_demote_strikes = Arc::clone(&udp_demote_strikes);
     let any_udp_frame_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4938,6 +5001,8 @@ async fn serve_krp_ws_stream(
     let (async_rpc_tx, mut async_rpc_rx) = mpsc::unbounded_channel::<(Option<u64>, Vec<KrpRpcMessage>)>();
     let (async_display_tx, mut async_display_rx) =
         mpsc::unbounded_channel::<(Option<u64>, Vec<KrpRpcMessage>, Option<AsyncDisplayPostAction>)>();
+    let display_res_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let display_res_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Official Managed Relay (`KuKu Cloud/relay`) enforces per-node / per-session rate overrides
     // (`0 = Unlimited` or ticket kbps) directly AFTER micro-batch flush, avoiding double token-bucket stalls!
     let relay_limiter: Option<crate::cloud::RelayRateLimiter> = None;
@@ -4979,7 +5044,7 @@ async fn serve_krp_ws_stream(
             writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
             let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
             *udp_video_demotion = if strikes <= 1 {
-                HostUdpDemotion::Until(now + Duration::from_secs(25))
+                HostUdpDemotion::Until(now + Duration::from_secs(20))
             } else {
                 HostUdpDemotion::Permanent
             };
@@ -5547,11 +5612,13 @@ async fn serve_krp_ws_stream(
                             process_inbound_video_ack(
                                 ack,
                                 false,
+                                mask_outbound,
                                 Instant::now(),
                                 &first_udp_sent_seq,
                                 &any_udp_frame_acked,
                                 &mut last_loss_pli_dedup,
                                 &mut udp_loss_pli_window,
+                                &mut relay_udp_qos_health,
                                 &udp_demote_strikes,
                                 &ctrl_tx,
                                 &mut qos,
@@ -5759,11 +5826,13 @@ async fn serve_krp_ws_stream(
                                 process_inbound_video_ack(
                                     ack,
                                     true,
+                                    mask_outbound,
                                     Instant::now(),
                                     &first_udp_sent_seq,
                                     &any_udp_frame_acked,
                                     &mut last_loss_pli_dedup,
                                     &mut udp_loss_pli_window,
+                                    &mut relay_udp_qos_health,
                                     &udp_demote_strikes,
                                     &ctrl_tx,
                                     &mut qos,
@@ -6018,6 +6087,8 @@ async fn serve_krp_ws_stream(
                         &mut downloads,
                         &async_rpc_tx,
                         &async_display_tx,
+                        &display_res_lock,
+                        &display_res_seq,
                         &mut next_term_num,
                         &pty_ev_tx,
                         &loopback_tunnels,
@@ -7009,11 +7080,13 @@ async fn serve_krp_ws_stream(
                                 process_inbound_video_ack(
                                     ack,
                                     false,
+                                    mask_outbound,
                                     Instant::now(),
                                     &first_udp_sent_seq,
                                     &any_udp_frame_acked,
                                     &mut last_loss_pli_dedup,
                                     &mut udp_loss_pli_window,
+                                    &mut relay_udp_qos_health,
                                     &udp_demote_strikes,
                                     &ctrl_tx,
                                     &mut qos,
@@ -8103,6 +8176,8 @@ async fn handle_rpc_text(
     downloads: &mut HashMap<String, InFlightDownload>,
     async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
     async_display_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>, Option<AsyncDisplayPostAction>)>,
+    display_res_lock: &Arc<tokio::sync::Mutex<()>>,
+    display_res_seq: &Arc<std::sync::atomic::AtomicU64>,
     next_term_num: &mut u16,
     pty_ev_tx: &mpsc::UnboundedSender<crate::pty::PtyOutboundEvent>,
     loopback_tunnels: &Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>>,
@@ -9420,14 +9495,24 @@ async fn handle_rpc_text(
             if enabled {
                 backend.on_controller_activity(session_id, "privacy_blackout", None);
             }
-            match backend.set_blackout_keepawake(&target_id, enabled) {
-                Ok(()) => vec![KrpRpcMessage::ActionOk {
-                    action: "set_blackout_keepawake".into(),
-                    detail: format!("enabled={enabled}"),
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.set_blackout_keepawake(&tid, enabled)).await
+            {
+                Ok(Ok(())) => {
+                    *last_sent_cursor = None;
+                    vec![KrpRpcMessage::ActionOk {
+                        action: "set_blackout_keepawake".into(),
+                        detail: format!("enabled={enabled}"),
+                    }]
+                }
+                Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "blackout_failed".into(),
                     message: e,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
                 }],
             }
         }
@@ -10237,7 +10322,39 @@ async fn handle_rpc_text(
             let b = Arc::clone(backend);
             let auth_uid = authenticated_account_user_id.clone();
             let tx = async_display_tx.clone();
+            let res_lock = Arc::clone(display_res_lock);
+            let res_seq = Arc::clone(display_res_seq);
+            let my_seq = res_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             tokio::spawn(async move {
+                let _res_guard = res_lock.lock().await;
+                if res_seq.load(std::sync::atomic::Ordering::SeqCst) != my_seq {
+                    let b_read = Arc::clone(&b);
+                    let targets = tokio::task::spawn_blocking(move || {
+                        let mut targets = b_read.list_targets();
+                        apply_session_port_mapping_policy_to_targets(
+                            &mut targets,
+                            is_cross_account_guest(
+                                auth_uid.as_deref(),
+                                b_read.bound_account_user_id(),
+                            ),
+                        );
+                        targets
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx.send((
+                        req_id,
+                        vec![
+                            KrpRpcMessage::ActionOk {
+                                action: "set_display_resolution".into(),
+                                detail: "superseded".into(),
+                            },
+                            KrpRpcMessage::TargetsSnapshot { targets },
+                        ],
+                        None,
+                    ));
+                    return;
+                }
                 let tid = target_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let applied = b.set_display_resolution_with_scope(
@@ -12888,10 +13005,13 @@ impl VideoQosController {
         } else if (applied.hi_dpi || (width > 0 && height > 0))
             && applied.pixel.0.min(applied.pixel.1) >= 480
         {
-            let next_preset = if current_preset == StreamQualityPreset::Original {
-                StreamQualityPreset::Original
-            } else {
+            // Promote Retina HiDPI (`hi_dpi == true`) from `Auto -> Ultra` for sharp text,
+            // while keeping manual 1x 2K/4K changes (`applied.hi_dpi == false`) in `Auto` so
+            // `manual_max_height_px` lifts the resolution cap without locking a fixed 20 Mbps WAN rate.
+            let next_preset = if applied.hi_dpi && current_preset == StreamQualityPreset::Auto {
                 StreamQualityPreset::Ultra
+            } else {
+                current_preset
             };
             self.apply_quality_preset(next_preset, Some(short_edge), keep_kbps);
         } else {
@@ -19882,5 +20002,69 @@ mod tests {
             compute_sw_enc_caps_for_mode(true, false, 1440, 75.0, true),
             (10, 16_000_000)
         );
+    }
+
+    #[test]
+    fn apply_display_resolution_qos_preserves_auto_bbr_scaling_at_2k() {
+        let mut qos = VideoQosController::new();
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, None);
+        let applied = kuku_proto::AppliedDisplayResolution {
+            logical: (2560, 1440),
+            pixel: (2560, 1440),
+            hi_dpi: false,
+        };
+        qos.apply_display_resolution_qos(2560, 1440, None, &applied);
+        assert_eq!(qos.preset, StreamQualityPreset::Auto);
+        assert_eq!(qos.manual_max_height_px, Some(1440));
+
+        // Simulate WAN congestion (`target_ratio = 0.45`, `ewma_goodput_bps = 4.0 Mbps`) and
+        // confirm bitrate adapts down smoothly rather than locking at a flat 20 Mbps Ultra rate.
+        qos.target_ratio = 0.45;
+        qos.ewma_goodput_bps = Some(4_000_000.0);
+        for seq in 1..=3u32 {
+            qos.in_flight.push_back((seq, Instant::now(), 1000, 0));
+        }
+        let wan_bps = qos.target_h264_bitrate_bps(false, false, false);
+        assert!(
+            wan_bps <= 5_000_000,
+            "2K Auto mode under WAN congestion should adapt down via BBR, got {wan_bps}"
+        );
+    }
+
+    #[test]
+    fn relay_udp_qos_health_demotes_on_sustained_loss_or_jitter() {
+        let mut health = RelayUdpQosHealth::default();
+        let t0 = Instant::now();
+        // Clean ACKs over 3s never trigger demotion
+        for i in 0..12 {
+            let ack = VideoFrameAck {
+                acked_seq: i + 1,
+                flags: 0,
+                render_delay_ms: 8,
+                rx_kbps_div8: 0,
+                jitter_ms: 5,
+            };
+            assert!(!health.record_ack(&ack, t0 + Duration::from_millis(250 * u64::from(i))));
+        }
+        // Sustained >= 18% FEC-recovery/jitter ACKs over >= 2.5s triggers demotion
+        let t1 = t0 + Duration::from_secs(4);
+        let mut tripped = false;
+        for i in 0..15u64 {
+            let ack = VideoFrameAck {
+                acked_seq: 100 + i as u32,
+                flags: if i % 4 == 0 {
+                    kuku_proto::VIDEO_ACK_FLAG_FEC_RECOVERED
+                } else {
+                    0
+                },
+                render_delay_ms: 12,
+                rx_kbps_div8: 0,
+                jitter_ms: if i % 5 == 0 { 110 } else { 15 },
+            };
+            if health.record_ack(&ack, t1 + Duration::from_millis(200 * i)) {
+                tripped = true;
+            }
+        }
+        assert!(tripped, "sustained Relay UDP QoS degradation should demote to TCP/WSS");
     }
 }

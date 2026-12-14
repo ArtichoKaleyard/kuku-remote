@@ -600,21 +600,16 @@ fn is_safe_rel_path(rel: &str) -> bool {
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
-pub fn handle_kukuota_uri_request(
+pub fn resolve_kukuota_asset(
     data_dir: &Path,
-    request: tauri::http::Request<Vec<u8>>,
-) -> tauri::http::Response<Vec<u8>> {
-    if request.method() == "OPTIONS" {
-        return tauri::http::Response::builder()
-            .status(204)
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-            .header("Access-Control-Allow-Headers", "*")
-            .body(Vec::new())
-            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    method: &str,
+    raw_path: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    if method == "OPTIONS" {
+        return (204, "text/plain; charset=utf-8", Vec::new());
     }
 
-    let raw_path = request.uri().path().trim_start_matches('/');
+    let raw_path = raw_path.trim_start_matches('/');
     let mut parts = raw_path.splitn(2, '/');
     let ver_seg = parts.next().unwrap_or("");
     let file_rel = parts.next().unwrap_or("");
@@ -623,32 +618,15 @@ pub fn handle_kukuota_uri_request(
         || ver_seg.contains("..")
         || !is_safe_rel_path(file_rel)
     {
-        return tauri::http::Response::builder()
-            .status(403)
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(b"forbidden path".to_vec())
-            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+        return (403, "text/plain; charset=utf-8", b"forbidden path".to_vec());
     }
 
     let full_path = data_dir.join("hot_ui").join(ver_seg).join(file_rel);
     let Ok(bytes) = fs::read(&full_path) else {
-        return tauri::http::Response::builder()
-            .status(404)
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(b"not found".to_vec())
-            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+        return (404, "text/plain; charset=utf-8", b"not found".to_vec());
     };
 
-    let mime = guess_mime_type(file_rel);
-    tauri::http::Response::builder()
-        .status(200)
-        .header("Content-Type", mime)
-        .header("Access-Control-Allow-Origin", "*")
-        .header("Cache-Control", "public, max-age=31536000, immutable")
-        .body(bytes)
-        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    (200, guess_mime_type(file_rel), bytes)
 }
 
 #[cfg(not(any(
@@ -694,7 +672,7 @@ pub struct AppUpdateProgressEvent {
 }
 
 pub fn emit_app_update_progress(
-    app: Option<&tauri::AppHandle>,
+    ui: Option<&dyn crate::ui_port::UiPort>,
     stage: &str,
     version: &str,
     downloaded_bytes: u64,
@@ -702,7 +680,7 @@ pub fn emit_app_update_progress(
     speed_bps: u64,
     detail: &str,
 ) {
-    let Some(handle) = app else {
+    let Some(handle) = ui else {
         return;
     };
     let percent = if matches!(stage, "verifying" | "applying" | "done") {
@@ -722,8 +700,10 @@ pub fn emit_app_update_progress(
         speed_bps,
         detail: detail.to_owned(),
     };
-    use tauri::Emitter;
-    let _ = handle.emit("app-update-progress", &payload);
+    handle.emit_json(
+        "app-update-progress",
+        serde_json::to_value(&payload).unwrap_or_default(),
+    );
 }
 
 /// Pure-Rust safe `.tar.gz` extractor for `UI OTA` bundles (zero external `tar` dependency, strict
@@ -1721,14 +1701,14 @@ pub async fn resolve_trusted_authority_pubkey(
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 pub async fn download_and_stage_ui_bundle(
-    app: Option<&tauri::AppHandle>,
+    ui: Option<&std::sync::Arc<dyn crate::ui_port::UiPort>>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
     Box::pin(download_and_stage_ui_bundle_unboxed(
-        app,
+        ui,
         data_dir,
         cloud_base_url,
         artifact,
@@ -1742,12 +1722,13 @@ pub async fn download_and_stage_ui_bundle(
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 async fn download_and_stage_ui_bundle_unboxed(
-    app: Option<&tauri::AppHandle>,
+    ui: Option<&std::sync::Arc<dyn crate::ui_port::UiPort>>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
+    let ui_ref = ui.map(|u| u.as_ref());
     let clean_ver = artifact
         .version
         .trim()
@@ -1758,13 +1739,13 @@ async fn download_and_stage_ui_bundle_unboxed(
     artifact
         .verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)
         .inspect_err(|e| {
-            emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, e);
+            emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, e);
         })?;
 
     let native_ver = kuku_proto::native_build_version();
     if !artifact.is_ui_compatible_with_client(&native_ver, kuku_proto::KUKU_REMOTE_IPC_ABI) {
         let msg = "当前前端热更新包与本地宿主版本或 IPC 接口不兼容，请执行完整版本更新";
-        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, msg);
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, msg);
         return Err(msg.into());
     }
 
@@ -1773,13 +1754,13 @@ async fn download_and_stage_ui_bundle_unboxed(
         let msg = format!(
             "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本前端热更包（当前 {current_disp_ver}，目标 {clean_ver}）"
         );
-        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, &msg);
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, &msg);
         return Err(msg);
     }
     let archive_dest = data_dir
         .join("updates")
         .join(format!("ui-bundle-{clean_ver}.tar.gz"));
-    let app_for_prog = app.cloned();
+    let ui_for_prog = ui.cloned();
     let ver_for_prog = clean_ver.clone();
     let saved_archive = download_verified_ota_artifact_with_progress(
         &artifact.download_url,
@@ -1787,7 +1768,7 @@ async fn download_and_stage_ui_bundle_unboxed(
         &archive_dest,
         move |dl, tot, bps| {
             emit_app_update_progress(
-                app_for_prog.as_ref(),
+                ui_for_prog.as_deref(),
                 "downloading",
                 &ver_for_prog,
                 dl,
@@ -1799,12 +1780,12 @@ async fn download_and_stage_ui_bundle_unboxed(
     )
     .await
     .inspect_err(|e| {
-        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, e);
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, e);
     })?;
 
     let archive_len = fs::metadata(&saved_archive).map(|m| m.len()).unwrap_or(0);
     emit_app_update_progress(
-        app,
+        ui_ref,
         "verifying",
         &clean_ver,
         archive_len,
@@ -1813,7 +1794,7 @@ async fn download_and_stage_ui_bundle_unboxed(
         "已完成 SHA-256 与 Ed25519 签名校验",
     );
     emit_app_update_progress(
-        app,
+        ui_ref,
         "applying",
         &clean_ver,
         archive_len,
@@ -1898,17 +1879,17 @@ async fn download_and_stage_ui_bundle_unboxed(
 
     if let Err(err) = apply_res {
         let _ = fs::remove_file(&saved_archive);
-        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, &err);
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, &err);
         return Err(err);
     }
 
     // Only reflect the staged hot UI version in `app_display_version()` for interactive updates
-    // ready for immediate reload, NOT during silent background prefetch (`app == None`).
-    if app.is_some() {
+    // ready for immediate reload, NOT during silent background prefetch (`ui == None`).
+    if ui.is_some() {
         kuku_proto::set_active_ota_ui_version(Some(clean_ver.clone()));
     }
     emit_app_update_progress(
-        app,
+        ui_ref,
         "done",
         &clean_ver,
         archive_len,
@@ -1923,14 +1904,14 @@ async fn download_and_stage_ui_bundle_unboxed(
 /// bundle in-place (~2s) without launching an external NSIS/MSI/DMG installer wizard.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn download_and_apply_desktop_core_patch(
-    app: &tauri::AppHandle,
+    ui: &std::sync::Arc<dyn crate::ui_port::UiPort>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
     Box::pin(download_and_apply_desktop_core_patch_unboxed(
-        app,
+        ui,
         data_dir,
         cloud_base_url,
         artifact,
@@ -1941,7 +1922,7 @@ pub async fn download_and_apply_desktop_core_patch(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn download_and_apply_desktop_core_patch_unboxed(
-    app: &tauri::AppHandle,
+    ui: &std::sync::Arc<dyn crate::ui_port::UiPort>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
@@ -1957,7 +1938,7 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     artifact
         .verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)
         .inspect_err(|e| {
-            emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, e);
+            emit_app_update_progress(Some(ui.as_ref()), "error", &clean_ver, 0, 0, 0, e);
         })?;
 
     let native_ver = kuku_proto::native_build_version();
@@ -1965,13 +1946,13 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         let msg = format!(
             "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本核心补丁（当前 {native_ver}，目标 {clean_ver}）"
         );
-        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, &msg);
+        emit_app_update_progress(Some(ui.as_ref()), "error", &clean_ver, 0, 0, 0, &msg);
         return Err(msg);
     }
     let patch_dest = data_dir
         .join("updates")
         .join(format!("core-patch-{}-{clean_ver}.pkg", artifact.platform));
-    let app_for_prog = app.clone();
+    let ui_for_prog = std::sync::Arc::clone(ui);
     let ver_for_prog = clean_ver.clone();
     let saved_patch = download_verified_ota_artifact_with_progress(
         &artifact.download_url,
@@ -1979,7 +1960,7 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         &patch_dest,
         move |dl, tot, bps| {
             emit_app_update_progress(
-                Some(&app_for_prog),
+                Some(ui_for_prog.as_ref()),
                 "downloading",
                 &ver_for_prog,
                 dl,
@@ -1991,12 +1972,12 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     )
     .await
     .inspect_err(|e| {
-        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, e);
+        emit_app_update_progress(Some(ui.as_ref()), "error", &clean_ver, 0, 0, 0, e);
     })?;
 
     let patch_len = fs::metadata(&saved_patch).map(|m| m.len()).unwrap_or(0);
     emit_app_update_progress(
-        Some(app),
+        Some(ui.as_ref()),
         "verifying",
         &clean_ver,
         patch_len,
@@ -2005,7 +1986,7 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         "已完成 SHA-256 与 Ed25519 签名校验",
     );
     emit_app_update_progress(
-        Some(app),
+        Some(ui.as_ref()),
         "applying",
         &clean_ver,
         patch_len,
@@ -2014,7 +1995,7 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         "正在解压并应用新版核心程序...",
     );
 
-    let app_bg = app.clone();
+    let ui_bg = std::sync::Arc::clone(ui);
     let dir_bg = data_dir.to_path_buf();
     let patch_bg = saved_patch.clone();
     let ver_bg = clean_ver.clone();
@@ -2022,22 +2003,22 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            apply_windows_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+            apply_windows_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
         }
         #[cfg(target_os = "macos")]
         {
-            apply_macos_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+            apply_macos_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
         }
         #[cfg(target_os = "linux")]
         {
-            apply_linux_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+            apply_linux_core_patch_in_place(ui_bg.as_ref(), &dir_bg, &patch_bg, &ver_bg)
         }
     })
     .await
     .map_err(|e| format!("应用核心更新线程异常: {e}"))?;
 
     if let Err(err) = apply_res {
-        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, &err);
+        emit_app_update_progress(Some(ui.as_ref()), "error", &clean_ver, 0, 0, 0, &err);
         return Err(err);
     }
 
@@ -2097,7 +2078,7 @@ pub fn launch_windows_installer_elevated_or_direct(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn run_elevated_windows_helper_and_wait(
+pub fn run_elevated_windows_helper_and_wait(
     exe_path: &Path,
     params: &str,
 ) -> Result<(), String> {
@@ -2105,7 +2086,7 @@ pub(crate) fn run_elevated_windows_helper_and_wait(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn run_elevated_windows_helper_and_wait_with_timeout(
+pub fn run_elevated_windows_helper_and_wait_with_timeout(
     exe_path: &Path,
     params: &str,
     timeout_ms: u32,
@@ -2268,23 +2249,19 @@ pub fn run_elevated_windows_core_ota_helper(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn trigger_handoff_broadcast(
-    app: &tauri::AppHandle,
+pub fn broadcast_agent_handoff(
+    state: &crate::RemoteAppState,
     new_version: &str,
     estimated_ms: u32,
 ) -> bool {
     #[cfg(feature = "role-agent")]
     {
-        use tauri::Manager;
-        let Some(st) = app.try_state::<crate::RemoteAppState>() else {
-            return false;
-        };
-        if !st.agent_backend.has_active_controller_sessions() {
+        if !state.agent_backend.has_active_controller_sessions() {
             return false;
         }
-        let mut preferred_endpoints = st.agent_backend.lan_addrs_if_listening();
+        let mut preferred_endpoints = state.agent_backend.lan_addrs_if_listening();
         if preferred_endpoints.is_empty() {
-            let bound_port = st.agent_backend.krp_port();
+            let bound_port = state.agent_backend.krp_port();
             let port = if bound_port > 0 {
                 bound_port
             } else {
@@ -2294,7 +2271,7 @@ fn trigger_handoff_broadcast(
         }
         let clean_ver = new_version.trim().trim_start_matches(['v', 'V']);
         matches!(
-            st.agent_backend.prepare_and_broadcast_handoff(
+            state.agent_backend.prepare_and_broadcast_handoff(
                 clean_ver,
                 estimated_ms,
                 preferred_endpoints,
@@ -2304,25 +2281,21 @@ fn trigger_handoff_broadcast(
     }
     #[cfg(not(feature = "role-agent"))]
     {
-        let _ = (app, new_version, estimated_ms);
+        let _ = (state, new_version, estimated_ms);
         false
     }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn stop_host_network_handles(app: &tauri::AppHandle) {
-    use tauri::Manager;
-    let Some(st) = app.try_state::<crate::RemoteAppState>() else {
-        return;
-    };
+pub fn stop_state_network_handles(state: &crate::RemoteAppState) {
     #[cfg(feature = "role-agent")]
-    st.agent_backend.stop_lan_listener();
-    if let Ok(mut ch) = st.cloud_handle.lock()
+    state.agent_backend.stop_lan_listener();
+    if let Ok(mut ch) = state.cloud_handle.lock()
         && let Some(prev) = ch.take()
     {
         prev.shutdown();
     }
-    if let Ok(mut sh) = st.standby_sh_shutdown.lock()
+    if let Ok(mut sh) = state.standby_sh_shutdown.lock()
         && let Some(prev) = sh.take()
     {
         let _ = prev.send(true);
@@ -2331,34 +2304,34 @@ fn stop_host_network_handles(app: &tauri::AppHandle) {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn prepare_core_patch_handoff_before_spawn(
-    app: &tauri::AppHandle,
+    ui: &dyn crate::ui_port::UiPort,
     new_version: &str,
     estimated_ms: u32,
 ) -> bool {
-    let handoff_broadcast = trigger_handoff_broadcast(app, new_version, estimated_ms);
+    let handoff_broadcast = ui.broadcast_ota_handoff(new_version, estimated_ms);
     if handoff_broadcast {
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
-    stop_host_network_handles(app);
+    ui.stop_host_network_handles();
     handoff_broadcast
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) async fn prepare_pre_installer_handoff(
-    app: &tauri::AppHandle,
+pub async fn prepare_pre_installer_handoff(
+    ui: &dyn crate::ui_port::UiPort,
     new_version: &str,
     estimated_ms: u32,
 ) {
-    let handoff_broadcast = trigger_handoff_broadcast(app, new_version, estimated_ms);
+    let handoff_broadcast = ui.broadcast_ota_handoff(new_version, estimated_ms);
     if handoff_broadcast {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
-    stop_host_network_handles(app);
+    ui.stop_host_network_handles();
 }
 
 #[cfg(target_os = "windows")]
 fn apply_windows_core_patch_in_place(
-    app: &tauri::AppHandle,
+    ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
     saved_gz_path: &Path,
     new_version: &str,
@@ -2430,7 +2403,7 @@ fn apply_windows_core_patch_in_place(
     let _ = fs::remove_file(&user_staged_exe);
     let _ = fs::remove_file(saved_gz_path);
     emit_app_update_progress(
-        Some(app),
+        Some(ui),
         "done",
         new_version,
         100,
@@ -2438,16 +2411,11 @@ fn apply_windows_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
-    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
-    crate::desktop_tray::mark_quitting();
+    let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
-    {
-        use tauri::Manager;
-        for (_, win) in app.webview_windows() {
-            let _ = win.destroy();
-        }
-    }
+    ui.close_or_destroy_all_windows();
     // Relaunch directly from the current user-session process so the new version opens immediately
     // with the user's normal desktop token (zero extra icon clicks or elevated-session quirks).
     let mut cmd = std::process::Command::new(&cur_exe);
@@ -2456,7 +2424,7 @@ fn apply_windows_core_patch_in_place(
         cmd.arg("--handoff");
     }
     let _ = cmd.spawn();
-    app.exit(0);
+    ui.request_exit(0);
     Ok(())
 }
 
@@ -2526,7 +2494,7 @@ fn verify_macho_file_matches_current_arch(bin_path: &Path) -> Result<(), String>
 
 #[cfg(target_os = "macos")]
 fn apply_macos_core_patch_in_place(
-    app: &tauri::AppHandle,
+    ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
     saved_tar_gz: &Path,
     new_version: &str,
@@ -2629,7 +2597,7 @@ fn apply_macos_core_patch_in_place(
     let _ = fs::remove_file(saved_tar_gz);
 
     emit_app_update_progress(
-        Some(app),
+        Some(ui),
         "done",
         new_version,
         100,
@@ -2637,8 +2605,8 @@ fn apply_macos_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
-    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
-    crate::desktop_tray::mark_quitting();
+    let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new("/usr/bin/open");
@@ -2649,7 +2617,7 @@ fn apply_macos_core_patch_in_place(
         cmd.arg("--handoff");
     }
     let _ = cmd.spawn();
-    app.exit(0);
+    ui.request_exit(0);
     Ok(())
 }
 
@@ -2697,7 +2665,7 @@ fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn apply_linux_core_patch_in_place(
-    app: &tauri::AppHandle,
+    ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
     saved_gz_path: &Path,
     new_version: &str,
@@ -2767,7 +2735,7 @@ fn apply_linux_core_patch_in_place(
     let _ = fs::remove_file(saved_gz_path);
 
     emit_app_update_progress(
-        Some(app),
+        Some(ui),
         "done",
         new_version,
         100,
@@ -2775,8 +2743,8 @@ fn apply_linux_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
-    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
-    crate::desktop_tray::mark_quitting();
+    let handoff_active = prepare_core_patch_handoff_before_spawn(ui, new_version, 1200);
+    ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new(&target_bin);
@@ -2785,7 +2753,7 @@ fn apply_linux_core_patch_in_place(
         cmd.arg("--handoff");
     }
     let _ = cmd.spawn();
-    app.exit(0);
+    ui.request_exit(0);
     Ok(())
 }
 
@@ -2812,7 +2780,7 @@ pub fn spawn_background_ui_ota_prefetch(
         if !is_split_ota_allowed() {
             return;
         }
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let native_ver = kuku_proto::native_build_version();
             let effective_ver = kuku_proto::app_display_version();
@@ -2899,7 +2867,7 @@ fn format_remote_update_changelog(
 
 /// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 3.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) fn is_non_recoverable_ota_security_error(err: &str) -> bool {
+pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     err.contains("OTA_DOWNGRADE_BLOCKED")
         || lower.contains("invalid client ota ed25519 signature")
@@ -2913,7 +2881,7 @@ pub(crate) fn is_non_recoverable_ota_security_error(err: &str) -> bool {
 
 /// Checks whether a newer OTA or installer release is available for this controlled host (`docs/18`).
 #[cfg(feature = "role-agent")]
-pub(crate) async fn remote_check_host_self_update(
+pub async fn remote_check_host_self_update(
     data_dir: &Path,
     cloud_base_url: &str,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
@@ -2925,7 +2893,7 @@ pub(crate) async fn remote_check_host_self_update(
         ));
     }
     let official_base = resolve_official_update_cloud_base_url(cloud_base_url);
-    let slot = crate::commands::current_update_platform_slot();
+    let slot = crate::ops::current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
     let view = kuku_remote::CloudClient::new(&official_base)
@@ -2996,8 +2964,8 @@ pub(crate) async fn remote_check_host_self_update(
 /// Triggers an in-session remote host self-update (`ui_hot` 0ms / `core_silent` <=1.5s handoff /
 /// Tier 3 installer handoff) from a connected controller (`docs/18`).
 #[cfg(feature = "role-agent")]
-pub(crate) async fn remote_trigger_host_self_update(
-    app: Option<tauri::AppHandle>,
+pub async fn remote_trigger_host_self_update(
+    ui: Option<std::sync::Arc<dyn crate::ui_port::UiPort>>,
     agent_backend: std::sync::Arc<crate::agent_host::LocalAgentHostBackend>,
     data_dir: std::path::PathBuf,
     cloud_base_url: String,
@@ -3006,7 +2974,7 @@ pub(crate) async fn remote_trigger_host_self_update(
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
     if !is_split_ota_allowed() || is_community_build() {
         let _ = (
-            app,
+            ui,
             agent_backend,
             data_dir,
             cloud_base_url,
@@ -3028,7 +2996,7 @@ pub(crate) async fn remote_trigger_host_self_update(
     #[cfg(target_os = "ios")]
     {
         let _ = (
-            app,
+            ui,
             data_dir,
             cloud_base_url,
             target_version,
@@ -3043,7 +3011,7 @@ pub(crate) async fn remote_trigger_host_self_update(
     #[cfg(not(target_os = "ios"))]
     {
         let official_base = resolve_official_update_cloud_base_url(&cloud_base_url);
-        let slot = crate::commands::current_update_platform_slot();
+        let slot = crate::ops::current_update_platform_slot();
         let native_ver = kuku_proto::native_build_version();
         let effective_ver = kuku_proto::app_display_version();
         let info = kuku_remote::CloudClient::new(&official_base)
@@ -3095,7 +3063,7 @@ pub(crate) async fn remote_trigger_host_self_update(
             && let Some(ref bundle) = info.ota_ui_bundle
         {
             let applied_ver = download_and_stage_ui_bundle(
-                app.as_ref(),
+                ui.as_ref(),
                 &data_dir,
                 &official_base,
                 bundle,
@@ -3126,14 +3094,14 @@ pub(crate) async fn remote_trigger_host_self_update(
                     "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref app_handle) = app else {
+            let Some(ref ui_port) = ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持触发重启类自更新".into(),
                 ));
             };
             match download_and_apply_desktop_core_patch(
-                app_handle,
+                ui_port,
                 &data_dir,
                 &official_base,
                 patch,
@@ -3208,14 +3176,14 @@ pub(crate) async fn remote_trigger_host_self_update(
         };
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = clean_latest.clone();
-        let app_for_prog = app.clone();
+        let ui_for_prog = ui.clone();
         let saved = download_verified_ota_artifact_with_progress(
             &info.download_url,
             &info.sha256,
             &dest,
             move |dl, tot, bps| {
                 emit_app_update_progress(
-                    app_for_prog.as_ref(),
+                    ui_for_prog.as_deref(),
                     "downloading",
                     &ver_for_prog,
                     dl,
@@ -3236,7 +3204,7 @@ pub(crate) async fn remote_trigger_host_self_update(
                     "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref app_handle) = app else {
+            let Some(ref ui_port) = ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持静默安装重启".into(),
@@ -3244,12 +3212,12 @@ pub(crate) async fn remote_trigger_host_self_update(
             };
             let lower_name = saved.to_string_lossy().to_ascii_lowercase();
             if lower_name.ends_with(".exe") {
-                prepare_pre_installer_handoff(app_handle, &clean_latest, 4_500).await;
+                prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 4_500).await;
                 if launch_windows_installer_elevated_or_direct(&saved, "/S") {
-                    crate::desktop_tray::mark_quitting();
+                    ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
                     crate::desktop_host::release_single_instance_mutex();
-                    app_handle.exit(0);
+                    ui_port.request_exit(0);
                     return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
                         current_version: effective_ver,
                         latest_version: Some(clean_latest),
@@ -3271,12 +3239,12 @@ pub(crate) async fn remote_trigger_host_self_update(
                 let chain = format!(
                     "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{relaunch_quoted}\" --ota-relaunch --handoff"
                 );
-                prepare_pre_installer_handoff(app_handle, &clean_latest, 5_000).await;
+                prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 5_000).await;
                 if launch_windows_installer_elevated_or_direct(Path::new("cmd.exe"), &chain) {
-                    crate::desktop_tray::mark_quitting();
+                    ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
                     crate::desktop_host::release_single_instance_mutex();
-                    app_handle.exit(0);
+                    ui_port.request_exit(0);
                     return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
                         current_version: effective_ver,
                         latest_version: Some(clean_latest),
@@ -3298,7 +3266,7 @@ pub(crate) async fn remote_trigger_host_self_update(
         #[cfg(target_os = "macos")]
         {
             let _ = allow_restart;
-            if app.is_some() {
+            if ui.is_some() {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg(&saved)
                     .spawn();
@@ -3327,7 +3295,7 @@ pub(crate) async fn remote_trigger_host_self_update(
                     let _ = fs::set_permissions(&saved, perms);
                 }
             }
-            if app.is_some() {
+            if ui.is_some() {
                 let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
             }
             Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
@@ -3345,14 +3313,8 @@ pub(crate) async fn remote_trigger_host_self_update(
         #[cfg(target_os = "android")]
         {
             let _ = allow_restart;
-            use tauri::Manager;
-            if let Some(ref app_handle) = app
-                && let Some(handle) = app_handle.try_state::<crate::KukuAndroidAgentHandle>()
-            {
-                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                    "installApk",
-                    serde_json::json!({ "apkPath": saved.to_string_lossy() }),
-                );
+            if let Some(ref ui_port) = ui {
+                let _ = ui_port.android_install_apk(&saved.to_string_lossy());
             }
             Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
                 current_version: effective_ver,

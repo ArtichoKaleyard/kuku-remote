@@ -49,10 +49,42 @@ impl PortMapSnapshot {
 }
 
 static PORTMAP_STATE: OnceLock<RwLock<PortMapSnapshot>> = OnceLock::new();
+static PORTMAP_WAKE_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn is_portmap_feature_enabled() -> bool {
+    crate::net_profile::active_network_profile().enable_upnp_portmap
+        || crate::p2p_config::is_local_upnp_enabled()
+}
+
+/// Wakes any running `spawn_router_port_mapper` task immediately (e.g. after toggling local UPnP
+/// or changing `custom_p2p_port`).
+pub fn trigger_portmap_refresh_now() {
+    if let Some(n) = PORTMAP_WAKE_NOTIFY.get() {
+        n.notify_waiters();
+    }
+}
+
+/// Returns a concise human-readable summary of the active router port mapping (`ip:port (proto)`).
+pub fn active_portmap_summary() -> Option<String> {
+    if !is_portmap_feature_enabled() {
+        return None;
+    }
+    let snap = PORTMAP_STATE
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .filter(|snap| {
+            snap.updated_at
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(45 * 60))
+        })?
+        .clone();
+    let ip = snap.external_ip.filter(|ip| is_routable_wan_ipv4(*ip))?;
+    let port = snap.external_udp_port.or(snap.external_tcp_port)?;
+    Some(format!("{ip}:{port} ({})", snap.protocol))
+}
 
 /// Returns currently active router-mapped WAN endpoints (`["ip:tcp_port", "udp://ip:udp_port"]`).
 pub fn active_portmap_wan_addrs() -> Vec<String> {
-    if !crate::net_profile::active_network_profile().enable_upnp_portmap {
+    if !is_portmap_feature_enabled() {
         return Vec::new();
     }
     PORTMAP_STATE
@@ -68,7 +100,7 @@ pub fn active_portmap_wan_addrs() -> Vec<String> {
 
 /// Non-blocking 0ms read of the active router-confirmed external public WAN IPv4 (if fresh).
 pub fn active_portmap_external_ipv4() -> Option<Ipv4Addr> {
-    if !crate::net_profile::active_network_profile().enable_upnp_portmap {
+    if !is_portmap_feature_enabled() {
         return None;
     }
     PORTMAP_STATE
@@ -599,7 +631,7 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
 
 /// Runs one bounded synchronous router port-mapping pass (`NAT-PMP` -> `PCP` -> `UPnP-IGD`).
 pub fn refresh_router_port_mapping_blocking(krp_port: u16) -> Option<PortMapSnapshot> {
-    if krp_port == 0 || !crate::net_profile::active_network_profile().enable_upnp_portmap {
+    if krp_port == 0 || !is_portmap_feature_enabled() {
         if let Some(lk) = PORTMAP_STATE.get()
             && let Ok(mut g) = lk.write()
         {
@@ -638,6 +670,7 @@ pub fn spawn_router_port_mapper(
     if krp_port == 0 {
         return;
     }
+    let wake_notify = PORTMAP_WAKE_NOTIFY.get_or_init(tokio::sync::Notify::new);
     crate::spawn_detached("kuku-portmap", async move {
         loop {
             if *shutdown_rx.borrow() {
@@ -646,11 +679,12 @@ pub fn spawn_router_port_mapper(
             let _ = tokio::task::spawn_blocking(move || refresh_router_port_mapping_blocking(krp_port))
                 .await;
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
+                _ = wake_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(20 * 60)) => {}
             }
         }

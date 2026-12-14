@@ -54,9 +54,9 @@ jobs:
 
           print(f"targets={targets}")
           print("run_frontend=true")
-          print(f"run_linux_android={has('linux', 'core', 'core-linux', 'android', 'android-full', 'ui', 'web-remote')}")
-          print(f"run_macos={has('macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64')}")
-          print(f"run_windows={has('windows', 'core', 'core-windows')}")
+          print(f"run_linux_android={has('linux', 'linux-arm64', 'linux-lite', 'linux-arm64-lite', 'lite', 'core', 'core-linux', 'android', 'android-full', 'ui', 'web-remote')}")
+          print(f"run_macos={has('macos', 'macos-arm64', 'macos-x64', 'macos-lite', 'macos-arm64-lite', 'macos-x64-lite', 'lite', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64')}")
+          print(f"run_windows={has('windows', 'windows-lite', 'lite', 'core', 'core-windows')}")
           PY
 
   frontend-gate:
@@ -145,7 +145,7 @@ jobs:
       - name: Linux Rust Clippy (-D warnings) & unit tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test -p kuku-remote -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
+          cargo test -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
 
       - name: Android 3-Flavor zero-warning Clippy gate
         run: |
@@ -184,7 +184,15 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-app -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+          cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
+      - name: macOS 11.0 Big Sur Compatibility Gate (kuku-remote-lite)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build -p kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target/debug/kuku-remote-lite
+          cargo build --target x86_64-apple-darwin -p kuku-remote-lite
+          python3 scripts/check-macos-compat.py --max-minos 11.0 -v target/x86_64-apple-darwin/debug/kuku-remote-lite
 
   windows-check:
     name: Windows x64 MSVC Clippy (-D warnings)
@@ -215,4 +223,58 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm run build
-          cargo clippy -p kuku-remote -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app --all-targets -- -D warnings
+          cargo clippy -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app -p kuku-remote-lite --all-targets -- -D warnings
+
+  linux-lite-glibc231:
+    name: Linux Lite glibc 2.31 Compatibility Gate (x64 & ARM64)
+    needs: gate
+    if: needs.gate.outputs.run_linux_android == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs_on: ubuntu-24.04
+          - arch: arm64
+            runs_on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs_on }}
+    container: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Bootstrap Ubuntu 20.04 (glibc 2.31) Lite build deps
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git pkg-config build-essential g++ nasm python3 \
+            libssl-dev libx11-dev libxext-dev libxfixes-dev libxtst-dev \
+            libfontconfig1-dev libxkbcommon-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-lite-2004-${{ matrix.arch }}
+
+      - name: Clippy (-D warnings), Release Build & GLIBC <= 2.31 Audit
+        run: |
+          set -euo pipefail
+          cargo clippy -p kuku-remote-lite --all-targets -- -D warnings
+          cargo build --release -p kuku-remote-lite
+          python3 scripts/check-linux-glibc.py target/release/kuku-remote-lite --max-glibc 2.31 --max-glibcxx 3.4.28 -v

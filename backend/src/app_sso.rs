@@ -5,7 +5,10 @@
 //! explicitly clicks "Open Auth Page"), allowing 1-click session reuse or OAuth sign-in (GitHub /
 //! Linux.do / Google / OIDC) with zero tokens ever exposed in URLs.
 
+#[cfg(not(mobile))]
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(mobile))]
 use std::time::Duration;
 
 use kuku_proto::{
@@ -16,16 +19,15 @@ use kuku_proto::{
 use kuku_remote::{CloudClient, now_epoch_ms};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(mobile))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(mobile))]
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::{
-    AccountSessionView, RemoteAppState, active_apk_flavor, current_os_label,
-};
+#[cfg(not(mobile))]
+use crate::ui_port::UiPort;
+use crate::{AccountSessionView, RemoteAppState, active_apk_flavor, current_os_label};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSsoChallengeView {
@@ -108,17 +110,8 @@ fn resolve_mesh_and_control_urls(
 }
 
 #[cfg(not(mobile))]
-fn focus_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-}
-
-#[cfg(not(mobile))]
 async fn spawn_desktop_wakeup_listener(
-    app: AppHandle,
+    ui: Arc<dyn UiPort>,
     mut shutdown_rx: watch::Receiver<bool>,
     expires_at_ms: u64,
 ) -> Option<u16> {
@@ -138,7 +131,7 @@ async fn spawn_desktop_wakeup_listener(
                 _ = tokio::time::sleep_until(deadline) => break,
                 acc = listener.accept() => {
                     let Ok((mut sock, _)) = acc else { continue; };
-                    let app_clone = app.clone();
+                    let ui_clone = Arc::clone(&ui);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 2048];
                         let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
@@ -149,8 +142,8 @@ async fn spawn_desktop_wakeup_listener(
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
                         let _ = sock.flush().await;
-                        focus_main_window(&app_clone);
-                        let _ = app_clone.emit("app-sso-wakeup", ());
+                        ui_clone.show_main_window(None);
+                        ui_clone.emit_json("app-sso-wakeup", serde_json::Value::Null);
                     });
                 }
             }
@@ -171,7 +164,6 @@ pub async fn list_oauth_providers(
 }
 
 pub async fn start_app_sso_flow(
-    app: &AppHandle,
     state: &RemoteAppState,
     provider_hint: Option<String>,
     cloud_url: Option<String>,
@@ -198,7 +190,7 @@ pub async fn start_app_sso_flow(
     let bg_shutdown_rx = shutdown_rx.clone();
     #[cfg(not(mobile))]
     let loopback_port =
-        spawn_desktop_wakeup_listener(app.clone(), shutdown_rx, est_expiry).await;
+        spawn_desktop_wakeup_listener(state.ui_port(), shutdown_rx, est_expiry).await;
     #[cfg(mobile)]
     let loopback_port: Option<u16> = {
         let _ = (shutdown_rx, est_expiry);
@@ -212,7 +204,7 @@ pub async fn start_app_sso_flow(
         device_id: state.device_id.clone(),
         device_name: crate::resolve_local_device_name(&state.data_dir),
         os_platform: current_os_label().to_owned(),
-        node_kind: crate::commands::current_node_kind(),
+        node_kind: crate::ops::current_node_kind(),
         apk_flavor: Some(active_apk_flavor()),
         public_key_hex: state.device_pubkey_hex.clone(),
         provider_hint: provider_hint
@@ -256,46 +248,12 @@ pub async fn start_app_sso_flow(
         }));
     }
 
-    spawn_background_sso_poller(app.clone(), bg_ticket_id, bg_shutdown_rx, bg_expires_at);
+    state.ui_port().spawn_app_sso_poller(bg_ticket_id, bg_shutdown_rx, bg_expires_at);
 
     Ok(view)
 }
 
-fn spawn_background_sso_poller(
-    app: AppHandle,
-    ticket_id: String,
-    mut shutdown_rx: watch::Receiver<bool>,
-    expires_at_ms: u64,
-) {
-    let remain_ms = expires_at_ms.saturating_sub(now_epoch_ms()).max(5_000);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remain_ms + 2_000);
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(1400));
-        // Skip the immediate 0ms tick so the browser has time to open first.
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => break,
-                _ = ticker.tick() => {
-                    let state = app.state::<RemoteAppState>();
-                    if let Ok(res) = poll_app_sso_flow(&app, &state, &ticket_id).await
-                        && res.status != "pending"
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-}
-
 pub async fn poll_app_sso_flow(
-    app: &AppHandle,
     state: &RemoteAppState,
     ticket_id: &str,
 ) -> Result<AppSsoChallengeView, String> {
@@ -389,7 +347,7 @@ pub async fn poll_app_sso_flow(
     if poll_res.status == "approved"
         && let Some(login_resp) = poll_res.login
     {
-        let session = crate::commands::activate_logged_in_session(
+        let session = crate::ops::activate_logged_in_session(
             state,
             login_resp,
             Some(mesh_cloud_url),
@@ -418,9 +376,12 @@ pub async fn poll_app_sso_flow(
         {
             *guard = Some(AppSsoSlotState::Completed(Box::new(approved_view.clone())));
         }
-        #[cfg(not(mobile))]
-        focus_main_window(app);
-        let _ = app.emit("account-sso-approved", &approved_view);
+        let ui = state.ui_port();
+        ui.show_main_window(None);
+        ui.emit_json(
+            "account-sso-approved",
+            serde_json::to_value(&approved_view).unwrap_or_default(),
+        );
         return Ok(approved_view);
     }
 

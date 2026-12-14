@@ -1,55 +1,39 @@
 //! `kuku-remote-app` (`KuKu远程`): 5-platform Tauri 2 client & Android 3-flavor application
 //! (`docs/08-KUKU-REMOTE-ARCHITECTURE.md`).
 //!
-//! Architectural guarantees:
-//! - **Zero hypervisor dependencies**: compiles on Windows, Linux, macOS, iOS, and Android without
-//!   `kuku-qemu`, `kuku-image`, or `kuku-graphics`.
-//! - **Compile-time flavor gating**: Cargo features `flavor-controller` (`com.kukuvm.remote`),
-//!   `flavor-agent` (`com.kukuvm.remote.agent`), and `flavor-full` (`com.kukuvm.remote.full`)
-//!   strip disabled roles at compile time.
-//! - **100% shared domain logic**: reuses `kuku_core::InputDomainEvent` & `BUILTIN_PROFILES` for
-//!   L3 keymap projection, `kuku_apk` for zero-external-binary `.apk`/`.apks` parsing, and
-//!   `kuku_remote` for KRP v1 multi-host mesh streaming & native desktop shortcuts.
+//! Thin Tauri 2 shell delegating all shared UI-agnostic state, KRP host/service/cloud/OTA logic
+//! to `kuku-remote-backend`.
 
-#[cfg(feature = "role-agent")]
-pub mod agent_host;
-pub mod app_sso;
-pub mod autostart;
+pub mod boss_key;
 pub mod commands;
-pub mod desktop_host;
 pub mod desktop_tray;
-pub mod frame_ws;
 pub mod mcp;
-pub mod ota_updater;
-pub mod pin_vault;
 pub mod pointer_lock;
-pub mod port_mapping;
-pub mod qr_login;
 pub mod system_key_hook;
-pub mod win_service;
-pub mod win_vdd;
 
+pub use kuku_remote_backend::*;
+pub use kuku_remote::SavedHostBookmark;
+
+#[cfg(not(mobile))]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-
-use kuku_proto::{
-    AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri,
-    RemoteTargetSummary, TransportPathKind,
-};
+use std::sync::Arc;
 #[cfg(not(mobile))]
-use kuku_proto::percent_encode;
-use kuku_remote::{
-    CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
-};
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
-#[cfg(not(mobile))]
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use kuku_proto::percent_decode;
+#[cfg(not(mobile))]
+use kuku_proto::percent_encode;
+#[allow(unused_imports)]
+use kuku_proto::{
+    AndroidApkFlavor, EntitlementPolicy, RemoteAppLaunchUri, RemoteTargetSummary, TransportPathKind,
+};
+use kuku_remote::KrpRemoteClient;
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(mobile))]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(all(target_os = "android", feature = "role-agent"))]
 pub struct KukuAndroidAgentHandle(pub tauri::plugin::PluginHandle<tauri::Wry>);
@@ -83,1614 +67,466 @@ fn init_android_controller_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
-pub use kuku_remote::SavedHostBookmark;
-
-pub const AUTHORIZED_SESSION_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// 24h in-memory session authorization lease recorded whenever a GUI or MCP connection succeeds.
-/// Stores zero cleartext PINs in memory: any session PIN is immediately AEAD-sealed via
-/// `kuku_remote::seal_pin` (`"enc:v1:..."`) and unsealed transiently on reconnect + zeroized.
-#[derive(Debug, Clone)]
-pub struct AuthorizedSessionLease {
-    pub host_id: String,
-    pub host_name: String,
-    pub host_platform: String,
-    pub direct_addr: Option<String>,
-    pub mesh_node: Option<kuku_proto::MeshNodeSummary>,
-    pub peer_code: Option<String>,
-    pub host_identity_pubkey_hex: Option<String>,
-    pub sealed_session_pin: Option<String>,
-    pub expires_at_ms: u64,
+/// Tauri 2 implementation of `kuku_remote_backend::ui_port::UiPort`.
+pub struct TauriUiPort {
+    pub app: AppHandle,
 }
 
-fn default_trust_mode_str() -> String {
-    "trusted".into()
-}
-
-fn default_idle_timeout_mins() -> u32 {
-    30
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccountSessionView {
-    pub signed_in: bool,
-    pub email: Option<String>,
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub avatar: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_prefs_json: Option<String>,
-    #[serde(default)]
-    pub cloud_url: Option<String>,
-    #[serde(default)]
-    pub device_id: String,
-    #[serde(skip_serializing, default)]
-    pub access_token: Option<String>,
-    #[serde(skip_serializing, default)]
-    pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub lease: Option<DeviceMeshLease>,
-    pub policy: EntitlementPolicy,
-    #[serde(default)]
-    pub cloud_online: bool,
-    #[serde(default)]
-    pub cloud_error: Option<String>,
-    #[serde(default = "default_trust_mode_str")]
-    pub trust_mode: String,
-    #[serde(default = "default_idle_timeout_mins")]
-    pub temp_idle_timeout_mins: u32,
-}
-
-impl Default for AccountSessionView {
-    fn default() -> Self {
-        Self {
-            signed_in: false,
-            email: None,
-            display_name: None,
-            avatar: None,
-            client_prefs_json: None,
-            cloud_url: None,
-            device_id: String::new(),
-            access_token: None,
-            refresh_token: None,
-            lease: None,
-            policy: EntitlementPolicy::pioneer_free(),
-            cloud_online: false,
-            cloud_error: None,
-            trust_mode: "trusted".into(),
-            temp_idle_timeout_mins: 30,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BuildFlavorInfo {
-    pub app_version: String,
-    pub flavor: AndroidApkFlavor,
-    pub application_id: String,
-    pub supports_controller_ui: bool,
-    pub supports_agent_target: bool,
-    pub os_platform: String,
-    #[serde(default)]
-    pub cpu_arch: String,
-    pub policy: EntitlementPolicy,
-    #[serde(default)]
-    pub is_community_build: bool,
-    #[serde(default)]
-    pub supports_trackpad_gestures: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ConnectedHostView {
-    pub host_id: String,
-    pub host_name: String,
-    pub host_platform: String,
-    pub addr: String,
-    pub connected: bool,
-    pub transport_kind: TransportPathKind,
-    pub rtt_ms: u32,
-    pub policy: EntitlementPolicy,
-    pub targets: Vec<RemoteTargetSummary>,
-    #[serde(default)]
-    pub host_app_version: Option<String>,
-    #[serde(default)]
-    pub supports_remote_ota: bool,
-    #[serde(default)]
-    pub is_lan: bool,
-}
-
-#[derive(Clone)]
-pub struct HostHandoffGraceEntry {
-    pub expires_at_ms: u64,
-    pub handoff_token: String,
-    pub preferred_endpoints: Vec<String>,
-    pub monitor_id: String,
-    pub prev_client: Option<Arc<KrpRemoteClient>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LocalPackagePreview {
-    pub path: String,
-    pub file_name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-    pub is_split_bundle: bool,
-    pub split_count: usize,
-    pub package_name: String,
-    pub app_label: String,
-    pub version_name: String,
-    pub native_abis: Vec<String>,
-    pub arm64_compatible: bool,
-    pub is_game: bool,
-    pub recommended_orientation: String,
-    pub icon_data_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteInstallOutcome {
-    pub package_name: Option<String>,
-    pub detail: String,
-    pub instant_dedup_hit: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BuiltinKeymapSummary {
-    pub id: String,
-    pub name: String,
-    pub binding_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingControlApprovalView {
-    pub request_id: String,
-    pub client_name: String,
-    pub client_platform: String,
-    pub peer_addr: String,
-    pub is_self_hosted: bool,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActiveControllerSessionView {
-    pub session_id: String,
-    pub client_name: String,
-    pub client_platform: String,
-    pub peer_addr: String,
-    pub is_relay: bool,
-    #[serde(default)]
-    pub is_lan: bool,
-    pub connected_at_ms: u64,
-    pub last_activity_kind: String,
-    #[serde(default)]
-    pub last_activity_detail: Option<String>,
-    pub last_activity_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentHostStatusView {
-    pub supported: bool,
-    #[serde(default)]
-    pub host_id: String,
-    #[serde(default)]
-    pub host_name: String,
-    pub listening: bool,
-    pub shield_paused: bool,
-    pub krp_port: u16,
-    #[serde(default)]
-    pub hosting_remembered: bool,
-    #[serde(default)]
-    pub remember_hosting_state: bool,
-    #[serde(default)]
-    pub launch_at_login: bool,
-    #[serde(default)]
-    pub close_to_tray: bool,
-    #[serde(default)]
-    pub silent_autostart: bool,
-    #[serde(default)]
-    pub headless_virtual_display: bool,
-    #[serde(default)]
-    pub active_controllers: Vec<ActiveControllerSessionView>,
-    #[serde(default)]
-    pub requires_pin: bool,
-    #[serde(default)]
-    pub has_static_pin: bool,
-    #[serde(default)]
-    pub has_custom_password: bool,
-    #[serde(default)]
-    pub dynamic_token_enabled: bool,
-    #[serde(default)]
-    pub dynamic_token: Option<String>,
-    #[serde(default)]
-    pub dynamic_token_expires_at_ms: u64,
-    #[serde(default)]
-    pub manual_approval_enabled: bool,
-    #[serde(default)]
-    pub require_verify_for_same_account: bool,
-    #[serde(default)]
-    pub self_hosted_security_enforced: bool,
-    #[serde(default)]
-    pub pending_approval: Option<PendingControlApprovalView>,
-    #[serde(default)]
-    pub restricted_settings_likely: bool,
-    #[serde(default)]
-    pub harmony_os_compat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harmony_os_version: Option<String>,
-    #[serde(default)]
-    pub screen_capture_granted: bool,
-    #[serde(default)]
-    pub input_control_granted: bool,
-    pub bound_account_user_id: Option<String>,
-    pub blackout_enabled: bool,
-    pub emergency_revoked_count: u64,
-    pub last_disconnect_reason: Option<String>,
-    pub input_events_received: u64,
-    pub launched_packages: Vec<String>,
-    #[serde(default)]
-    pub allow_remote_terminal: bool,
-    #[serde(default)]
-    pub allow_guest_power_control: bool,
-    #[serde(default)]
-    pub mcp_allowed: bool,
-    #[serde(default)]
-    pub mcp_allow_terminal_exec: bool,
-    #[serde(default)]
-    pub mcp_allow_file_read: bool,
-    #[serde(default)]
-    pub mcp_allow_file_write: bool,
-    #[serde(default)]
-    pub mcp_allow_screen_capture: bool,
-    #[serde(default)]
-    pub mcp_allow_gui_input: bool,
-    #[serde(default)]
-    pub active_pty_sessions: u32,
-    #[serde(default)]
-    pub host_identity_pubkey_hex: Option<String>,
-    #[serde(default)]
-    pub trusted_controller_count: usize,
-    #[serde(default)]
-    pub lan_only_mode: bool,
-    #[serde(default)]
-    pub guard_banner_mode: String,
-    #[serde(default)]
-    pub local_lan_ips: Vec<String>,
-    #[serde(default)]
-    pub allow_port_mapping: bool,
-    #[serde(default)]
-    pub port_mapping_scope: String,
-    #[serde(default)]
-    pub active_port_mapping_streams: u32,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FrameWsTicketView {
-    pub port: u16,
-    pub ticket: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteTerminalAttachedView {
-    pub summary: kuku_proto::RemoteTerminalSummary,
-    pub term_num: u16,
-    pub hydrate_mode: String,
-    pub payload_base64: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteTerminalPollView {
-    pub data_base64: String,
-    pub latest_offset: Option<u64>,
-    pub exit_code: Option<i32>,
-    pub exit_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteTerminalEnvView {
-    pub target_id: String,
-    pub ready: bool,
-    pub mux_backend: String,
-    pub mux_version: Option<String>,
-    pub available_shells: Vec<String>,
-    pub default_shell: String,
-    pub user_logged_in: bool,
-    pub screen_locked: bool,
-    pub access_verified: bool,
-    pub supports_local_co_view: bool,
-    pub os_platform: String,
-    pub hint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteTerminalVerifyView {
-    pub target_id: String,
-    pub verified: bool,
-    pub attempts_used: u8,
-    pub max_attempts: u8,
-    pub message: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct StandaloneWindowBinding {
-    pub slot_key: String,
-    pub host_id: String,
-    pub target_id: String,
-    pub building: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct WindowDisplaySlotBinding {
-    pub slot: u16,
-    pub bound_target: Arc<Mutex<Option<String>>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SilentUpgradeBackoffState {
-    pub failures: u32,
-    pub next_allowed_at: std::time::Instant,
-    pub last_udp_rebind_at: Option<std::time::Instant>,
-    pub udp_rebind_failures: u32,
-}
-
-pub struct RemoteAppState {
-    pub data_dir: PathBuf,
-    pub device_id: String,
-    pub device_pubkey_hex: String,
-    pub clients: Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>,
-    pub connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
-    pub standalone_windows: Mutex<HashMap<String, StandaloneWindowBinding>>,
-    pub active_window_streams: Mutex<HashMap<String, String>>,
-    pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
-    pub created_virtual_displays: Mutex<HashMap<String, Vec<String>>>,
-    pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
-    pub frame_ws_port: std::sync::atomic::AtomicU16,
-    pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
-    pub ios_pip_gen: Arc<std::sync::atomic::AtomicU64>,
-    pub mcp_http_port: std::sync::atomic::AtomicU16,
-    pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
-    pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
-    pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
-    pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
-    pub handoff_grace: Mutex<HashMap<String, HostHandoffGraceEntry>>,
-    pub recently_kicked_hosts: Mutex<HashMap<String, (std::time::Instant, String)>>,
-    pub startup_handoff_armed: std::sync::atomic::AtomicBool,
-    pub account: RwLock<AccountSessionView>,
-    pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
-    pub cloud_handle_gen: std::sync::atomic::AtomicU64,
-    pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
-    pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
-    pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
-    pub pending_packages: Mutex<Vec<String>>,
-    #[allow(clippy::type_complexity)]
-    pub cached_update_check:
-        RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
-    pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
-    #[cfg(feature = "role-agent")]
-    pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
-}
-
-impl RemoteAppState {
-    pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
-        if let Ok(mut ch) = self.cloud_handle.lock() {
-            if let Some(prev) = ch.take() {
-                prev.shutdown();
-            }
-            *ch = next;
-            self.cloud_handle_gen
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+impl ui_port::UiPort for TauriUiPort {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.app.emit(event, &payload);
     }
 
-    pub fn connect_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        if let Ok(mut g) = self.connect_locks.lock() {
-            return Arc::clone(
-                g.entry(key.to_owned())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            );
-        }
-        Arc::new(tokio::sync::Mutex::new(()))
+    fn request_exit(&self, code: i32) {
+        self.app.exit(code);
     }
 
-    pub fn record_window_stream(&self, window_label: &str, host_id: &str) {
-        if let Ok(mut ws) = self.active_window_streams.lock() {
-            ws.insert(window_label.to_owned(), host_id.to_owned());
-        }
-        if is_standalone_remote_window_label(window_label)
-            && let Ok(mut wins) = self.standalone_windows.lock()
-            && let Some(entry) = wins.get_mut(window_label)
-            && entry.host_id.is_empty()
-        {
-            entry.host_id = host_id.to_owned();
-        }
+    fn mark_quitting(&self) {
+        desktop_tray::mark_quitting();
     }
 
-    pub fn clear_window_stream(
-        &self,
-        window_label: &str,
-        expected_host_id: Option<&str>,
-    ) -> Option<String> {
-        let mut ws = self.active_window_streams.lock().ok()?;
-        if let Some(expected) = expected_host_id
-            && ws.get(window_label).is_some_and(|cur| cur != expected)
-        {
-            return None;
-        }
-        ws.remove(window_label)
+    fn refresh_tray_and_guard(&self) {
+        #[cfg(not(mobile))]
+        desktop_tray::refresh_desktop_tray_and_guard(&self.app);
     }
 
-    pub fn clear_all_streams_for_host(&self, host_id: &str) {
-        if let Ok(mut ws) = self.active_window_streams.lock() {
-            ws.retain(|_, h| h != host_id);
-        }
-        if let Ok(mut slots) = self.window_display_slots.lock() {
-            slots.retain(|(_, h), _| h != host_id);
-        }
+    fn show_main_window(&self, section: Option<&str>) {
+        #[cfg(not(mobile))]
+        desktop_tray::show_main_window(&self.app, section);
+        #[cfg(mobile)]
+        let _ = section;
     }
 
-    pub fn record_created_virtual_display(&self, host_id: &str, target_id: &str) {
-        let hid = host_id.trim();
-        let tid = target_id.trim();
-        if hid.is_empty() || tid.is_empty() {
-            return;
-        }
-        if let Ok(mut map) = self.created_virtual_displays.lock() {
-            let list = map.entry(hid.to_owned()).or_default();
-            if !list.iter().any(|existing| existing == tid) {
-                list.push(tid.to_owned());
-            }
-        }
-    }
-
-    pub fn untrack_created_virtual_display(&self, host_id: &str, target_id: &str) {
-        let hid = host_id.trim();
-        let tid = target_id.trim();
-        if hid.is_empty() {
-            return;
-        }
-        if let Ok(mut map) = self.created_virtual_displays.lock() {
-            if tid.is_empty() || tid.eq_ignore_ascii_case("all") {
-                map.remove(hid);
-            } else if let Some(list) = map.get_mut(hid) {
-                list.retain(|existing| existing != tid);
-                if list.is_empty() {
-                    map.remove(hid);
-                }
-            }
-        }
-    }
-
-    pub fn take_created_virtual_displays_for_host(&self, host_id: &str) -> Vec<String> {
-        let hid = host_id.trim();
-        if hid.is_empty() {
-            return Vec::new();
-        }
-        self.created_virtual_displays
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(hid))
-            .unwrap_or_default()
-    }
-
-    pub fn take_created_virtual_display(&self, host_id: &str, target_id: &str) -> bool {
-        let hid = host_id.trim();
-        let tid = target_id.trim();
-        if hid.is_empty() || tid.is_empty() {
-            return false;
-        }
-        if let Ok(mut map) = self.created_virtual_displays.lock()
-            && let Some(list) = map.get_mut(hid)
-            && let Some(pos) = list.iter().position(|existing| existing == tid)
-        {
-            list.remove(pos);
-            if list.is_empty() {
-                map.remove(hid);
-            }
-            return true;
-        }
-        false
-    }
-
-    pub fn update_standalone_window_target(&self, window_label: &str, target_id: &str) {
-        let tid = target_id.trim();
-        if tid.is_empty() || !is_standalone_remote_window_label(window_label) {
-            return;
-        }
-        if let Ok(mut wins) = self.standalone_windows.lock()
-            && let Some(entry) = wins.get_mut(window_label)
-        {
-            entry.target_id = tid.to_owned();
-            if !entry.host_id.is_empty() && entry.slot_key.starts_with("vm::") {
-                entry.slot_key = format!("vm::{}::{}", entry.host_id, tid);
-            }
-        }
-    }
-
-    fn is_live_window_label(&self, app: &AppHandle, label: &str) -> bool {
+    fn has_window(&self, label: &str) -> bool {
         #[cfg(mobile)]
         {
-            let _ = app;
             label == "main"
         }
         #[cfg(not(mobile))]
         {
-            app.get_webview_window(label).is_some()
-                || self
-                    .standalone_windows
-                    .lock()
-                    .ok()
-                    .is_some_and(|m| m.get(label).is_some_and(|e| e.building))
+            self.app.get_webview_window(label).is_some()
         }
     }
 
-    /// Resolves or allocates a per-window display stream slot (`0` primary, `1..=15` secondary)
-    /// for `(window_label, host_id)` and updates its live `bound_target` when `target_id` is provided.
-    pub fn resolve_or_assign_window_display_slot(
-        &self,
-        app: &AppHandle,
-        window_label: &str,
-        host_id: &str,
-        target_id: Option<&str>,
-        dedicated_slot: bool,
-        client: Option<&KrpRemoteClient>,
-    ) -> WindowDisplaySlotBinding {
-        let clean_hid = host_id.trim();
-        let clean_tid = target_id.map(str::trim).filter(|s| !s.is_empty());
-        let Ok(mut map) = self.window_display_slots.lock() else {
-            return WindowDisplaySlotBinding {
-                slot: 0,
-                bound_target: Arc::new(Mutex::new(clean_tid.map(str::to_owned))),
-            };
-        };
-        map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
-        let key = (window_label.to_owned(), clean_hid.to_owned());
-        if let Some(existing) = map.get(&key).cloned() {
-            if let Some(tid) = clean_tid
-                && let Ok(mut bt) = existing.bound_target.lock()
-            {
-                *bt = Some(tid.to_owned());
-            }
-            return existing;
-        }
-
-        let slot0_taken = map
-            .iter()
-            .any(|((lbl, hid), b)| hid == clean_hid && lbl != window_label && b.slot == 0);
-        let slot = if !dedicated_slot && !slot0_taken {
-            0
-        } else {
-            let used_slots: std::collections::HashSet<u16> = map
-                .iter()
-                .filter(|((_, hid), _)| hid == clean_hid)
-                .map(|(_, b)| b.slot)
-                .collect();
-            client
-                .zip(clean_tid)
-                .map(|(c, tid)| c.allocate_or_get_target_slot(tid))
-                .filter(|s| (1..=15).contains(s) && !used_slots.contains(s))
-                .or_else(|| (1u16..=15).find(|s| !used_slots.contains(s)))
-                .unwrap_or(1)
-        };
-        let bound_target = Arc::new(Mutex::new(clean_tid.map(str::to_owned)));
-        let binding = WindowDisplaySlotBinding { slot, bound_target };
-        map.insert(key, binding.clone());
-        binding
-    }
-
-    /// Removes the display stream slot binding for `(window_label, host_id)` and returns
-    /// `(removed_binding, any_other_live_window_holds_slot0)`.
-    pub fn take_window_display_slot(
-        &self,
-        app: &AppHandle,
-        window_label: &str,
-        host_id: &str,
-    ) -> Option<(WindowDisplaySlotBinding, bool)> {
-        let clean_hid = host_id.trim();
-        let mut map = self.window_display_slots.lock().ok()?;
-        map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
-        let removed = map.remove(&(window_label.to_owned(), clean_hid.to_owned()))?;
-        let other_slot0 = map
-            .iter()
-            .any(|((lbl, hid), b)| hid == clean_hid && lbl != window_label && b.slot == 0);
-        Some((removed, other_slot0))
-    }
-
-    /// Detaches and unsubscribes any per-window display stream slots owned by `window_label` when
-    /// that window closes or hides to tray while other windows remain connected to the same host.
-    pub fn detach_window_display_slots_async(&self, app: &AppHandle, window_label: &str) {
-        let detached: Vec<(String, WindowDisplaySlotBinding, bool)> = {
-            let Ok(mut map) = self.window_display_slots.lock() else {
-                return;
-            };
-            map.retain(|(lbl, _), _| lbl == window_label || self.is_live_window_label(app, lbl));
-            let keys: Vec<(String, String)> = map
-                .keys()
-                .filter(|(lbl, _)| lbl == window_label)
-                .cloned()
-                .collect();
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some(binding) = map.remove(&key) {
-                    let other_slot0 = map
-                        .iter()
-                        .any(|((_, hid), b)| hid == &key.1 && b.slot == 0);
-                    out.push((key.1, binding, other_slot0));
-                }
-            }
-            out
-        };
-        for (hid, binding, other_slot0) in detached {
-            let Some(cli) = self
-                .clients
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&hid).cloned())
-                .filter(|c| c.is_connected())
-            else {
-                continue;
-            };
-            if binding.slot >= 1 {
-                if let Some(tid) = binding.bound_target.lock().ok().and_then(|g| g.clone()) {
-                    let _ = cli.release_target_slot(&tid);
-                }
-                let slot = binding.slot;
-                tauri::async_runtime::spawn(async move {
-                    let _ = cli.unsubscribe_stream_slot(slot).await;
-                });
-            } else if !other_slot0 {
-                tauri::async_runtime::spawn(async move {
-                    let _ = cli.unsubscribe_stream().await;
-                });
-            }
-        }
-    }
-
-    pub fn clear_silent_upgrade_backoff(&self, host_id: &str) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(mut g) = self.silent_upgrade_backoff.lock() {
-            g.remove(trimmed);
-        }
-    }
-
-    pub fn record_handoff_grace(
-        &self,
-        host_id: &str,
-        handoff_token: String,
-        preferred_endpoints: Vec<String>,
-        monitor_id: String,
-        prev_client: Option<Arc<KrpRemoteClient>>,
-        ttl_ms: u64,
-    ) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let now_ms = now_epoch_ms();
-        if let Ok(mut map) = self.handoff_grace.lock() {
-            map.retain(|_, e| e.expires_at_ms > now_ms);
-            let merged_prev = prev_client
-                .or_else(|| map.get(trimmed).and_then(|existing| existing.prev_client.clone()));
-            map.insert(
-                trimmed.to_owned(),
-                HostHandoffGraceEntry {
-                    expires_at_ms: now_ms.saturating_add(ttl_ms),
-                    handoff_token,
-                    preferred_endpoints,
-                    monitor_id,
-                    prev_client: merged_prev,
-                },
-            );
-        }
-    }
-
-    pub fn attach_prev_client_to_handoff_grace(
-        &self,
-        host_id: &str,
-        prev_client: Arc<KrpRemoteClient>,
-    ) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let now_ms = now_epoch_ms();
-        if let Ok(mut map) = self.handoff_grace.lock() {
-            map.retain(|_, e| e.expires_at_ms > now_ms);
-            if let Some(entry) = map.get_mut(trimmed) {
-                if entry.prev_client.is_none() {
-                    entry.prev_client = Some(prev_client);
-                }
-            } else {
-                map.insert(
-                    trimmed.to_owned(),
-                    HostHandoffGraceEntry {
-                        expires_at_ms: now_ms.saturating_add(15_000),
-                        handoff_token: String::new(),
-                        preferred_endpoints: Vec::new(),
-                        monitor_id: String::new(),
-                        prev_client: Some(prev_client),
-                    },
-                );
-            }
-        }
-    }
-
-    pub fn lookup_handoff_grace(&self, host_id: &str) -> Option<HostHandoffGraceEntry> {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let now_ms = now_epoch_ms();
-        let mut map = self.handoff_grace.lock().ok()?;
-        map.retain(|_, e| e.expires_at_ms > now_ms);
-        map.get(trimmed).cloned()
-    }
-
-    pub fn is_host_in_handoff_grace(&self, host_id: &str) -> bool {
-        self.lookup_handoff_grace(host_id).is_some()
-    }
-
-    pub fn clear_handoff_grace(&self, host_id: &str) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(mut map) = self.handoff_grace.lock() {
-            map.remove(trimmed);
-        }
-    }
-
-    pub fn clear_all_handoff_grace(&self) {
-        if let Ok(mut map) = self.handoff_grace.lock() {
-            map.clear();
-        }
-    }
-
-    pub fn record_recently_kicked_host(&self, host_id: &str, reason: &str) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        if let Ok(mut map) = self.recently_kicked_hosts.lock() {
-            map.retain(|_, (ts, _)| now.saturating_duration_since(*ts).as_millis() < 6_000);
-            map.insert(trimmed.to_owned(), (now, reason.to_owned()));
-        }
-    }
-
-    pub fn clear_recently_kicked_host(&self, host_id: &str) {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(mut map) = self.recently_kicked_hosts.lock() {
-            map.remove(trimmed);
-        }
-    }
-
-    pub fn active_kicked_host_reason(&self, host_id: &str) -> Option<String> {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let now = std::time::Instant::now();
-        let mut map = self.recently_kicked_hosts.lock().ok()?;
-        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts).as_millis() < 5_500);
-        map.get(trimmed).map(|(_, reason)| reason.clone())
-    }
-
-    /// Stages a user-submitted interactive auth PIN (immediately AEAD-sealed via `seal_pin`) for up
-    /// to 2 minutes so the awaiting connection task can record it in `AuthorizedSessionLease`.
-    pub fn stage_pending_auth_pin(
-        &self,
-        attempt_id: Option<&str>,
-        host_id: Option<&str>,
-        raw_pin: &str,
-    ) {
-        let trimmed = raw_pin.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Ok(sealed) = kuku_remote::seal_pin(&self.data_dir, trimmed) else {
-            return;
-        };
-        if sealed.is_empty() {
-            return;
-        }
-        let now_ms = now_epoch_ms();
-        let exp = now_ms.saturating_add(120_000);
-        if let Ok(mut map) = self.pending_auth_sealed_pins.lock() {
-            map.retain(|_, (_, expires)| *expires > now_ms);
-            if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
-                map.insert(format!("host:{hid}"), (sealed.clone(), exp));
-            }
-            if let Some(aid) = attempt_id.map(str::trim).filter(|s| !s.is_empty()) {
-                map.insert(format!("attempt:{aid}"), (sealed, exp));
-            }
-        }
-    }
-
-    fn take_staged_pending_sealed_pin(&self, host_id: &str) -> Option<String> {
-        let trimmed = host_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let now_ms = now_epoch_ms();
-        let mut map = self.pending_auth_sealed_pins.lock().ok()?;
-        map.retain(|_, (_, expires)| *expires > now_ms);
-        map.remove(&format!("host:{trimmed}")).map(|(s, _)| s)
-    }
-
-    /// Records or refreshes a 24h `AuthorizedSessionLease` for `client.host_id` with AEAD-sealed PIN.
-    pub fn record_authorized_session_lease(
-        &self,
-        client: &KrpRemoteClient,
-        direct_addr: Option<String>,
-        mesh_node: Option<kuku_proto::MeshNodeSummary>,
-        peer_code: Option<String>,
-        raw_pin: Option<&str>,
-    ) {
-        let hid = client.host_id.trim();
-        if hid.is_empty() {
-            return;
-        }
-        let now_ms = now_epoch_ms();
-        let fresh_sealed_pin = raw_pin
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|p| kuku_remote::seal_pin(&self.data_dir, p).ok())
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.take_staged_pending_sealed_pin(hid));
-
-        let clean_direct = direct_addr
-            .or_else(|| {
-                let a = client.addr.trim();
-                if !a.is_empty()
-                    && !a.starts_with("relay://")
-                    && !a.starts_with("ws://")
-                    && !a.starts_with("wss://")
-                {
-                    Some(a.to_owned())
-                } else {
-                    None
-                }
-            });
-        let derived_code = peer_code.or_else(|| Some(kuku_proto::derive_peer_code(hid)));
-
-        if let Ok(mut map) = self.authorized_leases.write() {
-            map.retain(|_, l| l.expires_at_ms > now_ms);
-            let prev = map.remove(hid);
-            let merged_sealed = if client.trusted_device_enrolled {
-                // Enrolled Ed25519 controller identity supersedes transient dynamic tokens; preserve
-                // static sealed PIN only if explicitly provided or previously stored.
-                fresh_sealed_pin.or_else(|| prev.as_ref().and_then(|p| p.sealed_session_pin.clone()))
-            } else {
-                fresh_sealed_pin.or_else(|| prev.as_ref().and_then(|p| p.sealed_session_pin.clone()))
-            };
-            let lease = AuthorizedSessionLease {
-                host_id: hid.to_owned(),
-                host_name: client.current_host_name(),
-                host_platform: client.host_platform.clone(),
-                direct_addr: clean_direct.or_else(|| prev.as_ref().and_then(|p| p.direct_addr.clone())),
-                mesh_node: mesh_node.or_else(|| prev.as_ref().and_then(|p| p.mesh_node.clone())),
-                peer_code: derived_code.or_else(|| prev.as_ref().and_then(|p| p.peer_code.clone())),
-                host_identity_pubkey_hex: client
-                    .host_identity_pubkey_hex
-                    .clone()
-                    .or_else(|| prev.as_ref().and_then(|p| p.host_identity_pubkey_hex.clone())),
-                sealed_session_pin: merged_sealed,
-                expires_at_ms: now_ms.saturating_add(AUTHORIZED_SESSION_LEASE_TTL_MS),
-            };
-            map.insert(hid.to_owned(), lease);
-        }
-    }
-
-    pub fn lookup_authorized_session_lease(&self, host_ref: &str) -> Option<AuthorizedSessionLease> {
-        let trimmed = host_ref.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let clean_digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-        let now_ms = now_epoch_ms();
-        let mut map = self.authorized_leases.write().ok()?;
-        map.retain(|_, l| l.expires_at_ms > now_ms);
-        if let Some(exact) = map.get(trimmed) {
-            return Some(exact.clone());
-        }
-        map.values()
-            .find(|l| {
-                l.direct_addr.as_deref() == Some(trimmed)
-                    || (!clean_digits.is_empty()
-                        && clean_digits.len() == 9
-                        && l.peer_code.as_deref() == Some(clean_digits.as_str()))
-            })
-            .cloned()
-    }
-
-    pub fn unseal_lease_pin(&self, lease: &AuthorizedSessionLease) -> Option<String> {
-        let sealed = lease.sealed_session_pin.as_deref()?;
-        kuku_remote::open_pin(&self.data_dir, sealed)
-            .ok()
-            .map(|(plain, _)| plain)
-            .filter(|s| !s.is_empty())
-    }
-
-    pub fn remove_authorized_session_lease(&self, host_id: &str) {
-        if let Ok(mut map) = self.authorized_leases.write() {
-            map.remove(host_id.trim());
-        }
-    }
-
-    pub fn clear_authorized_session_leases(&self) {
-        if let Ok(mut map) = self.authorized_leases.write() {
-            map.clear();
-        }
-        if let Ok(mut staged) = self.pending_auth_sealed_pins.lock() {
-            staged.clear();
-        }
-    }
-
-    /// Returns `true` when active MCP sessions or E2EE port tunnels require keeping the underlying
-    /// KRP socket alive even when a GUI window explicitly requests disconnection on close.
-    pub fn should_preserve_client_for_background_services(
-        &self,
-        host_id: &str,
-        client: &KrpRemoteClient,
-    ) -> bool {
-        if !client.list_local_port_forwards().is_empty() {
-            return true;
-        }
-        self.mcp_engine
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some_and(|eng| eng.has_active_bound_session(host_id))
-    }
-
-    /// Returns `true` when closing a GUI video window should only unsubscribe video (0% GPU capture)
-    /// while keeping the underlying KRP socket alive per user preference, active MCP sessions, or E2EE port tunnels!
-    pub fn should_preserve_client_on_window_close(
-        &self,
-        host_id: &str,
-        client: &KrpRemoteClient,
-    ) -> bool {
-        if load_ui_preferences(&self.data_dir).keep_connection_on_stage_exit {
-            return true;
-        }
-        self.should_preserve_client_for_background_services(host_id, client)
-    }
-
-    pub fn has_any_other_window_viewing_host(
-        &self,
-        app: &AppHandle,
-        host_id: &str,
-        excluding_label: Option<&str>,
-    ) -> bool {
+    fn is_window_visible(&self, label: &str) -> bool {
         #[cfg(mobile)]
         {
-            let _ = (app, host_id, excluding_label);
-            false
+            label == "main"
         }
         #[cfg(not(mobile))]
         {
-            if let Ok(mut wins) = self.standalone_windows.lock() {
-                wins.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
-                if wins.iter().any(|(lbl, e)| {
-                    excluding_label != Some(lbl.as_str()) && e.host_id == host_id
-                }) {
-                    return true;
-                }
-            }
-            if excluding_label != Some("main") {
-                let main_subscribed = self
-                    .active_window_streams
-                    .lock()
-                    .ok()
-                    .is_some_and(|ws| ws.get("main").is_some_and(|h| h == host_id));
-                if main_subscribed {
-                    let main_visible = app
-                        .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if main_visible {
-                        return true;
+            self.app
+                .get_webview_window(label)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false)
+        }
+    }
+
+    fn close_or_destroy_all_windows(&self) {
+        #[cfg(not(mobile))]
+        for (_, win) in self.app.webview_windows() {
+            let _ = win.destroy();
+        }
+    }
+
+    fn on_data_dir_ready(&self, data_dir: &Path) {
+        mcp::sync_mcp_gateway_enabled_from_disk(data_dir);
+    }
+
+    fn spawn_app_sso_poller(
+        &self,
+        ticket_id: String,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        expires_at_ms: u64,
+    ) {
+        let app = self.app.clone();
+        let remain_ms = expires_at_ms
+            .saturating_sub(kuku_remote::now_epoch_ms())
+            .max(5_000);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = ticker.tick() => {
+                        let st = app.state::<RemoteAppState>();
+                        if let Ok(res) = app_sso::poll_app_sso_flow(&st, &ticket_id).await
+                            && res.status != "pending"
+                        {
+                            break;
+                        }
                     }
                 }
             }
+        });
+    }
+
+    fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+        if let Some(st) = self.app.try_state::<RemoteAppState>() {
+            if stop_all {
+                let _ = ops::stop_all_agent_sessions_inner(&st, reason);
+            } else {
+                let _ = ops::disconnect_active_agent_sessions_inner(&st, reason);
+            }
+        }
+    }
+
+    fn force_sign_out_state(&self, reason: &str) -> bool {
+        if let Some(st) = self.app.try_state::<RemoteAppState>() {
+            ops::force_sign_out_state(&st, reason);
+            true
+        } else {
             false
         }
     }
-}
 
-fn load_or_init_device_id(data_dir: &Path) -> String {
-    use std::io::Write;
+    fn broadcast_ota_handoff(&self, new_version: &str, estimated_ms: u32) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(st) = self.app.try_state::<RemoteAppState>() {
+            return ota_updater::broadcast_agent_handoff(&st, new_version, estimated_ms);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = (new_version, estimated_ms);
+        false
+    }
 
-    let f = data_dir.join("device-id.txt");
-    if let Ok(s) = fs::read_to_string(&f) {
-        let t = s.trim();
-        if t.len() >= 8
-            && t.len() <= 64
-            && t.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return t.to_owned();
+    fn stop_host_network_handles(&self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(st) = self.app.try_state::<RemoteAppState>() {
+            ota_updater::stop_state_network_handles(&st);
         }
     }
-    let _ = fs::create_dir_all(data_dir);
-    let fresh = format!("kcremote-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let tmp = data_dir.join("device-id.txt.tmp");
-    let atomic_ok = fs::File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(fresh.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &f)
-        })
-        .is_ok();
-    if !atomic_ok {
-        let _ = fs::remove_file(&tmp);
-        let _ = fs::write(&f, &fresh);
-    }
-    fresh
-}
 
-fn load_or_init_device_pubkey_hex(data_dir: &Path) -> String {
-    if let Ok(kp) = kuku_remote::HostIdentityKeypair::load_or_generate(data_dir) {
-        return kp.pubkey_hex();
-    }
-    kuku_remote::HostIdentityKeypair::generate_ephemeral().pubkey_hex()
-}
-
-impl Default for RemoteAppState {
-    fn default() -> Self {
-        Self::with_data_dir(resolve_remote_data_dir())
-    }
-}
-
-impl RemoteAppState {
-    pub fn with_data_dir(data_dir: PathBuf) -> Self {
-        Self::with_data_dir_opts(data_dir, true)
-    }
-
-    /// Headless `--mcp` constructor: loads saved account/bookmarks without registering a duplicate
-    /// controller-only Cloud Mesh node (`krp_port: 0, targets: []`) that would overwrite the GUI's
-    /// live host presence.
-    pub fn with_data_dir_headless_mcp(data_dir: PathBuf) -> Self {
-        Self::with_data_dir_opts(data_dir, false)
-    }
-
-    fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
-        let _ = fs::create_dir_all(&data_dir);
-        mcp::sync_mcp_gateway_enabled_from_disk(&data_dir);
-        kuku_remote::init_network_profile_cache(&data_dir);
-        let boot_proxy_settings = kuku_remote::vault::load_network_proxy_settings(&data_dir);
-        kuku_remote::system_proxy::set_user_proxy_override(boot_proxy_settings);
-        let _ = kuku_remote::init_global_controller_identity(&data_dir);
-        kuku_remote::init_global_pinned_hosts(&data_dir);
-        let device_id = load_or_init_device_id(&data_dir);
-        let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
-        let bookmarks = load_bookmarks(&data_dir);
-        let mut account = load_account(&data_dir);
-        let mut cloud_handle = None;
-
-        #[cfg(feature = "role-agent")]
-        let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
-            device_id.clone(),
-            resolve_local_device_name(&data_dir),
-            current_os_label().to_owned(),
-            data_dir.join("staging"),
-            account.lease.as_ref().map(|l| l.user_id.clone()),
-        ));
-        #[cfg(feature = "role-agent")]
-        let startup_handoff_armed = agent_backend.load_and_arm_startup_handoff();
-        #[cfg(not(feature = "role-agent"))]
-        let startup_handoff_armed = false;
-
-        let defer_controller_cloud_mesh = {
-            #[cfg(all(feature = "role-agent", not(mobile)))]
-            {
-                startup_handoff_armed || agent_backend.should_auto_restore_hosting()
-            }
-            #[cfg(all(feature = "role-agent", mobile))]
-            {
-                startup_handoff_armed
-            }
-            #[cfg(not(feature = "role-agent"))]
-            {
-                false
-            }
-        };
-
-        let ui_prefs_boot = load_ui_preferences(&data_dir);
-        kuku_remote::set_prefer_official_relay_only(ui_prefs_boot.prefer_official_relay_only);
-        let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
-        let _has_self_hosted = standby_sh_config.is_some()
-            || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
-        #[cfg(feature = "role-agent")]
-        agent_backend.set_self_hosted_enforced(_has_self_hosted);
-        let standby_sh_shutdown = None;
-
-        // Temporary device sessions MUST never survive an app close / restart!
-        if account.trust_mode == "temporary" {
-            kuku_remote::clear_cloud_session(&data_dir);
-            account = AccountSessionView::default();
-            save_account(&data_dir, &account);
-        }
-
-        if let Some(persisted) = load_cloud_session(&data_dir) {
-            let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
-            if persisted.lease.is_valid_at(now_epoch_ms()) {
-                account.signed_in = true;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.access_token = Some(persisted.access_token.clone());
-                account.refresh_token = refresh_opt;
-                account.policy = persisted.lease.policy.clone();
-                if account.policy.plan_id == "pioneer_free" {
-                    let latest = EntitlementPolicy::pioneer_free();
-                    account.policy.max_wan_fps = account.policy.max_wan_fps.max(latest.max_wan_fps);
-                    account.policy.max_stream_bitrate_kbps = account
-                        .policy
-                        .max_stream_bitrate_kbps
-                        .max(latest.max_stream_bitrate_kbps);
-                    account.policy.relay_rate_limit_kbps = account
-                        .policy
-                        .relay_rate_limit_kbps
-                        .max(latest.relay_rate_limit_kbps);
-                }
-                account.lease = Some(persisted.lease.clone());
-
-                #[cfg(feature = "role-agent")]
-                agent_backend.set_bound_user_id(Some(persisted.lease.user_id.clone()));
-
-                // Local host mode is OFF by default on startup (anti-spy safety): register in
-                // controller-only mode until the user completes required OS permissions and
-                // explicitly enables local host mode in Security Center.
-                let reg = kuku_proto::MeshDeviceRegistration {
-                    device_id: device_id.clone(),
-                    display_name: resolve_local_device_name(&data_dir),
-                    os_platform: current_os_label().to_owned(),
-                    node_kind: crate::commands::current_node_kind(),
-                    apk_flavor: Some(active_apk_flavor()),
-                    public_key_hex: device_pubkey_hex.clone(),
-                    krp_port: 0,
-                    lan_addrs: Vec::new(),
-                    wan_addrs: Vec::new(),
-                    requires_pin: {
-                        #[cfg(feature = "role-agent")]
-                        {
-                            agent_backend.requires_pin()
-                        }
-                        #[cfg(not(feature = "role-agent"))]
-                        {
-                            false
-                        }
-                    },
-                    targets: Vec::new(),
-                    ext: kuku_proto::KrpExtBag::new(),
-                };
-                #[cfg(feature = "role-agent")]
-                let lan_only_boot = agent_backend.is_lan_only_mode();
-                #[cfg(not(feature = "role-agent"))]
-                let lan_only_boot = false;
-                if publish_cloud_mesh && !defer_controller_cloud_mesh && !lan_only_boot {
-                    cloud_handle = Some(spawn_cloud_mesh_agent(
-                        persisted.cloud_base_url,
-                        persisted.access_token,
-                        reg,
-                        account.policy.clone(),
-                        None,
-                    ));
-                }
-            } else if refresh_opt.is_some() {
-                // Keep URL + refresh_token so client can refresh expired lease automatically.
-                account.signed_in = false;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.refresh_token = refresh_opt;
-            }
-        }
-
-        #[cfg(feature = "role-agent")]
-        if account.lease.is_none()
-            && let Some(ref sh_cfg) = standby_sh_config {
-                let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                if !key.is_empty() {
-                    agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
-                }
-            }
-
-        let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
-        let clients = Arc::new(Mutex::new(HashMap::new()));
-        let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
-            &data_dir,
-            Some(Arc::clone(&clients)),
-        ));
-        Self {
-            data_dir,
-            device_id,
-            device_pubkey_hex,
-            clients,
-            connect_locks: Mutex::new(HashMap::new()),
-            silent_upgrade_backoff: Mutex::new(HashMap::new()),
-            standalone_windows: Mutex::new(HashMap::new()),
-            active_window_streams: Mutex::new(HashMap::new()),
-            window_display_slots: Mutex::new(HashMap::new()),
-            created_virtual_displays: Mutex::new(HashMap::new()),
-            last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
-                commands::compute_local_nic_hash_uncached(),
-            ),
-            frame_ws_port: std::sync::atomic::AtomicU16::new(0),
-            frame_ws_tickets: frame_ws::FrameWsTicketStore::new(),
-            ios_pip_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            mcp_http_port: std::sync::atomic::AtomicU16::new(0),
-            mcp_engine: Mutex::new(None),
-            bookmarks: RwLock::new(bookmarks),
-            authorized_leases: RwLock::new(HashMap::new()),
-            pending_auth_sealed_pins: Mutex::new(HashMap::new()),
-            handoff_grace: Mutex::new(HashMap::new()),
-            recently_kicked_hosts: Mutex::new(HashMap::new()),
-            startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
-            account: RwLock::new(account),
-            cloud_handle: Mutex::new(cloud_handle),
-            cloud_handle_gen: std::sync::atomic::AtomicU64::new(initial_cloud_handle_gen),
-            qr_challenge: Arc::new(Mutex::new(None)),
-            standby_sh_config: RwLock::new(standby_sh_config),
-            standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
-            pending_launch: Mutex::new(None),
-            pending_packages: Mutex::new(Vec::new()),
-            cached_update_check: RwLock::new(None),
-            port_mapping,
-            #[cfg(feature = "role-agent")]
-            agent_backend,
-        }
-    }
-}
-
-pub fn active_apk_flavor() -> AndroidApkFlavor {
-    if cfg!(all(feature = "role-controller", feature = "role-agent")) {
-        AndroidApkFlavor::Full
-    } else if cfg!(feature = "role-agent") {
-        AndroidApkFlavor::Agent
-    } else {
-        AndroidApkFlavor::Controller
-    }
-}
-
-pub(crate) fn current_os_label() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "ios") {
-        "ios"
-    } else if cfg!(target_os = "android") {
-        "android"
-    } else {
-        "unknown"
-    }
-}
-
-pub(crate) fn detect_local_device_name() -> String {
-    #[cfg(target_os = "ios")]
-    {
-        unsafe extern "C" {
-            fn kuku_ios_get_device_name() -> *mut std::ffi::c_char;
-            fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
-        }
-        let raw = unsafe { kuku_ios_get_device_name() };
-        if !raw.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr(raw) }
-                .to_string_lossy()
-                .trim()
-                .to_owned();
-            unsafe { kuku_ios_free_str(raw) };
-            if !name.is_empty() {
-                return if name.contains('(') {
-                    name
-                } else {
-                    format!("{name} (iOS)")
-                };
-            }
-        }
-    }
     #[cfg(target_os = "android")]
-    {
-        for prop in [
-            "ro.product.marketname",
-            "ro.config.marketing_name",
-            "ro.product.model",
-        ] {
-            if let Ok(out) = std::process::Command::new("getprop").arg(prop).output() {
-                let model = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !model.is_empty() && !model.eq_ignore_ascii_case("unknown") {
-                    return if model.contains('(') {
-                        model
-                    } else {
-                        format!("{model} (Android)")
-                    };
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("scutil")
-            .args(["--get", "ComputerName"])
-            .output()
+    fn android_agent_call(
+        &self,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "role-agent")]
         {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !name.is_empty() {
-                return format!("{name} (macOS)");
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(name) = std::env::var("COMPUTERNAME") {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return format!("{trimmed} (Windows)");
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(raw_hn) = fs::read_to_string("/etc/hostname") {
-            let hn = raw_hn.trim();
-            if !hn.is_empty() {
-                return format!("{hn} (Linux)");
-            }
-        }
-    }
-    let pretty_os = match current_os_label() {
-        "windows" => "Windows",
-        "macos" => "macOS",
-        "linux" => "Linux",
-        "ios" => "iOS",
-        "android" => "Android",
-        other => other,
-    };
-    if let Ok(name) = std::env::var("HOSTNAME") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return if trimmed.contains('(') {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed} ({pretty_os})")
+            let Some(handle) = self.app.try_state::<KukuAndroidAgentHandle>() else {
+                return Err("KukuAndroidAgentHandle unavailable".to_owned());
             };
+            handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>(method, payload)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = (method, payload);
+            Err("role-agent feature is not enabled".to_owned())
         }
     }
-    format!("KuKu Remote ({pretty_os})")
-}
 
-pub(crate) fn sanitize_custom_device_name(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(48)
-        .collect::<String>()
-        .trim()
-        .to_owned();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
-
-pub(crate) fn resolve_local_device_name(data_dir: &Path) -> String {
-    let custom_file = data_dir.join("device-name.txt");
-    if let Ok(raw) = fs::read_to_string(&custom_file)
-        && let Some(custom) = sanitize_custom_device_name(Some(&raw)) {
-            return custom;
+    #[cfg(target_os = "android")]
+    fn android_install_apk(&self, apk_path: &str) -> Result<(), String> {
+        #[cfg(feature = "role-agent")]
+        {
+            let Some(handle) = self.app.try_state::<KukuAndroidAgentHandle>() else {
+                return Err("KukuAndroidAgentHandle unavailable".to_owned());
+            };
+            handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>(
+                    "installApk",
+                    serde_json::json!({ "apkPath": apk_path }),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
-    detect_local_device_name()
-}
-
-pub(crate) fn persist_local_device_name(data_dir: &Path, custom: Option<&str>) -> String {
-    let custom_file = data_dir.join("device-name.txt");
-    match sanitize_custom_device_name(custom) {
-        Some(clean) => {
-            let _ = fs::write(&custom_file, &clean);
-            clean
-        }
-        None => {
-            let _ = fs::remove_file(&custom_file);
-            detect_local_device_name()
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = apk_path;
+            Err("role-agent feature is not enabled".to_owned())
         }
     }
-}
 
-pub(crate) fn resolve_remote_data_dir() -> PathBuf {
-    kuku_remote::resolve_remote_data_dir()
-}
-
-pub(crate) fn load_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
-    kuku_remote::load_saved_host_bookmarks(data_dir)
-}
-
-pub(crate) fn save_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
-    kuku_remote::save_saved_host_bookmarks(data_dir, list);
-}
-
-fn load_account(data_dir: &Path) -> AccountSessionView {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    let acc: AccountSessionView = fs::read_to_string(data_dir.join("account.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    acc
-}
-
-pub(crate) fn save_account(data_dir: &Path, acc: &AccountSessionView) {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    if let Ok(json) = serde_json::to_string_pretty(acc) {
-        let _ = fs::write(data_dir.join("account.json"), json);
-    }
-}
-
-fn ui_pref_default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiPreferencesView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<String>,
-    #[serde(default)]
-    pub prefer_official_relay_only: bool,
-    #[serde(default = "ui_pref_default_true")]
-    pub keep_connection_on_stage_exit: bool,
-    #[serde(default = "ui_pref_default_true")]
-    pub mobile_auto_pip_on_background: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_self_hosted_relay_id: Option<String>,
-    #[serde(default)]
-    pub relay_sync_enabled: bool,
-    #[serde(default)]
-    pub relay_sync_include_keys: bool,
-}
-
-impl Default for UiPreferencesView {
-    fn default() -> Self {
-        Self {
-            language: None,
-            theme: None,
-            prefer_official_relay_only: false,
-            keep_connection_on_stage_exit: true,
-            mobile_auto_pip_on_background: true,
-            preferred_self_hosted_relay_id: None,
-            relay_sync_enabled: false,
-            relay_sync_include_keys: false,
+    #[cfg(target_os = "android")]
+    fn android_open_external_url(&self, clean: &str) -> Result<(), String> {
+        let payload = serde_json::json!({ "url": clean });
+        #[cfg(feature = "role-controller")]
+        if let Some(ctrl) = self.app.try_state::<KukuAndroidControllerHandle>()
+            && ctrl
+                .0
+                .run_mobile_plugin::<serde_json::Value>("openExternalUrl", payload.clone())
+                .is_ok()
+        {
+            return Ok(());
         }
+        #[cfg(feature = "role-agent")]
+        if let Some(agent) = self.app.try_state::<KukuAndroidAgentHandle>() {
+            agent
+                .0
+                .run_mobile_plugin::<serde_json::Value>("openExternalUrl", payload)
+                .map_err(|e| format!("无法拉起系统浏览器: {e}"))?;
+            return Ok(());
+        }
+        Err("无法调用安卓系统浏览器组件".to_owned())
     }
 }
 
-fn sanitize_pref_token(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return None;
-    }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        Some(trimmed.to_owned())
-    } else {
-        None
-    }
-}
-
-fn sanitize_relay_pref_id(raw: &str) -> Option<Option<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("__auto__") {
-        return Some(None);
-    }
-    if trimmed.len() > 128 {
-        return None;
-    }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
-    {
-        Some(Some(trimmed.to_owned()))
-    } else {
-        None
-    }
-}
-
-pub(crate) fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
-    fs::read_to_string(data_dir.join("ui_preferences.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn save_ui_preferences(
+#[cfg(not(any(
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+fn handle_kukuota_uri_request(
     data_dir: &Path,
-    language: Option<&str>,
-    theme: Option<&str>,
-    prefer_official_relay_only: Option<bool>,
-    keep_connection_on_stage_exit: Option<bool>,
-    mobile_auto_pip_on_background: Option<bool>,
-    preferred_self_hosted_relay_id: Option<&str>,
-    relay_sync_enabled: Option<bool>,
-    relay_sync_include_keys: Option<bool>,
-) -> UiPreferencesView {
-    let mut prefs = load_ui_preferences(data_dir);
-    if let Some(lang) = language.and_then(sanitize_pref_token) {
-        prefs.language = Some(lang);
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let (status, mime, body) = ota_updater::resolve_kukuota_asset(
+        data_dir,
+        request.method().as_str(),
+        request.uri().path(),
+    );
+    let mut b = tauri::http::Response::builder()
+        .status(status)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Content-Type", mime);
+    if status == 204 {
+        b = b
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "*");
+    } else if status == 200 {
+        b = b.header("Cache-Control", "public, max-age=31536000, immutable");
     }
-    if let Some(th) = theme.and_then(sanitize_pref_token) {
-        prefs.theme = Some(th);
-    }
-    if let Some(flag) = prefer_official_relay_only {
-        prefs.prefer_official_relay_only = flag;
-        kuku_remote::set_prefer_official_relay_only(flag);
-    }
-    if let Some(keep_conn) = keep_connection_on_stage_exit {
-        prefs.keep_connection_on_stage_exit = keep_conn;
-    }
-    if let Some(auto_pip) = mobile_auto_pip_on_background {
-        prefs.mobile_auto_pip_on_background = auto_pip;
-    }
-    if let Some(next_relay_id) = preferred_self_hosted_relay_id.and_then(sanitize_relay_pref_id) {
-        prefs.preferred_self_hosted_relay_id = next_relay_id;
-    }
-    if let Some(sync_en) = relay_sync_enabled {
-        prefs.relay_sync_enabled = sync_en;
-    }
-    if let Some(sync_keys) = relay_sync_include_keys {
-        prefs.relay_sync_include_keys = sync_keys;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-        let tmp = data_dir.join("ui_preferences.json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, data_dir.join("ui_preferences.json"));
-        }
-    }
-    prefs
-}
-
-pub(crate) fn get_client(
-    state: &RemoteAppState,
-    host_id: &str,
-) -> Result<Arc<KrpRemoteClient>, String> {
-    let mut map = state
-        .clients
-        .lock()
-        .map_err(|_| "clients lock poisoned".to_owned())?;
-    let Some(client) = map.get(host_id).cloned() else {
-        return Err(format!("host '{host_id}' is not connected"));
-    };
-    if !client.is_connected() {
-        map.remove(host_id);
-        return Err(format!("host '{host_id}' disconnected"));
-    }
-    Ok(client)
-}
-
-pub(crate) fn is_standalone_remote_window_label(label: &str) -> bool {
-    label.starts_with("remote-") || label.starts_with("vm-")
+    b.body(body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
 #[cfg(not(mobile))]
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(mobile))]
+static NEXT_WINDOW_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(mobile))]
+pub(crate) fn next_window_focus_seq() -> u64 {
+    NEXT_WINDOW_FOCUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(mobile))]
+static LAST_MERGE_HOVER_TARGETS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(not(mobile))]
+pub(crate) fn clear_all_stage_merge_hovers(app: &AppHandle, st: &RemoteAppState) {
+    let mut targets: std::collections::HashSet<String> = LAST_MERGE_HOVER_TARGETS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if let Ok(wins) = st.standalone_windows.lock() {
+        for lbl in wins.keys() {
+            if is_stage_remote_window_label(lbl) {
+                targets.insert(lbl.clone());
+            }
+        }
+    }
+    let clear_evt = StageTabMergeHoverEvent {
+        active: false,
+        source_window_label: None,
+        host_id: None,
+        title: None,
+        insert_index: None,
+    };
+    for lbl in targets {
+        if let Some(win) = app.get_webview_window(&lbl) {
+            let _ = win.emit("stage-tab-merge-hover", &clear_evt);
+        }
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn update_stage_merge_hover_targets(
+    app: &AppHandle,
+    matched_target: Option<(&str, &str, &str, Option<&str>, usize)>,
+) {
+    let clear_evt = StageTabMergeHoverEvent {
+        active: false,
+        source_window_label: None,
+        host_id: None,
+        title: None,
+        insert_index: None,
+    };
+    let mut prev_set = LAST_MERGE_HOVER_TARGETS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if let Some((target_lbl, src_lbl, host_id, title, insert_idx)) = matched_target {
+        prev_set.remove(target_lbl);
+        for old_lbl in prev_set {
+            if let Some(win) = app.get_webview_window(&old_lbl) {
+                let _ = win.emit("stage-tab-merge-hover", &clear_evt);
+            }
+        }
+        if let Some(target_win) = app.get_webview_window(target_lbl) {
+            let active_evt = StageTabMergeHoverEvent {
+                active: true,
+                source_window_label: Some(src_lbl.to_owned()),
+                host_id: Some(host_id.to_owned()),
+                title: title.map(str::to_owned),
+                insert_index: Some(insert_idx),
+            };
+            let _ = target_win.emit("stage-tab-merge-hover", &active_evt);
+        }
+        if let Ok(mut g) = LAST_MERGE_HOVER_TARGETS.lock() {
+            g.insert(target_lbl.to_owned());
+        }
+    } else {
+        for old_lbl in prev_set {
+            if let Some(win) = app.get_webview_window(&old_lbl) {
+                let _ = win.emit("stage-tab-merge-hover", &clear_evt);
+            }
+        }
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn clamp_window_position_to_monitors(
+    app: &AppHandle,
+    px: i32,
+    py: i32,
+    win_w: i32,
+    win_h: i32,
+) -> (i32, i32) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let probe_x = px.saturating_add(160);
+    let probe_y = py.saturating_add(20);
+    let target_mon = monitors
+        .iter()
+        .find(|m| {
+            let pos = m.position();
+            let sz = m.size();
+            let left = pos.x;
+            let top = pos.y;
+            let right = left.saturating_add(sz.width as i32);
+            let bottom = top.saturating_add(sz.height as i32);
+            probe_x >= left && probe_x <= right && probe_y >= top && probe_y <= bottom
+        })
+        .or_else(|| monitors.first());
+    let Some(mon) = target_mon else {
+        return (px, py);
+    };
+    let work = mon.work_area();
+    let wl = work.position.x;
+    let wt = work.position.y;
+    let wr = wl.saturating_add(work.size.width as i32);
+    let wb = wt.saturating_add(work.size.height as i32);
+    let visible_w = win_w.max(240).min(work.size.width as i32);
+    let visible_h = win_h.max(120).min(work.size.height as i32);
+    let max_x = wr.saturating_sub(visible_w).max(wl);
+    let max_y = wb.saturating_sub(visible_h.min(80)).max(wt);
+    (px.clamp(wl, max_x), py.clamp(wt, max_y))
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn resolve_global_cursor_physical_pos(
+    win: &tauri::WebviewWindow,
+    client_x: f64,
+    client_y: f64,
+) -> Result<(f64, f64), String> {
+    if let Ok(pos) = win.cursor_position() {
+        return Ok((pos.x, pos.y));
+    }
+    let inner_pos = win.inner_position().map_err(|e| e.to_string())?;
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    Ok((
+        f64::from(inner_pos.x) + client_x * scale,
+        f64::from(inner_pos.y) + client_y * scale,
+    ))
+}
+
+#[cfg(not(mobile))]
+pub(crate) struct StageDropHitMatch {
+    pub target_window_label: String,
+    pub target_window_title: Option<String>,
+    pub insert_index: usize,
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn hit_test_stage_window_candidates(
+    app: &AppHandle,
+    st: &RemoteAppState,
+    src_label: &str,
+    cursor_x: f64,
+    cursor_y: f64,
+) -> (Option<StageDropHitMatch>, bool) {
+    let (candidates, can_detach) = {
+        let Ok(mut wins) = st.standalone_windows.lock() else {
+            return (None, false);
+        };
+        wins.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
+        let can_detach = wins.get(src_label).is_some_and(|e| e.tabs.len() > 1);
+        let cands: Vec<(String, u64, usize, Option<String>)> = wins
+            .iter()
+            .filter(|(lbl, e)| {
+                lbl.as_str() != src_label
+                    && is_stage_remote_window_label(lbl)
+                    && !e.building
+                    && !e.dedicated_slot
+            })
+            .map(|(lbl, e)| {
+                (
+                    lbl.clone(),
+                    e.last_focused_seq,
+                    e.tabs.len(),
+                    e.active_tab().map(|t| t.title.clone()),
+                )
+            })
+            .collect();
+        (cands, can_detach)
+    };
+
+    let mut best: Option<(u64, StageDropHitMatch)> = None;
+    for (lbl, focus_seq, tab_count, active_title) in candidates {
+        let Some(win) = app.get_webview_window(&lbl) else {
+            continue;
+        };
+        if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let Ok(pos) = win.outer_position() else {
+            continue;
+        };
+        let Ok(size) = win.outer_size() else {
+            continue;
+        };
+        let left = f64::from(pos.x);
+        let top = f64::from(pos.y);
+        let width = f64::from(size.width);
+        let height = f64::from(size.height);
+        if cursor_x >= left
+            && cursor_x <= left + width
+            && cursor_y >= top
+            && cursor_y <= top + height
+        {
+            let frac = ((cursor_x - left) / width.max(1.0)).clamp(0.0, 1.0);
+            let insert_index = ((frac * (tab_count as f64)).round() as usize).min(tab_count);
+            let replace = best
+                .as_ref()
+                .is_none_or(|(best_seq, _)| focus_seq >= *best_seq);
+            if replace {
+                best = Some((
+                    focus_seq,
+                    StageDropHitMatch {
+                        target_window_label: lbl,
+                        target_window_title: active_title,
+                        insert_index,
+                    },
+                ));
+            }
+        }
+    }
+    (best.map(|(_, m)| m), can_detach)
+}
 
 #[cfg(not(mobile))]
 type RecentDropRecord = (Vec<String>, std::time::Instant);
@@ -1775,17 +611,75 @@ fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kuku_macos_set_borderless_fullscreen(ns_window_ptr: usize, enabled: i32) -> i32;
+    fn kuku_macos_is_borderless_fullscreen(ns_window_ptr: usize) -> i32;
+    fn kuku_macos_clear_borderless_fullscreen(ns_window_ptr: usize);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_set_borderless_fullscreen(
+    win: &tauri::WebviewWindow,
+    fullscreen: bool,
+) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let ns_win = win.ns_window().map_err(|e| e.to_string())? as usize;
+    if ns_win == 0 {
+        return Err("missing NSWindow handle".to_owned());
+    }
+    let ok = unsafe { kuku_macos_set_borderless_fullscreen(ns_win, i32::from(fullscreen)) };
+    if fullscreen && ok == 0 {
+        return Err("failed to enter macOS borderless fullscreen".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_is_borderless_fullscreen(win: &tauri::WebviewWindow) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(ns_win) = win.ns_window() else {
+        return false;
+    };
+    let ptr = ns_win as usize;
+    ptr != 0 && unsafe { kuku_macos_is_borderless_fullscreen(ptr) != 0 }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_clear_borderless_fullscreen(win: &tauri::Window) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(ns_win) = win.ns_window() {
+        let ptr = ns_win as usize;
+        if ptr != 0 {
+            unsafe {
+                kuku_macos_clear_borderless_fullscreen(ptr);
+            }
+        }
+    }
+}
+
 #[cfg(not(mobile))]
 pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
-    if win.is_fullscreen().unwrap_or(false) {
-        let _ = win.set_fullscreen(false);
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(380)).await;
-            let _ = win.hide();
-            let _ = win.close();
-        });
-        return;
+    {
+        if macos_is_borderless_fullscreen(&win) {
+            let _ = macos_set_borderless_fullscreen(&win, false);
+        }
+        if win.is_fullscreen().unwrap_or(false) {
+            let _ = win.set_fullscreen(false);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(380)).await;
+                let _ = win.hide();
+                let _ = win.close();
+            });
+            return;
+        }
     }
     let _ = win.hide();
     let _ = win.close();
@@ -1799,17 +693,69 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
     #[cfg(not(mobile))]
     {
         let mut labels_to_close = Vec::new();
+        let mut updated_windows: Vec<(String, StageWindowTabsPayload, String, String)> = Vec::new();
         if let Some(st) = app.try_state::<RemoteAppState>() {
             st.clear_all_streams_for_host(host_id);
             if let Ok(mut map) = st.standalone_windows.lock() {
                 map.retain(|lbl, entry| {
-                    if entry.host_id == host_id {
-                        labels_to_close.push(lbl.clone());
-                        false
-                    } else {
-                        true
+                    let has_in_tabs = entry.tabs.iter().any(|t| t.host_id == host_id);
+                    if !has_in_tabs && entry.host_id != host_id {
+                        return true;
                     }
+                    if entry.tabs.is_empty() {
+                        labels_to_close.push(lbl.clone());
+                        return false;
+                    }
+                    let mut removed_before = 0usize;
+                    let mut active_removed = false;
+                    let mut new_tabs = Vec::with_capacity(entry.tabs.len());
+                    for (i, tab) in entry.tabs.iter().enumerate() {
+                        if tab.host_id == host_id {
+                            if i < entry.active_index {
+                                removed_before += 1;
+                            } else if i == entry.active_index {
+                                active_removed = true;
+                            }
+                        } else {
+                            new_tabs.push(tab.clone());
+                        }
+                    }
+                    entry.tabs = new_tabs;
+                    if entry.tabs.is_empty() {
+                        labels_to_close.push(lbl.clone());
+                        return false;
+                    }
+                    if active_removed {
+                        entry.active_index = entry.active_index.min(entry.tabs.len() - 1);
+                    } else {
+                        entry.active_index = entry
+                            .active_index
+                            .saturating_sub(removed_before)
+                            .min(entry.tabs.len() - 1);
+                    }
+                    entry.sync_active_fields();
+                    let payload = entry.to_tabs_payload(lbl);
+                    let next_title = entry
+                        .active_tab()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    let next_host = entry.host_id.clone();
+                    updated_windows.push((lbl.clone(), payload, next_title, next_host));
+                    true
                 });
+            }
+            for (lbl, _, _, next_host) in &updated_windows {
+                if !next_host.is_empty() {
+                    st.record_window_stream(lbl, next_host);
+                }
+            }
+        }
+        for (lbl, payload, next_title, _) in updated_windows {
+            if let Some(win) = app.get_webview_window(&lbl) {
+                if !next_title.is_empty() {
+                    let _ = win.set_title(&next_title);
+                }
+                let _ = win.emit("stage-window-tabs-updated", &payload);
             }
         }
         for lbl in labels_to_close {
@@ -1820,34 +766,62 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
     }
 }
 
-pub(crate) fn untrack_remote_vm_window(
-    app: &AppHandle,
-    label: &str,
-) -> Option<(String, String, bool)> {
-    #[cfg(mobile)]
-    {
-        let _ = (app, label);
-        None
+#[cfg(not(mobile))]
+pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<UntrackedWindowHost> {
+    let Some(st) = app.try_state::<RemoteAppState>() else {
+        return Vec::new();
+    };
+    st.detach_window_display_slots_async(label);
+    let stream_hid = st.clear_window_stream(label, None);
+    let removed_entry = st
+        .standalone_windows
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(label));
+    let mut host_targets: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(entry) = removed_entry {
+        for tab in entry.tabs {
+            let hid = tab.host_id.trim();
+            if hid.is_empty() {
+                continue;
+            }
+            if let Some((_, tids)) = host_targets.iter_mut().find(|(h, _)| h == hid) {
+                if !tab.target_id.trim().is_empty() && !tids.iter().any(|t| t == &tab.target_id) {
+                    tids.push(tab.target_id);
+                }
+            } else {
+                let mut tids = Vec::new();
+                if !tab.target_id.trim().is_empty() {
+                    tids.push(tab.target_id);
+                }
+                host_targets.push((hid.to_owned(), tids));
+            }
+        }
+        if host_targets.is_empty() && !entry.host_id.trim().is_empty() {
+            let mut tids = Vec::new();
+            if !entry.target_id.trim().is_empty() {
+                tids.push(entry.target_id);
+            }
+            host_targets.push((entry.host_id, tids));
+        }
     }
-    #[cfg(not(mobile))]
+    if host_targets.is_empty()
+        && let Some(hid) = stream_hid
+        && !hid.trim().is_empty()
     {
-        let st = app.try_state::<RemoteAppState>()?;
-        st.detach_window_display_slots_async(app, label);
-        let stream_hid = st.clear_window_stream(label, None);
-        let removed_entry = st
-            .standalone_windows
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(label));
-        let host_id = removed_entry
-            .as_ref()
-            .map(|e| e.host_id.clone())
-            .filter(|s| !s.is_empty())
-            .or(stream_hid)?;
-        let target_id = removed_entry.map(|e| e.target_id).unwrap_or_default();
-        let other_viewing = st.has_any_other_window_viewing_host(app, &host_id, Some(label));
-        Some((host_id, target_id, other_viewing))
+        host_targets.push((hid, Vec::new()));
     }
+    host_targets
+        .into_iter()
+        .map(|(host_id, target_ids)| {
+            let other_viewing = st.has_any_other_window_viewing_host(&host_id, Some(label));
+            UntrackedWindowHost {
+                host_id,
+                target_ids,
+                other_viewing,
+            }
+        })
+        .collect()
 }
 
 pub(crate) async fn teardown_remote_virtual_displays(
@@ -1868,61 +842,78 @@ pub(crate) async fn teardown_remote_virtual_displays(
 
 #[cfg(not(mobile))]
 fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
-    let Some((host_id, target_id, other_viewing)) = untrack_remote_vm_window(app, label) else {
+    let tracked = untrack_remote_vm_window(app, label);
+    if tracked.is_empty() {
         return;
-    };
+    }
     let no_standalone_left = app
         .try_state::<RemoteAppState>()
         .and_then(|st| st.standalone_windows.lock().ok().map(|m| m.is_empty()))
         .unwrap_or(false);
-    if other_viewing {
-        if !target_id.is_empty()
-            && let Some(st) = app.try_state::<RemoteAppState>()
-            && st.take_created_virtual_display(&host_id, &target_id)
-            && let Some(cli) = st
-                .clients
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&host_id).cloned())
-        {
-            tauri::async_runtime::spawn(async move {
-                teardown_remote_virtual_displays(&cli, vec![target_id]).await;
-            });
+    for item in tracked {
+        let UntrackedWindowHost {
+            host_id,
+            target_ids,
+            other_viewing,
+        } = item;
+        if other_viewing {
+            if let Some(st) = app.try_state::<RemoteAppState>() {
+                let mut vids_to_teardown = Vec::new();
+                for tid in target_ids {
+                    if !tid.is_empty()
+                        && !st.has_any_other_window_viewing_target(&host_id, &tid, Some(label))
+                        && st.take_created_virtual_display(&host_id, &tid)
+                    {
+                        vids_to_teardown.push(tid);
+                    }
+                }
+                if !vids_to_teardown.is_empty()
+                    && let Some(cli) = st
+                        .clients
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&host_id).cloned())
+                {
+                    tauri::async_runtime::spawn(async move {
+                        teardown_remote_virtual_displays(&cli, vids_to_teardown).await;
+                    });
+                }
+            }
+            continue;
         }
-        return;
-    }
-    if let Some(st) = app.try_state::<RemoteAppState>() {
-        st.clear_all_streams_for_host(&host_id);
-        let vids = st.take_created_virtual_displays_for_host(&host_id);
-        let existing_cli = st
-            .clients
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&host_id).cloned());
-        if let Some(cli) = existing_cli
-            && st.should_preserve_client_on_window_close(&host_id, &cli)
-        {
-            // Keep E2EE KRP session alive for active MCP session / local TCP port tunnels while
-            // tearing down created virtual displays and dropping remote GPU screen capture to 0%!
-            tauri::async_runtime::spawn(async move {
-                teardown_remote_virtual_displays(&cli, vids).await;
-                let _ = cli.unsubscribe_stream().await;
-            });
-        } else {
-            let removed_client = st
+        if let Some(st) = app.try_state::<RemoteAppState>() {
+            st.clear_all_streams_for_host(&host_id);
+            let vids = st.take_created_virtual_displays_for_host(&host_id);
+            let existing_cli = st
                 .clients
                 .lock()
                 .ok()
-                .and_then(|mut map| map.remove(&host_id));
-            if let Some(c) = removed_client {
-                let _ = app.emit(
-                    "remote-host-manually-disconnected",
-                    serde_json::json!({ "host_id": host_id }),
-                );
+                .and_then(|map| map.get(&host_id).cloned());
+            if let Some(cli) = existing_cli
+                && st.should_preserve_client_on_window_close(&host_id, &cli)
+            {
+                // Keep E2EE KRP session alive for active MCP session / local TCP port tunnels while
+                // tearing down created virtual displays and dropping remote GPU screen capture to 0%!
                 tauri::async_runtime::spawn(async move {
-                    teardown_remote_virtual_displays(&c, vids).await;
-                    c.disconnect();
+                    teardown_remote_virtual_displays(&cli, vids).await;
+                    let _ = cli.unsubscribe_stream().await;
                 });
+            } else {
+                let removed_client = st
+                    .clients
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&host_id));
+                if let Some(c) = removed_client {
+                    let _ = app.emit(
+                        "remote-host-manually-disconnected",
+                        serde_json::json!({ "host_id": host_id }),
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        teardown_remote_virtual_displays(&c, vids).await;
+                        c.disconnect();
+                    });
+                }
             }
         }
     }
@@ -1997,12 +988,24 @@ pub(crate) fn spawn_standalone_remote_window(
             let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let next_label =
                 format!("remote-standalone-{clean_host}-{clean_target}-{clean_pkg}-{seq}");
+            let tab_title = launch
+                .title
+                .clone()
+                .unwrap_or_else(|| launch.package_name.clone());
             map.insert(
                 next_label.clone(),
                 StandaloneWindowBinding {
                     slot_key,
                     host_id: launch.host.clone(),
                     target_id: launch.target.clone(),
+                    tabs: vec![StageTabEntry {
+                        host_id: launch.host.clone(),
+                        target_id: launch.target.clone(),
+                        title: tab_title,
+                    }],
+                    active_index: 0,
+                    dedicated_slot: true,
+                    last_focused_seq: next_window_focus_seq(),
                     building: true,
                 },
             );
@@ -2069,9 +1072,145 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, _title: &str) -> Result<(),
     }
 }
 
+#[cfg(not(mobile))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_and_register_vm_remote_window(
+    app: &AppHandle,
+    st: &RemoteAppState,
+    host_id: &str,
+    target_id: &str,
+    title: &str,
+    width: u32,
+    height: u32,
+    dedicated_slot: bool,
+    initial_position: Option<(i32, i32)>,
+) -> Result<String, String> {
+    let clean_host: String = host_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let clean_target: String = target_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let resolved_title = if title.trim().is_empty() {
+        target_id
+    } else {
+        title
+    };
+    let slot_key = format!("vm::{host_id}::{target_id}");
+    let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let label = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
+    {
+        let mut map = st
+            .standalone_windows
+            .lock()
+            .map_err(|_| "remote window lock poisoned".to_owned())?;
+        map.insert(
+            label.clone(),
+            StandaloneWindowBinding {
+                slot_key,
+                host_id: host_id.to_owned(),
+                target_id: target_id.to_owned(),
+                tabs: vec![StageTabEntry {
+                    host_id: host_id.to_owned(),
+                    target_id: target_id.to_owned(),
+                    title: resolved_title.to_owned(),
+                }],
+                active_index: 0,
+                dedicated_slot,
+                last_focused_seq: next_window_focus_seq(),
+                building: true,
+            },
+        );
+    }
+
+    let is_landscape = width >= height;
+    let (w, h) = if is_landscape {
+        (1200.0, 713.0)
+    } else {
+        (432.0, 820.0)
+    };
+    let query = if dedicated_slot {
+        format!(
+            "index.html?view=vm&hostId={}&targetId={}&dedicatedSlot=1",
+            percent_encode(host_id),
+            percent_encode(target_id),
+        )
+    } else {
+        format!(
+            "index.html?view=vm&hostId={}&targetId={}",
+            percent_encode(host_id),
+            percent_encode(target_id),
+        )
+    };
+    let builder = apply_windows_webview2_browser_args(
+        WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
+            .title(resolved_title)
+            .inner_size(w, h)
+            .min_inner_size(420.0, 360.0)
+            .resizable(true),
+    );
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    let res = builder
+        .build()
+        .map(|win| {
+            if let Some((px, py)) = initial_position {
+                let outer = win.outer_size().ok();
+                let win_w = outer.map_or(w as i32, |s| s.width as i32);
+                let win_h = outer.map_or(h as i32, |s| s.height as i32);
+                let (cx, cy) = clamp_window_position_to_monitors(app, px, py, win_w, win_h);
+                let _ = win.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(cx, cy),
+                ));
+            }
+            attach_window_uipi_file_drop(&win);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            label.clone()
+        })
+        .map_err(|e| e.to_string());
+    if let Ok(mut map) = st.standalone_windows.lock() {
+        if res.is_ok() {
+            if let Some(entry) = map.get_mut(&label) {
+                entry.building = false;
+                entry.last_focused_seq = next_window_focus_seq();
+            }
+        } else {
+            map.remove(&label);
+        }
+    }
+    res
+}
+
+/// Focuses the most recently active standalone remote control window, if any exist.
+#[cfg(not(mobile))]
+pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
+    let target_label = app.try_state::<RemoteAppState>().and_then(|st| {
+        let mut map = st.standalone_windows.lock().ok()?;
+        map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
+        map.iter()
+            .filter(|(lbl, e)| !e.building && is_stage_remote_window_label(lbl))
+            .max_by_key(|(_, e)| e.last_focused_seq)
+            .map(|(lbl, _)| lbl.clone())
+    });
+    if let Some(lbl) = target_label
+        && let Some(win) = app.get_webview_window(&lbl)
+    {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
 /// Spawns or focuses a standalone remote desktop/VM window (`remote-vm-*`).
 /// Returns `Ok(true)` if a brand-new window was spawned, or `Ok(false)` if an existing live
-/// window for `(host_id, target_id)` was focused in place.
+/// window/tab was focused or appended in place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_vm_remote_window(
     app: &AppHandle,
     host_id: &str,
@@ -2080,38 +1219,141 @@ pub(crate) fn spawn_vm_remote_window(
     width: u32,
     height: u32,
     dedicated_slot: bool,
+    prefer_tabs: bool,
+    initial_position: Option<(i32, i32)>,
 ) -> Result<bool, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, host_id, target_id, title, width, height, dedicated_slot);
+        let _ = (
+            app,
+            host_id,
+            target_id,
+            title,
+            width,
+            height,
+            dedicated_slot,
+            prefer_tabs,
+            initial_position,
+        );
         Ok(false)
     }
     #[cfg(not(mobile))]
     {
-        let clean_host: String = host_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let clean_target: String = target_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
+        let resolved_title = if title.trim().is_empty() {
+            target_id
+        } else {
+            title
+        };
         let slot_key = format!("vm::{host_id}::{target_id}");
         let st = app
             .try_state::<RemoteAppState>()
             .ok_or_else(|| "application state not initialized".to_owned())?;
         let mut stale_to_close: Vec<String> = Vec::new();
-        let label = {
+        {
             let mut map = st
                 .standalone_windows
                 .lock()
                 .map_err(|_| "remote window lock poisoned".to_owned())?;
             map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
-            if let Some((existing_lbl, existing_entry)) = map
+
+            if !dedicated_slot {
+                let existing_lbl = map
+                    .iter()
+                    .filter(|(lbl, e)| {
+                        is_stage_remote_window_label(lbl)
+                            && !e.dedicated_slot
+                            && (e.tabs.iter().any(|t| t.host_id == host_id)
+                                || e.host_id == host_id)
+                    })
+                    .max_by_key(|(_, e)| e.last_focused_seq)
+                    .map(|(lbl, _)| lbl.clone());
+                if let Some(lbl) = existing_lbl {
+                    let is_building = map.get(&lbl).is_some_and(|e| e.building);
+                    if is_building {
+                        return Ok(false);
+                    }
+                    if let Some(win) = app.get_webview_window(&lbl) {
+                        let payload = if let Some(entry) = map.get_mut(&lbl) {
+                            if let Some(idx) =
+                                entry.tabs.iter().position(|t| t.host_id == host_id)
+                            {
+                                entry.tabs[idx].target_id = target_id.to_owned();
+                                entry.tabs[idx].title = resolved_title.to_owned();
+                                entry.active_index = idx;
+                            } else {
+                                entry.tabs.push(StageTabEntry {
+                                    host_id: host_id.to_owned(),
+                                    target_id: target_id.to_owned(),
+                                    title: resolved_title.to_owned(),
+                                });
+                                entry.active_index = entry.tabs.len() - 1;
+                            }
+                            entry.sync_active_fields();
+                            entry.last_focused_seq = next_window_focus_seq();
+                            Some(entry.to_tabs_payload(&lbl))
+                        } else {
+                            None
+                        };
+                        drop(map);
+                        st.record_window_stream(&lbl, host_id);
+                        let _ = win.set_title(resolved_title);
+                        if let Some(ref p) = payload {
+                            let _ = win.emit("stage-window-tabs-updated", p);
+                        }
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                        return Ok(false);
+                    }
+                    stale_to_close.push(lbl.clone());
+                    map.remove(&lbl);
+                }
+
+                if prefer_tabs {
+                    let append_lbl = map
+                        .iter()
+                        .filter(|(lbl, e)| {
+                            is_stage_remote_window_label(lbl)
+                                && !e.building
+                                && !e.dedicated_slot
+                                && app.get_webview_window(lbl).is_some()
+                        })
+                        .max_by_key(|(_, e)| e.last_focused_seq)
+                        .map(|(lbl, _)| lbl.clone());
+                    if let Some(lbl) = append_lbl
+                        && let Some(win) = app.get_webview_window(&lbl)
+                    {
+                        let payload = if let Some(entry) = map.get_mut(&lbl) {
+                            entry.tabs.push(StageTabEntry {
+                                host_id: host_id.to_owned(),
+                                target_id: target_id.to_owned(),
+                                title: resolved_title.to_owned(),
+                            });
+                            entry.active_index = entry.tabs.len() - 1;
+                            entry.sync_active_fields();
+                            entry.last_focused_seq = next_window_focus_seq();
+                            Some(entry.to_tabs_payload(&lbl))
+                        } else {
+                            None
+                        };
+                        drop(map);
+                        st.record_window_stream(&lbl, host_id);
+                        let _ = win.set_title(resolved_title);
+                        if let Some(ref p) = payload {
+                            let _ = win.emit("stage-window-tabs-updated", p);
+                        }
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                        return Ok(false);
+                    }
+                }
+            } else if let Some((existing_lbl, existing_entry)) = map
                 .iter()
                 .find(|(_, e)| {
-                    e.slot_key == slot_key
-                        || (e.host_id == host_id && e.target_id == target_id)
+                    e.dedicated_slot
+                        && (e.slot_key == slot_key
+                            || (e.host_id == host_id && e.target_id == target_id))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
             {
@@ -2120,7 +1362,7 @@ pub(crate) fn spawn_vm_remote_window(
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
-                    let _ = win.set_title(title);
+                    let _ = win.set_title(resolved_title);
                     let _ = win.show();
                     let _ = win.unminimize();
                     let _ = win.set_focus();
@@ -2129,72 +1371,24 @@ pub(crate) fn spawn_vm_remote_window(
                 stale_to_close.push(existing_lbl.clone());
                 map.remove(&existing_lbl);
             }
-            let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next_lbl = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
-            map.insert(
-                next_lbl.clone(),
-                StandaloneWindowBinding {
-                    slot_key,
-                    host_id: host_id.to_owned(),
-                    target_id: target_id.to_owned(),
-                    building: true,
-                },
-            );
-            next_lbl
-        };
+        }
         for stale_lbl in stale_to_close {
             if let Some(win) = app.get_webview_window(&stale_lbl) {
                 safely_close_webview_window(win);
             }
         }
-
-        let is_landscape = width >= height;
-        let (w, h) = if is_landscape {
-            (1200.0, 713.0)
-        } else {
-            (432.0, 820.0)
-        };
-        let query = if dedicated_slot {
-            format!(
-                "index.html?view=vm&hostId={}&targetId={}&dedicatedSlot=1",
-                percent_encode(host_id),
-                percent_encode(target_id),
-            )
-        } else {
-            format!(
-                "index.html?view=vm&hostId={}&targetId={}",
-                percent_encode(host_id),
-                percent_encode(target_id),
-            )
-        };
-        let builder = apply_windows_webview2_browser_args(
-            WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
-                .title(title)
-                .inner_size(w, h)
-                .min_inner_size(420.0, 360.0)
-                .resizable(true),
-        );
-        #[cfg(target_os = "macos")]
-        let builder = builder
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
-        let res = builder
-            .build()
-            .map(|win| {
-                attach_window_uipi_file_drop(&win);
-                true
-            })
-            .map_err(|e| e.to_string());
-        if let Ok(mut map) = st.standalone_windows.lock() {
-            if res.is_ok() {
-                if let Some(entry) = map.get_mut(&label) {
-                    entry.building = false;
-                }
-            } else {
-                map.remove(&label);
-            }
-        }
-        res
+        build_and_register_vm_remote_window(
+            app,
+            &st,
+            host_id,
+            target_id,
+            resolved_title,
+            width,
+            height,
+            dedicated_slot,
+            initial_position,
+        )?;
+        Ok(true)
     }
 }
 
@@ -2511,95 +1705,11 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
 
-    #[cfg(target_os = "windows")]
-    {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if raw_args.iter().any(|a| a == "--windows-service") {
-            win_service::run_windows_service_entry();
-            return;
-        }
-        if let Some(pos) = raw_args.iter().position(|a| a == "--uac-desktop-worker") {
-            let desk = raw_args
-                .get(pos + 1)
-                .map(String::as_str)
-                .unwrap_or("Winlogon");
-            let sup_pid = raw_args
-                .get(pos + 2)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            win_service::run_windows_uac_desktop_worker(desk, sup_pid);
-            return;
-        }
-        if raw_args.iter().any(|a| a == "--uac-helper") {
-            win_service::run_windows_uac_helper();
-            return;
-        }
-        if raw_args.iter().any(|a| a == "--ensure-windows-service") {
-            win_service::ensure_windows_uac_service_installed_and_running(None);
-            return;
-        }
-        if let Some(pos) = raw_args.iter().position(|a| a == "--apply-windows-core-ota") {
-            if let (Some(staged_s), Some(target_s), Some(ver_s)) = (
-                raw_args.get(pos + 1),
-                raw_args.get(pos + 2),
-                raw_args.get(pos + 3),
-            ) {
-                let code = ota_updater::run_elevated_windows_core_ota_helper(
-                    Path::new(staged_s),
-                    Path::new(target_s),
-                    ver_s,
-                );
-                std::process::exit(code);
-            }
-            std::process::exit(2);
-        }
-        if let Some(pos) = raw_args.iter().position(|a| a == "--install-windows-prelogin") {
-            if let Some(dir) = raw_args.get(pos + 1) {
-                let _ = win_service::apply_windows_prelogin_install_elevated(Path::new(dir));
-            }
-            return;
-        }
-        if raw_args.iter().any(|a| a == "--uninstall-windows-prelogin") {
-            let _ = win_service::apply_windows_prelogin_uninstall_elevated();
-            return;
-        }
-        if let Some(pos) = raw_args.iter().position(|a| a == "--provision-windows-vdd") {
-            let dir_s = raw_args.get(pos + 1).map(String::as_str).unwrap_or("");
-            let w = raw_args
-                .get(pos + 2)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1920);
-            let h = raw_args
-                .get(pos + 3)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1080);
-            let hz = raw_args
-                .get(pos + 4)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(60);
-            let count = raw_args
-                .get(pos + 5)
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
-            let code = i32::from(
-                win_vdd::handle_elevated_vdd_cli_provision(dir_s, w, h, hz, count).is_err(),
-            );
+    if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
+        if code != 0 {
             std::process::exit(code);
         }
-    }
-
-    ota_updater::cleanup_stale_old_executables();
-
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if let Some(pos) = raw_args.iter().position(|a| a == "--crash-watchdog") {
-            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2))
-                && let Ok(parent_pid) = pid_s.parse::<u32>() {
-                    kuku_proto::run_crash_watchdog_blocking(parent_pid, Path::new(dir_s));
-                }
-            return;
-        }
+        return;
     }
 
     #[cfg(not(mobile))]
@@ -2819,7 +1929,7 @@ pub fn run() {
             .try_state::<RemoteAppState>()
             .map(|st| st.data_dir.clone())
             .unwrap_or_else(resolve_remote_data_dir);
-        ota_updater::handle_kukuota_uri_request(&dir, request)
+        handle_kukuota_uri_request(&dir, request)
     });
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
@@ -2834,6 +1944,13 @@ pub fn run() {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::system_key_hook::on_window_focused(window.label());
                     }
+                    if is_stage_remote_window_label(window.label())
+                        && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                        && let Ok(mut wins) = st.standalone_windows.lock()
+                        && let Some(entry) = wins.get_mut(window.label())
+                    {
+                        entry.last_focused_seq = next_window_focus_seq();
+                    }
                 }
                 tauri::WindowEvent::Focused(false) => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
@@ -2846,6 +1963,8 @@ pub fn run() {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
                         crate::system_key_hook::clear_window_capture(window.label());
+                        #[cfg(target_os = "macos")]
+                        macos_clear_borderless_fullscreen(window);
                     }
                     if !desktop_tray::is_quitting() {
                         if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
@@ -2854,13 +1973,22 @@ pub fn run() {
                             return;
                         }
                         if window.label() == "main" {
-                            let has_tray = window
-                                .app_handle()
+                            let app_handle = window.app_handle();
+                            let has_active_stage_windows = app_handle
+                                .try_state::<RemoteAppState>()
+                                .and_then(|st| {
+                                    let mut map = st.standalone_windows.lock().ok()?;
+                                    map.retain(|lbl, e| {
+                                        e.building || app_handle.get_webview_window(lbl).is_some()
+                                    });
+                                    Some(map.values().any(|e| !e.tabs.is_empty()))
+                                })
+                                .unwrap_or(false);
+                            let has_tray = app_handle
                                 .tray_by_id(desktop_tray::MAIN_TRAY_ID)
                                 .is_some();
                             let should_hide_to_tray = has_tray
-                                && window
-                                    .app_handle()
+                                && app_handle
                                     .try_state::<RemoteAppState>()
                                     .map(|st| {
                                         #[cfg(feature = "role-agent")]
@@ -2874,25 +2002,28 @@ pub fn run() {
                                         }
                                     })
                                     .unwrap_or(true);
-                            if should_hide_to_tray {
+                            if has_active_stage_windows || should_hide_to_tray {
                                 api.prevent_close();
-                                if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
-                                {
-                                    st.detach_window_display_slots_async(window.app_handle(), "main");
+                                if let Some(st) = app_handle.try_state::<RemoteAppState>() {
+                                    st.detach_window_display_slots_async("main");
                                     if st.clear_window_stream("main", None).is_some() {
-                                        let _ = window
-                                            .app_handle()
-                                            .emit("navigate-main-section", "devices");
+                                        let _ = app_handle.emit("navigate-main-section", "devices");
                                     }
                                 }
                                 let _ = window.hide();
+                                let _ = app_handle.emit(
+                                    "main-window-visibility-changed",
+                                    serde_json::json!({ "visible": false }),
+                                );
+                                if has_active_stage_windows {
+                                    focus_most_recent_stage_window(app_handle);
+                                }
                             } else {
                                 desktop_tray::mark_quitting();
-                                if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
-                                {
+                                if let Some(st) = app_handle.try_state::<RemoteAppState>() {
                                     kuku_proto::mark_clean_process_exit(&st.data_dir);
                                 }
-                                window.app_handle().exit(0);
+                                app_handle.exit(0);
                             }
                             return;
                         }
@@ -2922,6 +2053,8 @@ pub fn run() {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
                         crate::system_key_hook::clear_window_capture(window.label());
+                        #[cfg(target_os = "macos")]
+                        macos_clear_borderless_fullscreen(window);
                     }
                     if window.label() == "crash-dialog" {
                         window.app_handle().exit(0);
@@ -2930,7 +2063,7 @@ pub fn run() {
                     } else if window.label() == "main"
                         && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
                     {
-                        st.detach_window_display_slots_async(window.app_handle(), "main");
+                        st.detach_window_display_slots_async("main");
                         st.clear_window_stream("main", None);
                     }
                 }
@@ -3035,6 +2168,11 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
+            mcp::sync_mcp_gateway_enabled_from_disk(&state.data_dir);
+            let tauri_ui_port: Arc<dyn ui_port::UiPort> = Arc::new(TauriUiPort {
+                app: app.handle().clone(),
+            });
+            state.set_ui_port(Arc::clone(&tauri_ui_port));
             commands::apply_effective_cloud_base_url(&state);
             if is_crash_dialog {
                 #[cfg(not(mobile))]
@@ -3178,7 +2316,7 @@ pub fn run() {
                 let _ = auth_pending_app.emit("remote-auth-pending", &notice);
             }));
             #[cfg(feature = "role-agent")]
-            state.agent_backend.attach_app_handle(app.handle().clone());
+            state.agent_backend.attach_ui_port(tauri_ui_port);
 
             if !cli_pkgs.is_empty()
                 && let Ok(mut q) = state.pending_packages.lock() {
@@ -3250,6 +2388,10 @@ pub fn run() {
             if !cli_loginwindow_agent {
                 desktop_tray::setup_desktop_tray(app.handle());
                 desktop_tray::refresh_desktop_tray_and_guard(app.handle());
+                if let Some(st) = app.try_state::<RemoteAppState>() {
+                    let boot_prefs = load_ui_preferences(&st.data_dir);
+                    boss_key::init(app.handle(), &boot_prefs);
+                }
             }
             #[cfg(not(mobile))]
             if !cli_loginwindow_agent {
@@ -3367,7 +2509,14 @@ pub fn run() {
                                     }
                                 }
                             }
-                            desktop_tray::show_main_window(&watcher_app, None);
+                            if boss_key::is_boss_hidden() {
+                                let app_for_main = watcher_app.clone();
+                                let _ = watcher_app.run_on_main_thread(move || {
+                                    boss_key::exit_boss_mode(&app_for_main);
+                                });
+                            } else {
+                                desktop_tray::show_main_window(&watcher_app, None);
+                            }
                         }
                     }
                     if tick.is_multiple_of(4) {
@@ -3441,6 +2590,10 @@ pub fn run() {
             commands::clear_diagnostic_logs,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
+            commands::get_boss_key_status,
+            commands::set_boss_key_recording,
+            commands::trigger_boss_key,
+            commands::update_p2p_port_settings,
             commands::get_network_proxy_settings,
             commands::set_network_proxy_settings,
             commands::test_network_proxy,
@@ -3544,6 +2697,7 @@ pub fn run() {
             commands::set_native_system_key_capture,
             commands::set_native_trackpad_capture,
             commands::set_window_fullscreen,
+            commands::get_window_fullscreen,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
@@ -3583,6 +2737,18 @@ pub fn run() {
             commands::open_standalone_remote_window,
             commands::open_settings_window,
             commands::open_vm_remote_window,
+            commands::get_stage_window_tabs,
+            commands::list_open_stage_windows,
+            commands::activate_stage_window_tab,
+            commands::update_stage_window_tab_target,
+            commands::reorder_stage_window_tab,
+            commands::close_stage_window_tab,
+            commands::detach_stage_tab_to_window,
+            commands::merge_stage_tab_into_window,
+            commands::merge_all_stage_windows_into_current,
+            commands::probe_stage_tab_drop_target,
+            commands::cancel_stage_tab_drag,
+            commands::complete_stage_tab_drop,
             commands::close_current_remote_window,
             commands::list_builtin_keymap_presets,
             commands::get_builtin_keymap_profile,
@@ -3594,6 +2760,9 @@ pub fn run() {
             commands::resume_agent_hosting,
             commands::set_agent_host_preferences,
             commands::show_main_app_window,
+            commands::hide_main_app_window,
+            commands::toggle_main_app_window,
+            commands::is_main_window_visible,
             commands::set_host_guard_collapsed,
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
@@ -3651,8 +2820,21 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = &event {
-            desktop_tray::show_main_window(app_handle, None);
+        match &event {
+            tauri::RunEvent::Reopen { .. } => {
+                if boss_key::is_boss_hidden() {
+                    boss_key::exit_boss_mode(app_handle);
+                } else {
+                    desktop_tray::show_main_window(app_handle, None);
+                }
+            }
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Focused(true),
+                ..
+            } if boss_key::is_boss_hidden() => {
+                boss_key::exit_boss_mode(app_handle);
+            }
+            _ => {}
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
@@ -3798,7 +2980,7 @@ mod tests {
             peer_code: Some(peer_code.clone()),
             host_identity_pubkey_hex: None,
             sealed_session_pin: Some(staged),
-            expires_at_ms: now_epoch_ms().saturating_add(AUTHORIZED_SESSION_LEASE_TTL_MS),
+            expires_at_ms: kuku_remote::now_epoch_ms().saturating_add(AUTHORIZED_SESSION_LEASE_TTL_MS),
         };
         st.authorized_leases
             .write()
@@ -3922,6 +3104,286 @@ mod tests {
 
         st.untrack_created_virtual_display("host-b", "all");
         assert!(st.take_created_virtual_displays_for_host("host-b").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_stage_binding(tabs: Vec<(&str, &str, &str)>, active_index: usize) -> StandaloneWindowBinding {
+        let mut binding = StandaloneWindowBinding {
+            slot_key: String::new(),
+            host_id: String::new(),
+            target_id: String::new(),
+            tabs: tabs
+                .into_iter()
+                .map(|(h, t, title)| StageTabEntry {
+                    host_id: h.to_owned(),
+                    target_id: t.to_owned(),
+                    title: title.to_owned(),
+                })
+                .collect(),
+            active_index,
+            dedicated_slot: false,
+            last_focused_seq: 1,
+            building: false,
+        };
+        binding.sync_active_fields();
+        binding
+    }
+
+    #[test]
+    fn stage_tab_ipc_structs_serialize_with_exact_camel_case_contract() {
+        let payload = StageWindowTabsPayload {
+            window_label: "remote-vm-a-1".to_owned(),
+            tabs: vec![StageTabEntry {
+                host_id: "h1".to_owned(),
+                target_id: "t1".to_owned(),
+                title: "Desktop 1".to_owned(),
+            }],
+            active_index: 0,
+            dedicated_slot: false,
+        };
+        let v = serde_json::to_value(&payload).expect("serialize tabs payload");
+        assert_eq!(v["windowLabel"], "remote-vm-a-1");
+        assert_eq!(v["activeIndex"], 0);
+        assert_eq!(v["dedicatedSlot"], false);
+        assert_eq!(v["tabs"][0]["hostId"], "h1");
+        assert_eq!(v["tabs"][0]["targetId"], "t1");
+        assert_eq!(v["tabs"][0]["title"], "Desktop 1");
+
+        let summary = StageWindowSummary {
+            window_label: "remote-vm-a-1".to_owned(),
+            active_host_id: "h1".to_owned(),
+            active_title: "Desktop 1".to_owned(),
+            tabs: payload.tabs.clone(),
+            dedicated_slot: false,
+        };
+        let sv = serde_json::to_value(&summary).expect("serialize summary");
+        assert_eq!(sv["windowLabel"], "remote-vm-a-1");
+        assert_eq!(sv["activeHostId"], "h1");
+        assert_eq!(sv["activeTitle"], "Desktop 1");
+        assert_eq!(sv["dedicatedSlot"], false);
+
+        let probe = StageTabDropProbeResult {
+            target_window_label: Some("remote-vm-b-2".to_owned()),
+            target_window_title: Some("Win 2".to_owned()),
+            insert_index: Some(1),
+            can_detach: true,
+        };
+        let pv = serde_json::to_value(&probe).expect("serialize probe");
+        assert_eq!(pv["targetWindowLabel"], "remote-vm-b-2");
+        assert_eq!(pv["targetWindowTitle"], "Win 2");
+        assert_eq!(pv["insertIndex"], 1);
+        assert_eq!(pv["canDetach"], true);
+
+        let action = StageTabDropActionResult {
+            action: "merged".to_owned(),
+            target_window_label: Some("remote-vm-b-2".to_owned()),
+        };
+        let av = serde_json::to_value(&action).expect("serialize action");
+        assert_eq!(av["action"], "merged");
+        assert_eq!(av["targetWindowLabel"], "remote-vm-b-2");
+
+        let hover = StageTabMergeHoverEvent {
+            active: true,
+            source_window_label: Some("remote-vm-a-1".to_owned()),
+            host_id: Some("h1".to_owned()),
+            title: Some("Desktop 1".to_owned()),
+            insert_index: Some(2),
+        };
+        let hv = serde_json::to_value(&hover).expect("serialize hover");
+        assert_eq!(hv["active"], true);
+        assert_eq!(hv["sourceWindowLabel"], "remote-vm-a-1");
+        assert_eq!(hv["hostId"], "h1");
+        assert_eq!(hv["insertIndex"], 2);
+    }
+
+    #[test]
+    fn stage_tab_activate_update_reorder_and_close_preserve_active_tab_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-stage-tabs-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let st = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        {
+            let mut wins = st.standalone_windows.lock().unwrap();
+            wins.insert(
+                "remote-vm-win1".to_owned(),
+                make_stage_binding(
+                    vec![
+                        ("host-1", "disp-1", "Alpha"),
+                        ("host-2", "disp-2", "Beta"),
+                        ("host-3", "disp-3", "Gamma"),
+                    ],
+                    1,
+                ),
+            );
+        }
+
+        // Reorder: move index 0 -> 2 while index 1 ("Beta") is active; active becomes index 0.
+        let (reordered, title) = st
+            .reorder_stage_tab_in_state("remote-vm-win1", 0, 2)
+            .expect("reorder");
+        assert_eq!(title, "Beta");
+        assert_eq!(reordered.active_index, 0);
+        assert_eq!(
+            reordered.tabs.iter().map(|t| t.host_id.as_str()).collect::<Vec<_>>(),
+            vec!["host-2", "host-3", "host-1"]
+        );
+
+        // Reorder active tab 0 -> 1; active follows to index 1.
+        let (reordered2, title2) = st
+            .reorder_stage_tab_in_state("remote-vm-win1", 0, 1)
+            .expect("reorder active");
+        assert_eq!(title2, "Beta");
+        assert_eq!(reordered2.active_index, 1);
+        assert_eq!(
+            reordered2.tabs.iter().map(|t| t.host_id.as_str()).collect::<Vec<_>>(),
+            vec!["host-3", "host-2", "host-1"]
+        );
+
+        // Activate host-1 ("Gamma" / "Alpha").
+        let (activated, act_title, act_host) = st
+            .activate_stage_tab_in_state("remote-vm-win1", "host-1", "disp-1", 42)
+            .expect("activate");
+        assert_eq!(act_host, "host-1");
+        assert_eq!(act_title, "Alpha");
+        assert_eq!(activated.active_index, 2);
+
+        // Update target + title on host-1.
+        let (updated, upd_title) = st
+            .update_stage_tab_target_in_state("remote-vm-win1", "host-1", "vdd-9", Some("Alpha 4K"))
+            .expect("update target");
+        assert_eq!(upd_title, "Alpha 4K");
+        assert_eq!(updated.tabs[2].target_id, "vdd-9");
+
+        // Close non-active tab before active (host-3 at index 0); active shifts from 2 -> 1.
+        let rem1 = st
+            .remove_stage_tab_in_state("remote-vm-win1", "host-3", None)
+            .expect("remove host-3")
+            .expect("tab existed");
+        assert_eq!(rem1.remaining_count, 2);
+        let (next_p, next_title, next_host) = rem1.next_payload.expect("remaining payload");
+        assert_eq!(next_p.active_index, 1);
+        assert_eq!(next_title, "Alpha 4K");
+        assert_eq!(next_host, "host-1");
+
+        // Close active tab (host-1 at index 1); active clamps to 0 ("host-2").
+        let rem2 = st
+            .remove_stage_tab_in_state("remote-vm-win1", "host-1", None)
+            .expect("remove host-1")
+            .expect("tab existed");
+        assert_eq!(rem2.remaining_count, 1);
+        let (next_p2, next_title2, next_host2) = rem2.next_payload.expect("remaining payload");
+        assert_eq!(next_p2.active_index, 0);
+        assert_eq!(next_title2, "Beta");
+        assert_eq!(next_host2, "host-2");
+
+        // Attempting to remove last tab returns remaining_count == 0 without dropping entry yet.
+        let rem_last = st
+            .remove_stage_tab_in_state("remote-vm-win1", "host-2", None)
+            .expect("remove last")
+            .expect("last tab");
+        assert_eq!(rem_last.remaining_count, 0);
+        assert!(rem_last.next_payload.is_none());
+        assert!(st.standalone_windows.lock().unwrap().contains_key("remote-vm-win1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_tab_transfer_and_merge_all_remove_emptied_sources_without_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-stage-merge-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let st = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        {
+            let mut wins = st.standalone_windows.lock().unwrap();
+            let mut w1 = make_stage_binding(vec![("host-a", "t-a", "Host A")], 0);
+            w1.last_focused_seq = 10;
+            let mut w2 = make_stage_binding(
+                vec![("host-b", "t-b", "Host B"), ("host-c", "t-c", "Host C")],
+                0,
+            );
+            w2.last_focused_seq = 20;
+            let mut w3_dedicated = make_stage_binding(vec![("host-d", "t-d", "Dedicated D")], 0);
+            w3_dedicated.dedicated_slot = true;
+            w3_dedicated.last_focused_seq = 30;
+            wins.insert("remote-vm-1".to_owned(), w1);
+            wins.insert("remote-vm-2".to_owned(), w2);
+            wins.insert("remote-vm-3-ded".to_owned(), w3_dedicated);
+        }
+
+        // Transferring the only tab from remote-vm-1 into remote-vm-2 at insert_index=1 removes
+        // remote-vm-1 from standalone_windows so its subsequent OS window close NEVER disconnects host-a!
+        let outcome = st
+            .transfer_stage_tab_in_state("remote-vm-1", "host-a", None, "remote-vm-2", Some(1), 50)
+            .expect("transfer ok")
+            .expect("transfer outcome");
+        assert!(outcome.src_emptied);
+        assert!(outcome.src_payload.is_none());
+        assert_eq!(outcome.dst_payload.active_index, 1);
+        assert_eq!(
+            outcome
+                .dst_payload
+                .tabs
+                .iter()
+                .map(|t| t.host_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["host-b", "host-a", "host-c"]
+        );
+        {
+            let wins = st.standalone_windows.lock().unwrap();
+            assert!(!wins.contains_key("remote-vm-1"));
+            let w2 = wins.get("remote-vm-2").expect("w2 remains");
+            assert_eq!(w2.host_id, "host-a");
+            assert_eq!(w2.last_focused_seq, 50);
+            // Dedicated window cannot be a merge target.
+            drop(wins);
+            let denied = st
+                .transfer_stage_tab_in_state(
+                    "remote-vm-2",
+                    "host-a",
+                    None,
+                    "remote-vm-3-ded",
+                    None,
+                    60,
+                )
+                .expect("transfer check");
+            assert!(denied.is_none());
+        }
+
+        // Merge all non-dedicated stage windows into a new window remote-vm-4.
+        {
+            let mut wins = st.standalone_windows.lock().unwrap();
+            let mut w4 = make_stage_binding(
+                vec![("host-x", "t-x", "Host X"), ("host-b", "t-b", "Host B Dup")],
+                0,
+            );
+            w4.last_focused_seq = 70;
+            wins.insert("remote-vm-4".to_owned(), w4);
+        }
+        let merged = st
+            .merge_all_stage_windows_in_state("remote-vm-4", 80, |_| true)
+            .expect("merge all");
+        assert_eq!(merged.sources.len(), 1);
+        assert_eq!(merged.sources[0].0, "remote-vm-2");
+        assert_eq!(merged.dst_payload.active_index, 0);
+        assert_eq!(
+            merged
+                .dst_payload
+                .tabs
+                .iter()
+                .map(|t| t.host_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["host-x", "host-b", "host-a", "host-c"]
+        );
+        let wins = st.standalone_windows.lock().unwrap();
+        assert!(!wins.contains_key("remote-vm-2"));
+        assert!(wins.contains_key("remote-vm-3-ded"), "dedicated window stays independent");
+        assert!(wins.contains_key("remote-vm-4"));
 
         let _ = fs::remove_dir_all(&dir);
     }

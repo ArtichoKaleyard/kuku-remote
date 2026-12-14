@@ -25,6 +25,10 @@ use kuku_proto::{CursorShapeKind, NavActionCode};
 /// (`"全部显示器合并同屏"`, `Issue #3-3 Mode B`).
 pub const ALL_MONITORS_TARGET_ID: &str = "desktop-all";
 
+/// Marker `dwExtraInfo` value stamped onto self-injected `SendInput` events so the Windows
+/// low-level keyboard hook (`system_key_hook`) ignores our own synthetic keys.
+pub const KUKU_SYNTHETIC_WIN_EXTRA_INFO: usize = 0x4B55_4B55;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DesktopMonitorInfo {
     pub id: String,
@@ -145,7 +149,7 @@ pub fn compute_all_monitors_canvas_dims(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
-pub(crate) struct MonitorRgbaSource<'a> {
+pub struct MonitorRgbaSource<'a> {
     pub monitor: &'a DesktopMonitorInfo,
     pub src_w: u32,
     pub src_h: u32,
@@ -156,7 +160,7 @@ pub(crate) struct MonitorRgbaSource<'a> {
 /// desktop RGBA8888 canvas according to each monitor's placement inside `virtual_bounds`
 /// (including negative `origin_x` / `origin_y` left/top secondary monitors and mixed-DPI setups).
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
-pub(crate) fn composite_monitors_into_rgba_canvas(
+pub fn composite_monitors_into_rgba_canvas(
     virtual_bounds: &DesktopMonitorInfo,
     canvas_w: u32,
     canvas_h: u32,
@@ -525,7 +529,7 @@ pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
 /// exist, we classify strictly on the crisp glyph silhouette (`alpha >= 128`), falling back to
 /// `alpha >= 24` only for translucent-only cursors.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn build_argb_cursor_visibility_mask(color_px: &[u32]) -> Vec<bool> {
+pub fn build_argb_cursor_visibility_mask(color_px: &[u32]) -> Vec<bool> {
     let has_opaque = color_px.iter().any(|&p| (p >> 24) >= 128);
     let threshold = if has_opaque { 128u32 } else { 24u32 };
     color_px.iter().map(|&p| (p >> 24) >= threshold).collect()
@@ -535,7 +539,7 @@ pub(crate) fn build_argb_cursor_visibility_mask(color_px: &[u32]) -> Vec<bool> {
 /// host capture state.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WinCursorPollAction {
+pub enum WinCursorPollAction {
     /// Host video stream already embeds a visible OS cursor; controller should hide its local cursor.
     EmbeddedInVideo,
     /// Host explicitly has no cursor handle (`SetCursor(NULL)`).
@@ -553,7 +557,7 @@ pub(crate) enum WinCursorPollAction {
 ///   baking a cursor into the captured video (`!cursor_showing || !capture_embedded_cursor || host_cloaked`),
 ///   we must classify `ci.h_cursor` normally.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn resolve_win_cursor_poll_action(
+pub fn resolve_win_cursor_poll_action(
     cursor_flags: u32,
     has_hcursor: bool,
     want_video_cursor: bool,
@@ -579,7 +583,7 @@ pub(crate) fn resolve_win_cursor_poll_action(
 /// `EwResize`/`NsResize`/`NwseResize`/`NeswResize` for splitters/handles, `Crosshair`, `Pointer`,
 /// `Grab`, or `Default`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn classify_custom_cursor_mask(
+pub fn classify_custom_cursor_mask(
     w: i32,
     h: i32,
     hx: i32,
@@ -1401,21 +1405,21 @@ struct ClipboardSeqTimestampState {
 static CLIPBOARD_SEQ_TS_STATE: std::sync::OnceLock<std::sync::Mutex<ClipboardSeqTimestampState>> =
     std::sync::OnceLock::new();
 
-pub(crate) fn now_clipboard_epoch_ms() -> u64 {
+pub fn now_clipboard_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-pub(crate) fn clipboard_age_ms(updated_at_ms: u64) -> Option<u64> {
+pub fn clipboard_age_ms(updated_at_ms: u64) -> Option<u64> {
     (updated_at_ms > 0).then(|| now_clipboard_epoch_ms().saturating_sub(updated_at_ms))
 }
 
 /// Observes the OS clipboard sequence counter without reading clipboard payload data.
 /// The first boot observation seeds `last_observed_seq` with `updated_at_ms = 0` so pre-existing
 /// stale clipboard contents are never misreported as freshly copied at process startup.
-pub(crate) fn observe_clipboard_seq(seq: u64) -> u64 {
+pub fn observe_clipboard_seq(seq: u64) -> u64 {
     if seq == 0 {
         return 0;
     }
@@ -1436,7 +1440,7 @@ pub(crate) fn observe_clipboard_seq(seq: u64) -> u64 {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn stamp_clipboard_write_seq(seq: u64, updated_at_ms: u64) {
+pub fn stamp_clipboard_write_seq(seq: u64, updated_at_ms: u64) {
     if seq == 0 {
         return;
     }
@@ -1470,7 +1474,7 @@ pub struct LocalDropTargetHint {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
-pub(crate) fn build_clipboard_file_entries(
+pub fn build_clipboard_file_entries(
     raw_paths: &[String],
     max_entries: usize,
 ) -> Vec<LocalClipboardFileEntry> {
@@ -1507,7 +1511,7 @@ pub(crate) fn build_clipboard_file_entries(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn percent_decode_uri_path(raw: &str) -> String {
+pub fn percent_decode_uri_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1554,7 +1558,7 @@ fn test_clipboard_store() -> &'static std::sync::Mutex<TestClipboardSlot> {
 }
 
 #[cfg(test)]
-pub(crate) fn test_clipboard_get() -> Result<String, String> {
+pub fn test_clipboard_get() -> Result<String, String> {
     let g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1565,7 +1569,7 @@ pub(crate) fn test_clipboard_get() -> Result<String, String> {
 }
 
 #[cfg(test)]
-pub(crate) fn test_clipboard_set(text: &str) -> Result<(), String> {
+pub fn test_clipboard_set(text: &str) -> Result<(), String> {
     let mut g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1581,7 +1585,7 @@ pub(crate) fn test_clipboard_set(text: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
+pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
     let g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1621,7 +1625,7 @@ pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String
 }
 
 #[cfg(test)]
-pub(crate) fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> {
+pub fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> {
     let mut g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1641,7 +1645,7 @@ pub(crate) fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> 
 }
 
 #[cfg(all(test, feature = "role-agent"))]
-pub(crate) fn set_test_clipboard_forced_error(err: Option<String>) {
+pub fn set_test_clipboard_forced_error(err: Option<String>) {
     let mut g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1655,7 +1659,7 @@ mod platform;
 
 #[cfg(target_os = "windows")]
 #[path = "desktop_host_windows.rs"]
-pub(crate) mod platform;
+pub mod platform;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[path = "desktop_host_linux.rs"]
@@ -1671,12 +1675,207 @@ pub use platform::{
     release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
     request_permission, resolve_drop_target_at, restore_all_display_resolutions, send_key_combo,
     set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
-    set_host_cursor_hidden, set_max_height, set_monitor_display_resolution, set_privacy_blackout,
+    set_max_height, set_monitor_display_resolution,
     start_native_outbound_file_drag, startup_recover_host_cursor_cloak, stop_capture,
     supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio, take_captured_h264,
     take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
     virtual_display_host_status, wake_capture, write_local_clipboard_files,
 };
+
+/// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
+/// opening System Settings; no-op on non-macOS platforms.
+pub fn request_screen_capture_tcc_once() {
+    #[cfg(target_os = "macos")]
+    {
+        platform::request_screen_capture_tcc_once();
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CursorCloakReasons {
+    explicit: bool,
+    blackout: bool,
+    effective_applied: bool,
+}
+
+impl CursorCloakReasons {
+    #[inline]
+    fn want(self) -> bool {
+        self.explicit || self.blackout
+    }
+
+    #[cfg(test)]
+    fn apply_with<F>(
+        &mut self,
+        op: CursorCloakOp,
+        target_id: &str,
+        mut apply_platform: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str, bool) -> Result<(), String>,
+    {
+        match op {
+            CursorCloakOp::Explicit(hidden) => {
+                if target_id.eq_ignore_ascii_case("all") && !hidden {
+                    self.explicit = false;
+                    self.blackout = false;
+                    let res = apply_platform("all", false);
+                    if res.is_ok() {
+                        self.effective_applied = false;
+                    }
+                    return res;
+                }
+                if hidden {
+                    let prev_explicit = self.explicit;
+                    self.explicit = true;
+                    match apply_platform(target_id, true) {
+                        Ok(()) => {
+                            self.effective_applied = true;
+                            Ok(())
+                        }
+                        Err(e) => {
+                            self.explicit = prev_explicit;
+                            Err(e)
+                        }
+                    }
+                } else {
+                    // Explicit user request to unhide overrides active blackout cloak for this
+                    // session while leaving blackout itself active.
+                    self.explicit = false;
+                    self.blackout = false;
+                    let res = apply_platform(target_id, false);
+                    if res.is_ok() {
+                        self.effective_applied = false;
+                    }
+                    res
+                }
+            }
+            CursorCloakOp::Blackout(enabled) => {
+                let prev_blackout = self.blackout;
+                self.blackout = enabled;
+                let want = self.want();
+                if want != self.effective_applied {
+                    match apply_platform("all", want) {
+                        Ok(()) => {
+                            self.effective_applied = want;
+                        }
+                        Err(_) if enabled && !self.effective_applied => {
+                            self.blackout = prev_blackout;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok(())
+            }
+            CursorCloakOp::ForceClearAll => {
+                self.explicit = false;
+                self.blackout = false;
+                let _ = apply_platform("all", false);
+                self.effective_applied = false;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorCloakOp {
+    Explicit(bool),
+    Blackout(bool),
+    ForceClearAll,
+}
+
+static CURSOR_CLOAK_REASONS: std::sync::OnceLock<std::sync::Mutex<CursorCloakReasons>> =
+    std::sync::OnceLock::new();
+
+fn cursor_cloak_reasons() -> &'static std::sync::Mutex<CursorCloakReasons> {
+    CURSOR_CLOAK_REASONS.get_or_init(|| std::sync::Mutex::new(CursorCloakReasons::default()))
+}
+
+pub fn set_host_cursor_hidden(target_id: &str, hidden: bool) -> Result<(), String> {
+    let mut state = cursor_cloak_reasons()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if target_id.eq_ignore_ascii_case("all") && !hidden {
+        state.explicit = false;
+        state.blackout = false;
+        let res = platform::set_host_cursor_hidden("all", false);
+        if res.is_ok() {
+            state.effective_applied = false;
+        }
+        return res;
+    }
+    if hidden {
+        let prev_explicit = state.explicit;
+        state.explicit = true;
+        match platform::set_host_cursor_hidden(target_id, true) {
+            Ok(()) => {
+                state.effective_applied = true;
+                Ok(())
+            }
+            Err(e) => {
+                state.explicit = prev_explicit;
+                Err(e)
+            }
+        }
+    } else {
+        // Explicit user request to unhide reveals the host cursor even when blackout is active,
+        // without turning off blackout itself.
+        state.explicit = false;
+        state.blackout = false;
+        let res = platform::set_host_cursor_hidden(target_id, false);
+        if res.is_ok() {
+            state.effective_applied = false;
+        }
+        res
+    }
+}
+
+pub(crate) fn set_blackout_cursor_cloak(enabled: bool) {
+    let mut state = cursor_cloak_reasons()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_blackout = state.blackout;
+    state.blackout = enabled;
+    let want = state.want();
+    if want != state.effective_applied {
+        match platform::set_host_cursor_hidden("all", want) {
+            Ok(()) => {
+                state.effective_applied = want;
+            }
+            Err(_) if enabled && !state.effective_applied => {
+                state.blackout = prev_blackout;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn force_clear_all_cursor_cloak() {
+    let mut state = cursor_cloak_reasons()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.explicit = false;
+    state.blackout = false;
+    let _ = platform::set_host_cursor_hidden("all", false);
+    state.effective_applied = false;
+}
+
+pub fn set_privacy_blackout(enabled: bool) {
+    platform::set_privacy_blackout(enabled);
+    #[cfg(target_os = "windows")]
+    if !enabled {
+        // Windows blackout enable transitions cloak asynchronously inside the curtain thread once
+        // affinity is verified (avoiding races on RDP/unsupported hosts); disable is immediate.
+        set_blackout_cursor_cloak(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        set_blackout_cursor_cloak(enabled);
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub use platform::sync_controller_app_nap_keepawake;
@@ -2407,5 +2606,88 @@ mod tests {
         // Explicit write stamp preserves exact timestamp
         stamp_clipboard_write_seq(202, ts - 12_000);
         assert_eq!(observe_clipboard_seq(202), ts - 12_000);
+    }
+
+    #[test]
+    fn cursor_cloak_dual_reason_state_machine_covers_blackout_explicit_override_and_force_clear() {
+        let mut state = CursorCloakReasons::default();
+        let calls = std::cell::RefCell::new(Vec::<(String, bool)>::new());
+        let mut rec = |tid: &str, h: bool| -> Result<(), String> {
+            calls.borrow_mut().push((tid.to_owned(), h));
+            Ok(())
+        };
+
+        // 1. Blackout ON -> cursor hidden; Blackout OFF -> cursor restored.
+        state
+            .apply_with(CursorCloakOp::Blackout(true), "all", &mut rec)
+            .unwrap();
+        assert!(state.blackout && !state.explicit && state.effective_applied);
+        state
+            .apply_with(CursorCloakOp::Blackout(false), "all", &mut rec)
+            .unwrap();
+        assert!(!state.blackout && !state.explicit && !state.effective_applied);
+        assert_eq!(
+            *calls.borrow(),
+            vec![("all".to_owned(), true), ("all".to_owned(), false)]
+        );
+        calls.borrow_mut().clear();
+
+        // 2. Explicit ON -> Blackout ON -> Blackout OFF keeps cursor hidden -> Explicit OFF restores.
+        state
+            .apply_with(CursorCloakOp::Explicit(true), "display-0", &mut rec)
+            .unwrap();
+        state
+            .apply_with(CursorCloakOp::Blackout(true), "all", &mut rec)
+            .unwrap();
+        state
+            .apply_with(CursorCloakOp::Blackout(false), "all", &mut rec)
+            .unwrap();
+        assert!(state.explicit && !state.blackout && state.effective_applied);
+        assert_eq!(*calls.borrow(), vec![("display-0".to_owned(), true)]);
+        state
+            .apply_with(CursorCloakOp::Explicit(false), "display-0", &mut rec)
+            .unwrap();
+        assert!(!state.explicit && !state.effective_applied);
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                ("display-0".to_owned(), true),
+                ("display-0".to_owned(), false)
+            ]
+        );
+        calls.borrow_mut().clear();
+
+        // 3. Blackout ON -> Explicit OFF (user override) reveals immediately -> Blackout OFF no-op.
+        state
+            .apply_with(CursorCloakOp::Blackout(true), "all", &mut rec)
+            .unwrap();
+        state
+            .apply_with(CursorCloakOp::Explicit(false), "display-0", &mut rec)
+            .unwrap();
+        assert!(!state.explicit && !state.blackout && !state.effective_applied);
+        state
+            .apply_with(CursorCloakOp::Blackout(false), "all", &mut rec)
+            .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            vec![("all".to_owned(), true), ("display-0".to_owned(), false)]
+        );
+        calls.borrow_mut().clear();
+
+        // 4. Both active -> ForceClearAll ("all", false / local emergency hotkey) clears both.
+        state
+            .apply_with(CursorCloakOp::Explicit(true), "display-0", &mut rec)
+            .unwrap();
+        state
+            .apply_with(CursorCloakOp::Blackout(true), "all", &mut rec)
+            .unwrap();
+        state
+            .apply_with(CursorCloakOp::ForceClearAll, "all", &mut rec)
+            .unwrap();
+        assert!(!state.explicit && !state.blackout && !state.effective_applied);
+        assert_eq!(
+            *calls.borrow(),
+            vec![("display-0".to_owned(), true), ("all".to_owned(), false)]
+        );
     }
 }

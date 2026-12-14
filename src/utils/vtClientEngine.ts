@@ -233,6 +233,22 @@ export class VtClientEngine {
       return next;
     };
 
+    // When shrinking, discard unused rows below the prompt first. Move any
+    // remaining overflow into history instead of cutting off the live cursor.
+    const primaryRow = this.inAltScreen ? this.savedPrimaryCursor.row : this.cursorRow;
+    const shift = Math.max(0, primaryRow + 1 - r);
+    if (shift > 0) {
+      this.scrollback.push(...this.primaryGrid.splice(0, shift));
+      if (this.scrollback.length > this.maxScrollback) {
+        this.scrollback.splice(0, this.scrollback.length - this.maxScrollback);
+      }
+      if (this.inAltScreen) {
+        this.savedPrimaryCursor.row -= shift;
+      } else {
+        this.cursorRow -= shift;
+        this.savedCursor.row = Math.max(0, this.savedCursor.row - shift);
+      }
+    }
     this.primaryGrid = resizeGrid(this.primaryGrid);
     this.altGrid = resizeGrid(this.altGrid);
     this.cols = c;

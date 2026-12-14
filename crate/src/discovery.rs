@@ -2320,6 +2320,25 @@ pub fn compute_local_nic_fingerprint(local_addrs: &[String]) -> u64 {
     hash
 }
 
+/// Returns the current local NIC IPv4/IPv6 fingerprint hash, cached for 5s to avoid
+/// repeating OS interface enumeration during NAT/hairpin cache lookups.
+pub fn cached_or_compute_local_nic_hash() -> u64 {
+    static NIC_HASH_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<(u64, Instant)>>> =
+        std::sync::OnceLock::new();
+    let lock = NIC_HASH_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some((cached_hash, ts)) = *guard
+        && ts.elapsed() < Duration::from_secs(5)
+    {
+        return cached_hash;
+    }
+    let fresh = compute_local_nic_fingerprint(&detect_local_lan_ips(0));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((fresh, Instant::now()));
+    }
+    fresh
+}
+
 /// Returns true when `ip` is a routable Global Unicast IPv6 (`2000::/3`, excluding documentation
 /// `2001:db8::/32` and legacy 6to4/Teredo tunnels) or Unique Local IPv6 (`fc00::/7` virtual mesh ULA).
 pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {

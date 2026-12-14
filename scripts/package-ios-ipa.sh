@@ -90,11 +90,14 @@ if strings "$APP_DIR/KuKu Remote" | grep -Fq "tauri ios dev --host"; then
 fi
 
 echo "==> Compiling LaunchScreen.storyboardc & Assets.car..."
-APP_VER="$(cat "$ROOT_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.1.0.0001")"
+APP_VER="$(cat "$ROOT_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.1.0.001")"
 SHORT_VER="$(echo "$APP_VER" | awk -F. '{print $1"."$2"."$3}')"
+MAJ_RAW="$(echo "$APP_VER" | awk -F. '{print $1}')"
+MIN_RAW="$(echo "$APP_VER" | awk -F. '{print $2}')"
+PAT_RAW="$(echo "$APP_VER" | awk -F. '{print $3}')"
 BUILD_NUM_RAW="$(echo "$APP_VER" | awk -F. '{print $4}')"
-if [[ "$BUILD_NUM_RAW" =~ ^[0-9]+$ ]]; then
-  BUILD_CODE="$((1000 + 10#$BUILD_NUM_RAW))"
+if [[ "$MAJ_RAW" =~ ^[0-9]+$ && "$MIN_RAW" =~ ^[0-9]+$ && "$PAT_RAW" =~ ^[0-9]+$ && "$BUILD_NUM_RAW" =~ ^[0-9]+$ ]]; then
+  BUILD_CODE="$((((10#$MAJ_RAW * 100 + 10#$MIN_RAW) * 100 + 10#$PAT_RAW) * 10000 + 10#$BUILD_NUM_RAW))"
 else
   BUILD_CODE="1001"
 fi

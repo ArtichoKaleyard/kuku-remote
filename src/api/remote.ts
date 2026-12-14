@@ -5,6 +5,7 @@ import type {
   AccountSessionView,
   AgentHostStatusView,
   AnonymousCrashReportResponse,
+  BossKeyStatusView,
   BuildFlavorInfo,
   BuiltinKeymapSummary,
   CloudFeedbackFollowUpRequest,
@@ -13,6 +14,7 @@ import type {
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
   CloudFeedbackSubmitResponse,
+  ConnectionRouteMode,
   DiagnosticLogSnapshot,
   ConnectedHostView,
   CreatedShortcutArtifact,
@@ -38,6 +40,7 @@ import type {
   RelayConnectionMode,
   RelayLinkMode,
   PublicChangelogEntry,
+  RelayTransportMode,
   RemoteActiveDragBundle,
   RemoteAppEntry,
   RemoteAppLaunchUri,
@@ -52,6 +55,10 @@ import type {
   ResolvedRemoteDropTarget,
   SavedHostBookmark,
   SelfHostedRelayNode,
+  StageTabDropActionResult,
+  StageTabDropProbeResult,
+  StageWindowSummary,
+  StageWindowTabsPayload,
   StreamQualityPreset,
   TouchSlotCommand,
   UiPreferencesView,
@@ -61,6 +68,7 @@ import {
   encodeRelayBundleCode,
   upsertImportedRelayNodes,
 } from "../utils/relayNodeCode";
+import { resolveDeviceRouteModeOverrideForConnect } from "../utils/deviceRouteOverride";
 
 export interface MobileCameraPermissionStatus {
   granted: boolean;
@@ -151,6 +159,15 @@ function hasNativeRuntime(): boolean {
 
 export function isWebControllerRuntime(): boolean {
   return typeof window !== "undefined" && !hasNativeRuntime();
+}
+
+function emptyWebStageWindowTabsPayload(): StageWindowTabsPayload {
+  return {
+    windowLabel: "web",
+    tabs: [],
+    activeIndex: 0,
+    dedicatedSlot: false,
+  };
 }
 
 let cachedWebRuntimePromise: Promise<
@@ -508,6 +525,13 @@ export const remoteApi = {
           preferredSelfHostedRelayId?: string | null;
           relaySyncEnabled?: boolean | null;
           relaySyncIncludeKeys?: boolean | null;
+          bossKeyEnabled?: boolean | null;
+          bossKeyShortcut?: string | null;
+          bossKeyMuteAudio?: boolean | null;
+          bossKeyHideTray?: boolean | null;
+          connectionRouteMode?: ConnectionRouteMode | string | null;
+          relayTransportMode?: RelayTransportMode | string | null;
+          relayDisableDscp?: boolean | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -530,6 +554,16 @@ export const remoteApi = {
             : null,
         relaySyncEnabled: languageOrPatch.relaySyncEnabled ?? null,
         relaySyncIncludeKeys: languageOrPatch.relaySyncIncludeKeys ?? null,
+        bossKeyEnabled: languageOrPatch.bossKeyEnabled ?? null,
+        bossKeyShortcut:
+          languageOrPatch.bossKeyShortcut !== undefined
+            ? languageOrPatch.bossKeyShortcut
+            : null,
+        bossKeyMuteAudio: languageOrPatch.bossKeyMuteAudio ?? null,
+        bossKeyHideTray: languageOrPatch.bossKeyHideTray ?? null,
+        connectionRouteMode: languageOrPatch.connectionRouteMode ?? null,
+        relayTransportMode: languageOrPatch.relayTransportMode ?? null,
+        relayDisableDscp: languageOrPatch.relayDisableDscp ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -542,6 +576,42 @@ export const remoteApi = {
         preferredSelfHostedRelayId !== undefined ? preferredSelfHostedRelayId : null,
       relaySyncEnabled: relaySyncEnabled ?? null,
       relaySyncIncludeKeys: relaySyncIncludeKeys ?? null,
+      bossKeyEnabled: null,
+      bossKeyShortcut: null,
+      bossKeyMuteAudio: null,
+      bossKeyHideTray: null,
+      connectionRouteMode: null,
+      relayTransportMode: null,
+      relayDisableDscp: null,
+    });
+  },
+
+  getBossKeyStatus(): Promise<BossKeyStatusView> {
+    return invoke<BossKeyStatusView>("get_boss_key_status");
+  },
+
+  setBossKeyRecording(recording: boolean): Promise<void> {
+    return invoke<void>("set_boss_key_recording", { recording });
+  },
+
+  triggerBossKey(): Promise<boolean> {
+    return invoke<boolean>("trigger_boss_key");
+  },
+
+  updateP2pPortSettings(opts: {
+    customP2pPort: number;
+    externalWanHost?: string | null;
+    externalWanPort: number;
+    enableLocalUpnp: boolean;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("update_p2p_port_settings", {
+      customP2pPort: opts.customP2pPort,
+      externalWanHost:
+        opts.externalWanHost && opts.externalWanHost.trim()
+          ? opts.externalWanHost.trim()
+          : null,
+      externalWanPort: opts.externalWanPort,
+      enableLocalUpnp: opts.enableLocalUpnp,
     });
   },
 
@@ -774,8 +844,14 @@ export const remoteApi = {
     preferredOfficialNodeId?: string | null,
     forceReconnect = false,
     autoReconnect = false,
-    allowOfficialRelayFallback?: boolean
+    allowOfficialRelayFallback?: boolean,
+    routeModeOverride?: string | null,
+    relayTransportOverride?: string | null
   ): Promise<ConnectedHostView> {
+    const effectiveRouteOverride =
+      routeModeOverride !== undefined
+        ? routeModeOverride
+        : resolveDeviceRouteModeOverrideForConnect(node.device_id);
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
@@ -788,6 +864,14 @@ export const remoteApi = {
       forceReconnect,
       autoReconnect,
       allowOfficialRelayFallback: allowOfficialRelayFallback ?? false,
+      routeModeOverride:
+        effectiveRouteOverride && effectiveRouteOverride.trim()
+          ? effectiveRouteOverride.trim()
+          : null,
+      relayTransportOverride:
+        relayTransportOverride && relayTransportOverride.trim()
+          ? relayTransportOverride.trim()
+          : null,
     });
   },
 
@@ -887,9 +971,13 @@ export const remoteApi = {
   async getWindowFullscreen(): Promise<boolean> {
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       try {
-        return await getCurrentWindow().isFullscreen();
+        return await invoke<boolean>("get_window_fullscreen");
       } catch {
-        // fall back to DOM fullscreen state
+        try {
+          return await getCurrentWindow().isFullscreen();
+        } catch {
+          // fall back to DOM fullscreen state
+        }
       }
     }
     return typeof document !== "undefined" ? Boolean(document.fullscreenElement) : false;
@@ -903,7 +991,7 @@ export const remoteApi = {
         } catch {
           await getCurrentWindow().setFullscreen(fullscreen);
         }
-        return await getCurrentWindow().isFullscreen();
+        return await this.getWindowFullscreen();
       } catch {
         // fall back to DOM fullscreen API
       }
@@ -1933,7 +2021,9 @@ export const remoteApi = {
     title?: string,
     width?: number,
     height?: number,
-    dedicatedSlot?: boolean
+    dedicatedSlot?: boolean,
+    preferTabs?: boolean,
+    hideMainWindow?: boolean
   ): Promise<void> {
     return invoke<void>("open_vm_remote_window", {
       hostId,
@@ -1942,6 +2032,165 @@ export const remoteApi = {
       width: width ?? null,
       height: height ?? null,
       dedicatedSlot: dedicatedSlot ?? null,
+      preferTabs: preferTabs ?? null,
+      hideMainWindow: hideMainWindow ?? null,
+    });
+  },
+
+  async getStageWindowTabs(): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("get_stage_window_tabs");
+  },
+
+  async listOpenStageWindows(): Promise<StageWindowSummary[]> {
+    if (!hasNativeRuntime()) {
+      return [];
+    }
+    return invoke<StageWindowSummary[]>("list_open_stage_windows");
+  },
+
+  async activateStageWindowTab(
+    hostId: string,
+    targetId: string
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("activate_stage_window_tab", {
+      hostId,
+      targetId,
+    });
+  },
+
+  async updateStageWindowTabTarget(
+    hostId: string,
+    targetId: string,
+    title?: string
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("update_stage_window_tab_target", {
+      hostId,
+      targetId,
+      title: title ?? null,
+    });
+  },
+
+  async reorderStageWindowTab(
+    fromIndex: number,
+    toIndex: number
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("reorder_stage_window_tab", {
+      fromIndex,
+      toIndex,
+    });
+  },
+
+  async closeStageWindowTab(
+    hostId: string,
+    targetId?: string | null,
+    disconnectHost?: boolean
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("close_stage_window_tab", {
+      hostId,
+      targetId: targetId ?? null,
+      disconnectHost: disconnectHost ?? null,
+    });
+  },
+
+  async detachStageTabToWindow(
+    hostId: string,
+    targetId?: string | null,
+    dropX?: number | null,
+    dropY?: number | null
+  ): Promise<StageTabDropActionResult> {
+    if (!hasNativeRuntime()) {
+      return { action: "none", targetWindowLabel: null };
+    }
+    return invoke<StageTabDropActionResult>("detach_stage_tab_to_window", {
+      hostId,
+      targetId: targetId ?? null,
+      dropX: dropX ?? null,
+      dropY: dropY ?? null,
+    });
+  },
+
+  async mergeStageTabIntoWindow(
+    hostId: string,
+    targetWindowLabel: string,
+    insertIndex?: number | null
+  ): Promise<StageTabDropActionResult> {
+    if (!hasNativeRuntime()) {
+      return { action: "none", targetWindowLabel: null };
+    }
+    return invoke<StageTabDropActionResult>("merge_stage_tab_into_window", {
+      hostId,
+      targetWindowLabel,
+      insertIndex: insertIndex ?? null,
+    });
+  },
+
+  async mergeAllStageWindowsIntoCurrent(): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("merge_all_stage_windows_into_current");
+  },
+
+  async probeStageTabDropTarget(
+    hostId: string,
+    clientX: number,
+    clientY: number,
+    tabTitle?: string | null
+  ): Promise<StageTabDropProbeResult> {
+    if (!hasNativeRuntime()) {
+      return {
+        targetWindowLabel: null,
+        targetWindowTitle: null,
+        insertIndex: null,
+        canDetach: false,
+      };
+    }
+    return invoke<StageTabDropProbeResult>("probe_stage_tab_drop_target", {
+      hostId,
+      clientX,
+      clientY,
+      tabTitle: tabTitle ?? null,
+    });
+  },
+
+  async cancelStageTabDrag(): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return;
+    }
+    return invoke<void>("cancel_stage_tab_drag");
+  },
+
+  async completeStageTabDrop(
+    hostId: string,
+    targetId: string | null,
+    clientX: number,
+    clientY: number,
+    allowDetach: boolean
+  ): Promise<StageTabDropActionResult> {
+    if (!hasNativeRuntime()) {
+      return { action: "none", targetWindowLabel: null };
+    }
+    return invoke<StageTabDropActionResult>("complete_stage_tab_drop", {
+      hostId,
+      targetId,
+      clientX,
+      clientY,
+      allowDetach,
     });
   },
 
@@ -2024,6 +2273,23 @@ export const remoteApi = {
     return invoke<void>("show_main_app_window", {
       section: section ?? null,
     });
+  },
+
+  hideMainAppWindow(): Promise<void> {
+    if (!hasNativeRuntime()) return Promise.resolve();
+    return invoke<void>("hide_main_app_window");
+  },
+
+  toggleMainAppWindow(section?: string | null): Promise<boolean> {
+    if (!hasNativeRuntime()) return Promise.resolve(false);
+    return invoke<boolean>("toggle_main_app_window", {
+      section: section ?? null,
+    });
+  },
+
+  isMainWindowVisible(): Promise<boolean> {
+    if (!hasNativeRuntime()) return Promise.resolve(false);
+    return invoke<boolean>("is_main_window_visible");
   },
 
   setAgentSecurityPin(pin: string | null): Promise<AgentHostStatusView> {

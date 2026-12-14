@@ -1,6 +1,5 @@
 use std::env;
 use std::path::PathBuf;
-use std::process::Command;
 
 const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -42,10 +41,8 @@ const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-c
 fn main() {
     emit_native_build_version();
     emit_community_build_flag();
-    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("macos") => compile_macos_capture(),
-        Ok("ios") => compile_ios_bridge(),
-        _ => {}
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     }
     let attrs = tauri_build::Attributes::new().windows_attributes(
         tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_ADMIN_MANIFEST),
@@ -102,129 +99,4 @@ fn emit_native_build_version() {
         env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.8.0000".to_owned())
     });
     println!("cargo:rustc-env=KUKU_NATIVE_BUILD_VERSION={final_ver}");
-}
-
-fn compile_macos_capture() {
-    println!("cargo:rerun-if-changed=src/macos_capture.m");
-    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
-    let obj = out_dir.join("macos_capture.o");
-    let lib = out_dir.join("libkuku_macos_capture.a");
-
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86_64") => "x86_64",
-        _ => "arm64",
-    };
-
-    let status = Command::new("clang")
-        .args([
-            "-fobjc-arc",
-            "-fmodules",
-            "-O2",
-            "-arch",
-            arch,
-            "-mmacosx-version-min=12.3",
-            "-c",
-            "src/macos_capture.m",
-            "-o",
-        ])
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke clang for macos_capture.m");
-    assert!(status.success(), "clang failed compiling src/macos_capture.m");
-
-    let ar_status = Command::new("ar")
-        .args(["rcs"])
-        .arg(&lib)
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke ar for libkuku_macos_capture.a");
-    assert!(ar_status.success(), "ar failed creating libkuku_macos_capture.a");
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=kuku_macos_capture");
-    // `@available(macOS 13.0, *)` with `-mmacosx-version-min=12.3` emits calls to
-    // `___isPlatformVersionAtLeast` from Clang's `libclang_rt.osx.a`, which `rustc`
-    // omits under `-nodefaultlibs` unless explicitly linked.
-    if let Ok(res_out) = Command::new("clang").arg("--print-resource-dir").output()
-        && res_out.status.success()
-    {
-        let darwin_rt = PathBuf::from(String::from_utf8_lossy(&res_out.stdout).trim())
-            .join("lib")
-            .join("darwin");
-        if darwin_rt.join("libclang_rt.osx.a").is_file() {
-            println!("cargo:rustc-link-search=native={}", darwin_rt.display());
-            println!("cargo:rustc-link-lib=static=clang_rt.osx");
-        }
-    }
-    println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
-    println!("cargo:rustc-link-lib=framework=VideoToolbox");
-    println!("cargo:rustc-link-lib=framework=CoreGraphics");
-    println!("cargo:rustc-link-lib=framework=CoreMedia");
-    println!("cargo:rustc-link-lib=framework=CoreVideo");
-    println!("cargo:rustc-link-lib=framework=CoreFoundation");
-    println!("cargo:rustc-link-lib=framework=ApplicationServices");
-    println!("cargo:rustc-link-lib=framework=AppKit");
-    println!("cargo:rustc-link-lib=framework=Foundation");
-}
-
-fn compile_ios_bridge() {
-    println!("cargo:rerun-if-changed=src/ios_bridge.m");
-    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
-    let min_ios = env::var("IPHONEOS_DEPLOYMENT_TARGET")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "14.0".to_owned());
-    let min_ios_flag = format!("-miphoneos-version-min={min_ios}");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
-    let obj = out_dir.join("ios_bridge.o");
-    let lib = out_dir.join("libkuku_ios_bridge.a");
-
-    let sdk_out = Command::new("xcrun")
-        .args(["--sdk", "iphoneos", "--show-sdk-path"])
-        .output()
-        .expect("failed to locate iphoneos SDK via xcrun");
-    let sdk_path = String::from_utf8_lossy(&sdk_out.stdout).trim().to_owned();
-
-    let status = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "iphoneos",
-            "clang",
-            "-fobjc-arc",
-            "-O2",
-            "-arch",
-            "arm64",
-            &min_ios_flag,
-            "-isysroot",
-            &sdk_path,
-            "-c",
-            "src/ios_bridge.m",
-            "-o",
-        ])
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke clang for ios_bridge.m");
-    assert!(status.success(), "clang failed compiling src/ios_bridge.m");
-
-    let ar_status = Command::new("ar")
-        .args(["rcs"])
-        .arg(&lib)
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke ar for libkuku_ios_bridge.a");
-    assert!(ar_status.success(), "ar failed creating libkuku_ios_bridge.a");
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=kuku_ios_bridge");
-    println!("cargo:rustc-link-lib=framework=ReplayKit");
-    println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit");
-    println!("cargo:rustc-link-lib=framework=LocalAuthentication");
-    println!("cargo:rustc-link-lib=framework=AVFoundation");
-    println!("cargo:rustc-link-lib=framework=UIKit");
-    println!("cargo:rustc-link-lib=framework=CoreGraphics");
-    println!("cargo:rustc-link-lib=framework=CoreMedia");
-    println!("cargo:rustc-link-lib=framework=CoreVideo");
-    println!("cargo:rustc-link-lib=framework=Foundation");
 }

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldCheck, Trash2, X } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { copyTextSafe, remoteApi } from "../api/remote";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     t, scanning, onScanLan, onSaveDeviceName, agentHostStatus, account, privateCloud,
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
     onRemoveBookmark, onConnectAddr, bookmarks, deviceMetaMap, connecting,
+    desktopPermissions, onRequestCapturePerm, onOpenA11yWizard,
   } = model;
   const [editingSelfName, setEditingSelfName] = useState(false);
   const [selfNameDraft, setSelfNameDraft] = useState("");
@@ -143,6 +144,64 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             {listening ? t("desk.stopReceiving") : t("proHome.assistAllowBtn")}
           </Button>}
         </div>
+        {(() => {
+          const macScreenGranted = Boolean(
+            desktopPermissions?.screen_capture_granted || agentHostStatus?.screen_capture_granted
+          );
+          const macInputGranted = Boolean(
+            desktopPermissions?.input_control_granted || agentHostStatus?.input_control_granted
+          );
+          if (
+            desktopPermissions?.platform !== "macos" ||
+            !desktopPermissions.supported ||
+            (macScreenGranted && macInputGranted)
+          ) {
+            return null;
+          }
+          const titleKey =
+            !macScreenGranted && !macInputGranted
+              ? "macosPerm.homeBannerBothTitle"
+              : !macScreenGranted
+              ? "macosPerm.homeBannerScreenTitle"
+              : "macosPerm.homeBannerA11yTitle";
+          const descKey =
+            !macScreenGranted && !macInputGranted
+              ? "macosPerm.homeBannerBothDesc"
+              : !macScreenGranted
+              ? "macosPerm.homeBannerScreenDesc"
+              : "macosPerm.homeBannerA11yDesc";
+          return (
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="text-[13px] font-semibold">{t(titleKey)}</div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">{t(descKey)}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {!macInputGranted && onOpenA11yWizard && (
+                      <Button type="button" size="sm" onClick={onOpenA11yWizard}>
+                        {t("macosPerm.openA11yBtn")}
+                      </Button>
+                    )}
+                    {!macScreenGranted && onRequestCapturePerm && (
+                      <Button
+                        type="button"
+                        variant={macInputGranted ? "default" : "outline"}
+                        size="sm"
+                        onClick={onRequestCapturePerm}
+                      >
+                        {t("macosPerm.openScreenBtn")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
         <div className="my-5 rounded-xl border px-5 py-4">
           <div className="flex flex-wrap justify-between gap-4">
             <div>

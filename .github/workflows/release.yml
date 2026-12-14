@@ -10,7 +10,7 @@ on:
         description: "Release tag / 4-segment version (e.g. v0.1.8.0064)"
         required: true
       platforms:
-        description: "Comma-separated targets (all, ui, web-remote, core, windows, macos, ios, linux, android, android-full)"
+        description: "Comma-separated targets (all, ui, web-remote, core, lite, windows, windows-lite, macos, macos-lite, ios, linux, linux-lite, android, android-full)"
         required: false
         default: "all"
 
@@ -48,6 +48,12 @@ jobs:
       want_android_all: ${{ steps.meta.outputs.want_android_all }}
       want_android_full: ${{ steps.meta.outputs.want_android_full }}
       android_flavors: ${{ steps.meta.outputs.android_flavors }}
+      want_lite: ${{ steps.meta.outputs.want_lite }}
+      want_windows_lite: ${{ steps.meta.outputs.want_windows_lite }}
+      want_linux_lite: ${{ steps.meta.outputs.want_linux_lite }}
+      want_linux_arm64_lite: ${{ steps.meta.outputs.want_linux_arm64_lite }}
+      want_macos_arm64_lite: ${{ steps.meta.outputs.want_macos_arm64_lite }}
+      want_macos_x64_lite: ${{ steps.meta.outputs.want_macos_x64_lite }}
     steps:
       - uses: actions/checkout@v4
 
@@ -111,6 +117,12 @@ jobs:
           print(f"want_android_all={has('android')}")
           print(f"want_android_full={has('android', 'android-full')}")
           print('android_flavors=["full","controller","agent"]' if has('android') == 'true' else 'android_flavors=["full"]')
+          print(f"want_lite={has('lite', 'windows-lite', 'linux-lite', 'linux-arm64-lite', 'macos-lite', 'macos-arm64-lite', 'macos-x64-lite', 'windows', 'macos', 'macos-arm64', 'macos-x64', 'linux', 'linux-arm64')}")
+          print(f"want_windows_lite={has('lite', 'windows-lite', 'windows')}")
+          print(f"want_linux_lite={has('lite', 'linux-lite', 'linux')}")
+          print(f"want_linux_arm64_lite={has('lite', 'linux-arm64-lite', 'linux', 'linux-arm64')}")
+          print(f"want_macos_arm64_lite={has('lite', 'macos-lite', 'macos-arm64-lite', 'macos', 'macos-arm64')}")
+          print(f"want_macos_x64_lite={has('lite', 'macos-lite', 'macos-x64-lite', 'macos', 'macos-x64')}")
           PY
 
       - uses: dtolnay/rust-toolchain@stable
@@ -158,9 +170,9 @@ jobs:
           path: out/*.tar.gz
 
   build-macos-arm64:
-    name: macOS Apple Silicon (.dmg + CorePatch + Agent)
+    name: macOS Apple Silicon (.dmg + CorePatch + Agent + Lite)
     needs: gate-and-ui
-    if: needs.gate-and-ui.outputs.want_core_macos_arm64 == 'true'
+    if: needs.gate-and-ui.outputs.want_core_macos_arm64 == 'true' || needs.gate-and-ui.outputs.want_macos_arm64_lite == 'true'
     runs-on: macos-latest
     environment: release-signing
     steps:
@@ -203,7 +215,7 @@ jobs:
           brew install tmux >/dev/null 2>&1 || true
           bash scripts/import-macos-ci-cert.sh
 
-      - name: Build & sign KuKu Remote macOS (.dmg, CorePatch & Agent)
+      - name: Build & sign KuKu Remote macOS (.dmg, CorePatch, Agent & Lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
           COPYFILE_DISABLE: "1"
@@ -212,31 +224,49 @@ jobs:
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
-          pnpm install --frozen-lockfile
 
-          cargo build --release --target aarch64-apple-darwin -p kuku-remote-agent -p kuku-cli
-          cp "target/aarch64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-arm64"
-          cp "target/aarch64-apple-darwin/release/kuku" "out/kuku-darwin-arm64"
-          chmod 0755 "out/kuku-remote-agent-darwin-arm64" "out/kuku-darwin-arm64"
-          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-arm64"
-          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-arm64"
-          codesign --verify --strict "out/kuku-remote-agent-darwin-arm64"
-          codesign --verify --strict "out/kuku-darwin-arm64"
+          if [[ "${{ needs.gate-and-ui.outputs.want_core_macos_arm64 }}" == "true" ]]; then
+            pnpm install --frozen-lockfile
 
-          ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
-          APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
-          install -m 0755 "target/aarch64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
-          bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
-          find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
-          codesign --verify --deep --strict "$APP_BUNDLE"
+            cargo build --release --target aarch64-apple-darwin -p kuku-remote-agent -p kuku-cli
+            cp "target/aarch64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-arm64"
+            cp "target/aarch64-apple-darwin/release/kuku" "out/kuku-darwin-arm64"
+            chmod 0755 "out/kuku-remote-agent-darwin-arm64" "out/kuku-darwin-arm64"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-arm64"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-arm64"
+            codesign --verify --strict "out/kuku-remote-agent-darwin-arm64"
+            codesign --verify --strict "out/kuku-darwin-arm64"
 
-          tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-arm64-${VER}.app.tar.gz"
+            ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
+            APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+            install -m 0755 "target/aarch64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
+            bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
+            find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+            codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+            codesign --verify --deep --strict "$APP_BUNDLE"
 
-          if [[ "${{ needs.gate-and-ui.outputs.want_macos_arm64 }}" == "true" ]]; then
-            KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
-              "$APP_BUNDLE" \
-              "out/KuKu-Remote-${VER}-arm64.dmg"
+            tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-arm64-${VER}.app.tar.gz"
+
+            if [[ "${{ needs.gate-and-ui.outputs.want_macos_arm64 }}" == "true" ]]; then
+              KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
+                "$APP_BUNDLE" \
+                "out/KuKu-Remote-${VER}-arm64.dmg"
+            fi
+          fi
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_macos_arm64_lite }}" == "true" ]]; then
+            MACOSX_DEPLOYMENT_TARGET="11.0" cargo build --release --target aarch64-apple-darwin -p kuku-remote-lite
+            python3 scripts/check-macos-compat.py --max-minos 11.0 target/aarch64-apple-darwin/release/kuku-remote-lite
+            MACOSX_DEPLOYMENT_TARGET="11.0" KUKU_APP_VERSION="$VER" bash scripts/package-macos-lite-dmg.sh \
+              "target/aarch64-apple-darwin/release/kuku-remote-lite" \
+              "out/KuKu-Remote-Lite-${VER}-arm64.dmg"
+            LITE_STAGE="$(mktemp -d)"
+            cp "target/aarch64-apple-darwin/release/kuku-remote-lite" "$LITE_STAGE/kuku-remote-lite"
+            chmod 0755 "$LITE_STAGE/kuku-remote-lite"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.lite" "$LITE_STAGE/kuku-remote-lite"
+            codesign --verify --strict "$LITE_STAGE/kuku-remote-lite"
+            tar -cf - -C "$LITE_STAGE" "kuku-remote-lite" | gzip -n -6 > "out/KuKu-Remote-Lite-macos-arm64.tar.gz"
+            rm -rf "$LITE_STAGE"
           fi
 
       - name: Destroy ephemeral signing keychain
@@ -255,9 +285,9 @@ jobs:
           path: out/*
 
   build-macos-x64:
-    name: macOS Intel x64 (.dmg + CorePatch + Agent)
+    name: macOS Intel x64 (.dmg + CorePatch + Agent + Lite)
     needs: gate-and-ui
-    if: needs.gate-and-ui.outputs.want_core_macos_x64 == 'true'
+    if: needs.gate-and-ui.outputs.want_core_macos_x64 == 'true' || needs.gate-and-ui.outputs.want_macos_x64_lite == 'true'
     runs-on: macos-latest
     environment: release-signing
     steps:
@@ -299,7 +329,7 @@ jobs:
         run: |
           bash scripts/import-macos-ci-cert.sh
 
-      - name: Build & sign KuKu Remote macOS Intel x64 (.dmg, CorePatch & Agent)
+      - name: Build & sign KuKu Remote macOS Intel x64 (.dmg, CorePatch, Agent & Lite)
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
           COPYFILE_DISABLE: "1"
@@ -308,31 +338,49 @@ jobs:
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
-          pnpm install --frozen-lockfile
 
-          cargo build --release --target x86_64-apple-darwin -p kuku-remote-agent -p kuku-cli
-          cp "target/x86_64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-x64"
-          cp "target/x86_64-apple-darwin/release/kuku" "out/kuku-darwin-x64"
-          chmod 0755 "out/kuku-remote-agent-darwin-x64" "out/kuku-darwin-x64"
-          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-x64"
-          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-x64"
-          codesign --verify --strict "out/kuku-remote-agent-darwin-x64"
-          codesign --verify --strict "out/kuku-darwin-x64"
+          if [[ "${{ needs.gate-and-ui.outputs.want_core_macos_x64 }}" == "true" ]]; then
+            pnpm install --frozen-lockfile
 
-          ./node_modules/.bin/tauri build --bundles app --target x86_64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
-          APP_BUNDLE="target/x86_64-apple-darwin/release/bundle/macos/KuKu Remote.app"
-          install -m 0755 "target/x86_64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
-          bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
-          find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
-          codesign --verify --deep --strict "$APP_BUNDLE"
+            cargo build --release --target x86_64-apple-darwin -p kuku-remote-agent -p kuku-cli
+            cp "target/x86_64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-x64"
+            cp "target/x86_64-apple-darwin/release/kuku" "out/kuku-darwin-x64"
+            chmod 0755 "out/kuku-remote-agent-darwin-x64" "out/kuku-darwin-x64"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-x64"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-x64"
+            codesign --verify --strict "out/kuku-remote-agent-darwin-x64"
+            codesign --verify --strict "out/kuku-darwin-x64"
 
-          tar -cf - -C "target/x86_64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-x64-${VER}.app.tar.gz"
+            ./node_modules/.bin/tauri build --bundles app --target x86_64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
+            APP_BUNDLE="target/x86_64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+            install -m 0755 "target/x86_64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
+            bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
+            find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+            codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+            codesign --verify --deep --strict "$APP_BUNDLE"
 
-          if [[ "${{ needs.gate-and-ui.outputs.want_macos_x64 }}" == "true" ]]; then
-            KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
-              "$APP_BUNDLE" \
-              "out/KuKu-Remote-${VER}-x64.dmg"
+            tar -cf - -C "target/x86_64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-x64-${VER}.app.tar.gz"
+
+            if [[ "${{ needs.gate-and-ui.outputs.want_macos_x64 }}" == "true" ]]; then
+              KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
+                "$APP_BUNDLE" \
+                "out/KuKu-Remote-${VER}-x64.dmg"
+            fi
+          fi
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_macos_x64_lite }}" == "true" ]]; then
+            MACOSX_DEPLOYMENT_TARGET="11.0" cargo build --release --target x86_64-apple-darwin -p kuku-remote-lite
+            python3 scripts/check-macos-compat.py --max-minos 11.0 target/x86_64-apple-darwin/release/kuku-remote-lite
+            MACOSX_DEPLOYMENT_TARGET="11.0" KUKU_APP_VERSION="$VER" bash scripts/package-macos-lite-dmg.sh \
+              "target/x86_64-apple-darwin/release/kuku-remote-lite" \
+              "out/KuKu-Remote-Lite-${VER}-x64.dmg"
+            LITE_STAGE="$(mktemp -d)"
+            cp "target/x86_64-apple-darwin/release/kuku-remote-lite" "$LITE_STAGE/kuku-remote-lite"
+            chmod 0755 "$LITE_STAGE/kuku-remote-lite"
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.lite" "$LITE_STAGE/kuku-remote-lite"
+            codesign --verify --strict "$LITE_STAGE/kuku-remote-lite"
+            tar -cf - -C "$LITE_STAGE" "kuku-remote-lite" | gzip -n -6 > "out/KuKu-Remote-Lite-macos-x64.tar.gz"
+            rm -rf "$LITE_STAGE"
           fi
 
       - name: Destroy ephemeral signing keychain
@@ -396,9 +444,9 @@ jobs:
           path: out/*.ipa
 
   build-windows-x64:
-    name: Windows x64 (.exe + .msi + CorePatch)
+    name: Windows x64 (.exe + .msi + CorePatch + Win7 Lite)
     needs: gate-and-ui
-    if: needs.gate-and-ui.outputs.want_core_windows == 'true'
+    if: needs.gate-and-ui.outputs.want_core_windows == 'true' || needs.gate-and-ui.outputs.want_windows_lite == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -433,24 +481,78 @@ jobs:
           name: shared-frontend-dist
           path: dist
 
-      - name: Build KuKu Remote Windows x64
+      - name: Stage YY-Thunks v1.2.3 for Windows 7 SP1 Lite build
+        if: needs.gate-and-ui.outputs.want_windows_lite == 'true'
+        uses: actions/cache@v4
+        id: cache-yy-thunks
+        with:
+          path: ${{ runner.temp }}/kuku-win7-thunks
+          key: yy-thunks-v1.2.3-x64
+
+      - name: Prepare YY-Thunks Win7 static archive & Ole32.Lib
+        if: needs.gate-and-ui.outputs.want_windows_lite == 'true' && steps.cache-yy-thunks.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = Join-Path $env:RUNNER_TEMP "kuku-win7-thunks"
+          $outX64 = Join-Path $base "x64"
+          New-Item -ItemType Directory -Force -Path $outX64 | Out-Null
+          $dlDir = Join-Path $env:RUNNER_TEMP "yy-thunks-dl"
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+          $objsZip = Join-Path $dlDir "YY-Thunks-1.2.3-Objs.zip"
+          $libZip  = Join-Path $dlDir "YY-Thunks-1.2.3-Lib.zip"
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-1.2.3-Objs.zip" -OutFile $objsZip
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-1.2.3-Lib.zip" -OutFile $libZip
+
+          Expand-Archive -Path $objsZip -DestinationPath (Join-Path $dlDir "objs") -Force
+          Expand-Archive -Path $libZip  -DestinationPath (Join-Path $dlDir "lib")  -Force
+
+          $win7Obj = Get-ChildItem -Path (Join-Path $dlDir "objs") -Recurse -Filter "YY_Thunks_for_Win7.obj" | Where-Object { $_.DirectoryName -match "x64" } | Select-Object -First 1
+          $ole32Lib = Get-ChildItem -Path (Join-Path $dlDir "lib") -Recurse -Filter "Ole32.Lib" | Where-Object { $_.FullName -match "6\.1\.7600\.0\\x64" } | Select-Object -First 1
+          if (-not $win7Obj -or -not $ole32Lib) {
+            throw "Failed to locate YY_Thunks_for_Win7.obj or 6.1.7600.0 Ole32.Lib in YY-Thunks v1.2.3 archives"
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $libExe = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "lib.exe" | Where-Object { $_.FullName -match "Hostx64\\x64\\lib\.exe$" } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $libExe) {
+            throw "Failed to locate MSVC x64 lib.exe"
+          }
+          & $libExe.FullName /NOLOGO ("/OUT:" + (Join-Path $outX64 "yy_thunks_win7.lib")) $win7Obj.FullName
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed with $LASTEXITCODE" }
+          Copy-Item -Path $ole32Lib.FullName -Destination (Join-Path $outX64 "Ole32.Lib") -Force
+
+      - name: Build KuKu Remote Windows x64 (Full + Win7 Lite)
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
-          pnpm install --frozen-lockfile
-          cargo build --release -p kuku-cli
-          cp target/release/kuku.exe out/kuku-windows-x64.exe
-          if [[ "${{ needs.gate-and-ui.outputs.want_windows }}" == "true" ]]; then
-            ./node_modules/.bin/tauri build --bundles nsis,msi -c '{"build":{"beforeBuildCommand":""}}'
-            cp target/release/bundle/nsis/*.exe out/KuKu-Remote-windows-x64-setup.exe
-            cp target/release/bundle/msi/*.msi out/KuKu-Remote-windows-x64.msi
-          else
-            cargo build --release -p kuku-remote-app --features custom-protocol
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_core_windows }}" == "true" ]]; then
+            pnpm install --frozen-lockfile
+            cargo build --release -p kuku-cli
+            cp target/release/kuku.exe out/kuku-windows-x64.exe
+            if [[ "${{ needs.gate-and-ui.outputs.want_windows }}" == "true" ]]; then
+              ./node_modules/.bin/tauri build --bundles nsis,msi -c '{"build":{"beforeBuildCommand":""}}'
+              cp target/release/bundle/nsis/*.exe out/KuKu-Remote-windows-x64-setup.exe
+              cp target/release/bundle/msi/*.msi out/KuKu-Remote-windows-x64.msi
+            else
+              cargo build --release -p kuku-remote-app --features custom-protocol
+            fi
+            gzip -n -6 -c target/release/kuku-remote-app.exe > "out/kuku-remote-core-win-x64-${VER}.exe.gz"
           fi
-          gzip -n -6 -c target/release/kuku-remote-app.exe > "out/kuku-remote-core-win-x64-${VER}.exe.gz"
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_windows_lite }}" == "true" ]]; then
+            THUNKS_DIR="$(cygpath -w "${{ runner.temp }}/kuku-win7-thunks/x64")"
+            KUKU_WIN7_THUNKS_DIR="$THUNKS_DIR" KUKU_WIN7_REQUIRE_THUNKS=1 RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p kuku-remote-lite
+            python3 scripts/fix-win7-pe-imports.py target/release/kuku-remote-lite.exe
+            python3 scripts/check-win7-pe.py target/release/kuku-remote-lite.exe -v
+            cp target/release/kuku-remote-lite.exe out/KuKu-Remote-Lite-windows-x64.exe
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -517,6 +619,7 @@ jobs:
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
+
           cargo build --release --target x86_64-unknown-linux-musl -p kuku-remote-agent -p kuku-cli
           cp target/x86_64-unknown-linux-musl/release/kuku-remote-agent out/kuku-remote-agent-linux-x86_64
           cp target/x86_64-unknown-linux-musl/release/kuku out/kuku-linux-x86_64
@@ -638,6 +741,80 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-arm64
+          path: out/*
+
+  build-linux-lite:
+    name: Linux Lite (${{ matrix.arch }} · Ubuntu 20.04 / glibc 2.31)
+    needs: gate-and-ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            deb_arch: amd64
+            runs_on: ubuntu-24.04
+            want_flag: want_linux_lite
+          - arch: arm64
+            deb_arch: arm64
+            runs_on: ubuntu-24.04-arm
+            want_flag: want_linux_arm64_lite
+    if: needs.gate-and-ui.outputs[matrix.want_flag] == 'true'
+    runs-on: ${{ matrix.runs_on }}
+    container: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Bootstrap Ubuntu 20.04 (glibc 2.31) Lite build deps
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git xz-utils gzip tar unzip python3 \
+            pkg-config build-essential g++ nasm dpkg-dev \
+            libssl-dev libx11-dev libxext-dev libxfixes-dev libxtst-dev \
+            libfontconfig1-dev libxkbcommon-dev
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-lite-2004-${{ matrix.arch }}
+
+      - name: Build KuKu Remote Lite (${{ matrix.arch }}) & Verify <= GLIBC 2.31
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          cargo build --release -p kuku-remote-lite
+          python3 scripts/check-linux-glibc.py target/release/kuku-remote-lite --max-glibc 2.31 --max-glibcxx 3.4.28 -v
+          bash scripts/package-linux-lite-deb.sh \
+            target/release/kuku-remote-lite \
+            "$VER" \
+            "${{ matrix.deb_arch }}" \
+            "out/KuKu-Remote-Lite-linux-${{ matrix.deb_arch }}.deb"
+          LITE_STAGE="$(mktemp -d)"
+          cp target/release/kuku-remote-lite "$LITE_STAGE/kuku-remote-lite"
+          chmod 0755 "$LITE_STAGE/kuku-remote-lite"
+          tar -cf - -C "$LITE_STAGE" "kuku-remote-lite" | gzip -n -6 > "out/KuKu-Remote-Lite-linux-${{ matrix.arch }}.tar.gz"
+          rm -rf "$LITE_STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-lite-${{ matrix.arch }}
           path: out/*
 
   build-linux-arm64-agent:
@@ -867,6 +1044,7 @@ jobs:
       - build-windows-x64
       - build-linux-x64
       - build-linux-arm64
+      - build-linux-lite
       - build-linux-arm64-agent
       - build-android-flavors
     if: >-
@@ -878,6 +1056,7 @@ jobs:
         needs.build-windows-x64.result == 'success' ||
         needs.build-linux-x64.result == 'success' ||
         needs.build-linux-arm64.result == 'success' ||
+        needs.build-linux-lite.result == 'success' ||
         needs.build-linux-arm64-agent.result == 'success' ||
         needs.build-android-flavors.result == 'success' ||
         (
@@ -888,6 +1067,7 @@ jobs:
           needs.build-windows-x64.result == 'skipped' &&
           needs.build-linux-x64.result == 'skipped' &&
           needs.build-linux-arm64.result == 'skipped' &&
+          needs.build-linux-lite.result == 'skipped' &&
           needs.build-linux-arm64-agent.result == 'skipped' &&
           needs.build-android-flavors.result == 'skipped'
         )

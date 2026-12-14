@@ -2535,6 +2535,45 @@ pub(crate) fn compute_win_mft_ceilings_for_mode(
     }
 }
 
+/// Computes target `(encode_w, encode_h, sw_ready_for_hw_retry, need_reinit)` for Windows MFT
+/// encoding frames so GPU-less / SW-only hosts consistently clamp dimensions and never trigger a
+/// per-frame teardown/re-init storm or periodic HW-probe storm when no HW cooldown occurred.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_win_mft_frame_encode(
+    cur_width: u32,
+    cur_height: u32,
+    is_sw_cpu_mft: bool,
+    cpu_720p_cap: bool,
+    allow_native_2k: bool,
+    pending_sw_original_reinit: bool,
+    hw_cooldown_fallback: bool,
+    prefer_hw_now: bool,
+    frame_index: i64,
+    scaled_even_w: u32,
+    scaled_even_h: u32,
+) -> (u32, u32, bool, bool) {
+    let sw_ready_for_hw_retry = is_sw_cpu_mft
+        && hw_cooldown_fallback
+        && prefer_hw_now
+        && frame_index > 0
+        && frame_index % 300 == 0;
+    let (even_w, even_h) = if is_sw_cpu_mft && !sw_ready_for_hw_retry {
+        if cpu_720p_cap {
+            clamp_win_cpu_mft_dims(scaled_even_w, scaled_even_h, true)
+        } else {
+            clamp_win_cpu_mft_dims_for_mode(scaled_even_w, scaled_even_h, false, allow_native_2k)
+        }
+    } else {
+        (scaled_even_w, scaled_even_h)
+    };
+    let need_reinit = even_w != cur_width
+        || even_h != cur_height
+        || pending_sw_original_reinit
+        || sw_ready_for_hw_retry;
+    (even_w, even_h, sw_ready_for_hw_retry, need_reinit)
+}
+
 #[cfg(target_os = "windows")]
 mod win_mf {
     use std::mem::ManuallyDrop;
@@ -2553,10 +2592,9 @@ mod win_mf {
         CODECAPI_AVEncVideoMaxKeyframeDistance, CODECAPI_AVEncVideoMaxNumRefFrame,
         CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
         CODECAPI_AVScenarioInfo, ICodecAPI, IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFMediaType,
-        IMFSample, IMFShutdown, IMFTransform, MFCreate2DMediaBuffer, MFCreateAlignedMemoryBuffer,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-        MFNominalRange_16_235, MFOffset, MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+        IMFSample, IMFShutdown, IMFTransform, MFCreateAlignedMemoryBuffer, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFOffset,
+        MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
         MFT_INPUT_STREAM_INFO, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
@@ -2618,8 +2656,45 @@ mod win_mf {
         }
     }
 
-    static WIN_ASYNC_MFT_DISABLED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static WIN_ASYNC_MFT_STRIKES: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+
+    static WIN_ASYNC_MFT_EPOCH: std::sync::OnceLock<std::time::Instant> =
+        std::sync::OnceLock::new();
+
+    fn win_async_mft_now_ms() -> u64 {
+        let epoch = WIN_ASYNC_MFT_EPOCH.get_or_init(std::time::Instant::now);
+        (epoch.elapsed().as_millis() as u64).saturating_add(1)
+    }
+
+    fn is_win_async_mft_in_cooldown() -> bool {
+        let until = WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+        until > 0 && win_async_mft_now_ms() < until
+    }
+
+    fn record_win_async_mft_stall() -> u64 {
+        let strikes = WIN_ASYNC_MFT_STRIKES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        let cooldown_ms = match strikes {
+            1 => 30_000,
+            2 => 120_000,
+            _ => 300_000,
+        };
+        WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.store(
+            win_async_mft_now_ms().saturating_add(cooldown_ms),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        cooldown_ms
+    }
+
+    fn reset_win_async_mft_strikes_if_needed() {
+        if WIN_ASYNC_MFT_STRIKES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            WIN_ASYNC_MFT_STRIKES.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     fn record_mft_warn_once(reason: &str) {
         static LOGGED_REASONS: std::sync::OnceLock<
@@ -2673,6 +2748,7 @@ mod win_mf {
         async_event_rx: Option<std::sync::mpsc::Receiver<u32>>,
         is_async_mft: bool,
         is_sw_cpu_mft: bool,
+        hw_cooldown_fallback: bool,
         cpu_720p_cap: bool,
         initialized_original_sw: bool,
         pending_sw_original_reinit: bool,
@@ -3004,7 +3080,7 @@ mod win_mf {
             explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
             let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !WIN_ASYNC_MFT_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
+                && !is_win_async_mft_in_cooldown();
             let mapped_qp = explicit_qp.map(|(qmin, qmax)| (u32::from(qmin), u32::from(qmax)));
             Self::new_internal(width, height, fps, bitrate_bps, prefer_hw, mapped_qp)
         }
@@ -3639,8 +3715,55 @@ mod win_mf {
                 let mut used_2d_buffer = false;
                 let mut initial_buf_pitch = in_negotiated_stride.max(even_w as i32);
 
+                unsafe fn try_mf_create_2d_media_buffer(
+                    width: u32,
+                    height: u32,
+                    fourcc: u32,
+                    bottom_up: bool,
+                ) -> windows::core::Result<IMFMediaBuffer> {
+                    use windows::core::{HRESULT, Interface as _};
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+                        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut core::ffi::c_void;
+                        fn GetProcAddress(
+                            hModule: *mut core::ffi::c_void,
+                            lpProcName: *const i8,
+                        ) -> *const core::ffi::c_void;
+                    }
+                    type FnCreate2D = unsafe extern "system" fn(
+                        u32,
+                        u32,
+                        u32,
+                        i32,
+                        *mut *mut core::ffi::c_void,
+                    ) -> HRESULT;
+                    let mfplat_w = windows::core::w!("mfplat.dll");
+                    let mut hmod = unsafe { GetModuleHandleW(mfplat_w.as_ptr()) };
+                    if hmod.is_null() {
+                        hmod = unsafe { LoadLibraryW(mfplat_w.as_ptr()) };
+                    }
+                    if hmod.is_null() {
+                        return Err(windows::core::Error::from_hresult(HRESULT(-2147467263_i32)));
+                    }
+                    let proc = unsafe { GetProcAddress(hmod, c"MFCreate2DMediaBuffer".as_ptr()) };
+                    if proc.is_null() {
+                        return Err(windows::core::Error::from_hresult(HRESULT(-2147467263_i32)));
+                    }
+                    let create_fn: FnCreate2D = unsafe { std::mem::transmute(proc) };
+                    let mut raw_ptr: *mut core::ffi::c_void = ptr::null_mut();
+                    let hr = unsafe {
+                        create_fn(width, height, fourcc, i32::from(bottom_up), &mut raw_ptr)
+                    };
+                    hr.ok()?;
+                    if raw_ptr.is_null() {
+                        return Err(windows::core::Error::from_hresult(HRESULT(-2147467261_i32)));
+                    }
+                    Ok(unsafe { IMFMediaBuffer::from_raw(raw_ptr) })
+                }
+
                 let make_in_pair = |record_layout: &mut Option<(bool, i32)>| -> Result<(IMFSample, IMFMediaBuffer), String> {
-                    let b = match MFCreate2DMediaBuffer(
+                    let b = match try_mf_create_2d_media_buffer(
                         even_w,
                         even_h,
                         MFVideoFormat_NV12.data1,
@@ -3755,6 +3878,9 @@ mod win_mf {
                     async_event_rx,
                     is_async_mft,
                     is_sw_cpu_mft,
+                    hw_cooldown_fallback: is_sw_cpu_mft
+                        && !prefer_hw_mft
+                        && crate::net_profile::active_network_profile().win_prefer_hw_mft,
                     cpu_720p_cap,
                     initialized_original_sw: is_sw_cpu_mft && allow_original_sw,
                     pending_sw_original_reinit: false,
@@ -3900,10 +4026,58 @@ mod win_mf {
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
             };
             use windows::Win32::Media::MediaFoundation::{
-                IMFAttributes, MFCreateAttributes, MFTEnum2, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+                IMFAttributes, MFCreateAttributes, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
                 MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
                 MF_TRANSFORM_ASYNC,
             };
+            unsafe fn try_mft_enum2(
+                category: windows::core::GUID,
+                flags: MFT_ENUM_FLAG,
+                output_type: *const MFT_REGISTER_TYPE_INFO,
+                attributes: &IMFAttributes,
+                activates_out: *mut *mut Option<IMFActivate>,
+                count_out: *mut u32,
+            ) -> bool {
+                use windows::core::{GUID, HRESULT, Interface as _};
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+                    fn GetProcAddress(
+                        hModule: *mut core::ffi::c_void,
+                        lpProcName: *const i8,
+                    ) -> *const core::ffi::c_void;
+                }
+                type FnMftEnum2 = unsafe extern "system" fn(
+                    GUID,
+                    u32,
+                    *const MFT_REGISTER_TYPE_INFO,
+                    *const MFT_REGISTER_TYPE_INFO,
+                    *mut core::ffi::c_void,
+                    *mut *mut *mut core::ffi::c_void,
+                    *mut u32,
+                ) -> HRESULT;
+                let hmod = unsafe { GetModuleHandleW(windows::core::w!("mfplat.dll").as_ptr()) };
+                if hmod.is_null() {
+                    return false;
+                }
+                let proc = unsafe { GetProcAddress(hmod, c"MFTEnum2".as_ptr()) };
+                if proc.is_null() {
+                    return false;
+                }
+                let enum2_fn: FnMftEnum2 = unsafe { std::mem::transmute(proc) };
+                unsafe {
+                    enum2_fn(
+                        category,
+                        flags.0 as u32,
+                        ptr::null(),
+                        output_type,
+                        attributes.as_raw(),
+                        activates_out.cast(),
+                        count_out,
+                    )
+                    .is_ok()
+                }
+            }
             let out_reg = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: MFVideoFormat_H264,
@@ -4015,17 +4189,14 @@ mod win_mf {
                     {
                         let mut ptr2: *mut Option<IMFActivate> = ptr::null_mut();
                         let mut cnt2: u32 = 0;
-                        if MFTEnum2(
+                        if try_mft_enum2(
                             MFT_CATEGORY_VIDEO_ENCODER,
                             flags,
-                            None,
-                            Some(&out_reg as *const MFT_REGISTER_TYPE_INFO),
+                            &out_reg as *const MFT_REGISTER_TYPE_INFO,
                             &attrs,
                             &mut ptr2,
                             &mut cnt2,
-                        )
-                        .is_ok()
-                        {
+                        ) {
                             collect_activates(ptr2, cnt2, Some(luid_u64));
                         }
                     }
@@ -4419,6 +4590,9 @@ mod win_mf {
                 self.async_empty_streak = 0;
                 self.sync_empty_streak = 0;
                 self.has_emitted_any_frame = true;
+                if self.is_async_mft && self.frame_index >= 60 {
+                    reset_win_async_mft_strikes_if_needed();
+                }
             }
             Ok(out)
         }
@@ -4542,19 +4716,26 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let prefer_hw_now = !self.is_sw_cpu_mft
-                && !WIN_ASYNC_MFT_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
-            let (mut even_w, mut even_h) =
+            let prefer_hw_now = crate::net_profile::active_network_profile().win_prefer_hw_mft
+                && !is_win_async_mft_in_cooldown();
+            let (scaled_even_w, scaled_even_h) =
                 super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
             let allow_native_2k = self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
-            if self.is_sw_cpu_mft {
-                (even_w, even_h) = if self.cpu_720p_cap {
-                    Self::clamp_cpu_mft_720p_dims(even_w, even_h)
-                } else {
-                    Self::clamp_cpu_mft_dims_for_mode(even_w, even_h, allow_native_2k)
-                };
-            }
-            if even_w != self.width || even_h != self.height || self.pending_sw_original_reinit {
+            let (mut even_w, mut even_h, _sw_ready_for_hw_retry, need_reinit) =
+                super::plan_win_mft_frame_encode(
+                    self.width,
+                    self.height,
+                    self.is_sw_cpu_mft,
+                    self.cpu_720p_cap,
+                    allow_native_2k,
+                    self.pending_sw_original_reinit,
+                    self.hw_cooldown_fallback,
+                    prefer_hw_now,
+                    self.frame_index,
+                    scaled_even_w,
+                    scaled_even_h,
+                );
+            if need_reinit {
                 let prev_cpu_720p_cap = self.cpu_720p_cap;
                 let saved_fps = self.fps;
                 let saved_bps = self.bitrate_bps;
@@ -4572,6 +4753,7 @@ mod win_mf {
                     prefer_hw_now,
                     saved_qp,
                 )?;
+                self.async_empty_streak = 0;
                 if self.is_sw_cpu_mft && prev_cpu_720p_cap {
                     self.cpu_720p_cap = true;
                 }
@@ -4861,15 +5043,21 @@ mod win_mf {
                     if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
                         self.async_empty_streak = 0;
                         self.has_emitted_any_frame = true;
+                        if self.frame_index >= 60 {
+                            reset_win_async_mft_strikes_if_needed();
+                        }
                         return Ok((annex_b, is_kf, self.width, self.height));
                     }
                     self.async_empty_streak = self.async_empty_streak.saturating_add(1);
                     let stall_limit = if self.has_emitted_any_frame { 24 } else { 16 };
                     if self.async_empty_streak >= stall_limit {
-                        // GPU driver Async MFT genuinely stalled -> permanently fall back to
-                        // 8-thread <=1080p CPU MFT for this session so 2K/4K never crash-loops!
-                        WIN_ASYNC_MFT_DISABLED
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        // GPU driver Async MFT stalled -> enter temporary cooldown and fall back to
+                        // CPU MFT, allowing automatic hardware encoder recovery after cooldown.
+                        let cooldown_ms = record_win_async_mft_stall();
+                        record_mft_warn_once(&format!(
+                            "Windows Async HW MFT stalled; cooling down for {}s before retrying HW encoder",
+                            cooldown_ms / 1000
+                        ));
                         let (cw, ch) = if self.cpu_720p_cap {
                             Self::clamp_cpu_mft_720p_dims(even_w, even_h)
                         } else {
@@ -5596,6 +5784,38 @@ mod cross_platform_h264_tests {
         let p_slice1 = [0, 0, 1, 0x41, 0x02, 0x66, 0x77];
         assert!(!h264_annex_b_is_continuation_slice(&p_slice0));
         assert!(h264_annex_b_is_continuation_slice(&p_slice1));
+    }
+
+    #[test]
+    fn win_mft_frame_plan_clamps_gpu_less_2k_without_reinit_storm() {
+        // GPU-less SW MFT running at clamped 1920x1080 on a 2560x1440 monitor (`prefer_hw_now=true`,
+        // `hw_cooldown_fallback=false`) must clamp consistently and never trigger re-init on frame 1 or 300.
+        for fidx in [0i64, 1, 299, 300, 600] {
+            let (ew, eh, retry, reinit) = plan_win_mft_frame_encode(
+                1920,
+                1080,
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                fidx,
+                2560,
+                1440,
+            );
+            assert_eq!((ew, eh), (1920, 1080));
+            assert!(!retry);
+            assert!(!reinit, "unexpected reinit on GPU-less SW MFT frame {fidx}");
+        }
+
+        // Genuine post-cooldown retry triggers cleanly at frame 300 with unclamped source dims.
+        let (rw, rh, retry, reinit) = plan_win_mft_frame_encode(
+            1920, 1080, true, false, false, false, true, true, 300, 2560, 1440,
+        );
+        assert_eq!((rw, rh), (2560, 1440));
+        assert!(retry);
+        assert!(reinit);
     }
 }
 

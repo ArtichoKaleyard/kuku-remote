@@ -144,11 +144,15 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [uiTheme, setUiTheme] = useState<"light" | "dark">(() => resolveCurrentTheme());
+  const [isMacPlatform, setIsMacPlatform] = useState<boolean>(
+    () => typeof navigator !== "undefined" && /mac/i.test(navigator.platform)
+  );
 
   const collapsedRef = useRef(false);
   const activeSessionIdsRef = useRef<string[]>([]);
   const collapsePendingUntilRef = useRef<number>(0);
   const lastPendingReqIdRef = useRef<string | null>(null);
+  const permFollowUpTimersRef = useRef<number[]>([]);
 
   const applyStatus = useCallback((next: AgentHostStatusView | null) => {
     setStatus(next);
@@ -196,6 +200,17 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     }
   }, []);
 
+  const refreshStatusWithFollowUps = useCallback(() => {
+    void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
+    for (const delay of [600, 1500]) {
+      const tid = window.setTimeout(() => {
+        permFollowUpTimersRef.current = permFollowUpTimersRef.current.filter((id) => id !== tid);
+        void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
+      }, delay);
+      permFollowUpTimersRef.current.push(tid);
+    }
+  }, [applyStatus]);
+
   useEffect(() => {
     const syncTheme = () => {
       const next = resolveCurrentTheme();
@@ -236,6 +251,14 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       void remoteApi.getAgentHostStatus().then(applyStatus).catch(() => {});
     };
     pull();
+    void remoteApi
+      .getDesktopPermissions()
+      .then((perms) => {
+        if (perms?.platform) {
+          setIsMacPlatform(perms.platform === "macos");
+        }
+      })
+      .catch(() => {});
     const clockTick = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
@@ -306,6 +329,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       unlistenApproval?.();
       unlistenCollapsed?.();
       unlistenPrefs?.();
+      for (const tid of permFollowUpTimersRef.current) {
+        window.clearTimeout(tid);
+      }
+      permFollowUpTimersRef.current = [];
     };
   }, [applyStatus, syncCollapseWithViewport]);
 
@@ -402,6 +429,28 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         collapsed={pendingReq ? consentCollapsed : collapsed}
         onToggle={pendingReq ? setConsentCollapsed : toggleCollapsed}
         hidePauseHostBtn={hidePauseHostBtn}
+        missingMacScreenCapture={
+          isMacPlatform &&
+          Boolean(status?.supported) &&
+          status?.screen_capture_granted === false
+        }
+        onOpenMacScreenCapture={() => {
+          void remoteApi
+            .requestDesktopPermission("screen")
+            .catch(() => {})
+            .finally(() => refreshStatusWithFollowUps());
+        }}
+        missingMacAccessibility={
+          isMacPlatform &&
+          Boolean(status?.supported) &&
+          status?.input_control_granted === false
+        }
+        onOpenMacAccessibility={() => {
+          void remoteApi
+            .requestDesktopPermission("accessibility")
+            .catch(() => {})
+            .finally(() => refreshStatusWithFollowUps());
+        }}
         onResolve={handleResolveApproval}
         onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
@@ -425,6 +474,10 @@ export function InAppHostGuardStrip({
   floatingTopRight = false,
   onDisconnectActive,
   onStopHosting,
+  missingMacScreenCapture = false,
+  onOpenMacScreenCapture,
+  missingMacAccessibility = false,
+  onOpenMacAccessibility,
 }: {
   t: TranslateFn;
   controllers: ActiveControllerSessionView[];
@@ -435,6 +488,10 @@ export function InAppHostGuardStrip({
   floatingTopRight?: boolean;
   onDisconnectActive: () => void;
   onStopHosting: () => void;
+  missingMacScreenCapture?: boolean;
+  onOpenMacScreenCapture?: () => void;
+  missingMacAccessibility?: boolean;
+  onOpenMacAccessibility?: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsed, setCollapsed] = useState(false);
@@ -516,6 +573,10 @@ export function InAppHostGuardStrip({
         collapsed={collapsed}
         onToggle={setCollapsed}
         hidePauseHostBtn={hidePauseHostBtn}
+        missingMacScreenCapture={missingMacScreenCapture}
+        onOpenMacScreenCapture={onOpenMacScreenCapture}
+        missingMacAccessibility={missingMacAccessibility}
+        onOpenMacAccessibility={onOpenMacAccessibility}
         onResolve={(requestId, approved) => onResolveApproval?.(requestId, approved, approved)}
         onDisconnect={onDisconnectActive}
         onStop={onStopHosting}
@@ -529,6 +590,8 @@ export function InAppHostGuardStrip({
 function GuardContent({
   t, pending, queued, controllers, streams, nowMs, collapsed, onToggle,
   onResolve, onDisconnect, onStop, busy = false, standalone = false, hidePauseHostBtn = false,
+  missingMacScreenCapture = false, onOpenMacScreenCapture,
+  missingMacAccessibility = false, onOpenMacAccessibility,
 }: {
   t: TranslateFn;
   pending: PendingControlApprovalView | null;
@@ -544,6 +607,10 @@ function GuardContent({
   busy?: boolean;
   standalone?: boolean;
   hidePauseHostBtn?: boolean;
+  missingMacScreenCapture?: boolean;
+  onOpenMacScreenCapture?: () => void;
+  missingMacAccessibility?: boolean;
+  onOpenMacAccessibility?: () => void;
 }) {
   const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
   const toggle = (
@@ -590,7 +657,10 @@ function GuardContent({
   const primary = controllers[0];
   if (!primary) return null;
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
-  const activity = stripLeadingEmoji(formatControllerActivityText(t, primary));
+  const activity =
+    missingMacScreenCapture && primary.last_activity_kind === "stream_view"
+      ? t("macosPerm.guardScreenMissingActivity")
+      : stripLeadingEmoji(formatControllerActivityText(t, primary));
   const transport = resolveIncomingControllerTransport(t, primary);
   const title = controllers.length > 1
     ? t("kuku.guardTitleMulti", { count: controllers.length, name: primary.client_name })
@@ -628,6 +698,30 @@ function GuardContent({
         </div>
       </div>
       <div className="ku-guard-actions">
+        {missingMacScreenCapture && onOpenMacScreenCapture ? (
+          <Button
+            type="button"
+            variant="outline"
+            size={size}
+            className="border-amber-500/60 text-amber-600 dark:text-amber-300"
+            onClick={onOpenMacScreenCapture}
+          >
+            {t("macosPerm.guardScreenMissingBtn")}
+          </Button>
+        ) : (
+          missingMacAccessibility &&
+          onOpenMacAccessibility && (
+            <Button
+              type="button"
+              variant="outline"
+              size={size}
+              className="border-amber-500/60 text-amber-600 dark:text-amber-300"
+              onClick={onOpenMacAccessibility}
+            >
+              {t("macosPerm.guardA11yMissingBtn")}
+            </Button>
+          )
+        )}
         <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
           {t("kuku.guardDisconnectBtn")}
         </Button>

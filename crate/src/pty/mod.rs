@@ -3859,15 +3859,8 @@ mod platform_pty {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreatePseudoConsole(
-            size: COORD,
-            h_input: HANDLE,
-            h_output: HANDLE,
-            dw_flags: u32,
-            ph_pc: *mut HPCON,
-        ) -> i32;
-        fn ResizePseudoConsole(h_pc: HPCON, size: COORD) -> i32;
-        fn ClosePseudoConsole(h_pc: HPCON);
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
         fn CreatePipe(
             h_read_pipe: *mut HANDLE,
             h_write_pipe: *mut HANDLE,
@@ -3954,6 +3947,48 @@ mod platform_pty {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct ConPtyFns {
+        create: unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32,
+        resize: unsafe extern "system" fn(HPCON, COORD) -> i32,
+        close: unsafe extern "system" fn(HPCON),
+    }
+
+    fn conpty_fns() -> Option<ConPtyFns> {
+        static CACHE: std::sync::OnceLock<Option<ConPtyFns>> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| unsafe {
+            let k32_w: [u16; 13] = [
+                b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+                b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16,
+                0,
+            ];
+            let hmod = GetModuleHandleW(k32_w.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let p_create = GetProcAddress(hmod, c"CreatePseudoConsole".as_ptr());
+            let p_resize = GetProcAddress(hmod, c"ResizePseudoConsole".as_ptr());
+            let p_close = GetProcAddress(hmod, c"ClosePseudoConsole".as_ptr());
+            if p_create.is_null() || p_resize.is_null() || p_close.is_null() {
+                return None;
+            }
+            Some(ConPtyFns {
+                create: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32,
+                >(p_create),
+                resize: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(HPCON, COORD) -> i32,
+                >(p_resize),
+                close: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(HPCON),
+                >(p_close),
+            })
+        })
+    }
+
     struct WinPtyControl {
         hpc: Mutex<usize>,
         h_job: Mutex<usize>,
@@ -3982,13 +4017,15 @@ mod platform_pty {
 
         fn resize(&self, cols: u16, rows: u16, _px_w: u16, _px_h: u16) -> Result<(), String> {
             let hpc = *self.hpc.lock().map_err(|_| "conpty lock poisoned".to_owned())?;
-            if hpc != 0 {
+            if hpc != 0
+                && let Some(fns) = conpty_fns()
+            {
                 let sz = COORD {
                     x: cols as i16,
                     y: rows as i16,
                 };
                 unsafe {
-                    let _ = ResizePseudoConsole(hpc as HPCON, sz);
+                    let _ = (fns.resize)(hpc as HPCON, sz);
                 }
             }
             Ok(())
@@ -4009,7 +4046,9 @@ mod platform_pty {
             if let Ok(mut hpc) = self.hpc.lock()
                 && *hpc != 0
             {
-                unsafe { ClosePseudoConsole(*hpc as HPCON) };
+                if let Some(fns) = conpty_fns() {
+                    unsafe { (fns.close)(*hpc as HPCON) };
+                }
                 *hpc = 0;
             }
             if let Ok(mut job) = self.h_job.lock()
@@ -4259,6 +4298,10 @@ mod platform_pty {
             return Err("INVALID_ARGUMENT: terminal options must not contain NUL bytes".to_owned());
         }
         super::validate_extra_env_no_nul(extra_env)?;
+        let fns = conpty_fns().ok_or_else(|| {
+            "Windows ConPTY requires Windows 10 1809+ (CreatePseudoConsole unavailable on this OS)"
+                .to_owned()
+        })?;
         unsafe {
             let mut in_read: HANDLE = ptr::null_mut();
             let mut in_write: HANDLE = ptr::null_mut();
@@ -4271,7 +4314,7 @@ mod platform_pty {
             }
 
             let mut hpc: HPCON = ptr::null_mut();
-            let hr = CreatePseudoConsole(
+            let hr = (fns.create)(
                 COORD {
                     x: cols as i16,
                     y: rows as i16,
@@ -4294,7 +4337,7 @@ mod platform_pty {
             let mut attr_buf = vec![0u8; attr_size.max(64)];
             let attr_ptr = attr_buf.as_mut_ptr() as *mut c_void;
             if InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) == 0 {
-                ClosePseudoConsole(hpc);
+                (fns.close)(hpc);
                 let _ = CloseHandle(in_write);
                 let _ = CloseHandle(out_read);
                 return Err("InitializeProcThreadAttributeList failed".into());
@@ -4310,7 +4353,7 @@ mod platform_pty {
             ) == 0
             {
                 DeleteProcThreadAttributeList(attr_ptr);
-                ClosePseudoConsole(hpc);
+                (fns.close)(hpc);
                 let _ = CloseHandle(in_write);
                 let _ = CloseHandle(out_read);
                 return Err("UpdateProcThreadAttribute(PSEUDOCONSOLE) failed".into());
@@ -4349,7 +4392,7 @@ mod platform_pty {
             );
             DeleteProcThreadAttributeList(attr_ptr);
             if ok == 0 {
-                ClosePseudoConsole(hpc);
+                (fns.close)(hpc);
                 let _ = CloseHandle(in_write);
                 let _ = CloseHandle(out_read);
                 return Err("CreateProcessW for ConPTY shell failed".into());

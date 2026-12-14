@@ -10,11 +10,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Plus, Search } from "lucide-react";
+import { Plus, Search, ShieldAlert } from "lucide-react";
 import type {
   AccountSessionView,
   AgentHostStatusView,
   ConnectedHostView,
+  DesktopPermissionStatus,
   DiscoveredPeer,
   MeshNodeSummary,
   PrivateCloudStatusView,
@@ -87,6 +88,9 @@ export interface DesktopSplitHomeProps {
   bookmarks: SavedHostBookmark[];
   thumbnails: Record<string, string>;
   agentHostStatus: AgentHostStatusView | null;
+  desktopPermissions?: DesktopPermissionStatus | null;
+  onRequestCapturePerm?: () => void;
+  onOpenA11yWizard?: () => void;
   wallCount: number;
   wallPinnedItems: PersistedWallItem[];
   searchQuery: string;
@@ -246,6 +250,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     discovered,
     thumbnails,
     agentHostStatus,
+    desktopPermissions = null,
+    onRequestCapturePerm,
+    onOpenA11yWizard,
     wallPinnedItems,
     searchQuery,
     setSearchQuery,
@@ -307,6 +314,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     isDeviceInGroup,
   } = useCustomDeviceGroups();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [macPermDismissed, setMacPermDismissed] = useState(false);
   const { unreadCount: unreadNotices } = useOfficialAnnouncementsState();
   const [partnerIdInput, setPartnerIdInput] = useState("");
   const [partnerCodeInput, setPartnerCodeInput] = useState("");
@@ -1009,6 +1017,81 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         <div className="kr-pro-split-body">
           {(activeSection === "wall" || activeSection === "settings") && transferSubView ? transferSubView :
         <main className="kr-pro-content kr-scroll">
+          {(() => {
+            const macScreenGranted = Boolean(
+              desktopPermissions?.screen_capture_granted ||
+                agentHostStatus?.screen_capture_granted
+            );
+            const macInputGranted = Boolean(
+              desktopPermissions?.input_control_granted ||
+                agentHostStatus?.input_control_granted
+            );
+            if (
+              desktopPermissions?.platform !== "macos" ||
+              !desktopPermissions.supported ||
+              (macScreenGranted && macInputGranted) ||
+              macPermDismissed ||
+              activeSection === "transfer" ||
+              activeSection === "apps" ||
+              activeSection === "terminal" ||
+              (paneMode === "assist" && connectionSide === "receive")
+            ) {
+              return null;
+            }
+            const titleKey =
+              !macScreenGranted && !macInputGranted
+                ? "macosPerm.homeBannerBothTitle"
+                : !macScreenGranted
+                ? "macosPerm.homeBannerScreenTitle"
+                : "macosPerm.homeBannerA11yTitle";
+            const descKey =
+              !macScreenGranted && !macInputGranted
+                ? "macosPerm.homeBannerBothDesc"
+                : !macScreenGranted
+                ? "macosPerm.homeBannerScreenDesc"
+                : "macosPerm.homeBannerA11yDesc";
+            return (
+              <div
+                role="alert"
+                className="mx-6 mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="text-[13px] font-semibold">{t(titleKey)}</div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">{t(descKey)}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!macInputGranted && onOpenA11yWizard && (
+                      <Button type="button" size="sm" onClick={onOpenA11yWizard}>
+                        {t("macosPerm.openA11yBtn")}
+                      </Button>
+                    )}
+                    {!macScreenGranted && onRequestCapturePerm && (
+                      <Button
+                        type="button"
+                        variant={macInputGranted ? "default" : "outline"}
+                        size="sm"
+                        onClick={onRequestCapturePerm}
+                      >
+                        {t("macosPerm.openScreenBtn")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setMacPermDismissed(true)}
+                    >
+                      {t("macosPerm.laterBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           {(activeSection === "transfer" ||
             activeSection === "apps" ||
             activeSection === "terminal") &&

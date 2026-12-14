@@ -1,4 +1,11 @@
+!include WinVer.nsh
+
 !macro NSIS_HOOK_PREINSTALL
+  ${IfNot} ${AtLeastWin10}
+    MessageBox MB_OK|MB_ICONSTOP "KuKu Remote (Full) requires Windows 10 or Windows 11 with Microsoft Edge WebView2 Runtime.$\r$\n$\r$\nWindows 7 / 8 / 8.1 users: Please download and run the lightweight CPU-rendered edition instead:$\r$\n  KuKu-Remote-Lite-windows-x64.exe$\r$\n$\r$\n当前安装包（完整版）需要 Windows 10/11 及 WebView2 运行时。$\r$\nWindows 7 / 8 / 8.1 用户请下载免安装免 WebView2 的轻量版：$\r$\n  KuKu-Remote-Lite-windows-x64.exe"
+    Abort
+  ${EndIf}
+
   ; 1. Stop prelogin & system services cleanly before terminating any leftover GUI processes so
   ;    killing kuku-remote-app.exe never races SCM stop and triggers crash-recovery auto-restart.
   nsExec::ExecToLog 'sc stop KuKuRemotePrelogin'

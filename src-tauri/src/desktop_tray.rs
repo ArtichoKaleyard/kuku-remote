@@ -120,6 +120,10 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
+            let _ = app.emit(
+                "main-window-visibility-changed",
+                serde_json::json!({ "visible": true }),
+            );
             if let Some(sec) = navigate_section {
                 let _ = app.emit("navigate-main-section", sec);
             }
@@ -132,6 +136,10 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
                 .unwrap_or_else(crate::resolve_remote_data_dir);
             tauri::async_runtime::spawn(async move {
                 crate::ensure_main_window_async(h.clone(), true, base_dir, false).await;
+                let _ = h.emit(
+                    "main-window-visibility-changed",
+                    serde_json::json!({ "visible": true }),
+                );
                 if let Some(sec) = sec_owned {
                     let _ = h.emit("navigate-main-section", sec.as_str());
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -139,6 +147,49 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
                 }
             });
         }
+    }
+}
+
+pub fn hide_main_window(app: &AppHandle, refocus_stage: bool) {
+    #[cfg(mobile)]
+    {
+        let _ = (app, refocus_stage);
+    }
+    #[cfg(not(mobile))]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        let _ = app.emit(
+            "main-window-visibility-changed",
+            serde_json::json!({ "visible": false }),
+        );
+        if refocus_stage {
+            crate::focus_most_recent_stage_window(app);
+        }
+    }
+}
+
+pub fn is_main_window_visible(app: &AppHandle) -> bool {
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(mobile))]
+    {
+        app.get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+    }
+}
+
+pub fn toggle_main_window(app: &AppHandle, navigate_section: Option<&str>) -> bool {
+    if is_main_window_visible(app) {
+        hide_main_window(app, true);
+        false
+    } else {
+        show_main_window(app, navigate_section);
+        true
     }
 }
 
@@ -222,6 +273,12 @@ fn build_tray_menu(
     let autostart_item = CheckMenuItemBuilder::with_id("tray_autostart", "开机自动启动")
         .checked(autostart_on)
         .build(app)?;
+    let boss_label = if crate::boss_key::is_boss_hidden() {
+        "老板键恢复所有窗口"
+    } else {
+        "老板键一键隐藏窗口"
+    };
+    let boss_toggle_item = MenuItemBuilder::with_id("tray_boss_toggle", boss_label).build(app)?;
     let close_tray_item =
         CheckMenuItemBuilder::with_id("tray_close_to_tray", "关闭窗口时驻留后台托盘")
             .checked(close_to_tray)
@@ -232,6 +289,7 @@ fn build_tray_menu(
         .item(&status_item)
         .separator()
         .item(&open_item)
+        .item(&boss_toggle_item)
         .item(&disconnect_item)
         .item(&toggle_host_item)
         .item(&settings_item)
@@ -301,9 +359,19 @@ pub fn setup_desktop_tray(app: &AppHandle) {
             .show_menu_on_left_click(cfg!(target_os = "macos"))
             .on_menu_event(|app_handle, event| match event.id().as_ref() {
                 "tray_open" => {
-                    show_main_window(app_handle, None);
+                    if crate::boss_key::is_boss_hidden() {
+                        crate::boss_key::exit_boss_mode(app_handle);
+                    } else {
+                        show_main_window(app_handle, None);
+                    }
+                }
+                "tray_boss_toggle" => {
+                    let _ = crate::boss_key::toggle_boss_mode(app_handle);
                 }
                 "tray_settings" => {
+                    if crate::boss_key::is_boss_hidden() {
+                        crate::boss_key::exit_boss_mode(app_handle);
+                    }
                     show_main_window(app_handle, Some("settings-security"));
                 }
                 "tray_disconnect" => {
@@ -376,9 +444,13 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
-                    {
+                {
+                    if crate::boss_key::is_boss_hidden() {
+                        crate::boss_key::exit_boss_mode(tray.app_handle());
+                    } else {
                         show_main_window(tray.app_handle(), None);
                     }
+                }
             });
 
         if let Some(icon) = app.default_window_icon().cloned() {
@@ -482,6 +554,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 ));
 
             let autostart_on = crate::autostart::is_autostart_enabled();
+            let boss_hidden = crate::boss_key::is_boss_hidden();
 
             let tray_hash = {
                 use std::hash::{Hash, Hasher};
@@ -493,6 +566,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 first_peer.hash(&mut h);
                 close_to_tray.hash(&mut h);
                 autostart_on.hash(&mut h);
+                boss_hidden.hash(&mut h);
                 h.finish().max(1)
             };
             let prev_tray_hash = LAST_TRAY_MENU_HASH.swap(tray_hash, Ordering::SeqCst);
@@ -518,12 +592,13 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             crate::desktop_host::sync_host_power_keepawake(listening, active_count);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
-            let should_show_guard = should_show_host_guard_banner(
-                has_pending_approval,
-                active_count,
-                all_lan,
-                &guard_banner_mode,
-            );
+            let should_show_guard = !boss_hidden
+                && should_show_host_guard_banner(
+                    has_pending_approval,
+                    active_count,
+                    all_lan,
+                    &guard_banner_mode,
+                );
             if should_show_guard {
                 if has_pending_approval && GUARD_COLLAPSED.swap(false, Ordering::SeqCst) {
                     let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);

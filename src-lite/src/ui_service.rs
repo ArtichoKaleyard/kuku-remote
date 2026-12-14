@@ -1,0 +1,435 @@
+//! Startup Services, OS Permissions, Smart OTA Updates & Diagnostics view for `kuku-remote-lite`.
+
+use std::sync::Arc;
+
+use cpui::{IconName, Ui};
+use kuku_remote_backend::ops;
+
+use crate::state::{LiteAppState, LiteMsg};
+
+pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
+    let lang = state.lang;
+    let backend = Arc::clone(&state.backend);
+    let theme = ui.theme();
+
+    ui.column().w_fill().gap(14).children(|ui| {
+        // Card 1: Window Close Behavior & Startup Preferences
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Settings)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick("窗口、启动与后台驻留配置", "Window, Startup & Tray"));
+                });
+
+                ui.row()
+                    .w_fill()
+                    .p(10)
+                    .gap(10)
+                    .bg_muted()
+                    .rounded_md()
+                    .items_center()
+                    .children(|ui| {
+                        ui.switch(
+                            &mut state.lite_hide_to_tray,
+                            lang.pick(
+                                "关闭主窗口时最小化到托盘（关闭此项则点右上角关闭按钮直接退出）",
+                                "Minimize to tray on window close (off = exit on close)",
+                            ),
+                        );
+                    });
+
+                let mut changed = false;
+                ui.row().w_fill().gap(16).flex_wrap().children(|ui| {
+                    if ui
+                        .switch(
+                            &mut state.launch_at_login_toggle,
+                            lang.pick("开机自动启动", "Launch at login"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .switch(
+                            &mut state.silent_autostart_toggle,
+                            lang.pick("自启时静默隐藏窗口", "Silent autostart"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .switch(
+                            &mut state.remember_hosting_toggle,
+                            lang.pick("重启后自动恢复被控服务", "Auto-restore hosting on restart"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                if changed {
+                    let b = Arc::clone(&backend);
+                    let rem = Some(state.remember_hosting_toggle);
+                    let lal = Some(state.launch_at_login_toggle);
+                    let ctt = Some(state.close_to_tray_toggle);
+                    let sa = Some(state.silent_autostart_toggle);
+                    state.spawn_backend(async move {
+                        LiteMsg::HostStatus(
+                            ops::set_agent_host_preferences(rem, lal, ctt, sa, None, None, &b)
+                                .await,
+                        )
+                    });
+                }
+            });
+        });
+
+        // Card 2: System Pre-Login Service & OS Permissions
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Shield)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick("系统服务与权限自检", "System Service & Permissions"));
+                });
+
+                if let Some(ref perm) = state.permissions {
+                    ui.row().w_fill().gap(8).flex_wrap().items_center().children(|ui| {
+                        ui.badge(format!(
+                            "{}: {}",
+                            lang.pick("录屏权限", "Screen"),
+                            if perm.screen_capture_granted { "OK" } else { "NO" }
+                        ));
+                        ui.badge(format!(
+                            "{}: {}",
+                            lang.pick("输入控制", "Input"),
+                            if perm.input_control_granted { "OK" } else { "NO" }
+                        ));
+                        ui.badge(format!(
+                            "{}: {}",
+                            lang.pick("管理员提权", "Admin"),
+                            if perm.is_elevated { "Yes" } else { "No" }
+                        ));
+                    });
+                    ui.row().gap(8).flex_wrap().children(|ui| {
+                        if !perm.screen_capture_granted
+                            && ui
+                                .button(lang.pick("请求录屏权限", "Grant Screen"))
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::DesktopPermissions(
+                                    ops::request_desktop_permission("screen".to_owned(), &b).await,
+                                )
+                            });
+                        }
+                        if !perm.input_control_granted
+                            && ui
+                                .button(lang.pick("请求辅助输入权限", "Grant Input"))
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::DesktopPermissions(
+                                    ops::request_desktop_permission("accessibility".to_owned(), &b)
+                                        .await,
+                                )
+                            });
+                        }
+                        if !perm.is_elevated
+                            && cfg!(target_os = "windows")
+                            && ui
+                                .button(lang.pick("以管理员权限重启", "Restart as Admin"))
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::DesktopPermissions(
+                                    ops::request_desktop_permission("admin".to_owned(), &b).await,
+                                )
+                            });
+                        }
+                    });
+                }
+
+                if let Some(ref ws) = state.windows_prelogin
+                    && ws.supported
+                {
+                    ui.separator();
+                    ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                        ui.column().w_fill().min_w(0).children(|ui| {
+                            ui.text(format!(
+                                "{}: {}  ·  {}: {}",
+                                lang.pick("Windows 登录前服务", "Win Pre-login Service"),
+                                if ws.service_installed {
+                                    if ws.service_running {
+                                        "Installed & Running"
+                                    } else {
+                                        "Installed (Stopped)"
+                                    }
+                                } else {
+                                    "Not Installed"
+                                },
+                                lang.pick("SAS Ctrl+Alt+Del", "SAS Enabled"),
+                                if ws.sas_enabled { "Yes" } else { "No" }
+                            ))
+                            .text_sm()
+                            .truncate();
+                        });
+                        if !ws.service_installed {
+                            if ui
+                                .button(lang.pick("安装系统服务", "Install Service"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::WindowsPrelogin(
+                                        ops::install_windows_prelogin_service(&b).await,
+                                    )
+                                });
+                            }
+                        } else if ui
+                            .button(lang.pick("卸载系统服务", "Uninstall Service"))
+                            .danger()
+                            .small()
+                            .clicked()
+                        {
+                            state.spawn_backend(async move {
+                                LiteMsg::WindowsPrelogin(
+                                    ops::uninstall_windows_prelogin_service().await,
+                                )
+                            });
+                        }
+                    });
+                }
+
+                if let Some(ref ms) = state.macos_prelogin
+                    && ms.supported
+                {
+                    ui.separator();
+                    ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                        ui.column().w_fill().min_w(0).children(|ui| {
+                            ui.text(format!(
+                                "{}: {}",
+                                lang.pick("macOS 登录界面守护进程", "macOS LoginWindow Daemon"),
+                                if ms.service_installed {
+                                    "Installed"
+                                } else {
+                                    "Not Installed"
+                                }
+                            ))
+                            .text_sm()
+                            .truncate();
+                        });
+                        if !ms.service_installed {
+                            if ui
+                                .button(lang.pick("安装守护服务", "Install Daemon"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::MacosPrelogin(
+                                        ops::install_macos_prelogin_service(&b).await,
+                                    )
+                                });
+                            }
+                        } else if ui
+                            .button(lang.pick("卸载守护服务", "Uninstall Daemon"))
+                            .danger()
+                            .small()
+                            .clicked()
+                        {
+                            state.spawn_backend(async move {
+                                LiteMsg::MacosPrelogin(
+                                    ops::uninstall_macos_prelogin_service().await,
+                                )
+                            });
+                        }
+                    });
+                }
+            });
+        });
+
+        // Card 3: Smart OTA Check & In-Place Upgrade
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Download)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick("版本信息与在线更新", "Version & Smart Updates"));
+                    ui.spacer();
+                    ui.badge(format!("v{}", kuku_proto::app_display_version())).primary();
+                });
+                ui.text(format!(
+                    "{}: {}  ·  {}: {}",
+                    lang.pick("更新槽位", "Update Slot"),
+                    ops::current_update_platform_slot(),
+                    lang.pick("数据目录", "Data Dir"),
+                    state.backend.data_dir.display()
+                ))
+                .text_sm()
+                .muted()
+                .mono()
+                .truncate();
+
+                ui.row().gap(8).children(|ui| {
+                    if ui
+                        .button(lang.pick("检查更新", "Check Updates"))
+                        .icon(IconName::Refresh)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        let b = Arc::clone(&backend);
+                        state.spawn_backend(async move {
+                            LiteMsg::UpdateCheck(ops::check_app_update(&b).await)
+                        });
+                    }
+                    if let Some(ref chk) = state.update_check
+                        && chk.has_update
+                        && !state.is_busy("ota_install")
+                        && ui
+                            .button(lang.pick("立即下载并更新", "Download & Install"))
+                            .icon(IconName::Download)
+                            .primary()
+                            .small()
+                            .clicked()
+                    {
+                        state.busy_flags.insert("ota_install", true);
+                        let b = Arc::clone(&backend);
+                        state.spawn_backend(async move {
+                            LiteMsg::UpdateInstallResult(
+                                ops::download_and_install_app_update(&b).await,
+                            )
+                        });
+                    }
+                });
+
+                if let Some(ref chk) = state.update_check {
+                    ui.text(if chk.has_update {
+                        format!(
+                            "{}: v{} ({})",
+                            lang.pick("发现新版本", "Update available"),
+                            chk.latest_version,
+                            chk.update_mode
+                        )
+                    } else {
+                        format!(
+                            "{}: v{}",
+                            lang.pick("已是最新版本", "Up to date"),
+                            chk.current_version
+                        )
+                    })
+                    .text_sm();
+                }
+
+                if let Some(ref prog) = state.update_progress {
+                    ui.progress(Some(f64::from(prog.percent) / 100.0));
+                    ui.text(format!(
+                        "{} ({}%) — {}",
+                        prog.stage, prog.percent, prog.detail
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+            });
+        });
+
+        // Card 4: Diagnostics Logs
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                    ui.icon(IconName::FileText)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick("运行日志与诊断", "Diagnostics & Logs"));
+                    ui.spacer();
+                    if ui
+                        .switch(&mut state.diag_warn_only, lang.pick("仅警告/错误", "Warn/Err only"))
+                        .changed()
+                    {
+                        state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                            Some(120),
+                            Some(state.diag_warn_only),
+                        ));
+                    }
+                    if ui
+                        .button(lang.pick("刷新", "Refresh"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                            Some(120),
+                            Some(state.diag_warn_only),
+                        ));
+                    }
+                    if ui
+                        .button(lang.pick("复制诊断日志", "Copy Logs"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        let snap = state.diag_snapshot.clone().unwrap_or_else(|| {
+                            ops::get_diagnostic_log_snapshot(Some(200), Some(state.diag_warn_only))
+                        });
+                        ui.copy_text(&snap.log_text);
+                        state.toast(lang.pick("诊断日志已复制", "Diagnostics copied"), false);
+                    }
+                    if ui
+                        .button(lang.pick("清空", "Clear"))
+                        .danger()
+                        .small()
+                        .clicked()
+                    {
+                        ops::clear_diagnostic_logs();
+                        state.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                            Some(120),
+                            Some(state.diag_warn_only),
+                        ));
+                    }
+                });
+                if let Some(ref snap) = state.diag_snapshot {
+                    ui.text(format!(
+                        "{}: {} ({}: {}, {}: {})",
+                        lang.pick("日志文件", "Log file"),
+                        snap.log_file_path,
+                        lang.pick("行数", "Lines"),
+                        snap.total_lines,
+                        lang.pick("告警", "Warn/Err"),
+                        snap.warn_error_count
+                    ))
+                    .text_sm()
+                    .muted()
+                    .truncate();
+                    let mut preview = snap
+                        .log_text
+                        .lines()
+                        .rev()
+                        .take(18)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.textarea(&mut preview).read_only().mono().w_fill();
+                }
+            });
+        });
+    });
+}
