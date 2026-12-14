@@ -128,22 +128,17 @@ if [[ -n "$OUT_TAR" ]]; then
 fi
 
 ln -s /Applications "$WORK_DIR/Applications"
-rm -f "$OUT_DMG"
-hdiutil create \
-  -volname "KuKu Remote Lite" \
-  -srcfolder "$WORK_DIR" \
-  -fs HFS+ \
-  -format UDZO \
-  -imagekey zlib-level=6 \
-  -ov "$OUT_DMG" >/dev/null
-
-hdiutil verify "$OUT_DMG"
+bash "$REPO_ROOT/scripts/dmg/build.sh" "$WORK_DIR" "KuKu Remote Lite"
 
 VERIFY_MNT="$(mktemp -d "/tmp/kuku-lite-dmg-verify.XXXXXX")"
-hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$OUT_DMG" >/dev/null
+hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$WORK_DIR/installer.dmg" >/dev/null
+cmp "$WORK_DIR/.DS_Store" "$VERIFY_MNT/.DS_Store"
+cmp "$WORK_DIR/.background.tiff" "$VERIFY_MNT/.background.tiff"
+[[ "$(readlink "$VERIFY_MNT/Applications")" == /Applications ]]
 codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/$APP_NAME"
 hdiutil detach "$VERIFY_MNT" >/dev/null 2>&1 || hdiutil detach "$VERIFY_MNT" -force >/dev/null 2>&1 || true
 rmdir "$VERIFY_MNT" 2>/dev/null || true
 VERIFY_MNT=""
 
+mv -f "$WORK_DIR/installer.dmg" "$OUT_DMG"
 ls -lh "$OUT_DMG"
