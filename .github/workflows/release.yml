@@ -56,6 +56,8 @@ jobs:
       want_macos_x64_lite: ${{ steps.meta.outputs.want_macos_x64_lite }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - name: Configure Git credentials for private sibling repos (if configured)
         env:
@@ -74,12 +76,17 @@ jobs:
             RAW_PLATS="$(printf '%s' "${{ inputs.platforms }}" | tr '[:upper:]' '[:lower:]')"
           else
             RAW_TAG="${GITHUB_REF_NAME}"
+            git fetch --force --no-tags --depth=1 origin "refs/tags/${RAW_TAG}:refs/tags/${RAW_TAG}" 2>/dev/null || true
             TAG_ANNOT="$(git tag -l --format='%(contents:subject)' "$RAW_TAG" 2>/dev/null || true)"
+            HEAD_SUBJ="$(git log -1 --pretty=%s 2>/dev/null || true)"
             if [[ "$TAG_ANNOT" =~ \[only:([a-zA-Z0-9_,-]+)\] ]]; then
+              RAW_PLATS="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+            elif [[ "$HEAD_SUBJ" =~ \[only:([a-zA-Z0-9_,-]+)\] ]]; then
               RAW_PLATS="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
             else
               RAW_PLATS="all"
             fi
+            echo "Resolved tag=${RAW_TAG} platforms=${RAW_PLATS} tag_annot='${TAG_ANNOT}'"
           fi
           CLEAN_VER="${RAW_TAG#v}"
           if [[ -z "$CLEAN_VER" && -f VERSION ]]; then

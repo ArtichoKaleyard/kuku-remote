@@ -23,7 +23,6 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 qrcode = { version = "0.14", default-features = false }
 openh264 = { version = "0.9", optional = true }
 cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }

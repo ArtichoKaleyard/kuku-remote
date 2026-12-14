@@ -320,7 +320,9 @@ pub fn resample_rgba_bilinear(
         let r1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
         let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
 
-        for (dst_px, &(sx0, sx1, wx0, wx1)) in dst_row.chunks_exact_mut(4).zip(x_table.iter()) {
+        for (dst_px, &(sx0, sx1, wx0, wx1)) in
+            dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_table.iter())
+        {
             let w00 = wx0 * wy0;
             let w10 = wx1 * wy0;
             let w01 = wx0 * wy;
@@ -431,7 +433,7 @@ mod tests {
         let mut down = Vec::new();
         resample_rgba_bilinear(&src16, 16, 16, 10, 10, &mut down);
         assert_eq!(down.len(), 10 * 10 * 4);
-        assert!(down.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(down.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         // Row 0 red channel strictly increases smoothly across filtered columns
         for x in 1..10usize {
             assert!(
@@ -455,9 +457,9 @@ mod tests {
         let mut up = Vec::new();
         resample_rgba_bilinear(&src2, 8, 8, 12, 12, &mut up);
         assert_eq!(up.len(), 12 * 12 * 4);
-        assert!(up.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(up.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert!(
-            up.chunks_exact(4).any(|px| px[0] > 0 && px[0] < 255),
+            up.as_chunks::<4>().0.iter().any(|px| px[0] > 0 && px[0] < 255),
             "expected bilinear mid-tone blending across sharp step"
         );
     }
@@ -474,7 +476,7 @@ mod tests {
 
         let mut make_frame = |r: u8, g: u8, b: u8| -> Vec<u8> {
             let mut rgba = vec![0u8; width * height * 4];
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = r;
                 px[1] = g;
                 px[2] = b;
