@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from "react";
 import {
-  ArrowRight, Bell, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
+  ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, House, Info, LayoutGrid, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun, UserRound,
   Wrench, LoaderCircle,
@@ -101,10 +101,10 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
   </aside>;
 }
 
-export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
-  model: DesktopSplitHomeProps; pane: WorkPane; unread: number; showAdd: boolean; showRefresh: boolean;
+export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
+  model: DesktopSplitHomeProps; pane: WorkPane; showAdd: boolean; showRefresh: boolean;
 }) {
-  const { t, activeSection, onOpenAnnouncements, onOpenFeedback, onOpenSettings, theme,
+  const { t, activeSection, onOpenFeedback, theme,
     onToggleTheme, onOpenAddModal, onRefreshSync, scanning } = model;
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
@@ -123,9 +123,7 @@ export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
     >
       {theme === "dark" ? <Sun /> : <Moon />}
     </IconAction>
-    <IconAction title={t("proHome.menuAnnouncements")} onClick={() => onOpenAnnouncements ? onOpenAnnouncements() : onOpenSettings("announcements")}>
-      <Bell />{unread > 0 && <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-destructive"><span className="sr-only">{unread}</span></span>}
-    </IconAction>
+    {model.announcementsButton}
     <IconAction title={t("proHome.toolbarHelp")} onClick={onOpenFeedback}><CircleHelp /></IconAction>
   </header>;
 }

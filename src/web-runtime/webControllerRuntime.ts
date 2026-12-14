@@ -3047,7 +3047,7 @@ export async function webInvoke<T>(
       const base = normalizeCloudOrigin();
       const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
         `${base}/v1/public/announcements?product=kuku-remote`
-      ).catch(() => ({ items: [] }));
+      );
       return (Array.isArray(body.items) ? body.items : []) as unknown as T;
     }
 

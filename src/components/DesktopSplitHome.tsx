@@ -6,7 +6,6 @@ import { markerForDevice } from "../utils/deviceMarker";
 import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
-import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -65,7 +64,7 @@ export interface DesktopSplitHomeProps {
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelog?: () => void;
-  onOpenAnnouncements?: () => void;
+  announcementsButton: ReactNode;
   onStartControlWithRecording?: (hostId: string, target: RemoteTargetSummary) => void;
   displayVersion: string;
   activeSection:
@@ -102,7 +101,7 @@ export interface DesktopSplitHomeProps {
   onOpenAddModal: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenSettings: (
-    section?: SettingsMenuSection,
+    section?: SettingsMenuSection | "announcements",
     opts?: { toggleIfActive?: boolean }
   ) => void;
   onOpenFeedback: () => void;
@@ -302,7 +301,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   } = useCustomDeviceGroups();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [macPermDismissed, setMacPermDismissed] = useState(false);
-  const { unreadCount: unreadNotices } = useOfficialAnnouncementsState();
   const [partnerIdInput, setPartnerIdInput] = useState("");
   const [partnerCodeInput, setPartnerCodeInput] = useState("");
   const [remoteApps, setRemoteApps] = useState<RemoteAppEntry[]>([]);
@@ -998,7 +996,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         </>}
       </WorkspaceRail>
       <div className="ku-canvas">
-        <WorkspaceHeader model={props} pane={paneMode} unread={unreadNotices}
+        <WorkspaceHeader model={props} pane={paneMode}
           showAdd={activeSection === "devices" && paneMode === "device"}
           showRefresh={activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">

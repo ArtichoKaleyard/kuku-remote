@@ -1,7 +1,6 @@
 import { DecisionDialog } from "./DecisionDialog";
-import { Bell, RefreshCw, Download, ExternalLink } from "lucide-react";
-import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Badge } from "@/components/ui/badge";
+import { Bell, Download, ExternalLink } from "lucide-react";
+import { getAnnouncementContent } from "../utils/announcement";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useCallback, useEffect, useState } from "react";
@@ -378,14 +377,18 @@ export function useOfficialAnnouncementsState(enabled = true) {
   const [items, setItems] = useState<ClientAnnouncementItem[]>(() => sharedAnnouncementsCache ?? []);
   const [readIds, setReadIds] = useState<Set<string>>(() => loadReadAnnouncementIds());
   const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const refresh = useCallback(async (force = true) => {
     setLoading(true);
+    setFailed(false);
     try {
       const list = await fetchAnnouncementsShared(force);
       setItems(list);
     } catch {
-      // ignore offline
+      // Keep the old list visible but retry on the next open, even within its TTL.
+      sharedAnnouncementsFetchedAt = 0;
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -415,6 +418,7 @@ export function useOfficialAnnouncementsState(enabled = true) {
     readIds,
     unreadCount,
     loading,
+    failed,
     refresh,
     markRead: (id: string) => markAnnouncementIdsRead([id]),
     markAllRead: () => markAnnouncementIdsRead(items.map((a) => a.id)),
@@ -488,12 +492,14 @@ function UiHotReadyReloadBanner({
 
 export function StartupUpdateAndAnnouncementPopups({
   enabled,
+  centerOpen,
   language,
   t,
   onShowToast,
   hasActiveRemoteSession = false,
 }: {
   enabled: boolean;
+  centerOpen: boolean;
   language: string;
   t: (key: string, params?: Record<string, string | number>) => string;
   onShowToast: (msg: string) => void;
@@ -509,6 +515,13 @@ export function StartupUpdateAndAnnouncementPopups({
 
   const [popupItem, setPopupItem] = useState<ClientAnnouncementItem | null>(null);
   const [sessionDismissedIds, setSessionDismissedIds] = useState<Set<string>>(() => new Set());
+  const [visitedCenter, setVisitedCenter] = useState(false);
+
+  // A late startup response must not reopen a notice on top of the reader
+  // or immediately after it closes. Only explicit acknowledgement persists.
+  useEffect(() => {
+    if (centerOpen) setVisitedCenter(true);
+  }, [centerOpen]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -523,8 +536,7 @@ export function StartupUpdateAndAnnouncementPopups({
       })
       .catch(() => {});
 
-    void remoteApi
-      .fetchOfficialAnnouncements()
+    void fetchAnnouncementsShared()
       .then((list) => {
         if (cancelled) return;
         const readSet = loadReadAnnouncementIds();
@@ -540,7 +552,7 @@ export function StartupUpdateAndAnnouncementPopups({
     };
   }, [enabled]);
 
-  if (!enabled && !pendingUiHotVersion) return null;
+  if (centerOpen || (!enabled && !pendingUiHotVersion)) return null;
 
   if (pendingUiHotVersion) {
     return (
@@ -569,6 +581,7 @@ export function StartupUpdateAndAnnouncementPopups({
   const showUpdateModal =
     updatePrompt && updatePrompt.has_update && dismissedUpdateVer !== updatePrompt.latest_version;
   const showAnnouncementModal =
+    !visitedCenter &&
     !showUpdateModal &&
     popupItem != null &&
     !sessionDismissedIds.has(popupItem.id) &&
@@ -707,18 +720,13 @@ export function StartupUpdateAndAnnouncementPopups({
   }
 
   if (showAnnouncementModal && popupItem) {
-    const webUrl = (popupItem.target_url || popupItem.canonical_web_url || "").trim();
-    const title = isZh ? popupItem.title_zh : popupItem.title_en || popupItem.title_zh;
-    const bodyText = isZh
-      ? popupItem.body_text_zh || popupItem.summary_zh
-      : popupItem.body_text_en || popupItem.body_text_zh || popupItem.summary_en;
-
-    const poster = popupItem.kind === "image_poster" && popupItem.poster_image_url;
+    const { webUrl, title, body: bodyText, posterUrl, date } = getAnnouncementContent(popupItem, language);
+    const poster = popupItem.kind === "image_poster" && posterUrl;
     const dismiss = () => dismissPopupUnread(popupItem.id);
     return (
       <DecisionDialog
         title={title}
-        description={popupItem.published_date}
+        description={date}
         icon={Bell}
         closeLabel={t("common.close")}
         onCancel={dismiss}
@@ -928,144 +936,5 @@ export function AppUpdateCard({
         </>
       )}
     </Card>
-  );
-}
-
-export function OfficialAnnouncementsPanel({
-  language,
-  t,
-}: {
-  language: string;
-  t: (key: string, params?: Record<string, string | number>) => string;
-}) {
-  const isZh = language.startsWith("zh");
-  const { items, readIds, unreadCount, loading, refresh, markRead, markAllRead } =
-    useOfficialAnnouncementsState();
-
-  return (
-    <section className="grid gap-4">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="flex items-center gap-2 text-base font-semibold">
-          {t("proHome.annCenterTitle")}
-          {unreadCount > 0 && <Badge variant="destructive">{unreadCount}</Badge>}
-        </h2>
-        <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" size="icon-sm" disabled={loading}
-            aria-label={t("desk.refreshAnn")} title={t("desk.refreshAnn")} onClick={() => void refresh()}>
-            <RefreshCw className={loading ? "animate-spin" : undefined} />
-          </Button>
-          {unreadCount > 0 && <Button type="button" size="sm" onClick={markAllRead}>
-            {t("proHome.annMarkAllRead")}
-          </Button>}
-        </div>
-      </header>
-
-      {items.length === 0 ? (
-        <Empty className="min-h-[44vh]" role="status">
-          <EmptyHeader>
-            <EmptyMedia variant="icon"><Bell /></EmptyMedia>
-            <EmptyTitle className="text-base">{loading ? t("desk.loadingAnn") : t("proHome.annCenterEmpty")}</EmptyTitle>
-          </EmptyHeader>
-        </Empty>
-      ) : (
-        items.map((item) => {
-          const isRead = readIds.has(item.id);
-          const title = isZh ? item.title_zh : item.title_en || item.title_zh;
-          const body = isZh
-            ? item.body_text_zh || item.summary_zh
-            : item.body_text_en || item.body_text_zh || item.summary_en;
-          const webUrl = (item.target_url || item.canonical_web_url || "").trim();
-
-          return (
-            <Card
-              key={item.id}
-              className="overflow-visible p-5 shadow-none"
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-                borderColor: isRead ? undefined : "var(--accent-border)",
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  {!isRead && (
-                    <span
-                      style={{
-                        padding: "1px 7px",
-                        borderRadius: 999,
-                        background: "rgba(239, 68, 68, 0.18)",
-                        color: "#fca5a5",
-                        fontSize: 11,
-                        fontWeight: 700,
-                      }}
-                    >
-                      ● {t("proHome.annUnreadTag")}
-                    </span>
-                  )}
-                  {item.pinned && (
-                    <span className="kr-status-pill online">{t("proHome.annPinnedTag")}</span>
-                  )}
-                  <strong style={{ fontSize: 14.5 }}>{title}</strong>
-                </div>
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)", flexShrink: 0 }}>
-                  {item.published_date || new Date(item.published_at_ms).toISOString().slice(0, 10)}
-                </span>
-              </div>
-
-              {item.poster_image_url && (
-                <img
-                  src={item.poster_image_url}
-                  alt={title}
-                  onClick={() => {
-                    if (webUrl) void remoteApi.openExternalUrl(webUrl);
-                  }}
-                  style={{
-                    maxWidth: "100%",
-                    maxHeight: 240,
-                    borderRadius: 12,
-                    objectFit: "contain",
-                    alignSelf: "flex-start",
-                    cursor: webUrl ? "pointer" : "default",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                />
-              )}
-
-              {body && (
-                <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
-                  {body}
-                </div>
-              )}
-
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                {webUrl ? (
-                  <Button
-                    type="button"
-                    variant="outline" size="sm"
-                    style={{ height: 28, minHeight: 28, fontSize: 12 }}
-                    onClick={() => void remoteApi.openExternalUrl(webUrl)}
-                  >
-                    {t("proHome.annOpenWebBtn")}
-                  </Button>
-                ) : (
-                  <span />
-                )}
-
-                <Button
-                  type="button" size="sm"
-                  variant={isRead ? "outline" : "default"}
-                  style={{ height: 28, minHeight: 28, fontSize: 12 }}
-                  disabled={isRead}
-                  onClick={() => markRead(item.id)}
-                >
-                  {isRead ? `✓ ${t("proHome.annMarkedRead")}` : t("proHome.annMarkRead")}
-                </Button>
-              </div>
-            </Card>
-          );
-        })
-      )}
-    </section>
   );
 }
