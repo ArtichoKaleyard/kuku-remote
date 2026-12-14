@@ -80,20 +80,14 @@ rsync -aS --exclude='._*' --exclude='.DS_Store' "$APP_PATH/" "$STAGE_DIR/KuKu Re
 find "$STAGE_DIR/KuKu Remote.app" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
 ln -s /Applications "$STAGE_DIR/Applications"
 
-rm -f "$OUT_DMG"
-hdiutil create \
-  -volname "KuKu Remote" \
-  -srcfolder "$STAGE_DIR" \
-  -fs HFS+ \
-  -format UDZO \
-  -imagekey zlib-level=6 \
-  -ov "$OUT_DMG" >/dev/null
-
-hdiutil verify "$OUT_DMG"
+bash "$REPO_ROOT/scripts/dmg/build.sh" "$STAGE_DIR" "KuKu Remote"
 
 # Mountpoints must live under /tmp (macOS refuses hdiutil -mountpoint on external removable volumes)
 VERIFY_MNT="$(mktemp -d "/tmp/kuku-remote-dmg-verify.XXXXXX")"
-hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$OUT_DMG" >/dev/null
+hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$STAGE_DIR/installer.dmg" >/dev/null
+cmp "$STAGE_DIR/.DS_Store" "$VERIFY_MNT/.DS_Store"
+cmp "$STAGE_DIR/.background.tiff" "$VERIFY_MNT/.background.tiff"
+[[ "$(readlink "$VERIFY_MNT/Applications")" == /Applications ]]
 if [[ "${KUKU_SKIP_APP_RESIGN:-0}" == "1" ]]; then
   codesign --verify --strict "$VERIFY_MNT/KuKu Remote.app"
 else
@@ -106,4 +100,5 @@ hdiutil detach "$VERIFY_MNT" >/dev/null 2>&1 || hdiutil detach "$VERIFY_MNT" -fo
 rmdir "$VERIFY_MNT" 2>/dev/null || true
 VERIFY_MNT=""
 
+mv -f "$STAGE_DIR/installer.dmg" "$OUT_DMG"
 ls -lh "$OUT_DMG"

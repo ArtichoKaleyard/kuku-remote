@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 660 390" width="660pt" height="390pt">
+  <title>KuKu Remote · Drag to Applications to install</title>
+  <!-- Keep icon and label areas free: the mounted volume supplies real Finder items. -->
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".73" stop-color="#fafbfe"/>
+      <stop offset="1" stop-color="#f2f6ff"/>
+    </linearGradient>
+    <linearGradient id="link" gradientUnits="userSpaceOnUse" x1="255" x2="393">
+      <stop stop-color="#9457e5"/>
+      <stop offset=".47" stop-color="#6260ea"/>
+      <stop offset="1" stop-color="#168cd4"/>
+    </linearGradient>
+    <linearGradient id="signal" gradientUnits="userSpaceOnUse" x1="0" x2="660">
+      <stop stop-color="#9254ee"/>
+      <stop offset=".45" stop-color="#6b69ea"/>
+      <stop offset="1" stop-color="#08bad5"/>
+    </linearGradient>
+    <radialGradient id="violet">
+      <stop stop-color="#aa9bf7" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#aa9bf7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyan">
+      <stop stop-color="#94dcff" stop-opacity=".29"/>
+      <stop offset="1" stop-color="#94dcff" stop-opacity="0"/>
+    </radialGradient>
+    <path id="flow" d="M-38 308 C92 283 182 425 322 362 S523 262 698 354"/>
+  </defs>
+  <path fill="url(#paper)" d="M0 0H660V390H0Z"/>
+  <ellipse cx="10" cy="375" rx="252" ry="124" fill="url(#violet)"/>
+  <ellipse cx="642" cy="386" rx="246" ry="134" fill="url(#cyan)"/>
+  <g text-anchor="middle">
+    <text font-family="Noto Sans CJK SC, PingFang SC, sans-serif" font-size="25" font-weight="bold" fill="#1d1f2b" x="330" y="64">拖入「应用程序」即可安装</text>
+    <text font-family="Inter, Helvetica Neue, sans-serif" font-size="14" fill="#5b6273" x="330" y="91">Drag to Applications to install</text>
+  </g>
+  <g fill="none" stroke="url(#link)" stroke-linecap="round" stroke-linejoin="round" stroke-width="5">
+    <path d="M266 192h.2" opacity=".34"/>
+    <path d="M280 192h5" opacity=".65"/>
+    <path d="M298 192h93m-19-19 19 19-19 19"/>
+  </g>
+  <g fill="none" stroke="url(#signal)" stroke-width=".8">
+    <use xlink:href="#flow" opacity=".65"/>
+    <use xlink:href="#flow" transform="rotate(1 330 362) translate(0 2)" opacity=".59"/>
+    <use xlink:href="#flow" transform="rotate(2 330 362) translate(0 4)" opacity=".51"/>
+    <use xlink:href="#flow" transform="rotate(3 330 362) translate(0 6)" opacity=".43"/>
+    <use xlink:href="#flow" transform="rotate(4 330 362) translate(0 8)" opacity=".37"/>
+    <use xlink:href="#flow" transform="rotate(5 330 362) translate(0 10)" opacity=".33"/>
+    <use xlink:href="#flow" transform="rotate(6 330 362) translate(0 12)" opacity=".26"/>
+    <use xlink:href="#flow" transform="rotate(7 330 362) translate(0 14)" opacity=".21"/>
+    <use xlink:href="#flow" transform="rotate(8 330 362) translate(0 16)" opacity=".16"/>
+    <use xlink:href="#flow" transform="rotate(9 330 362) translate(0 18)" opacity=".11"/>
+    <use xlink:href="#flow" transform="rotate(10 330 362) translate(0 20)" opacity=".06"/>
+  </g>
+</svg>
