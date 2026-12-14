@@ -81,14 +81,12 @@ export function KrSelect({
           // single printable key (typeahead is available once open).
           if (event.key.length === 1 && event.key !== " ") event.preventDefault();
         }}
-        onKeyUp={keepKeysLocal}
       >
         <SelectValue placeholder={placeholder}>{label}</SelectValue>
       </SelectTrigger>
       <SelectContent
         className="kr-select-menu" position="popper" align="start" sideOffset={5} collisionPadding={8}
         onEscapeKeyDown={event => event.stopPropagation()}
-        onKeyUp={keepKeysLocal}
         onKeyDown={event => {
           keepKeysLocal(event);
           if (event.key === "Tab") {

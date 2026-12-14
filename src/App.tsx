@@ -1,3 +1,4 @@
+import { createStageInputGuard, isLocalStageInput } from "./components/stagePanelKeys";
 import { DecisionDialog } from "./components/DecisionDialog";
 import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -5511,17 +5512,7 @@ export default function App() {
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
-      const targetEl = e.target as HTMLElement | null;
-      const tag = targetEl?.tagName?.toLowerCase();
-      if (
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(targetEl?.isContentEditable) ||
-        e.repeat
-      ) {
-        return;
-      }
+      if (isLocalStageInput(e.target) || e.repeat) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (!viewOnlyModeRef.current) {
         lastStageUserInputAtRef.current = performance.now();
@@ -5757,6 +5748,7 @@ export default function App() {
       activeIsDesktop ||
       activeTargetNodeKind === "kuku_vm_instance" ||
       Boolean(activeTargetObjRef.current?.capabilities.input.hid_keyboard);
+    const localKeys = createStageInputGuard();
     const macChordTimers = new Map<string, number>();
 
     const clearMacChordTimer = (code: string) => {
@@ -5810,6 +5802,7 @@ export default function App() {
     };
 
     const releaseAllHeldKeys = (forceRemoteRelease = false) => {
+      localKeys.clear();
       hybridMetaCtrlRef.current.reset();
       for (const tId of macChordTimers.values()) {
         window.clearTimeout(tId);
@@ -5845,16 +5838,7 @@ export default function App() {
       const targetNow = activeTargetObjRef.current;
       if (!hostNow || !targetNow) return;
       const tNow = tFuncRef.current;
-      const targetEl = e.target as HTMLElement | null;
-      const tag = targetEl?.tagName?.toLowerCase();
-      if (
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(targetEl?.isContentEditable)
-      ) {
-        return;
-      }
+      if (localKeys.down(e)) return;
 
       // 0. Global Top Bar Lock/Hide Toggle (`Ctrl+Alt+Shift+H`) across all controllers & targets (including View-Only & Android/iOS targets)
       if (
@@ -6251,13 +6235,7 @@ export default function App() {
         return;
       }
 
-      const targetEl = e.target as HTMLElement | null;
-      const tag = targetEl?.tagName?.toLowerCase();
-      const isEditableTarget =
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(targetEl?.isContentEditable);
+      const isEditableTarget = localKeys.up(e);
 
       const resolvedUp = resolveKeyboardEventHid(e);
       const effUpCode = resolvedUp?.code ?? e.code;
@@ -6451,14 +6429,7 @@ export default function App() {
       capsLock,
       numLock
     ) => {
-      const activeEl = document.activeElement as HTMLElement | null;
-      const activeTag = activeEl?.tagName?.toLowerCase();
-      const isEditableActive =
-        activeTag === "input" ||
-        activeTag === "textarea" ||
-        activeTag === "select" ||
-        Boolean(activeEl?.isContentEditable);
-      if (isEditableActive) {
+      if (isLocalStageInput(document.activeElement)) {
         if (!down) {
           // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
           if (!heldHidUsagesRef.current.has(code) && modifierBitForDomCode(code) === 0) {
@@ -7152,17 +7123,6 @@ export default function App() {
     const winAny = window as unknown as {
       __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
     };
-    const isEditableElement = (el: Element | null): boolean => {
-      if (!el) return false;
-      const htmlEl = el as HTMLElement;
-      const tag = htmlEl.tagName?.toLowerCase();
-      return (
-        tag === "input" ||
-        tag === "textarea" ||
-        tag === "select" ||
-        Boolean(htmlEl.isContentEditable)
-      );
-    };
     const stageVisible =
       windowView.kind === "vm" ||
       hasStandaloneReq ||
@@ -7196,7 +7156,7 @@ export default function App() {
       // WebView2 blur transitions so returning via Alt+Tab / Esc / taskbar never races unhooked;
       // the native hook itself gates interception strictly on foreground HWND ownership.
       const desktopCaptureReady =
-        shouldCaptureNativeHwKeys && !document.hidden && !isEditableElement(activeEl);
+        shouldCaptureNativeHwKeys && !document.hidden && !isLocalStageInput(activeEl);
       const allowDesktopGrab = Boolean(
         (isDesktopOs &&
           desktopCaptureReady &&
@@ -7205,7 +7165,7 @@ export default function App() {
           (isIosOs &&
             effectiveCapture &&
             stageShortcutPrefs.captureSystemShortcuts &&
-            !isEditableElement(activeEl))
+            !isLocalStageInput(activeEl))
       );
       if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
         lastSentSystemKeyGrabRef.current = allowDesktopGrab;
