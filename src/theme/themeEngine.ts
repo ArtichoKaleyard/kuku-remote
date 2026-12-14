@@ -5,6 +5,8 @@
  * and multi-window Tauri / Web live synchronization (`docs/kuku-remote/ui-spec.md`).
  */
 
+import { baseTokens, loadLocalStyle, DEFAULT_STYLE, type LocalStyle } from "./shadcnPresets.ts";
+
 export type ThemeAppearanceMode = "light" | "dark" | "system";
 export type ResolvedThemeMode = "light" | "dark";
 export type ThemePresetId =
@@ -66,7 +68,7 @@ function isLikelyMobileViewport(): boolean {
 }
 
 export function normalizeHexColor(raw: string | null | undefined, fallback = "#2563eb"): string {
-  if (!raw) return fallback;
+  if (typeof raw !== "string") return fallback;
   const clean = raw.trim().replace(/^#/, "");
   if (/^[0-9a-fA-F]{3}$/.test(clean)) {
     const r = clean[0];
@@ -291,7 +293,7 @@ interface DerivedCssTokenMap {
   [cssVar: string]: string;
 }
 
-export function deriveThemeCssTokens(
+function deriveBrandTokens(
   prefs: ThemePreferencesV2,
   resolvedMode: ResolvedThemeMode
 ): DerivedCssTokenMap {
@@ -403,7 +405,7 @@ export function deriveThemeCssTokens(
 
   const isDark = resolvedMode === "dark";
   const btnLum = computeRelativeLuminance(primaryBtnHex);
-  const btnTextHex = btnLum > 0.42 ? "#0f172a" : "#ffffff";
+  const btnTextHex = buttonForeground(primaryBtnHex);
   const btnHoverHex =
     btnLum > 0.5
       ? adjustHexLightness(primaryBtnHex, -9, 8, 92)
@@ -454,14 +456,54 @@ export function deriveThemeCssTokens(
   };
 }
 
+/** Pick the more legible foreground, including for arbitrary saved custom colors. */
+function buttonForeground(color: string): string {
+  const luminance = computeRelativeLuminance(color);
+  return (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) ? "#000000" : "#ffffff";
+}
+
+export function resetThemeAppearance(prefs: ThemePreferencesV2): ThemePreferencesV2 {
+  const { presetId, buttonStyle } = createDefaultThemePreferences();
+  // As in the original toolbar, retain mode, saved custom color and home layout.
+  return { ...prefs, presetId, buttonStyle, updatedAtMs: Date.now() };
+}
+
+export function deriveThemeCssTokens(
+  prefs: ThemePreferencesV2,
+  resolvedMode: ResolvedThemeMode,
+  style: LocalStyle = DEFAULT_STYLE
+): DerivedCssTokenMap {
+  const brand = deriveBrandTokens(prefs, resolvedMode);
+  const base = baseTokens(style.baseColor, resolvedMode === "dark");
+  const neutral = prefs.presetId === "obsidian-mono";
+  const primary = neutral ? base["--primary"] : brand["--nav-pill-active-bg"];
+  const foreground = neutral ? base["--primary-foreground"] : buttonForeground(primary);
+  // Shade away from the text color instead of reducing opacity over unknown surfaces.
+  const shade = adjustHexLightness(primary, computeRelativeLuminance(foreground) > 0.5 ? -6 : 6, 0, 100);
+  return {
+    ...brand,
+    ...base,
+    "--primary": primary,
+    "--primary-foreground": foreground,
+    "--sidebar-primary": primary,
+    "--sidebar-primary-foreground": foreground,
+    "--ku-primary-hover": shade,
+    "--ku-primary-fill": prefs.buttonStyle === "subtle-gradient"
+      ? "linear-gradient(135deg, " + primary + ", " + shade + ")" : "none",
+    "--radius": style.radius / 16 + "rem",
+  };
+}
+
 export function applyThemePreferencesToDom(prefs: ThemePreferencesV2): ResolvedThemeMode {
   const resolved = resolveEffectiveThemeMode(prefs.mode);
   if (typeof document === "undefined") return resolved;
   const root = document.documentElement;
   root.setAttribute("data-theme", resolved);
   root.setAttribute("data-palette", prefs.presetId);
+  const style = loadLocalStyle();
+  root.setAttribute("data-base-color", style.baseColor);
   root.style.colorScheme = resolved;
-  const tokens = deriveThemeCssTokens(prefs, resolved);
+  const tokens = deriveThemeCssTokens(prefs, resolved, style);
   for (const [key, val] of Object.entries(tokens)) {
     root.style.setProperty(key, val);
   }

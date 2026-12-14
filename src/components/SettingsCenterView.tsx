@@ -29,7 +29,7 @@ import {
 import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
-import { ThemePaletteControls } from "../theme/ThemePalettePopover";
+import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import {
@@ -341,7 +341,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const {
     t,
     isMobile,
-    initialMenuSection = "account",
+    initialMenuSection = "general",
     initialMenuSeq = 0,
     onCloseSettings,
     account,
@@ -486,9 +486,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   useEffect(() => {
     setActiveMenu(initialMenuSection);
-    if (isMobile && props.initialMenuSection) {
-      setMobileSubpage(props.initialMenuSection);
-    }
+    setMobileSubpage(isMobile ? props.initialMenuSection ?? null : null);
   }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection]);
 
   useEffect(() => {
@@ -533,10 +531,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const mobileBackRef = useRef<HTMLButtonElement>(null);
   const lastMobilePage = useRef<SettingsMenuSection | null>(null);
   useEffect(() => {
-    if (!isMobile || !lastMobilePage.current) return;
+    if (!isMobile) {
+      lastMobilePage.current = null;
+      return;
+    }
     if (mobileSubpage) {
+      // Remember the displayed page for both menu taps and direct navigation.
+      lastMobilePage.current = mobileSubpage;
       mobileBackRef.current?.focus({ preventScroll: true });
-    } else {
+    } else if (lastMobilePage.current) {
       mobileHubRef.current?.querySelector<HTMLButtonElement>(
         '[data-mobile-setting="' + lastMobilePage.current + '"]'
       )?.focus();
@@ -545,7 +548,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [isMobile, mobileSubpage]);
 
   const openMobileSubpage = (sec: SettingsMenuSection) => {
-    lastMobilePage.current = sec;
     triggerHapticSafe("light");
     setActiveMenu(sec);
     setMobileSubpage(sec);
@@ -1232,14 +1234,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     unreadBadge?: number;
   }> = [
     {
-      key: "account",
-      label: t("mobile.settingsMenuAccount"),
-      badge: Boolean(account?.signed_in && account?.cloud_online),
-    },
-    {
-      key: "announcements",
-      label: t("proHome.menuAnnouncements"),
-      unreadBadge: unreadAnnouncementCount,
+      key: "general",
+      label: t("mobile.settingsMenuGeneral"),
     },
     {
       key: "private_net",
@@ -1252,12 +1248,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       badge: Boolean(agentHostStatus?.listening),
     },
     {
-      key: "general",
-      label: t("mobile.settingsMenuGeneral"),
-    },
-    {
       key: "about",
       label: t("mobile.settingsMenuAbout"),
+    },
+    {
+      key: "account",
+      label: t("mobile.settingsMenuAccount"),
+      badge: Boolean(account?.signed_in && account?.cloud_online),
+    },
+    {
+      key: "announcements",
+      label: t("proHome.menuAnnouncements"),
+      unreadBadge: unreadAnnouncementCount,
     },
   ];
 
@@ -1388,26 +1390,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       title: string;
       detail: ReactNode;
     }> = [
+      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
+        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
+      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
+        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
+          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
+      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
+        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
+          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
+      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
+        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
       { key: "account", icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
         <>
           {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
           {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
         </>
       ) },
-      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
-        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
-          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
-      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
-        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
-          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
-      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
-        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
       { key: "announcements", icon: Bell, title: t("proHome.menuAnnouncements"),
         detail: unreadAnnouncementCount > 0
           ? <Badge>{unreadAnnouncementCount}</Badge> : t("me.latestUpdates") },
       { key: "feedback", icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
-      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
-        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
     ];
 
     return (
@@ -1550,7 +1552,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {onCloseSettings && <Button type="button" variant="ghost" size="icon-sm"
             aria-label={t("proHome.toolbarBackHome")} title={t("proHome.toolbarBackHome")}
             onClick={onCloseSettings}><ArrowLeft /></Button>}
-          <div className="flex min-w-0 flex-wrap gap-1">
+          <div className="ku-settings-sections">
             {menuItems.map((item) => (
               <Button type="button" key={item.key} title={item.label} data-section={item.key}
                 variant={activeMenu === item.key ? "secondary" : "ghost"} size="sm"

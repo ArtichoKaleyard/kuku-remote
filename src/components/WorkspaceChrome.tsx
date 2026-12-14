@@ -15,7 +15,6 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Separator } from "@/components/ui/separator";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ThemeToolbarPopoverButton } from "../theme/ThemePalettePopover";
 import { KukuLogo } from "./Icons";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
@@ -106,7 +105,7 @@ export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
   model: DesktopSplitHomeProps; pane: WorkPane; unread: number; showAdd: boolean; showRefresh: boolean;
 }) {
   const { t, activeSection, onOpenAnnouncements, onOpenFeedback, onOpenSettings, theme,
-    onToggleTheme, themePrefs, onChangeThemePrefs, onOpenAddModal, onRefreshSync, scanning } = model;
+    onToggleTheme, onOpenAddModal, onRefreshSync, scanning } = model;
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
     assist:t("bento.navRemoteConnect"), wall:t("proHome.toolbarWall"), stage:t("bento.navRemoteConnect"),
@@ -124,7 +123,6 @@ export function WorkspaceHeader({ model, pane, unread, showAdd, showRefresh }: {
     >
       {theme === "dark" ? <Sun /> : <Moon />}
     </IconAction>
-    <ThemeToolbarPopoverButton t={t} prefs={themePrefs} onChangePrefs={onChangeThemePrefs} />
     <IconAction title={t("proHome.menuAnnouncements")} onClick={() => onOpenAnnouncements ? onOpenAnnouncements() : onOpenSettings("announcements")}>
       <Bell />{unread > 0 && <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-destructive"><span className="sr-only">{unread}</span></span>}
     </IconAction>

@@ -136,6 +136,7 @@ import {
   THEME_V2_SYNC_EVENT,
   type ThemePreferencesV2,
 } from "./theme/themeEngine";
+import { LOCAL_STYLE_KEY } from "./theme/shadcnPresets";
 import {
   buildSyncedSelfHostedRelaysEnvelope,
   loadRelayTombstones,
@@ -681,9 +682,10 @@ export default function App() {
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
   >("devices");
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
-    section: SettingsMenuSection;
+    // No explicit target means General on desktop, the Profile hub on mobile.
+    section?: SettingsMenuSection;
     seq: number;
-  }>({ section: "account", seq: 0 });
+  }>({ seq: 0 });
   const prevNonSettingsSectionRef = useRef<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "assist"
   >("devices");
@@ -750,6 +752,11 @@ export default function App() {
     }
   }, [applyCloudNodeSources, cloudAccountIdentity]);
   const [officialNodes, setOfficialNodes] = useState<OfficialRelayNodeCert[]>([]);
+  // Settings refreshes on Network entry. Recreating this callback on every
+  // response re-triggers that effect, even for an unchanged empty list.
+  const refreshSettingsOfficialNodes = useCallback(() => {
+    void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+  }, []);
   const [selectedOfficialNodeId, setSelectedOfficialNodeId] = useState<string>("");
   const [selfHostedNodes, setSelfHostedNodes] = useState<SelfHostedRelayNode[]>([]);
   selfHostedNodesLatestRef.current = selfHostedNodes;
@@ -1825,6 +1832,9 @@ export default function App() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === LOCAL_STYLE_KEY) {
+        applyThemePreferencesToDom(themePrefsLatestRef.current);
+      }
       if (ev.key === THEME_V2_STORAGE_KEY && ev.newValue) {
         const loaded = loadThemePreferences();
         const resolved = applyThemePreferencesToDom(loaded);
@@ -2319,6 +2329,9 @@ export default function App() {
         ev.payload === "settings" ||
         ev.payload === "terminal"
       ) {
+        if (ev.payload === "settings") {
+          setSettingsMenuRequest((prev) => ({ seq: prev.seq + 1 }));
+        }
         setActiveSection(ev.payload);
       }
     }).then((fn) => {
@@ -12204,20 +12217,14 @@ export default function App() {
     opts?: { toggleIfActive?: boolean }
   ) => {
     const validMenu = typeof targetMenu === "string" ? targetMenu : undefined;
-    if (validMenu) {
-      setSettingsMenuRequest((prev) => ({
-        section: validMenu,
-        seq: prev.seq + 1,
-      }));
-    }
-    if (isMobileClient()) {
-      setActiveSection("settings");
-      return;
-    }
-    if (activeSection === "settings" && opts?.toggleIfActive && !validMenu) {
+    if (!isMobileClient() && activeSection === "settings" && opts?.toggleIfActive && !validMenu) {
       setActiveSection(prevNonSettingsSectionRef.current || "devices");
       return;
     }
+    setSettingsMenuRequest((prev) => ({
+      section: validMenu,
+      seq: prev.seq + 1,
+    }));
     setActiveSection("settings");
   };
 
@@ -14800,8 +14807,8 @@ export default function App() {
     <SettingsCenterView
       t={t}
       isMobile={isMobileUi}
-      initialMenuSection={!isMobileUi ? settingsMenuRequest.section : undefined}
-      initialMenuSeq={!isMobileUi ? settingsMenuRequest.seq : undefined}
+      initialMenuSection={settingsMenuRequest.section}
+      initialMenuSeq={settingsMenuRequest.seq}
       onCloseSettings={
         !isMobileUi && windowView.kind === "main"
           ? () => setActiveSection(prevNonSettingsSectionRef.current || "devices")
@@ -14870,9 +14877,7 @@ export default function App() {
       officialNodes={officialNodes}
       selectedOfficialNodeId={selectedOfficialNodeId}
       setSelectedOfficialNodeId={setSelectedOfficialNodeId}
-      onRefreshOfficialNodes={() => {
-        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-      }}
+      onRefreshOfficialNodes={refreshSettingsOfficialNodes}
       selfHostedNodes={selfHostedNodes}
       selectedSelfHostedId={selectedSelfHostedId}
       setSelectedSelfHostedId={(val) => {
@@ -15958,7 +15963,7 @@ export default function App() {
           isMobileUi && activeSection !== "settings"
             ? () => {
                 settingsResetRootRef.current?.();
-                setActiveSection("settings");
+                openSettings();
               }
             : undefined
         }
@@ -16861,7 +16866,7 @@ export default function App() {
                       <p className="text-xs text-muted-foreground">{t("proHome.assistDualCredentialSub")}</p>
                     )}
                   </div>
-                  <Button type="button" variant="outline" className="h-10" onClick={() => setActiveSection("settings")}>
+                  <Button type="button" variant="outline" className="h-10" onClick={() => openSettings()}>
                     {t("proHome.footerSettings")}
                   </Button>
                 </div>
@@ -16877,7 +16882,7 @@ export default function App() {
                           })
                           .catch((e) => {
                             showToast(String(e));
-                            setActiveSection("settings");
+                            openSettings();
                           });
                       });
                     } else {
@@ -16973,7 +16978,6 @@ export default function App() {
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
           themePrefs={themePrefs}
-          onChangeThemePrefs={handleChangeThemePrefs}
           deviceMetaMap={deviceMetaMap}
           onSetDeviceRemark={setDeviceRemark}
           onToggleDeviceFavorite={toggleDeviceFavorite}
@@ -17628,7 +17632,7 @@ export default function App() {
               if (activeSection === "settings") {
                 settingsResetRootRef.current?.();
               } else {
-                setActiveSection("settings");
+                openSettings();
               }
             }}
           >
