@@ -895,6 +895,26 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-pref-choice[data-slot=button][aria-pressed=true] { color:var(--foreground); background:var(--background);
   border-color:var(--input); font-weight:600; box-shadow:var(--shadow-xs); }
 
+/* Pair foreground and tint explicitly. Without color-mix Tailwind falls
+   back to the full foreground color for bg-destructive/10 as well. */
+:root[data-theme="light"] {
+  --destructive: #b91c1c;
+  --ku-danger-surface: #fef2f2;
+  --ku-danger-hover: #fee2e2;
+}
+:root[data-theme="dark"] {
+  --destructive: #ff8989;
+  --ku-danger-surface: #391f21;
+  --ku-danger-hover: #492729;
+}
+:root[data-theme] .bg-destructive\/10 { background-color: var(--ku-danger-surface); }
+:root[data-theme] .hover\:bg-destructive\/10:hover,
+:root[data-theme] .hover\:bg-destructive\/20:hover,
+:root[data-theme] [data-slot=dropdown-menu-item][data-variant=destructive]:focus {
+  background-color: var(--ku-danger-hover);
+}
+button[data-variant=destructive]:disabled { opacity: .72; }
+
 /* Browsers before individual transforms still need centered dialogs and
    a moving switch thumb. Use the same Tailwind offsets as the native form. */
 @supports not (translate: 1px) {
@@ -907,6 +927,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 @supports not (color: color-mix(in srgb, black, white)) {
   :root[data-theme] { --bg-subtle: var(--muted); }
+  .bg-amber-500\/10 { background-color: rgba(245, 158, 11, .1); }
   .ku-nav-action[aria-current="page"] { background: var(--sidebar-accent); }
   .ku-transfer .kr-fm-row { border-bottom: 1px solid var(--border); }
 }
