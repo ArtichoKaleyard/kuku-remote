@@ -688,10 +688,19 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
     }
 
     fn on_user_gui_disconnected(&self) {
-        let prev = self
-            .active_yield_clients
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
-        if prev.unwrap_or(0) <= 1 {
+        let mut prev = self.active_yield_clients.load(Ordering::Acquire);
+        loop {
+            match self.active_yield_clients.compare_exchange_weak(
+                prev,
+                prev.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+        if prev <= 1 {
             self.disconnected_at_ms
                 .store(self.now_ms().max(1), Ordering::Release);
         }

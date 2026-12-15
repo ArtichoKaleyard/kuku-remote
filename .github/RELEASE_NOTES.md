@@ -61,11 +61,5 @@
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.005.exe.gz`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.005-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.005.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.005-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.005.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.005.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
-- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
-- **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
-- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.005.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

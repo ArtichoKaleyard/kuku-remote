@@ -485,10 +485,7 @@ fn handle_helper_client(
     let mut frame_scratch: Vec<u8> = Vec::new();
     let mut registered_gui = false;
 
-    loop {
-        let Ok((op, payload)) = read_server_idle_frame(&mut stream, stop_flag) else {
-            break;
-        };
+    while let Ok((op, payload)) = read_server_idle_frame(&mut stream, stop_flag) {
         match op {
             OP_HELLO => {
                 let _req: Option<HelloReq> = serde_json::from_slice(&payload).ok();
