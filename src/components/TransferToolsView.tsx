@@ -3,16 +3,19 @@ import type { DragEvent as ReactDragEvent, RefObject } from "react";
 import { remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
+import {
+  buildTransferDevicePickerGroups,
+  formatTransferTargetDisplayName,
+} from "../utils/transferDevicePicker";
 import type { ReactNode } from "react";
-import { ArrowLeft, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, CirclePlus, Ellipsis,
+import { AlertCircle, ArrowLeft, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Ellipsis,
   File as FileIcon, Folder, FolderOpen, FolderPlus, House, Laptop, Monitor, Pencil, RefreshCw, Search, Trash2, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type {
   BuiltinKeymapSummary,
@@ -699,21 +702,48 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   // Transfer queue
   const [jobs, setJobs] = useState<FileTransferJob[]>([]);
   const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [offlineNoticeNode, setOfflineNoticeNode] = useState<MeshNodeSummary | null>(null);
 
-  const connectedTargetEntries = hosts.flatMap((h) =>
-    h.targets.map((tg) => ({ host: h, target: tg }))
+  const pickerGroups = useMemo(
+    () => buildTransferDevicePickerGroups(hosts, cloudNodes, activeHost, activeTarget),
+    [hosts, cloudNodes, activeHost, activeTarget]
   );
-  const connectedIds = new Set(hosts.map((h) => h.host_id));
-  const unconnectedOnlineNodes = cloudNodes.filter(
-    (n) => n.online && !connectedIds.has(n.device_id) && n.targets.length > 0
-  );
-  const selectedPairValue =
-    activeHost && activeTarget ? `${activeHost.host_id}::${activeTarget.id}` : "";
 
   const isTargetLive =
     !!activeHost &&
     !!activeTarget &&
     (activeTarget.status === "running" || activeTarget.status === "online");
+
+  useEffect(() => {
+    if (!offlineNoticeNode) return;
+    const latest = cloudNodes.find((n) => n.device_id === offlineNoticeNode.device_id);
+    if (hosts.some((h) => h.host_id === offlineNoticeNode.device_id) || latest?.online) {
+      setOfflineNoticeNode(null);
+    }
+  }, [offlineNoticeNode, hosts, cloudNodes]);
+
+  const handleSelectOfflineNode = useCallback(
+    (node: MeshNodeSummary) => {
+      setOfflineNoticeNode(node);
+      onShowToast(t("desk.offlineDeviceSelectedToast", { name: node.display_name }));
+    },
+    [onShowToast, t]
+  );
+
+  const activeHostTransportSummary = useMemo(
+    () =>
+      activeHost
+        ? resolveHostTransportSummary(t, activeHost, { compact: false, includeRtt: true })
+        : null,
+    [t, activeHost]
+  );
+
+  const activeTransportDotClass =
+    activeHostTransportSummary?.tone === "lan"
+      ? "bg-emerald-600"
+      : activeHostTransportSummary?.tone === "p2p"
+        ? "bg-sky-600"
+        : "bg-amber-500";
 
   const loadLocalDir = useCallback(
     async (path?: string | null, pushHistory = true) => {
@@ -1132,31 +1162,52 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       : "/";
 
   const runningCount = jobs.filter(job => job.status === "running").length;
+  const hasSelectablePickerDevices = pickerGroups.online.length > 0 || pickerGroups.offline.length > 0;
   const devicePicker = (
     <div className="ku-transfer-dest">
       <header className="flex items-center gap-2 text-sm font-semibold">
         <Monitor className="size-[18px]" />{t("desk.remoteDevice")}
       </header>
       <div className="ku-transfer-choices">
-        <h3 className="text-base font-semibold">{unconnectedOnlineNodes.length
-          ? t("desk.targetPrompt") : connectedTargetEntries.length ? t("desk.targetFiles") : t("desk.noReceive")}</h3>
+        <h3 className="text-base font-semibold">
+          {hasSelectablePickerDevices
+            ? t("desk.targetButton")
+            : pickerGroups.connected.length
+              ? t("desk.targetFiles")
+              : t("desk.noReceive")}
+        </h3>
         {!isTargetLive && <p className="mt-1.5 mb-5 text-[13px] text-muted-foreground">
           {activeTarget ? t("drawer.fmSelectTargetHint") : t("desk.connectToTransfer")}
         </p>}
-        {unconnectedOnlineNodes.flatMap(node => node.targets.map(target =>
-          <Button type="button" key={node.device_id + ":" + target.id} variant="outline"
+        {pickerGroups.online.map(({ key, node, targetId, targetName }) => (
+          <Button type="button" key={key} variant="outline"
             className="mb-2 h-auto w-full justify-start gap-3 p-3 text-left"
-            onClick={() => onConnectCloudHostForTransfer(node, target.id)}>
-            <Monitor className="text-muted-foreground" />
+            onClick={() => {
+              setOfflineNoticeNode(null);
+              onConnectCloudHostForTransfer(node, targetId);
+            }}>
+            <span className="size-2 shrink-0 rounded-full bg-emerald-600" aria-hidden="true" />
             <span className="min-w-0 flex-1">
               <span className="block truncate">{node.display_name}</span>
-              <span className="block truncate text-xs font-normal text-muted-foreground">{target.name}</span>
+              <span className="block truncate text-xs font-normal text-muted-foreground">{targetName || node.os_platform}</span>
             </span>
-            <ChevronRight className="text-muted-foreground" />
+            <ChevronRight className="shrink-0 text-muted-foreground" />
           </Button>
         ))}
-        {connectedTargetEntries.length === 0 && <Button type="button"
-          variant={unconnectedOnlineNodes.length ? "link" : "default"} onClick={onGoDevices}>
+        {pickerGroups.offline.map(({ key, node, subtitle }) => (
+          <Button type="button" key={key} variant="outline"
+            className="mb-2 h-auto w-full justify-start gap-3 p-3 text-left text-muted-foreground"
+            onClick={() => handleSelectOfflineNode(node)}>
+            <span className="size-2 shrink-0 rounded-full bg-muted-foreground/50" aria-hidden="true" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-foreground">{node.display_name}</span>
+              <span className="block truncate text-xs font-normal text-muted-foreground">{subtitle}</span>
+            </span>
+            <span className="shrink-0 text-xs font-normal text-muted-foreground">{t("desk.offline")}</span>
+          </Button>
+        ))}
+        {pickerGroups.connected.length === 0 && <Button type="button"
+          variant={hasSelectablePickerDevices ? "link" : "default"} onClick={onGoDevices}>
           {t("desk.goToDevices")}
         </Button>}
       </div>
@@ -1362,50 +1413,181 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       <Tabs value={effectiveSubTab} onValueChange={value => {
         if (value === "files" || value === "tools") setSubTab(value);
       }} className="min-w-0 gap-4">
-        <div className="flex flex-wrap items-center justify-end gap-3 empty:hidden">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5 empty:hidden">
           {mode === "all" && <TabsList className="mr-auto" aria-label={t("proHome.toolbarTransfer")}>
             <TabsTrigger value="files">{t("desk.transferFiles")}</TabsTrigger>
             <TabsTrigger value="tools">{t("desk.transferTools")}</TabsTrigger>
           </TabsList>}
-          {connectedTargetEntries.length > 0 && (
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Select value={selectedPairValue} onValueChange={v => {
-                const idx = v.indexOf("::");
-                if (idx > 0) onSelectTransferTarget(v.slice(0, idx), v.slice(idx + 2));
-              }}>
-                <SelectTrigger aria-label={t("drawer.targetDeviceLabel")} className="max-w-72">
-                  <SelectValue placeholder={t("desk.targetPrompt")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {connectedTargetEntries.map(({host,target}) => {
-                    const chip = resolveHostTransportSummary(t, host, {compact:true});
-                    const pair = host.host_id + "::" + target.id;
-                    return <SelectItem key={pair} value={pair}>[{chip.shortLabel}] {host.host_name} · {target.name}</SelectItem>;
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant={activeHost && activeTarget ? "outline" : "default"}
+                data-unified-device-picker
+                aria-label={t("drawer.targetDeviceLabel")}
+                className={
+                  mode === "all"
+                    ? "h-10 max-w-full min-w-0 flex-nowrap items-center justify-between gap-2 px-3 sm:max-w-[34rem]"
+                    : "h-10 w-full min-w-0 flex-nowrap items-center justify-between gap-2 px-3"
+                }
+              >
+                {activeHost && activeTarget ? (
+                  <>
+                    <span className={"size-2 shrink-0 rounded-full " + activeTransportDotClass} aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-left text-[13px] font-medium">
+                      {formatTransferTargetDisplayName(activeHost.host_name, activeTarget.name)}
+                    </span>
+                    {activeHostTransportSummary && (
+                      <span className="max-w-[44%] shrink-0 truncate whitespace-nowrap text-xs font-normal text-muted-foreground tabular-nums">
+                        {activeHostTransportSummary.label}
+                      </span>
+                    )}
+                    <ChevronDown className="size-4 shrink-0 opacity-70" aria-hidden="true" />
+                  </>
+                ) : (
+                  <>
+                    <Monitor className="size-4 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-left">{t("desk.targetButton")}</span>
+                    <ChevronDown className="size-4 shrink-0 opacity-70" aria-hidden="true" />
+                  </>
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align={mode === "all" ? "end" : "start"}
+              className="ku-mobile-popover max-h-[60dvh] w-[min(22rem,calc(100dvw-24px))] overflow-y-auto"
+            >
+              {pickerGroups.connected.length > 0 && (
+                <>
+                  <DropdownMenuLabel>{t("desk.deviceGroupConnected")}</DropdownMenuLabel>
+                  {pickerGroups.connected.map(({ key, host, target, isSelected }) => {
+                    const chip = resolveHostTransportSummary(t, host, { compact: true });
+                    return (
+                      <DropdownMenuItem
+                        key={key}
+                        className="min-h-10 gap-2"
+                        onSelect={() => {
+                          setOfflineNoticeNode(null);
+                          onSelectTransferTarget(host.host_id, target.id);
+                        }}
+                      >
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          {chip.shortLabel}
+                        </span>
+                        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                          {formatTransferTargetDisplayName(host.host_name, target.name)}
+                        </span>
+                        {isSelected && <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />}
+                      </DropdownMenuItem>
+                    );
                   })}
-                </SelectContent>
-              </Select>
-              {activeHost && <span className="text-xs text-muted-foreground">
-                {resolveHostTransportSummary(t,activeHost,{compact:false,includeRtt:true}).label}
-              </span>}
-            </div>
-          )}
-          {effectiveSubTab === "tools" && !connectedTargetEntries.length &&
-            <Button type="button" size="sm" variant="ghost" onClick={onGoDevices}>{t("desk.goToDevices")}</Button>}
-          {unconnectedOnlineNodes.length > 0 && (isTargetLive || effectiveSubTab === "tools") && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button type="button" variant={isTargetLive ? "outline" : "default"}><CirclePlus />{isTargetLive ? t("desk.connectOther") : t("desk.targetButton")}</Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-[min(18rem,calc(100dvw-24px))]">
-                {unconnectedOnlineNodes.flatMap(n => n.targets.map(tg =>
-                  <DropdownMenuItem className="min-h-10" key={n.device_id + ":" + tg.id} onSelect={() => onConnectCloudHostForTransfer(n, tg.id)}>
-                    <Monitor /><span className="min-w-0 [overflow-wrap:anywhere]">{n.display_name} · {tg.name}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+                </>
+              )}
+              {pickerGroups.online.length > 0 && (
+                <>
+                  {pickerGroups.connected.length > 0 && <DropdownMenuSeparator />}
+                  <DropdownMenuLabel>{t("desk.deviceGroupOnline")}</DropdownMenuLabel>
+                  {pickerGroups.online.map(({ key, node, targetId, targetName }) => (
+                    <DropdownMenuItem
+                      key={key}
+                      className="min-h-10 gap-2"
+                      onSelect={() => {
+                        setOfflineNoticeNode(null);
+                        onConnectCloudHostForTransfer(node, targetId);
+                      }}
+                    >
+                      <span className="size-2 shrink-0 rounded-full bg-emerald-600" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                        {formatTransferTargetDisplayName(node.display_name, targetName)}
+                      </span>
+                      <span className="shrink-0 text-xs font-medium text-primary">{t("desk.connectNow")}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              {pickerGroups.offline.length > 0 && (
+                <>
+                  {(pickerGroups.connected.length > 0 || pickerGroups.online.length > 0) && (
+                    <DropdownMenuSeparator />
+                  )}
+                  <DropdownMenuLabel>{t("desk.deviceGroupOffline")}</DropdownMenuLabel>
+                  {pickerGroups.offline.map(({ key, node, subtitle }) => (
+                    <DropdownMenuItem
+                      key={key}
+                      className="min-h-10 gap-2 text-muted-foreground"
+                      onSelect={() => handleSelectOfflineNode(node)}
+                    >
+                      <span className="size-2 shrink-0 rounded-full bg-muted-foreground/50" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 [overflow-wrap:anywhere] text-foreground">
+                        {formatTransferTargetDisplayName(node.display_name, subtitle)}
+                      </span>
+                      <span className="shrink-0 text-xs text-muted-foreground">{t("desk.offline")}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              {pickerGroups.totalCount === 0 && (
+                <div className="px-2 py-2 text-xs text-muted-foreground">{t("desk.noReceive")}</div>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem className="min-h-10" onSelect={onGoDevices}>
+                <Monitor />{t("desk.goToDevices")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
+        {offlineNoticeNode && (
+          <div
+            role="status"
+            data-offline-device-banner
+            className="flex flex-col gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-foreground [overflow-wrap:anywhere]">
+                  {t("desk.offlineDeviceBannerTitle", { name: offlineNoticeNode.display_name })}
+                </div>
+                <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {t("desk.offlineDeviceBannerDesc")}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                className="-mt-1 -mr-1 shrink-0 sm:hidden"
+                aria-label={t("common.close")}
+                onClick={() => setOfflineNoticeNode(null)}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pl-6 sm:shrink-0 sm:pl-0">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onConnectCloudHostForTransfer(offlineNoticeNode, offlineNoticeNode.targets[0]?.id)}
+              >
+                {t("desk.retryConnectBtn")}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={onGoDevices}>
+                {t("desk.goToDevices")}
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                className="hidden shrink-0 sm:inline-flex"
+                aria-label={t("common.close")}
+                onClick={() => setOfflineNoticeNode(null)}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+          </div>
+        )}
         <TabsContent key={effectiveSubTab} value={effectiveSubTab} className="min-w-0">
       {/* Dual-Pane Bidirectional File Browser + Queue */}
       {effectiveSubTab === "files" && (

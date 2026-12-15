@@ -1973,6 +1973,9 @@ fn schedule_headless_power_action(hibernate: bool) -> Result<String, String> {
             .name("kuku-srv-pwr".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(800));
+                kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                    Duration::from_millis(400),
+                );
                 let ok = std::process::Command::new("systemctl")
                     .arg(verb)
                     .status()
@@ -1980,6 +1983,7 @@ fn schedule_headless_power_action(hibernate: bool) -> Result<String, String> {
                 if !ok {
                     let _ = std::process::Command::new("loginctl").arg(verb).status();
                 }
+                kuku_remote::cloud::set_host_power_suspended(false);
             });
     }
     Ok(format!(

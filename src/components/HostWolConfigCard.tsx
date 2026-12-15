@@ -35,6 +35,7 @@ export interface HostWolConfigCardProps {
   onRefreshAgentStatus: () => void;
   onShowToast?: (msg: string) => void;
   t: (key: string, params?: Record<string, string | number>) => string;
+  standalone?: boolean;
 }
 
 function normalizeBroadcastInput(raw: string): string[] {
@@ -74,6 +75,7 @@ export function HostWolConfigCard({
   onRefreshAgentStatus,
   onShowToast,
   t,
+  standalone = false,
 }: HostWolConfigCardProps) {
   const [readiness, setReadiness] = useState<LocalWolReadinessReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -333,8 +335,12 @@ export function HostWolConfigCard({
   return (
     <div
       style={{
-        borderTop: "1px solid var(--border-subtle)",
-        paddingTop: 10,
+        ...(standalone
+          ? {}
+          : {
+              borderTop: "1px solid var(--border-subtle)",
+              paddingTop: 10,
+            }),
         display: "flex",
         flexDirection: "column",
         gap: 10,

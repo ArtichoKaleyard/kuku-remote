@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { LoaderCircle, Play, ShieldCheck, Trash2, Webhook } from "lucide-react";
+import { Info, LoaderCircle, Play, ShieldCheck, Trash2, Webhook, Zap } from "lucide-react";
 import { remoteApi } from "../api/remote";
 import {
   getDevicePowerWebhook,
@@ -41,6 +41,62 @@ export interface PowerWebhookModalProps {
   onSaved?: () => void;
 }
 
+type SmartPlugPresetId = "ha" | "bemfa" | "tasmota" | "custom";
+
+interface SmartPlugPreset {
+  id: SmartPlugPresetId;
+  labelKey: string;
+  tipKey: string;
+  triggerMode: PowerWebhookTriggerMode;
+  method: PowerWebhookMethod;
+  url: string;
+  headersText: string;
+  body: string;
+}
+
+const SMART_PLUG_PRESETS: SmartPlugPreset[] = [
+  {
+    id: "ha",
+    labelKey: "powerWebhook.presetHa",
+    tipKey: "powerWebhook.presetHaTip",
+    triggerMode: "wol_and_webhook",
+    method: "POST",
+    url: "http://192.168.1.50:8123/api/services/switch/turn_on",
+    headersText: "Authorization: Bearer YOUR_HA_LONG_LIVED_TOKEN",
+    body: '{\n  "entity_id": "switch.pc_smart_plug"\n}',
+  },
+  {
+    id: "bemfa",
+    labelKey: "powerWebhook.presetBemfa",
+    tipKey: "powerWebhook.presetBemfaTip",
+    triggerMode: "wol_and_webhook",
+    method: "POST",
+    url: "https://apis.bemfa.com/va/postJsonMsg",
+    headersText: "Content-Type: application/json",
+    body: '{\n  "uid": "YOUR_BEMFA_PRIVATE_KEY",\n  "topic": "pcplug001",\n  "type": 1,\n  "msg": "on"\n}',
+  },
+  {
+    id: "tasmota",
+    labelKey: "powerWebhook.presetTasmota",
+    tipKey: "powerWebhook.presetTasmotaTip",
+    triggerMode: "wol_and_webhook",
+    method: "GET",
+    url: "http://192.168.1.88/cm?cmnd=Power%20On",
+    headersText: "",
+    body: "",
+  },
+  {
+    id: "custom",
+    labelKey: "powerWebhook.presetCustom",
+    tipKey: "powerWebhook.presetCustomTip",
+    triggerMode: "wol_and_webhook",
+    method: "POST",
+    url: "https://your-gateway.example.com/api/power-on",
+    headersText: "",
+    body: '{\n  "action": "power_on"\n}',
+  },
+];
+
 export function PowerWebhookModal({
   open,
   onOpenChange,
@@ -50,7 +106,8 @@ export function PowerWebhookModal({
   onShowToast,
   onSaved,
 }: PowerWebhookModalProps) {
-  const [enabled, setEnabled] = useState(true);
+  const [enabled, setEnabled] = useState(false);
+  const [enabledTouched, setEnabledTouched] = useState(false);
   const [triggerMode, setTriggerMode] = useState<PowerWebhookTriggerMode>("wol_and_webhook");
   const [method, setMethod] = useState<PowerWebhookMethod>("POST");
   const [url, setUrl] = useState("");
@@ -60,12 +117,14 @@ export function PowerWebhookModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<SmartPlugPresetId | null>(null);
 
   useEffect(() => {
     if (!open || !deviceId) return;
     const existing = getDevicePowerWebhook(deviceId);
     setHasSaved(Boolean(existing));
-    setEnabled(existing ? existing.enabled : true);
+    setEnabled(Boolean(existing?.enabled));
+    setEnabledTouched(false);
     setTriggerMode(existing?.triggerMode ?? "wol_and_webhook");
     setMethod(existing?.method ?? "POST");
     setUrl(existing?.url ?? "");
@@ -73,7 +132,24 @@ export function PowerWebhookModal({
     setBody(existing?.body ?? "");
     setFormError(null);
     setTestResult(null);
+    setSelectedPresetId(null);
   }, [open, deviceId]);
+
+  const applyPreset = (preset: SmartPlugPreset) => {
+    setSelectedPresetId(preset.id);
+    setTriggerMode(preset.triggerMode);
+    setMethod(preset.method);
+    setUrl(preset.url);
+    setHeadersText(preset.headersText);
+    setBody(preset.body);
+    if (!enabledTouched) {
+      setEnabled(true);
+    }
+    if (formError) setFormError(null);
+    if (testResult) setTestResult(null);
+  };
+
+  const activePreset = SMART_PLUG_PRESETS.find((p) => p.id === selectedPresetId) ?? null;
 
   const validateCurrent = () => {
     const res = validateDevicePowerWebhook({
@@ -200,8 +276,41 @@ export function PowerWebhookModal({
             <Switch
               id="ku-webhook-enabled"
               checked={enabled}
-              onCheckedChange={setEnabled}
+              onCheckedChange={(next) => {
+                setEnabledTouched(true);
+                setEnabled(next);
+              }}
             />
+          </div>
+
+          <div className="grid gap-2 rounded-lg border bg-muted/25 p-3">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+              <Zap className="size-3.5 shrink-0 text-amber-500" aria-hidden="true" />
+              <span>{t("powerWebhook.presetSectionTitle")}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {SMART_PLUG_PRESETS.map((preset) => {
+                const isSelected = selectedPresetId === preset.id;
+                return (
+                  <Button
+                    key={preset.id}
+                    type="button"
+                    size="sm"
+                    variant={isSelected ? "default" : "outline"}
+                    aria-pressed={isSelected}
+                    className="h-auto min-h-8 justify-center px-2 py-1.5 text-center text-xs leading-tight"
+                    onClick={() => applyPreset(preset)}
+                  >
+                    {t(preset.labelKey)}
+                  </Button>
+                );
+              })}
+            </div>
+            {activePreset && (
+              <p className="rounded-md border bg-background/80 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground">
+                {t(activePreset.tipKey)}
+              </p>
+            )}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -247,7 +356,16 @@ export function PowerWebhookModal({
               value={url}
               placeholder={t("powerWebhook.urlPlaceholder")}
               onChange={(e) => {
-                setUrl(e.target.value);
+                const nextUrl = e.target.value;
+                setUrl(nextUrl);
+                if (!hasSaved && !enabledTouched) {
+                  const trimmed = nextUrl.trim();
+                  if (!trimmed) {
+                    setEnabled(false);
+                  } else if (/^https?:\/\/[^/\s]+/i.test(trimmed)) {
+                    setEnabled(true);
+                  }
+                }
                 if (formError) setFormError(null);
                 if (testResult) setTestResult(null);
               }}
@@ -300,6 +418,13 @@ export function PowerWebhookModal({
               </AlertDescription>
             </Alert>
           )}
+
+          <Alert className="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200">
+            <Info className="size-4" aria-hidden="true" />
+            <AlertDescription className="text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+              {t("powerWebhook.biosAcRecoveryTip")}
+            </AlertDescription>
+          </Alert>
 
           <DialogFooter className="flex-wrap gap-2 sm:justify-between">
             <div className="flex flex-wrap items-center gap-2">

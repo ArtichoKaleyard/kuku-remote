@@ -10,7 +10,7 @@ import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
   FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
   MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
-  SquareTerminal, Star, Trash2, Unplug, Upload, Video, Webhook,
+  SquareTerminal, Star, Trash2, Unplug, Upload, Video,
 } from "lucide-react";
 import { DevicePicture } from "./DevicePicture";
 import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
@@ -69,7 +69,6 @@ import {
   canShowWakeButtonForCloudNode,
   isNodeWolConfigured,
 } from "../utils/wolVisibility";
-import { PowerWebhookModal } from "./PowerWebhookModal";
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
@@ -488,7 +487,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [maskIp, setMaskIp] = useState(false);
   const [wolBusy, setWolBusy] = useState(false);
-  const [webhookModalOpen, setWebhookModalOpen] = useState(false);
   const [webhookActive, setWebhookActive] = useState(() => hasActiveDevicePowerWebhook(routeDeviceId));
 
   useEffect(() => {
@@ -1112,17 +1110,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             {connecting?t("desk.connecting"):title}
           </Button>
           {canWakeOnLan && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button className="flex-1" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
-                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
-                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
-              </Button>
-              <Button variant="outline" size="sm" disabled={wolBusy} onClick={() => setWebhookModalOpen(true)}>
-                <Webhook />
-                {t("powerWebhook.entryBtn")}
-                {webhookActive && <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">{t("powerWebhook.enabledBadge")}</Badge>}
-              </Button>
-            </div>
+            <Button className="w-full" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
+              {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+              {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+            </Button>
           )}
           {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
             onClick={()=>onDisconnectHost(selectedItem.host.host_id)}><Unplug />{t("kuku.disconnectNow")}</Button>}
@@ -1176,35 +1167,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
                 aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
-            {(hasConfiguredWol || (isDesktop && !isVm && !isHandheldMarker(marker) && !isBrowserMarker(marker))) && (
-              <div>
-                <dt>{t("bento.specMacAddr")}</dt>
-                <dd className="flex flex-wrap items-center gap-2">
-                  {hasConfiguredWol ? (
-                    <>
-                      <span className="font-mono text-xs">{knownWolMacs.join(", ")}</span>
-                      <Badge variant="secondary" className="text-[10px]">{t("hostWol.readyShortBadge")}</Badge>
-                    </>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">
-                      {t("hostWol.unconfiguredReadonlyHint")}
-                    </span>
-                  )}
-                </dd>
-              </div>
-            )}
-            {isDesktop && !isVm && !isHandheldMarker(marker) && !isBrowserMarker(marker) && (
-              <div>
-                <dt>{t("powerWebhook.entryBtn")}</dt>
-                <dd className="flex flex-wrap items-center gap-2">
-                  <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setWebhookModalOpen(true)}>
-                    <Webhook className="size-3" />
-                    {webhookActive ? t("powerWebhook.configuredActionBtn") : t("powerWebhook.configureActionBtn")}
-                  </Button>
-                  {webhookActive && <Badge variant="secondary" className="text-[10px]">{t("powerWebhook.enabledBadge")}</Badge>}
-                </dd>
-              </div>
-            )}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}
             <div>
@@ -1372,15 +1334,6 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
-      <PowerWebhookModal
-        open={webhookModalOpen}
-        onOpenChange={setWebhookModalOpen}
-        t={t}
-        deviceId={routeDeviceId}
-        deviceName={selectedItem.displayTitle}
-        onShowToast={onShowToast}
-        onSaved={() => setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId))}
-      />
     </div>
   );
 }

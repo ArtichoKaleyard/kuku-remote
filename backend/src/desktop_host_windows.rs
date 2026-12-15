@@ -2981,7 +2981,53 @@ static WIN_VDD_MISSING_WARNED_MS: std::sync::atomic::AtomicU64 =
 
 const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
     windows::core::GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+const GUID_SYSTEM_AWAYMODE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x98A7F580_01F7_48AA_9C0F_44352C29E5C0);
+const GUID_LOW_POWER_EPOCH: windows::core::GUID =
+    windows::core::GUID::from_u128(0x02731015_4510_4526_99E6_E5A17EBD1AEA);
 const AUTO_VIRTUAL_DISPLAY_MARKER: &str = "auto_virtual_display.json";
+
+static WIN_HOST_POWER_SUSPENDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_LAST_KEEPAWAKE_ARGS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn reapply_win_power_keepawake_for_current_state() {
+    let packed = WIN_LAST_KEEPAWAKE_ARGS.load(Ordering::Acquire);
+    let listening = (packed >> 32) != 0;
+    let active = (packed & 0xFFFF_FFFF) as usize;
+    sync_host_power_keepawake(listening, active);
+}
+
+fn on_win_host_power_suspending() {
+    WIN_HOST_POWER_SUSPENDED.store(true, Ordering::Release);
+    reapply_win_power_keepawake_for_current_state();
+    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+        std::time::Duration::from_millis(450),
+    );
+}
+
+fn on_win_host_power_resumed(force_net_reconnect: bool) {
+    let was_suspended = WIN_HOST_POWER_SUSPENDED.swap(false, Ordering::AcqRel);
+    if !was_suspended && !force_net_reconnect {
+        return;
+    }
+    WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
+    WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
+    WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+    reapply_win_power_keepawake_for_current_state();
+    std::thread::Builder::new()
+        .name("kuku-win-netwake".into())
+        .spawn(move || {
+            if was_suspended {
+                kuku_remote::cloud::set_host_power_suspended(false);
+            } else {
+                kuku_remote::cloud::trigger_signal_reconnect_on_network_change();
+            }
+        })
+        .ok();
+    on_win_display_topology_changed();
+}
 
 static WIN_LAST_TOPOLOGY_FINGERPRINT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -3023,22 +3069,18 @@ extern "system" fn topology_watch_wnd_proc(
     const WM_DPICHANGED: u32 = 0x02E0;
     const SPI_SETWORKAREA: usize = 0x002F;
     const DBT_DEVNODES_CHANGED: usize = 0x0007;
+    const PBT_APMSUSPEND: usize = 0x0004;
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
     const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
     if msg == WM_POWERBROADCAST {
-        if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
-            WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
-            WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
-            WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
-            std::thread::Builder::new()
-                .name("kuku-win-netwake".into())
-                .spawn(|| {
-                    kuku_remote::cloud::trigger_signal_reconnect_on_network_change();
-                })
-                .ok();
-            on_win_display_topology_changed();
+        if wparam == PBT_APMSUSPEND {
+            on_win_host_power_suspending();
+            return 1;
+        } else if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+            on_win_host_power_resumed(true);
+            return 1;
         } else if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
             let p = lparam as *const u8;
             unsafe {
@@ -3074,8 +3116,21 @@ extern "system" fn topology_watch_wnd_proc(
                             on_win_display_topology_changed();
                         }
                     }
+                } else if (setting_guid == GUID_SYSTEM_AWAYMODE
+                    || setting_guid == GUID_LOW_POWER_EPOCH)
+                    && data_len >= 4
+                {
+                    let state = u32::from_le_bytes(std::ptr::read_unaligned(
+                        p.add(20).cast::<[u8; 4]>(),
+                    ));
+                    if state != 0 {
+                        on_win_host_power_suspending();
+                    } else {
+                        on_win_host_power_resumed(false);
+                    }
                 }
             }
+            return 1;
         }
     } else if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
         WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
@@ -3186,6 +3241,38 @@ fn ensure_win_display_topology_watcher() {
                     &GUID_CONSOLE_DISPLAY_STATE,
                     0, // DEVICE_NOTIFY_WINDOW_HANDLE
                 );
+                let away_notify = RegisterPowerSettingNotification(
+                    hwnd,
+                    &GUID_SYSTEM_AWAYMODE,
+                    0,
+                );
+                let low_pwr_notify = RegisterPowerSettingNotification(
+                    hwnd,
+                    &GUID_LOW_POWER_EPOCH,
+                    0,
+                );
+                // Dynamic lookup keeps Windows 7 SP1 Lite binaries compatible while receiving
+                // Modern Standby S0ix suspend/resume broadcasts on Windows 8/10/11.
+                type RegSuspendResumeFn =
+                    unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+                type UnregSuspendResumeFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                let u32_mod = wide_z("user32.dll");
+                let h_u32 = GetModuleHandleW(u32_mod.as_ptr());
+                let (susp_notify, unreg_susp_fn) = if !h_u32.is_null() {
+                    let p_reg =
+                        GetProcAddress(h_u32, c"RegisterSuspendResumeNotification".as_ptr());
+                    let p_unreg =
+                        GetProcAddress(h_u32, c"UnregisterSuspendResumeNotification".as_ptr());
+                    if !p_reg.is_null() && !p_unreg.is_null() {
+                        let reg_fn: RegSuspendResumeFn = std::mem::transmute(p_reg);
+                        let unreg_fn: UnregSuspendResumeFn = std::mem::transmute(p_unreg);
+                        (reg_fn(hwnd, 0), Some(unreg_fn))
+                    } else {
+                        (ptr::null_mut(), None)
+                    }
+                } else {
+                    (ptr::null_mut(), None)
+                };
                 let desk_hook = SetWinEventHook(
                     EVENT_SYSTEM_DESKTOPSWITCH,
                     EVENT_SYSTEM_DESKTOPSWITCH,
@@ -3199,6 +3286,17 @@ fn ensure_win_display_topology_watcher() {
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
+                }
+                if !susp_notify.is_null()
+                    && let Some(unreg_fn) = unreg_susp_fn
+                {
+                    let _ = unreg_fn(susp_notify);
+                }
+                if !low_pwr_notify.is_null() {
+                    let _ = UnregisterPowerSettingNotification(low_pwr_notify);
+                }
+                if !away_notify.is_null() {
+                    let _ = UnregisterPowerSettingNotification(away_notify);
                 }
                 if !pwr_notify.is_null() {
                     let _ = UnregisterPowerSettingNotification(pwr_notify);
@@ -7237,7 +7335,16 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
-    let desired = if active_controllers > 0 {
+    let packed_args = ((u64::from(listening)) << 32) | ((active_controllers.min(u32::MAX as usize)) as u64);
+    WIN_LAST_KEEPAWAKE_ARGS.store(packed_args, Ordering::Release);
+    if listening && !cfg!(test) {
+        ensure_win_display_topology_watcher();
+    }
+
+    let suspended = WIN_HOST_POWER_SUSPENDED.load(Ordering::Acquire);
+    let desired = if suspended {
+        ES_CONTINUOUS
+    } else if active_controllers > 0 {
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
     } else if listening {
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED
@@ -7275,8 +7382,9 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     if cfg!(test) {
         return;
     }
-    let need_display_wake =
-        (desired & ES_DISPLAY_REQUIRED) != 0 && (prev & ES_DISPLAY_REQUIRED) == 0;
+    let need_display_wake = !suspended
+        && (desired & ES_DISPLAY_REQUIRED) != 0
+        && (prev & ES_DISPLAY_REQUIRED) == 0;
     let pair = WIN_POWER_WORKER.get_or_init(|| {
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(desired),
@@ -13778,10 +13886,12 @@ fn schedule_windows_power_suspend(hibernate: bool) -> Result<String, String> {
         .name("kuku-win-suspend".into())
         .spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(800));
+            on_win_host_power_suspending();
             unsafe {
                 let _ = SetThreadExecutionState(0x8000_0000); // ES_CONTINUOUS
                 let _ = set_suspend_state(is_hib, 0, 0);
             }
+            on_win_host_power_resumed(true);
         });
 
     Ok(format!(

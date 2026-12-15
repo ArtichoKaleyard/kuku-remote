@@ -108,9 +108,87 @@ static ACTIVE_CLOUD_LEASE: OnceLock<RwLock<Option<DeviceMeshLease>>> = OnceLock:
 static TRUSTED_CLOUD_AUTHORITY_PUBKEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static CLOUD_AUTHORITY_CACHE_DIR: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
 static GLOBAL_NETWORK_WAKE_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+static GLOBAL_HOST_POWER_SUSPENDED_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
+static GLOBAL_HOST_POWER_SUSPENDED_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_SIGNAL_WS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_SIGNAL_WS_DRAIN: OnceLock<(std::sync::Mutex<()>, std::sync::Condvar)> =
+    OnceLock::new();
 
 fn global_network_wake_sender() -> &'static watch::Sender<u64> {
     GLOBAL_NETWORK_WAKE_TX.get_or_init(|| watch::channel(0u64).0)
+}
+
+fn global_host_power_suspended_sender() -> &'static watch::Sender<bool> {
+    GLOBAL_HOST_POWER_SUSPENDED_TX.get_or_init(|| watch::channel(false).0)
+}
+
+fn active_signal_ws_drain() -> &'static (std::sync::Mutex<()>, std::sync::Condvar) {
+    ACTIVE_SIGNAL_WS_DRAIN
+        .get_or_init(|| (std::sync::Mutex::new(()), std::sync::Condvar::new()))
+}
+
+struct ActiveSignalWsGuard;
+
+impl ActiveSignalWsGuard {
+    fn enter() -> Self {
+        ACTIVE_SIGNAL_WS_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveSignalWsGuard {
+    fn drop(&mut self) {
+        let prev = ACTIVE_SIGNAL_WS_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            let (lock, cvar) = active_signal_ws_drain();
+            if let Ok(_g) = lock.lock() {
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Returns `true` while the host OS is entering or currently in system sleep / Modern Standby /
+/// hibernation so cloud/self-hosted signaling workers stay offline until wake.
+pub fn is_host_power_suspended() -> bool {
+    GLOBAL_HOST_POWER_SUSPENDED_FLAG.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Updates the global host power-suspend state. When transitioning from suspended (`true`) back to
+/// awake (`false`), immediately flushes stale DNS/HTTP pools and wakes signaling workers.
+pub fn set_host_power_suspended(suspended: bool) {
+    let prev = GLOBAL_HOST_POWER_SUSPENDED_FLAG.swap(suspended, std::sync::atomic::Ordering::AcqRel);
+    let _ = global_host_power_suspended_sender().send(suspended);
+    if prev && !suspended {
+        trigger_signal_reconnect_on_network_change();
+    }
+}
+
+/// Marks the host as entering sleep/suspend, triggers active signaling WebSockets to flush a clean
+/// `Close(1000)` frame immediately, and blocks until all live signaling sockets drain or `timeout`
+/// elapses. Never call directly from a Tokio async worker thread.
+pub fn notify_host_power_suspending_and_wait(timeout: Duration) {
+    set_host_power_suspended(true);
+    let (lock, cvar) = active_signal_ws_drain();
+    let deadline = Instant::now() + timeout;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while ACTIVE_SIGNAL_WS_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let (ng, res) = cvar
+            .wait_timeout(g, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        g = ng;
+        if res.timed_out() {
+            break;
+        }
+    }
 }
 
 /// Flushes DNS/HTTP caches and wakes all live `/v1/signal` connections to rebind cleanly
@@ -1088,6 +1166,7 @@ pub fn spawn_private_node_standby_worker(
         let mut shut_rx_sig = shut_rx.clone();
         crate::spawn_detached("kuku-self-hosted-signal", async move {
             let mut net_wake_rx = global_network_wake_sender().subscribe();
+            let mut power_suspend_rx = global_host_power_suspended_sender().subscribe();
             let sig_full_url = format!("{clean_ws_sig}/v1/self-hosted/signal?token={tok_enc_sig}");
             let extra_stun = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
             let relay_is_private_or_local = is_ws_endpoint_private_or_local(&clean_ws_sig);
@@ -1097,6 +1176,17 @@ pub fn spawn_private_node_standby_worker(
             loop {
                 if *shut_rx_sig.borrow() {
                     break;
+                }
+                while *power_suspend_rx.borrow() {
+                    signal_online_ws.store(false, std::sync::atomic::Ordering::SeqCst);
+                    tokio::select! {
+                        _ = shut_rx_sig.changed() => {
+                            if *shut_rx_sig.borrow() {
+                                return;
+                            }
+                        }
+                        _ = power_suspend_rx.changed() => {}
+                    }
                 }
                 let _ = net_wake_rx.borrow_and_update();
                 match client_ws_connect(&sig_full_url, "/v1/self-hosted/signal").await {
@@ -1113,6 +1203,12 @@ pub fn spawn_private_node_standby_worker(
                         }
                     }
                     Ok((stream, mut rx_buf)) => {
+                        if *power_suspend_rx.borrow() {
+                            signal_online_ws.store(false, std::sync::atomic::Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
+                        let _active_ws_guard = ActiveSignalWsGuard::enter();
                         backoff_ms = 800;
                         let (mut reader, mut writer) = tokio::io::split(stream);
                         let (device_id, display_name, os_platform) = backend_sig.host_identity();
@@ -1339,6 +1435,26 @@ pub fn spawn_private_node_standby_worker(
                                             return;
                                         }
                                     }
+                                    _ = power_suspend_rx.changed() => {
+                                        if *power_suspend_rx.borrow() {
+                                            signal_online_ws.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                async {
+                                                    let _ = write_ws_frame(
+                                                        &mut writer,
+                                                        0x8,
+                                                        &1000u16.to_be_bytes(),
+                                                        true,
+                                                    )
+                                                    .await;
+                                                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+                                                },
+                                            )
+                                            .await;
+                                            break 'ws_loop;
+                                        }
+                                    }
                                     _ = net_wake_rx.changed() => {
                                         let _ = net_wake_rx.borrow_and_update();
                                         let _ = tokio::time::timeout(
@@ -1397,6 +1513,7 @@ pub fn spawn_private_node_standby_worker(
                             break;
                         }
                     }
+                    _ = power_suspend_rx.changed() => {}
                     _ = net_wake_rx.changed() => {}
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
@@ -1417,7 +1534,9 @@ pub fn spawn_private_node_standby_worker(
                     }
                 }
                 _ = iv.tick() => {
-                    if signal_online.load(std::sync::atomic::Ordering::SeqCst) {
+                    if signal_online.load(std::sync::atomic::Ordering::SeqCst)
+                        || is_host_power_suspended()
+                    {
                         continue;
                     }
                     let (device_id, display_name, os_platform) = backend.host_identity();
@@ -9900,11 +10019,23 @@ fn spawn_cloud_mesh_agent_inner(
 
     crate::spawn_detached("KuKu Cloud-signal", async move {
         let mut net_wake_rx = global_network_wake_sender().subscribe();
+        let mut power_suspend_rx = global_host_power_suspended_sender().subscribe();
         let mut origin_idx: usize = 0;
         let mut fast_initial_pending = fast_initial_register;
         loop {
             if *shutdown_rx.borrow() {
                 break;
+            }
+            while *power_suspend_rx.borrow() {
+                connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = power_suspend_rx.changed() => {}
+                }
             }
             let _ = net_wake_rx.borrow_and_update();
             let mut active_nic_fp =
@@ -9929,6 +10060,12 @@ fn spawn_cloud_mesh_agent_inner(
                     }
                 }
                 Ok((stream, mut rx_buf)) => {
+                    if *power_suspend_rx.borrow() {
+                        connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                    let _active_ws_guard = ActiveSignalWsGuard::enter();
                     origin_idx = 0;
                     if trusted_cloud_authority_pubkey().is_none() {
                         let base_for_pk = active_base_url.clone();
@@ -10765,6 +10902,26 @@ fn spawn_cloud_mesh_agent_inner(
                                 return;
                             }
                         }
+                        _ = power_suspend_rx.changed() => {
+                            if *power_suspend_rx.borrow() {
+                                connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    async {
+                                        let _ = write_ws_frame(
+                                            &mut writer,
+                                            0x8,
+                                            &1000u16.to_be_bytes(),
+                                            true,
+                                        )
+                                        .await;
+                                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+                                    },
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                         _ = net_wake_rx.changed() => {
                             let _ = net_wake_rx.borrow_and_update();
                             connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -11001,6 +11158,7 @@ fn spawn_cloud_mesh_agent_inner(
                             break;
                         }
                     }
+                    _ = power_suspend_rx.changed() => {}
                     _ = net_wake_rx.changed() => {}
                     _ = reconnect_rx.changed() => {}
                     _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
@@ -12578,9 +12736,16 @@ mod tests {
         crate::ws::remove_relay_byte_meter(&sid_ok, "controller");
     }
 
+    fn signal_mesh_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn cloud_mesh_handle_push_live_registration_and_directory_snapshot_rev() {
         use tokio::io::AsyncReadExt;
+
+        let _mesh_lock = signal_mesh_test_lock().lock().await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -12735,6 +12900,8 @@ mod tests {
     #[tokio::test]
     async fn fast_initial_register_registers_immediately_and_supports_trigger_reregister() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _mesh_lock = signal_mesh_test_lock().lock().await;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -12892,6 +13059,8 @@ mod tests {
         use std::sync::Mutex;
         use kuku_proto::{RemoteTargetSummary, TargetCapabilities};
         use tokio::io::AsyncWriteExt;
+
+        let _mesh_lock = signal_mesh_test_lock().lock().await;
 
         struct ZeroLoginHost {
             dev_id: String,
@@ -13928,5 +14097,219 @@ mod tests {
             Ok(_) => panic!("relay_only self-hosted node must skip direct P2P probing"),
         };
         assert!(err.contains("relay_only"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn power_suspend_closes_signal_ws_immediately_and_resumes_on_wake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = signal_mesh_test_lock().lock().await;
+
+        struct ResetSuspendGuard;
+        impl Drop for ResetSuspendGuard {
+            fn drop(&mut self) {
+                set_host_power_suspended(false);
+            }
+        }
+        set_host_power_suspended(false);
+        let _reset_guard = ResetSuspendGuard;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_rx_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_srv = Arc::clone(&accept_count);
+        let close_srv = Arc::clone(&close_rx_count);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let accept_conn = Arc::clone(&accept_srv);
+                let close_conn = Arc::clone(&close_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let key = req_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+                        })
+                        .unwrap_or("");
+                    if !first_line.contains("/v1/signal") || key.is_empty() {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let accept = crate::ws::compute_ws_accept_key(key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    accept_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut frag = None;
+                    loop {
+                        while let Ok(Some(frame)) =
+                            crate::ws::try_pop_ws_frame_stateful(&mut buf, &mut frag)
+                        {
+                            match frame {
+                                crate::ws::WsFrame::Close(_) => {
+                                    close_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    return;
+                                }
+                                crate::ws::WsFrame::Text(txt) => {
+                                    if let Ok(SignalEnvelope::RegisterDevice { registration, .. }) =
+                                        serde_json::from_str::<SignalEnvelope>(&txt)
+                                    {
+                                        let node = MeshNodeSummary {
+                                            device_id: registration.device_id.clone(),
+                                            user_id: "u-pwr".into(),
+                                            display_name: registration.display_name,
+                                            os_platform: "windows".into(),
+                                            node_kind: RemoteNodeKind::WindowsDesktop,
+                                            apk_flavor: None,
+                                            public_key_hex: None,
+                                            online: true,
+                                            krp_port: 0,
+                                            lan_addrs: vec![],
+                                            wan_addrs: vec![],
+                                            wol_enabled: false,
+                                            wol_macs: vec![],
+                                            wol_broadcast_addrs: vec![],
+                                            requires_pin: false,
+                                            targets: vec![],
+                                            last_seen_ms: 1,
+                                            ext: kuku_proto::KrpExtBag::new(),
+                                        };
+                                        let reply = SignalEnvelope::Registered {
+                                            device_id: registration.device_id,
+                                            policy: EntitlementPolicy::pioneer_free(),
+                                            nodes: vec![node],
+                                            network_profile: None,
+                                            relay_nodes: vec![],
+                                            display_name: "Owner".into(),
+                                            avatar: String::new(),
+                                            client_prefs_json: None,
+                                        };
+                                        let _ = crate::ws::write_ws_frame(
+                                            &mut stream,
+                                            0x1,
+                                            serde_json::to_string(&reply).unwrap().as_bytes(),
+                                            false,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+
+        let reg = MeshDeviceRegistration {
+            device_id: "dev-power-suspend-test".into(),
+            display_name: "Sleep Win PC".into(),
+            os_platform: "windows".into(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: String::new(),
+            krp_port: 0,
+            lan_addrs: vec![],
+            wan_addrs: vec![],
+            wol_enabled: false,
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
+            requires_pin: false,
+            targets: vec![],
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        let handle = spawn_cloud_mesh_agent(
+            format!("http://127.0.0.1:{port}"),
+            "tok-pwr".into(),
+            reg,
+            EntitlementPolicy::pioneer_free(),
+            None,
+        );
+
+        let d1 = Instant::now() + Duration::from_secs(3);
+        while !handle.connected.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < d1 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            handle.connected.load(std::sync::atomic::Ordering::SeqCst),
+            "agent must connect before sleep"
+        );
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let susp_started = Instant::now();
+        tokio::task::spawn_blocking(|| {
+            notify_host_power_suspending_and_wait(Duration::from_secs(2));
+        })
+        .await
+        .unwrap();
+        assert!(
+            susp_started.elapsed() < Duration::from_secs(1),
+            "notify_host_power_suspending_and_wait must drain promptly"
+        );
+        assert!(
+            !handle.connected.load(std::sync::atomic::Ordering::SeqCst),
+            "agent must immediately report disconnected upon power suspend"
+        );
+        let d_close = Instant::now() + Duration::from_secs(1);
+        while close_rx_count.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < d_close
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            close_rx_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "server must receive WebSocket Close frame on suspend"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "agent must stay parked without reconnecting while host is suspended"
+        );
+
+        set_host_power_suspended(false);
+        let d2 = Instant::now() + Duration::from_secs(3);
+        while !handle.connected.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < d2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            handle.connected.load(std::sync::atomic::Ordering::SeqCst),
+            "agent must reconnect on wake"
+        );
+        assert!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "wake must establish a fresh signal WebSocket"
+        );
+        handle.shutdown();
     }
 }

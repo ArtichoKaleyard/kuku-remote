@@ -4764,22 +4764,27 @@ pub async fn wake_remote_device(
     let mut normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(&merged_raw_macs);
     let merged_bcasts = kuku_proto::cloud::normalize_wol_broadcast_addrs(&merged_raw_bcasts);
 
-    let local_packets_sent = if !normalized_macs.is_empty() {
+    let (local_packets_sent, local_destinations, tun_active) = if !normalized_macs.is_empty() {
         let macs_for_local = normalized_macs.clone();
         let bcasts_for_local = merged_bcasts.clone();
         let lan_for_local = hint_lan_addrs.clone();
         tokio::task::spawn_blocking(move || {
-            kuku_remote::discovery::send_wol_magic_packets(
+            let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
+            let report = kuku_remote::discovery::send_wol_magic_packets(
                 &macs_for_local,
                 &bcasts_for_local,
                 &lan_for_local,
-            )
+            );
+            (report.packets_sent, report.destinations, tun_active)
         })
         .await
-        .map(|r| r.packets_sent)
-        .unwrap_or(0)
+        .unwrap_or_else(|_| (0, Vec::new(), false))
     } else {
-        0
+        (
+            0,
+            Vec::new(),
+            kuku_remote::discovery::is_any_tun_adapter_active(),
+        )
     };
 
     let (acc_url_opt, acc_tok_opt, acc_dev_id) = state
@@ -4832,6 +4837,20 @@ pub async fn wake_remote_device(
             }
         }
     }
+
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.wol",
+        &format!(
+            "wake_remote_device target_host_id={} mac_count={} local_packets_sent={} destinations={:?} peer_forwarded_count={} tun_active={}",
+            clean_device_id,
+            normalized_macs.len(),
+            local_packets_sent,
+            local_destinations,
+            peer_forwarded_count,
+            tun_active,
+        ),
+    );
 
     if local_packets_sent == 0
         && peer_forwarded_count == 0

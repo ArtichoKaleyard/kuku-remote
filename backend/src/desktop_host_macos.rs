@@ -178,6 +178,10 @@ unsafe extern "C" {
     ) -> i32;
     fn kuku_macos_cache_custom_cursor_kind(classified_kind: u8);
     fn kuku_macos_sync_power_assertion(listening: i32, active_controllers: i32);
+    fn kuku_macos_install_power_sleep_observer(
+        on_suspend: extern "C" fn(),
+        on_resume: extern "C" fn(),
+    );
     fn kuku_macos_wake_display() -> i32;
     fn kuku_macos_set_controller_app_nap_disabled(active: i32);
     fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
@@ -1811,8 +1815,27 @@ pub fn restore_all_display_resolutions() {
 
 pub fn init_process_dpi_awareness() {}
 
+extern "C" fn macos_power_will_sleep_cb() {
+    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+        std::time::Duration::from_millis(400),
+    );
+}
+
+extern "C" fn macos_power_did_wake_cb() {
+    kuku_remote::cloud::set_host_power_suspended(false);
+}
+
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_install_power_sleep_observer(macos_power_will_sleep_cb, macos_power_did_wake_cb);
+    }
+    if kuku_remote::cloud::is_host_power_suspended() {
+        unsafe {
+            kuku_macos_sync_power_assertion(0, 0);
+        }
         return;
     }
     let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
@@ -4845,7 +4868,16 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                         .name("kuku-mac-sleep".into())
                         .spawn(|| {
                             std::thread::sleep(std::time::Duration::from_millis(800));
-                            let _ = Command::new("pmset").arg("sleepnow").status();
+                            kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                                std::time::Duration::from_millis(400),
+                            );
+                            let ok = Command::new("pmset")
+                                .arg("sleepnow")
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !ok {
+                                kuku_remote::cloud::set_host_power_suspended(false);
+                            }
                         });
                 }
                 Ok("scheduled macOS system sleep (800ms flush delay)".into())

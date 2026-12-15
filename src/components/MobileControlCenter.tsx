@@ -205,6 +205,7 @@ interface MobileControlCenterProps {
   onDisconnectSession: () => void;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
+  backHandlerRef?: { current: (() => boolean) | null };
 }
 
 function isAllDisplaysTarget(target: RemoteTargetSummary): boolean {
@@ -509,6 +510,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onDisconnectSession,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
+    backHandlerRef,
   } = props;
 
   const [page, setPage] = useState<ControlCenterPage>("main");
@@ -664,6 +666,30 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     panel.current.scrollTop = 0;
     panel.current.focus({ preventScroll: true });
   }, [open, page]);
+
+  useEffect(() => {
+    if (!open) {
+      setPage("main");
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    if (!open) {
+      backHandlerRef.current = null;
+      return;
+    }
+    backHandlerRef.current = () => {
+      if (page !== "main") {
+        setPage(page === "network" ? "more" : "main");
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, open, page]);
 
   if (!open) return null;
 
@@ -2982,17 +3008,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               )}
 
               {(() => {
-                const curTopHudMode: "auto" | "auto_hide" | "locked_hidden" =
-                  stagePrefs.stageTopBarMode === "locked_hidden"
-                    ? "locked_hidden"
-                    : stagePrefs.stageTopBarMode === "auto_hide"
-                    ? "auto_hide"
-                    : "auto";
+                const curTopHudMode: StageTopBarMode =
+                  stagePrefs.stageTopBarMode ?? "auto";
                 const topHudOptions: Array<{
                   mode: StageTopBarMode;
                   label: string;
                 }> = [
                   { mode: "auto", label: t("stage.topBarModeAuto") },
+                  { mode: "pinned", label: t("stage.topBarModePinned") },
                   { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
                   { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
                 ];
@@ -3029,7 +3052,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             type="button"
                             aria-pressed={active}
                             className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
-                            style={{ height: 34, fontSize: 12 }}
+                            style={{ minHeight: 34, height: "auto", fontSize: 12 }}
                             onClick={() => {
                               if (opt.mode === "locked_hidden") {
                                 const { patch } = computeToggleLockHideTopBarPatch(

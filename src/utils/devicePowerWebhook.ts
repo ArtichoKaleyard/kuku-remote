@@ -1,3 +1,12 @@
+import type { ConnectedHostView, MeshNodeSummary } from "../types/remote.ts";
+import {
+  isBrowserMarker,
+  isHandheldMarker,
+  markerCaption,
+  markerForDevice,
+} from "./deviceMarker.ts";
+import { isNodeWolConfigured } from "./wolVisibility.ts";
+
 export type PowerWebhookMethod = "POST" | "GET" | "PUT";
 export type PowerWebhookTriggerMode = "wol_and_webhook" | "webhook_only";
 
@@ -116,6 +125,125 @@ export function hasActiveDevicePowerWebhook(deviceId: string): boolean {
   const cfg = getDevicePowerWebhook(deviceId);
   if (!cfg?.enabled) return false;
   return validateDevicePowerWebhook(cfg).ok;
+}
+
+export function listAllDevicePowerWebhooks(): Record<string, DevicePowerWebhookConfig> {
+  return readStore();
+}
+
+export function countActiveDevicePowerWebhooks(): number {
+  const store = readStore();
+  let count = 0;
+  for (const cfg of Object.values(store)) {
+    if (cfg?.enabled && validateDevicePowerWebhook(cfg).ok) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export interface PowerWebhookTargetDevice {
+  deviceId: string;
+  displayName: string;
+  osLabel: string;
+  online: boolean;
+  wolReady: boolean;
+  wolMacs: string[];
+  webhook: DevicePowerWebhookConfig | null;
+  webhookActive: boolean;
+}
+
+export function collectPowerWebhookTargets(params: {
+  cloudNodes?: MeshNodeSummary[];
+  hosts?: ConnectedHostView[];
+  selfDeviceId?: string | null;
+  remarksByDeviceId?: Record<string, string | undefined>;
+  savedWebhooks?: Record<string, DevicePowerWebhookConfig>;
+}): PowerWebhookTargetDevice[] {
+  const savedWebhooks = params.savedWebhooks ?? listAllDevicePowerWebhooks();
+  const selfId = params.selfDeviceId?.trim() || null;
+  const remarks = params.remarksByDeviceId ?? {};
+  const byId = new Map<
+    string,
+    Omit<PowerWebhookTargetDevice, "webhook" | "webhookActive">
+  >();
+
+  for (const node of params.cloudNodes ?? []) {
+    const id = node.device_id?.trim();
+    if (!id) continue;
+    const hasSaved = Boolean(savedWebhooks[id]);
+    if (selfId && id === selfId && !hasSaved) continue;
+    if (node.node_kind === "kuku_vm_instance") continue;
+    const marker = markerForDevice({ kind: "cloud", node });
+    if (isHandheldMarker(marker) || isBrowserMarker(marker)) continue;
+
+    const remark = remarks[id]?.trim();
+    const wolReady = isNodeWolConfigured(node);
+    byId.set(id, {
+      deviceId: id,
+      displayName: remark || node.display_name || id,
+      osLabel: markerCaption(marker, node.os_platform),
+      online: Boolean(node.online),
+      wolReady,
+      wolMacs: wolReady ? (node.wol_macs ?? []) : [],
+    });
+  }
+
+  for (const host of params.hosts ?? []) {
+    const id = host.host_id?.trim();
+    if (!id || byId.has(id)) continue;
+    const hasSaved = Boolean(savedWebhooks[id]);
+    if (selfId && id === selfId && !hasSaved) continue;
+    const marker = markerForDevice({ kind: "connected", host });
+    if (marker === "vm" || isHandheldMarker(marker) || isBrowserMarker(marker)) continue;
+
+    const remark = remarks[id]?.trim();
+    byId.set(id, {
+      deviceId: id,
+      displayName: remark || host.host_name || id,
+      osLabel: markerCaption(marker, host.host_platform),
+      online: true,
+      wolReady: false,
+      wolMacs: [],
+    });
+  }
+
+  for (const id of Object.keys(savedWebhooks)) {
+    if (byId.has(id)) continue;
+    const remark = remarks[id]?.trim();
+    byId.set(id, {
+      deviceId: id,
+      displayName: remark || id,
+      osLabel: "",
+      online: false,
+      wolReady: false,
+      wolMacs: [],
+    });
+  }
+
+  const out: PowerWebhookTargetDevice[] = [];
+  for (const entry of byId.values()) {
+    const webhook = savedWebhooks[entry.deviceId] ?? null;
+    const webhookActive = Boolean(
+      webhook?.enabled && validateDevicePowerWebhook(webhook).ok
+    );
+    out.push({
+      ...entry,
+      webhook,
+      webhookActive,
+    });
+  }
+
+  out.sort((a, b) => {
+    if (a.webhookActive !== b.webhookActive) return a.webhookActive ? -1 : 1;
+    const aHasSaved = Boolean(a.webhook);
+    const bHasSaved = Boolean(b.webhook);
+    if (aHasSaved !== bHasSaved) return aHasSaved ? -1 : 1;
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" });
+  });
+
+  return out;
 }
 
 export function parsePowerWebhookHeaders(

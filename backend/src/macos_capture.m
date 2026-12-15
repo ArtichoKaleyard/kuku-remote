@@ -4668,6 +4668,35 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     }
 }
 
+void kuku_macos_install_power_sleep_observer(void (*on_suspend)(void), void (*on_resume)(void)) {
+    static dispatch_once_t sOnce;
+    static void (*sOnSuspend)(void) = NULL;
+    static void (*sOnResume)(void) = NULL;
+    sOnSuspend = on_suspend;
+    sOnResume = on_resume;
+    dispatch_once(&sOnce, ^{
+        NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [nc addObserverForName:NSWorkspaceWillSleepNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (sOnSuspend != NULL) {
+                sOnSuspend();
+            }
+        }];
+        [nc addObserverForName:NSWorkspaceDidWakeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (sOnResume != NULL) {
+                sOnResume();
+            }
+        }];
+    });
+}
+
 @interface KukuPrivacyCurtainWindow : NSWindow
 @property (nonatomic, assign) uint32_t targetDisplayId;
 @property (nonatomic, weak) NSTextField *hintLabel;

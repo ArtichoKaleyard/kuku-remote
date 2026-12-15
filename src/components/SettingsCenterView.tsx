@@ -17,6 +17,7 @@ import {
   Monitor,
   Network,
   Palette,
+  Power,
   RefreshCw,
   Route,
   Server,
@@ -94,6 +95,11 @@ import type { AppLockConfig } from "./MobileAppLockOverlay";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import { HostWolConfigCard } from "./HostWolConfigCard";
+import { RemotePowerWebhookSettings } from "./RemotePowerWebhookSettings";
+import {
+  countActiveDevicePowerWebhooks,
+  DEVICE_POWER_WEBHOOK_EVENT,
+} from "../utils/devicePowerWebhook";
 import {
   AddSelfHostedRelayModal,
   RelayBundleExportModal,
@@ -427,6 +433,8 @@ function renderOutlineIcon(icon: SettingsOutlineIcon) {
       return <UserRound className={cls} />;
     case "monitor":
       return <Monitor className={cls} />;
+    case "power":
+      return <Power className={cls} />;
   }
 }
 
@@ -1243,6 +1251,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [trustedControllers, setTrustedControllers] = useState<TrustedControllerEntry[]>([]);
   const [secAuditExpanded, setSecAuditExpanded] = useState(false);
   const [secAuditEntries, setSecAuditEntries] = useState<SecurityAuditRecord[]>([]);
+  const [activePowerWebhookCount, setActivePowerWebhookCount] = useState(() =>
+    countActiveDevicePowerWebhooks()
+  );
+
+  useEffect(() => {
+    const syncWebhookCount = () => {
+      setActivePowerWebhookCount(countActiveDevicePowerWebhooks());
+    };
+    window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, syncWebhookCount);
+    return () => {
+      window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, syncWebhookCount);
+    };
+  }, []);
 
   const refreshTrustedControllers = useCallback(() => {
     void remoteApi
@@ -1569,11 +1590,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             hostListening: Boolean(agentHostStatus?.listening),
             hasTerminalAndMcp: Boolean(
               props.onUpdateTerminalAndMcpOptions ||
-                !isWebControllerRuntime() ||
                 props.onUpdatePortMappingOptions
             ),
             hasMcpGateway: Boolean(mcpGateway),
             mcpGatewayRunning: Boolean(mcpGateway?.running),
+            remotePowerActive:
+              Boolean(agentHostStatus?.wol_enabled) || activePowerWebhookCount > 0,
             signedIn: Boolean(account?.signed_in),
           }),
     [
@@ -1583,8 +1605,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       privateCloud?.enabled,
       agentHostStatus?.supported,
       agentHostStatus?.listening,
+      agentHostStatus?.wol_enabled,
       props.onUpdateTerminalAndMcpOptions,
+      props.onUpdatePortMappingOptions,
       mcpGateway,
+      activePowerWebhookCount,
       account?.signed_in,
     ]
   );
@@ -5986,7 +6011,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                       {!isMobile &&
                         (props.onUpdateTerminalAndMcpOptions ||
-                          !isWebControllerRuntime() ||
                           props.onUpdatePortMappingOptions) && (
                         <Card
                           id="sec-sec-terminal-mcp"
@@ -6134,15 +6158,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           )}
                           </div>
                           )}
-
-                      {!isWebControllerRuntime() && agentHostStatus.supported && (
-                        <HostWolConfigCard
-                          agentHostStatus={agentHostStatus}
-                          onRefreshAgentStatus={onRefreshAgentStatus}
-                          onShowToast={onShowToast}
-                          t={t}
-                        />
-                      )}
 
                       {props.onUpdatePortMappingOptions && (
                         <div
@@ -7266,6 +7281,40 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   );
                 })()}
 
+              {!isWebControllerRuntime() && (
+                <Card
+                  id="sec-sec-remote-power"
+                  data-settings-anchor="sec-sec-remote-power"
+                  data-flash={flashingAnchor === "sec-sec-remote-power" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 14 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Power className="size-4 text-primary" aria-hidden="true" />
+                    <span style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("desk.secRemotePower")}
+                    </span>
+                  </div>
+                  {!isMobile && agentHostStatus?.supported && (
+                    <HostWolConfigCard
+                      agentHostStatus={agentHostStatus}
+                      onRefreshAgentStatus={onRefreshAgentStatus}
+                      onShowToast={onShowToast}
+                      t={t}
+                      standalone
+                    />
+                  )}
+                  <RemotePowerWebhookSettings
+                    t={t}
+                    cloudNodes={cloudNodes}
+                    hosts={hosts}
+                    selfDeviceId={selfDeviceId}
+                    onShowToast={onShowToast}
+                    hasHostWolAbove={!isMobile && Boolean(agentHostStatus?.supported)}
+                  />
+                </Card>
+              )}
+
               {!isMobile && mcpGateway && (
                 <Card
                   id="sec-sec-mcp-gateway"
@@ -8070,24 +8119,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                   {(() => {
                     const currentTopBarMode: StageTopBarMode =
-                      isMobile && stagePrefs.stageTopBarMode === "pinned"
-                        ? "auto"
-                        : stagePrefs.stageTopBarMode ?? "auto";
+                      stagePrefs.stageTopBarMode ?? "auto";
                     const topBarOptions: Array<{
                       mode: StageTopBarMode;
                       label: string;
-                    }> = isMobile
-                      ? [
-                          { mode: "auto", label: t("stage.topBarModeAuto") },
-                          { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
-                          { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
-                        ]
-                      : [
-                          { mode: "auto", label: t("stage.topBarModeAuto") },
-                          { mode: "pinned", label: t("stage.topBarModePinned") },
-                          { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
-                          { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
-                        ];
+                    }> = [
+                      { mode: "auto", label: t("stage.topBarModeAuto") },
+                      { mode: "pinned", label: t("stage.topBarModePinned") },
+                      { mode: "auto_hide", label: t("stage.topBarModeAutoHide") },
+                      { mode: "locked_hidden", label: t("stage.topBarModeLockedHidden") },
+                    ];
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                         <div>

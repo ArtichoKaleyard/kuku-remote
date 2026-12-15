@@ -34,6 +34,7 @@ const desktopNativeFlags: SettingsOutlineFlags = {
   hasTerminalAndMcp: true,
   hasMcpGateway: true,
   mcpGatewayRunning: false,
+  remotePowerActive: false,
   signedIn: true,
 };
 
@@ -91,19 +92,33 @@ void describe("buildDesktopSettingsOutline", () => {
   });
 
   void it("filters conditional security cards when agent host or MCP gateway are unavailable", () => {
-    const minimal = buildDesktopSettingsOutline("security", {
+    const webMinimal = buildDesktopSettingsOutline("security", {
       ...desktopNativeFlags,
+      isWebRuntime: true,
       agentSupported: false,
       hasTerminalAndMcp: false,
       hasMcpGateway: false,
     });
     assert.deepEqual(
-      minimal.map((i) => i.id),
+      webMinimal.map((i) => i.id),
       ["sec-sec-privacy", "sec-sec-encryption"]
+    );
+
+    const nativeControllerOnly = buildDesktopSettingsOutline("security", {
+      ...desktopNativeFlags,
+      isWebRuntime: false,
+      agentSupported: false,
+      hasTerminalAndMcp: false,
+      hasMcpGateway: false,
+    });
+    assert.deepEqual(
+      nativeControllerOnly.map((i) => i.id),
+      ["sec-sec-privacy", "sec-sec-encryption", "sec-sec-remote-power"]
     );
 
     const full = buildDesktopSettingsOutline("security", {
       ...desktopNativeFlags,
+      remotePowerActive: true,
       mcpGatewayRunning: true,
     });
     assert.deepEqual(
@@ -115,11 +130,13 @@ void describe("buildDesktopSettingsOutline", () => {
         "sec-sec-auth-policy",
         "sec-sec-terminal-mcp",
         "sec-sec-persistence",
+        "sec-sec-remote-power",
         "sec-sec-mcp-gateway",
       ]
     );
     assert.equal(full[2]?.badgeTone, "online");
     assert.equal(full[6]?.badgeTone, "online");
+    assert.equal(full[7]?.badgeTone, "online");
   });
 
   void it("returns about and conditional account sections", () => {

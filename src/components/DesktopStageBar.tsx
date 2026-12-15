@@ -1480,16 +1480,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const isWebRuntime = isWebControllerRuntime();
   const hostMonitors = activeHost?.targets ?? [];
   const individualHostMonitors = hostMonitors.filter((m) => !isAllDisplaysTarget(m));
+  const cycleMonitors =
+    individualHostMonitors.length > 0 ? individualHostMonitors : hostMonitors;
   const canOpenMultiDisplayWindows =
     !isWebRuntime && isDesktopTarget && Boolean(activeHost) && individualHostMonitors.length >= 2;
-  const activeMonitorIndex = activeTarget
-    ? Math.max(
-        0,
-        hostMonitors.findIndex((m) => m.id === activeTarget.id)
-      )
-    : 0;
-  const activeIndividualIndex = activeTarget
-    ? individualHostMonitors.findIndex((m) => m.id === activeTarget.id)
+  const activeCycleIndex = activeTarget
+    ? cycleMonitors.findIndex((m) => m.id === activeTarget.id)
     : -1;
 
   const handleOpenDisplayInDedicatedWindow = (
@@ -1527,8 +1523,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
 
   const handleCycleMonitor = () => {
-    if (!activeHost || hostMonitors.length <= 1) return;
-    const next = hostMonitors[(activeMonitorIndex + 1) % hostMonitors.length];
+    if (!activeHost || cycleMonitors.length <= 1) return;
+    const nextIdx = activeCycleIndex >= 0 ? (activeCycleIndex + 1) % cycleMonitors.length : 0;
+    const next = cycleMonitors[nextIdx];
     if (next) {
       onSelectTarget(activeHost, next);
     }
@@ -1585,7 +1582,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
 
   useEffect(() => {
-    if (!activeHost || hostMonitors.length <= 1) return;
+    if (!activeHost || cycleMonitors.length <= 1) return;
     const onShortcut = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented) return;
       if (
@@ -1596,13 +1593,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         (ev.code === "KeyM" || ev.key === "m" || ev.key === "M")
       ) {
         ev.preventDefault();
-        const next = hostMonitors[(activeMonitorIndex + 1) % hostMonitors.length];
+        const nextIdx =
+          activeCycleIndex >= 0 ? (activeCycleIndex + 1) % cycleMonitors.length : 0;
+        const next = cycleMonitors[nextIdx];
         if (next) onSelectTarget(activeHost, next);
       }
     };
     window.addEventListener("keydown", onShortcut);
     return () => window.removeEventListener("keydown", onShortcut);
-  }, [activeHost, hostMonitors, activeMonitorIndex, onSelectTarget]);
+  }, [activeHost, cycleMonitors, activeCycleIndex, onSelectTarget]);
 
   const transportBadge = activeHost ? resolveTransportBadge(t, activeHost, udpFastActive) : null;
   const targetResW = activeTarget?.resolution?.[0] || 0;
@@ -2282,7 +2281,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             </div>
 
             {/* 1-Click Quick Monitor Cycle Pill (Ctrl+Alt+M) + Switcher */}
-            {activeHost && hostMonitors.length > 1 && (
+            {activeHost && individualHostMonitors.length > 1 && (
               <Button variant="ghost" size="xs"
                 type="button"
                 className="kr-pro-badge-pill accent"
@@ -2294,14 +2293,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   {activeTarget && isAllDisplaysTarget(activeTarget)
                     ? t("stage.allDisplaysTab")
                     : t("stage.quickMonitorPill", {
-                        cur:
-                          activeIndividualIndex >= 0
-                            ? activeIndividualIndex + 1
-                            : activeMonitorIndex + 1,
-                        total:
-                          individualHostMonitors.length > 0
-                            ? individualHostMonitors.length
-                            : hostMonitors.length,
+                        cur: activeCycleIndex >= 0 ? activeCycleIndex + 1 : 1,
+                        total: cycleMonitors.length,
                       })}
                 </span>
                 <span>⟳</span>
@@ -2673,16 +2666,36 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <div
                       style={{
                         display: "flex",
+                        flexWrap: "wrap",
                         alignItems: "center",
                         justifyContent: "space-between",
+                        gap: 6,
                         marginBottom: 8,
+                        minWidth: 0,
                       }}
                     >
-                      <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 700,
+                          color: "var(--text-strong)",
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
+                        }}
+                      >
                         {t("proHome.telemTitle")}
                       </span>
                       <span
                         className={`kr-pro-transport-chip ${transportBadge.tone}`}
+                        style={{
+                          height: "auto",
+                          minHeight: 18,
+                          padding: "2px 6px",
+                          lineHeight: 1.35,
+                          whiteSpace: "normal",
+                          overflowWrap: "anywhere",
+                          maxWidth: "100%",
+                        }}
                         title={transportBadge.tooltip}
                       >
                         {transportBadge.label}

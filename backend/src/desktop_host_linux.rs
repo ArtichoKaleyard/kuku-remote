@@ -6045,6 +6045,9 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
             .name("kuku-linux-pwr".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(800));
+                kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                    Duration::from_millis(400),
+                );
                 let ok = Command::new("systemctl")
                     .arg(verb)
                     .stdin(Stdio::null())
@@ -6060,6 +6063,7 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
                         .stderr(Stdio::null())
                         .status();
                 }
+                kuku_remote::cloud::set_host_power_suspended(false);
             });
     }
     Ok(format!(

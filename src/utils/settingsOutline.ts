@@ -25,7 +25,8 @@ export type SettingsOutlineIcon =
   | "info"
   | "history"
   | "user"
-  | "monitor";
+  | "monitor"
+  | "power";
 
 export interface SettingsOutlineItem {
   id: string;
@@ -44,6 +45,7 @@ export interface SettingsOutlineFlags {
   hasTerminalAndMcp: boolean;
   hasMcpGateway: boolean;
   mcpGatewayRunning: boolean;
+  remotePowerActive: boolean;
   signedIn: boolean;
 }
 
@@ -194,6 +196,14 @@ export function buildDesktopSettingsOutline(
           id: "sec-sec-persistence",
           labelKey: "desk.secHostPersistence",
           icon: "server",
+        });
+      }
+      if (!flags.isWebRuntime) {
+        items.push({
+          id: "sec-sec-remote-power",
+          labelKey: "desk.secRemotePower",
+          icon: "power",
+          badgeTone: flags.remotePowerActive ? "online" : undefined,
         });
       }
       if (flags.hasMcpGateway) {

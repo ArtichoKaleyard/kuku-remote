@@ -1,7 +1,6 @@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Webhook, X } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -58,7 +57,6 @@ import {
   canShowWakeButtonForCloudNode,
   isNodeWolConfigured,
 } from "../utils/wolVisibility";
-import { PowerWebhookModal } from "./PowerWebhookModal";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
@@ -128,6 +126,8 @@ interface DeviceDashboardProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  outgoingConnectedCount?: number;
+  onDisconnectAllHosts?: () => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onShowToast?: (msg: string) => void;
@@ -139,6 +139,7 @@ interface DeviceDashboardProps {
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
   onWakeSuccess?: (nodeId: string) => void;
+  backHandlerRef?: { current: (() => boolean) | null };
 }
 
 function PortMappingIcon({ size = 14 }: { size?: number }) {
@@ -297,6 +298,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    outgoingConnectedCount,
+    onDisconnectAllHosts,
     onRemoveCloudDevice,
     onRemoveBookmark,
     onShowToast,
@@ -308,6 +311,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
     onWakeSuccess,
+    backHandlerRef,
   } = props;
 
   type MobileDeviceSheetTarget =
@@ -323,10 +327,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
-  const [webhookModalTarget, setWebhookModalTarget] = useState<{
-    deviceId: string;
-    displayName: string;
-  } | null>(null);
+  const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
+    Record<
+      string,
+      {
+        status: "sending" | "sent" | "failed";
+        sentAtMs: number;
+        localPacketsSent?: number;
+        peerForwardedCount?: number;
+        webhookStatus?: number;
+        webhookOnly?: boolean;
+        errorMessage?: string;
+      }
+    >
+  >({});
+  const [wolNowMs, setWolNowMs] = useState<number>(() => Date.now());
   const [, setWebhookRefreshTick] = useState(0);
 
   useEffect(() => {
@@ -334,6 +349,41 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
     return () => window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
   }, []);
+
+  useEffect(() => {
+    const now = Date.now();
+    const pendingDelays = Object.values(wakeFeedbackByDeviceId)
+      .filter((entry) => entry.status === "sent" && now - entry.sentAtMs < 12_500)
+      .map((entry) => Math.max(0, 12_500 - (now - entry.sentAtMs)));
+    if (pendingDelays.length === 0) return;
+    const minDelay = Math.min(...pendingDelays);
+    const id = window.setTimeout(() => {
+      setWolNowMs(Date.now());
+    }, minDelay);
+    return () => window.clearTimeout(id);
+  }, [wakeFeedbackByDeviceId, wolNowMs]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (groupModalOpen) {
+        setGroupModalOpen(false);
+        return true;
+      }
+      if (mobileDetail) {
+        if (sheetDeleteConfirm) {
+          setSheetDeleteConfirm(false);
+        } else {
+          setMobileDetail(null);
+        }
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, groupModalOpen, mobileDetail, sheetDeleteConfirm]);
   const {
     groups: customGroups,
     createGroup,
@@ -416,6 +466,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const liveHosts = hosts.filter(
     (h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)
   );
+  const activeOutgoingCount = outgoingConnectedCount ?? liveHosts.length;
   const connectedIds = new Set(liveHosts.map((h) => h.host_id));
   const cloudNodeIds = new Set(
     cloudNodes.map((n) => n.device_id)
@@ -443,18 +494,85 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       onShowToast?.(t("hostWol.hostNotConfiguredToast"));
       return;
     }
+    const startedAt = Date.now();
     setWakingDeviceId(node.device_id);
+    setWolNowMs(startedAt);
+    setWakeFeedbackByDeviceId((prev) => ({
+      ...prev,
+      [node.device_id]: { status: "sending", sentAtMs: startedAt },
+    }));
+    let capturedLocalSent: number | undefined;
+    let capturedPeerForwarded: number | undefined;
+    let capturedWebhookStatus: number | undefined;
+    let capturedWebhookOnly = false;
+    let capturedFailedMessage: string | undefined;
+    const trackedT = (key: string, params?: Record<string, string | number>) => {
+      if (
+        key === "bento.wolSentSummaryToast" ||
+        key === "bento.wolAndWebhookSentToast" ||
+        key === "bento.wolOkWebhookFailedToast"
+      ) {
+        capturedLocalSent = Number(params?.local ?? 0);
+        capturedPeerForwarded = Number(params?.peers ?? 0);
+        if (key === "bento.wolAndWebhookSentToast") {
+          capturedWebhookStatus = Number(params?.status ?? 0);
+        }
+      } else if (key === "bento.wolWebhookSentToast") {
+        capturedWebhookOnly = true;
+        capturedWebhookStatus = Number(params?.status ?? 0);
+      } else if (
+        key === "bento.wolNoRelayPeerToast" ||
+        key === "bento.wolMissingMacToast" ||
+        key === "bento.wolWebhookFailedToast"
+      ) {
+        capturedFailedMessage = t(key, params);
+      }
+      return t(key, params);
+    };
     try {
-      await dispatchWakeOnLanWithFeedback({
-        t,
+      const ok = await dispatchWakeOnLanWithFeedback({
+        t: trackedT,
         deviceId: node.device_id,
         macs: configuredMacs,
         broadcastAddrs: configuredBcasts,
         onShowToast: (msg) => onShowToast?.(msg),
         onWakeSuccess,
       });
+      const finishedAt = Date.now();
+      setWolNowMs(finishedAt);
+      setWakeFeedbackByDeviceId((prev) => ({
+        ...prev,
+        [node.device_id]: ok
+          ? {
+              status: "sent",
+              sentAtMs: finishedAt,
+              localPacketsSent: capturedLocalSent,
+              peerForwardedCount: capturedPeerForwarded,
+              webhookStatus: capturedWebhookStatus,
+              webhookOnly: capturedWebhookOnly,
+            }
+          : {
+              status: "failed",
+              sentAtMs: finishedAt,
+              localPacketsSent: capturedLocalSent ?? 0,
+              peerForwardedCount: capturedPeerForwarded ?? 0,
+              webhookOnly: capturedWebhookOnly,
+              errorMessage: capturedFailedMessage,
+            },
+      }));
     } catch (e) {
-      onShowToast?.(localizeRemoteError(e, t));
+      const msg = localizeRemoteError(e, t);
+      const finishedAt = Date.now();
+      setWolNowMs(finishedAt);
+      setWakeFeedbackByDeviceId((prev) => ({
+        ...prev,
+        [node.device_id]: {
+          status: "failed",
+          sentAtMs: finishedAt,
+          errorMessage: msg,
+        },
+      }));
+      onShowToast?.(msg);
     } finally {
       setWakingDeviceId(null);
     }
@@ -744,6 +862,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           <Button variant="default" size="sm" className="kr-btn primary" style={{ width: "100%", height: 38 }} onClick={onOpenAddModal}>
             + {t("mobile.addDeviceBtn")}
           </Button>
+          {activeOutgoingCount > 0 && onDisconnectAllHosts && (
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              className="kr-btn text-destructive border-destructive/30 hover:bg-destructive/10 hover:text-destructive"
+              style={{ width: "100%", height: 34 }}
+              onClick={onDisconnectAllHosts}
+            >
+              <Unplug className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{t("desk.disconnectAllCount", { count: activeOutgoingCount })}</span>
+            </Button>
+          )}
         </div>
       </aside>
 
@@ -790,35 +921,69 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       {renderPortMappingBadge(portMappingTotalActiveCount)}
                     </DropdownMenuItem>
                   )}
+                  {activeOutgoingCount > 0 && onDisconnectAllHosts && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => {
+                          triggerHapticSafe("medium");
+                          onDisconnectAllHosts();
+                        }}
+                      >
+                        <Unplug />
+                        <span>{t("desk.disconnectAllCount", { count: activeOutgoingCount })}</span>
+                      </DropdownMenuItem>
+                    </>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button type="button" variant="ghost" data-device-filter
-                    className="h-10 min-w-0 max-w-full gap-1.5 px-1.5 text-sm"
-                    aria-label={t("desk.filterMobile") + ": " + currentFilter?.name}>
-                    <span className="truncate">{currentFilter?.name}</span>
-                    <span className="tabular-nums text-muted-foreground">{currentFilter?.count}</span>
-                    <ChevronDown aria-hidden="true" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="ku-mobile-popover min-w-60">
-                  <DropdownMenuLabel>{t("desk.filterMobile")}</DropdownMenuLabel>
-                  <DropdownMenuRadioGroup value={effectiveFilter} onValueChange={setDeviceFilter}>
-                    {mobileFilters.map(({id, name, count}) => (
-                      <DropdownMenuRadioItem key={id} value={id}>
-                        <span className="min-w-0 flex-1 break-words">{name}</span>
-                        <span className="tabular-nums text-muted-foreground">{count}</span>
-                      </DropdownMenuRadioItem>
-                    ))}
-                  </DropdownMenuRadioGroup>
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button type="button" variant="ghost" data-device-filter
+                      className="h-10 min-w-0 max-w-[min(100%,11.5rem)] gap-1.5 px-1.5 text-sm"
+                      aria-label={t("desk.filterMobile") + ": " + currentFilter?.name}>
+                      <span className="truncate">{currentFilter?.name}</span>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">{currentFilter?.count}</span>
+                      <ChevronDown className="shrink-0" aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="ku-mobile-popover min-w-60">
+                    <DropdownMenuLabel>{t("desk.filterMobile")}</DropdownMenuLabel>
+                    <DropdownMenuRadioGroup value={effectiveFilter} onValueChange={setDeviceFilter}>
+                      {mobileFilters.map(({id, name, count}) => (
+                        <DropdownMenuRadioItem key={id} value={id}>
+                          <span className="min-w-0 flex-1 break-words">{name}</span>
+                          <span className="tabular-nums text-muted-foreground">{count}</span>
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => setGroupModalOpen(true)}>
+                      <GroupFolderIcon size={15} />
+                      {t("desk.groups")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-device-groups
+                  className="h-8 shrink-0 gap-1 rounded-full px-2.5 text-xs font-medium"
+                  aria-label={t("mobile.groupEditBtn")}
+                  onClick={() => setGroupModalOpen(true)}
+                >
+                  <GroupFolderIcon size={14} />
+                  <span className="whitespace-nowrap">{t("mobile.groupEditBtn")}</span>
+                </Button>
+              </div>
               {agentHostStatus?.supported && (
                 <Button type="button" variant="ghost" size="sm" data-host-privacy
-                  title={t("mobile.agentQuickManage")} className="h-auto min-h-10 max-w-full gap-1.5 whitespace-normal px-1 text-xs font-normal text-muted-foreground"
+                  title={t("mobile.agentQuickManage")} className="ml-auto h-auto min-h-10 max-w-full gap-1.5 whitespace-nowrap px-1 text-xs font-normal text-muted-foreground"
                   onClick={onOpenAgentSettings}>
                   <span className={"size-2 shrink-0 rounded-full " + (agentHostStatus.listening ? "bg-emerald-600" : "bg-muted-foreground/60")} />
                   {agentHostStatus.listening
@@ -1041,15 +1206,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 }}
                                 onDelete={() => {
                                   if (entry.kind === "connected") {
-                                    openManageSheet(
-                                      {
-                                        kind: "connected",
-                                        host: entry.host,
-                                        target: tg,
-                                        isDesktop: false,
-                                      },
-                                      true
-                                    );
+                                    onDisconnectHost(entry.host.host_id);
                                   } else {
                                     openManageSheet(
                                       {
@@ -1233,19 +1390,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         }
                       }}
                       onDelete={() => {
-                        if (primaryTarget) {
-                          openManageSheet(
-                            {
-                              kind: "connected",
-                              host: entry.host,
-                              target: primaryTarget,
-                              isDesktop: true,
-                            },
-                            true
-                          );
-                        } else {
-                          onDisconnectHost(entry.host.host_id);
-                        }
+                        onDisconnectHost(entry.host.host_id);
                       }}
                       onTap={() => {
                         if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
@@ -1552,19 +1697,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           }
                         }}
                         onDelete={() => {
-                          if (tg) {
-                            openManageSheet(
-                              {
-                                kind: "connected",
-                                host: entry.host,
-                                target: tg,
-                                isDesktop: false,
-                              },
-                              true
-                            );
-                          } else {
-                            onDisconnectHost(entry.host.host_id);
-                          }
+                          onDisconnectHost(entry.host.host_id);
                         }}
                         onTap={() => {
                           if (tg) onSelectConnectedTarget(entry.host, tg, "stage");
@@ -1918,6 +2051,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         {/* Unified Device Management & Delete Bottom Sheet */}
         {mobileDetail && (() => {
           const d = mobileDetail;
+          const liveNode =
+            d.kind === "cloud"
+              ? cloudNodes.find((n) => n.device_id === d.node.device_id) ?? d.node
+              : null;
+          const liveConnectedForCloud =
+            d.kind === "cloud"
+              ? liveHosts.find((h) => h.host_id === d.node.device_id) ?? null
+              : null;
           const devId =
             d.kind === "connected"
               ? d.host.host_id
@@ -1930,7 +2071,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             d.kind === "connected"
               ? d.host.host_name
               : d.kind === "cloud"
-              ? d.node.display_name
+              ? (liveNode ?? d.node).display_name
               : d.kind === "discovered"
               ? d.peer.beacon.host_name
               : d.bookmark.host_name;
@@ -1940,7 +2081,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             d.kind === "connected"
               ? true
               : d.kind === "cloud"
-              ? d.node.online
+              ? Boolean(liveConnectedForCloud?.connected || liveNode?.online)
               : d.kind === "discovered"
               ? true
               : false;
@@ -1948,8 +2089,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             d.kind === "connected"
               ? true
               : d.kind === "cloud"
-              ? d.node.online && (!d.isDesktop || d.node.krp_port > 0)
+              ? Boolean(
+                  liveConnectedForCloud?.connected ||
+                    (liveNode?.online && (!d.isDesktop || liveNode.krp_port > 0))
+                )
               : true;
+          const wakeFeedback = d.kind === "cloud" ? wakeFeedbackByDeviceId[devId] : undefined;
+          const showWolTroubleshootingTip = Boolean(
+            wakeFeedback &&
+              !isOnline &&
+              ((wakeFeedback.status === "sent" &&
+                !wakeFeedback.webhookOnly &&
+                ((wakeFeedback.peerForwardedCount ?? 0) === 0 ||
+                  wolNowMs - wakeFeedback.sentAtMs >= 12_000)) ||
+                (wakeFeedback.status === "failed" && !wakeFeedback.webhookOnly))
+          );
           const subline =
             d.kind === "connected"
               ? `${d.target.resolution[0]}×${d.target.resolution[1]} · ${d.target.refresh_rate}Hz`
@@ -2030,39 +2184,63 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </section>
                   ) : (
                     <div className="grid grid-cols-1 gap-3">
-                      {d.kind === "cloud" && canWakeCloudNode(d.node) ? (
+                      {d.kind === "cloud" && liveNode && canWakeCloudNode(liveNode) ? (
                         <div className="grid gap-2.5 rounded-lg border bg-muted/40 p-3">
-                          {isNodeWolConfigured(d.node) && (
-                            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                              <span className="shrink-0">{t("bento.specMacAddr")}</span>
-                              <span className="min-w-0 truncate font-mono text-foreground">
-                                {d.node.wol_macs!.join(", ")}
-                              </span>
-                            </div>
-                          )}
                           <Button
                             type="button"
                             variant="default"
                             size="default"
-                            disabled={wakingDeviceId === d.node.device_id}
-                            onClick={() => void triggerWolForNode(d.node)}
+                            disabled={wakingDeviceId === liveNode.device_id}
+                            onClick={() => void triggerWolForNode(liveNode)}
                           >
-                            {wakingDeviceId === d.node.device_id ? (
+                            {wakingDeviceId === liveNode.device_id ? (
                               <LoaderCircle className="animate-spin" aria-hidden="true" />
                             ) : (
                               <Power aria-hidden="true" />
                             )}
-                            {wakingDeviceId === d.node.device_id
+                            {wakingDeviceId === liveNode.device_id
                               ? t("bento.wolWakingBtn")
                               : t("bento.wolWakeBtn")}
                           </Button>
+                          {wakeFeedback && (
+                            <div
+                              role="status"
+                              className="grid gap-1.5 rounded-md border bg-background/70 px-2.5 py-2 text-xs leading-relaxed"
+                            >
+                              {wakeFeedback.status === "sending" ? (
+                                <p className="text-muted-foreground">
+                                  {t("bento.wolInlineSending")}
+                                </p>
+                              ) : wakeFeedback.status === "sent" ? (
+                                <p className="font-medium text-foreground">
+                                  {wakeFeedback.webhookOnly
+                                    ? t("bento.wolInlineWebhookWaiting", {
+                                        status: wakeFeedback.webhookStatus ?? 200,
+                                      })
+                                    : t("bento.wolInlineSentWaiting", {
+                                        local: wakeFeedback.localPacketsSent ?? 0,
+                                        peers: wakeFeedback.peerForwardedCount ?? 0,
+                                      })}
+                                </p>
+                              ) : (
+                                <p className="font-medium text-destructive">
+                                  {wakeFeedback.errorMessage || t("hostWol.hostNotConfiguredToast")}
+                                </p>
+                              )}
+                              {showWolTroubleshootingTip && (
+                                <p className="text-amber-600 dark:text-amber-400">
+                                  {t("bento.wolInlineTroubleshootingTip")}
+                                </p>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      ) : d.kind === "cloud" && d.isDesktop && !d.node.online ? (
-                        <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
-                          <span className="shrink-0">{t("bento.specMacAddr")}</span>
-                          <span className="min-w-0 text-right">
-                            {t("hostWol.unconfiguredReadonlyHint")}
-                          </span>
+                      ) : d.kind === "cloud" && isOnline && wakeFeedback?.status === "sent" ? (
+                        <div
+                          role="status"
+                          className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          {t("bento.wolInlineHostOnline")}
                         </div>
                       ) : null}
                       {canControl && (
@@ -2197,28 +2375,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             </Button>
                           )}
 
-                          {isDesktop && (d.kind === "connected" || d.kind === "cloud") && (
-                            <Button variant="outline" size="default"
-                              type="button"
-                              onClick={() => {
-                                setMobileDetail(null);
-                                setSheetDeleteConfirm(false);
-                                setWebhookModalTarget({
-                                  deviceId: devId,
-                                  displayName: displayTitle,
-                                });
-                              }}
-                            >
-                              <Webhook size={15} aria-hidden="true" />
-                              <span>{t("powerWebhook.entryBtn")}</span>
-                              {hasActiveDevicePowerWebhook(devId) && (
-                                <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
-                                  {t("powerWebhook.enabledBadge")}
-                                </Badge>
-                              )}
-                            </Button>
-                          )}
-
                           {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
                             <Button variant="outline" size="default"
                               type="button"
@@ -2324,6 +2480,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         type="button"
                         onClick={() => {
                           triggerHapticSafe("medium");
+                          if (d.kind === "connected") {
+                            setMobileDetail(null);
+                            setSheetDeleteConfirm(false);
+                            onDisconnectHost(d.host.host_id);
+                            return;
+                          }
                           setSheetDeleteConfirm(true);
                         }}
                       >
@@ -2350,17 +2512,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onRenameGroup={renameGroup}
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
-        />
-        <PowerWebhookModal
-          open={Boolean(webhookModalTarget)}
-          onOpenChange={(open) => {
-            if (!open) setWebhookModalTarget(null);
-          }}
-          t={t}
-          deviceId={webhookModalTarget?.deviceId ?? ""}
-          deviceName={webhookModalTarget?.displayName ?? ""}
-          onShowToast={onShowToast}
-          onSaved={() => setWebhookRefreshTick((n) => n + 1)}
         />
       </section>
     </div>

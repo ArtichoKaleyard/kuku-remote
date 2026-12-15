@@ -3904,7 +3904,9 @@ pub fn collect_physical_wol_macs_and_broadcasts() -> (Vec<String>, Vec<String>) 
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        (Vec::new(), Vec::new())
+        let ifaces = collect_all_physical_lan_ifaces_v4();
+        let local_bcasts = collect_wol_broadcast_addrs_from_ifaces(&ifaces);
+        (Vec::new(), local_bcasts)
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -3916,6 +3918,26 @@ pub fn collect_physical_wol_macs_and_broadcasts() -> (Vec<String>, Vec<String>) 
     {
         (Vec::new(), Vec::new())
     }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn collect_wol_broadcast_addrs_from_ifaces(ifaces: &[PhysicalLanIfaceV4]) -> Vec<String> {
+    let mut raw_bcasts = Vec::new();
+    for iface in ifaces {
+        if !is_usable_lan_ipv4(iface.ip) || is_cgnat_or_sdwan_ipv4(iface.ip) {
+            continue;
+        }
+        for bcast in subnet_broadcasts_v4(iface.ip, iface.mask) {
+            if !bcast.is_unspecified()
+                && !bcast.is_loopback()
+                && !bcast.is_multicast()
+                && bcast != iface.ip
+            {
+                raw_bcasts.push(bcast.to_string());
+            }
+        }
+    }
+    kuku_proto::cloud::normalize_wol_broadcast_addrs(&raw_bcasts)
 }
 
 fn derive_wol_broadcast_targets_with_local(
@@ -3981,37 +4003,54 @@ pub fn derive_wol_broadcast_targets(
     derive_wol_broadcast_targets_with_local(explicit_broadcasts, &local_bcasts, hint_lan_addrs)
 }
 
-fn collect_wol_bind_ips() -> Vec<std::net::Ipv4Addr> {
-    let mut ips = Vec::new();
+fn collect_wol_bind_ifaces() -> Vec<(std::net::Ipv4Addr, Option<u32>)> {
+    let mut out: Vec<(std::net::Ipv4Addr, Option<u32>)> = Vec::new();
     for iface in collect_all_physical_lan_ifaces_v4() {
-        if is_usable_lan_ipv4(iface.ip) && !ips.contains(&iface.ip) {
-            ips.push(iface.ip);
-        }
-    }
-    for raw in detect_local_lan_ips(0) {
-        let trimmed = raw.trim();
-        let ip_opt = trimmed.parse::<std::net::Ipv4Addr>().ok().or_else(|| {
-            trimmed
-                .parse::<std::net::SocketAddrV4>()
-                .ok()
-                .map(|sa| *sa.ip())
-        });
-        if let Some(ip) = ip_opt
-            && is_usable_lan_ipv4(ip)
-            && !is_cgnat_or_sdwan_ipv4(ip)
-            && !ips.contains(&ip)
+        if is_usable_lan_ipv4(iface.ip)
+            && !is_cgnat_or_sdwan_ipv4(iface.ip)
+            && !out.iter().any(|(ip, _)| *ip == iface.ip)
         {
-            ips.push(ip);
+            out.push((iface.ip, iface.if_idx));
         }
     }
-    ips.push(std::net::Ipv4Addr::UNSPECIFIED);
-    ips
+    out
+}
+
+fn send_wol_packets_on_bound_socket(
+    bind_ip: std::net::Ipv4Addr,
+    if_idx: Option<u32>,
+    packets: &[[u8; 102]],
+    targets: &[SocketAddr],
+) -> Option<usize> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    let _ = sock.set_broadcast(true);
+    let sock_ref = socket2::SockRef::from(&sock);
+    disable_windows_udp_connreset_raw(&sock_ref);
+    if if_idx.is_some() {
+        bind_ipv4_socket_to_interface(&sock_ref, if_idx);
+    }
+    sock.bind(&SocketAddr::from((bind_ip, 0)).into()).ok()?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    let mut sent = 0usize;
+    for pkt in packets {
+        for &dst in targets {
+            if std_sock.send_to(pkt, dst).is_ok() {
+                sent += 1;
+            }
+        }
+    }
+    Some(sent)
 }
 
 fn send_wol_magic_packets_with_targets(
     macs: &[String],
     targets: &[SocketAddr],
-    bind_ips: &[std::net::Ipv4Addr],
+    bind_ifaces: &[(std::net::Ipv4Addr, Option<u32>)],
 ) -> WolSendReport {
     let normalized_macs = kuku_proto::cloud::normalize_wol_mac_list(macs);
     if normalized_macs.is_empty() || targets.is_empty() {
@@ -4031,18 +4070,27 @@ fn send_wol_magic_packets_with_targets(
     }
 
     let mut packets_sent = 0usize;
-    for &bind_ip in bind_ips {
-        let Ok(sock) = std::net::UdpSocket::bind((bind_ip, 0)) else {
+    let mut bound_count = 0usize;
+    for &(bind_ip, if_idx) in bind_ifaces {
+        if bind_ip.is_unspecified() {
             continue;
-        };
-        let _ = sock.set_broadcast(true);
-        for pkt in &packets {
-            for &dst in targets {
-                if sock.send_to(pkt, dst).is_ok() {
-                    packets_sent += 1;
-                }
-            }
         }
+        if let Some(sent) =
+            send_wol_packets_on_bound_socket(bind_ip, if_idx, &packets, targets)
+        {
+            bound_count += 1;
+            packets_sent += sent;
+        }
+    }
+    if bound_count == 0
+        && let Some(sent) = send_wol_packets_on_bound_socket(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            None,
+            &packets,
+            targets,
+        )
+    {
+        packets_sent += sent;
     }
 
     let mut destinations = Vec::with_capacity(targets.len());
@@ -4061,7 +4109,8 @@ fn send_wol_magic_packets_with_targets(
 }
 
 /// Sends 102-byte IEEE 802.3 Wake-on-LAN magic packets across all local physical non-TUN IPv4
-/// interfaces and `0.0.0.0` to derived UDP broadcast destinations (ports `9` & `7`).
+/// interfaces (pinned via `IP_BOUND_IF` / `IP_UNICAST_IF`), falling back to `0.0.0.0:0` only
+/// when zero physical interfaces can be bound, to derived UDP broadcast destinations (ports `9` & `7`).
 pub fn send_wol_magic_packets(
     macs: &[String],
     broadcast_addrs: &[String],
@@ -4072,8 +4121,8 @@ pub fn send_wol_magic_packets(
         return WolSendReport::default();
     }
     let targets = derive_wol_broadcast_targets(broadcast_addrs, hint_lan_addrs);
-    let bind_ips = collect_wol_bind_ips();
-    send_wol_magic_packets_with_targets(&normalized_macs, &targets, &bind_ips)
+    let bind_ifaces = collect_wol_bind_ifaces();
+    send_wol_magic_packets_with_targets(&normalized_macs, &targets, &bind_ifaces)
 }
 
 #[cfg(test)]
@@ -4567,7 +4616,7 @@ mod tests {
         let report = send_wol_magic_packets_with_targets(
             &["a4-bb-6d-12-34-56".into(), "A4:BB:6D:12:34:56".into()],
             &[listen_addr],
-            &[Ipv4Addr::LOCALHOST],
+            &[(Ipv4Addr::LOCALHOST, None)],
         );
         assert_eq!(report.normalized_macs, vec!["A4:BB:6D:12:34:56"]);
         assert_eq!(report.packets_sent, 1);
@@ -4579,6 +4628,78 @@ mod tests {
         assert_eq!(
             &buf[..n],
             &kuku_proto::cloud::build_wol_magic_packet([0xA4, 0xBB, 0x6D, 0x12, 0x34, 0x56])
+        );
+
+        let fallback_report = send_wol_magic_packets_with_targets(
+            &["A4:BB:6D:12:34:56".into()],
+            &[listen_addr, listen_addr],
+            &[],
+        );
+        assert_eq!(fallback_report.packets_sent, 2);
+        assert_eq!(fallback_report.destinations, vec![listen_addr.to_string()]);
+        let (n2, _) = listener.recv_from(&mut buf).unwrap();
+        assert_eq!(n2, 102);
+    }
+
+    #[test]
+    fn wol_directed_subnet_broadcasts_cover_cidr_slash24_fallback_and_dedup() {
+        let ifaces = vec![
+            PhysicalLanIfaceV4 {
+                ip: Ipv4Addr::new(192, 168, 1, 42),
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+                if_idx: Some(3),
+            },
+            PhysicalLanIfaceV4 {
+                ip: Ipv4Addr::new(10, 20, 4, 15),
+                mask: Ipv4Addr::new(255, 255, 252, 0),
+                if_idx: Some(4),
+            },
+            PhysicalLanIfaceV4 {
+                ip: Ipv4Addr::new(172, 16, 8, 9),
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_idx: Some(5),
+            },
+            PhysicalLanIfaceV4 {
+                ip: Ipv4Addr::new(100, 64, 1, 2),
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+                if_idx: Some(6),
+            },
+            PhysicalLanIfaceV4 {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+                if_idx: Some(7),
+            },
+        ];
+        let bcasts = collect_wol_broadcast_addrs_from_ifaces(&ifaces);
+        assert_eq!(
+            bcasts,
+            vec![
+                "192.168.1.255".to_owned(),
+                "10.20.7.255".to_owned(),
+                "10.20.4.255".to_owned(),
+                "172.16.8.255".to_owned(),
+            ]
+        );
+
+        let targets = derive_wol_broadcast_targets_with_local(
+            &["192.168.1.255".into(), "255.255.255.255".into()],
+            &bcasts,
+            &["192.168.1.99:17582".into(), "172.16.8.55:17582".into()],
+        );
+        assert_eq!(
+            targets,
+            vec![
+                SocketAddr::from((Ipv4Addr::new(192, 168, 1, 255), 9)),
+                SocketAddr::from((Ipv4Addr::new(192, 168, 1, 255), 7)),
+                SocketAddr::from((Ipv4Addr::BROADCAST, 9)),
+                SocketAddr::from((Ipv4Addr::BROADCAST, 7)),
+                SocketAddr::from((Ipv4Addr::new(10, 20, 7, 255), 9)),
+                SocketAddr::from((Ipv4Addr::new(10, 20, 7, 255), 7)),
+                SocketAddr::from((Ipv4Addr::new(10, 20, 4, 255), 9)),
+                SocketAddr::from((Ipv4Addr::new(10, 20, 4, 255), 7)),
+                SocketAddr::from((Ipv4Addr::new(172, 16, 8, 255), 9)),
+                SocketAddr::from((Ipv4Addr::new(172, 16, 8, 255), 7)),
+            ]
         );
     }
 

@@ -735,6 +735,7 @@ pub fn run_headless_loginwindow_agent() {
     let _ = fs::create_dir_all(&handoff);
     let listening_flag = handoff.join("prelogin_listening.flag");
     let yield_flag = handoff.join("user_session_yield.flag");
+    let power_susp_flag = handoff.join("power_suspended.flag");
     let _ = fs::write(&listening_flag, b"active");
 
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -763,12 +764,27 @@ pub fn run_headless_loginwindow_agent() {
         let mut last_lan_addrs = state.agent_backend.lan_addrs_if_listening();
 
         let mut tick: u64 = 0;
+        let mut was_power_suspended = false;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             tick = tick.wrapping_add(1);
 
             if yield_flag.exists() {
                 break;
+            }
+
+            let now_susp = power_susp_flag.exists();
+            if now_susp && !was_power_suspended {
+                was_power_suspended = true;
+                let _ = tokio::task::spawn_blocking(|| {
+                    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                        std::time::Duration::from_millis(400),
+                    );
+                })
+                .await;
+            } else if !now_susp && was_power_suspended {
+                was_power_suspended = false;
+                kuku_remote::cloud::set_host_power_suspended(false);
             }
 
             // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
@@ -888,15 +904,19 @@ pub fn run_windows_service_entry() {
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn kuku_service_ctrl_handler(
     control: u32,
-    _event_type: u32,
+    event_type: u32,
     _event_data: *mut std::ffi::c_void,
     _context: *mut std::ffi::c_void,
 ) -> u32 {
     use windows::Win32::Foundation::NO_ERROR;
     use windows::Win32::System::Services::{
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SESSIONCHANGE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
     };
+
+    const PBT_APMSUSPEND: u32 = 0x0004;
+    const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
     if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
         SERVICE_STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -904,6 +924,17 @@ unsafe extern "system" fn kuku_service_ctrl_handler(
         let _ = fs::create_dir_all(&handoff);
         let _ = fs::write(handoff.join("user_session_yield.flag"), b"service_stop");
         notify_service_loop_wakeup();
+    } else if control == SERVICE_CONTROL_POWEREVENT {
+        let handoff = PathBuf::from(HANDOFF_DIR);
+        let susp_flag = handoff.join("power_suspended.flag");
+        if event_type == PBT_APMSUSPEND {
+            let _ = fs::create_dir_all(&handoff);
+            let _ = fs::write(&susp_flag, b"suspended");
+            notify_service_loop_wakeup();
+        } else if event_type == PBT_APMRESUMESUSPEND || event_type == PBT_APMRESUMEAUTOMATIC {
+            let _ = fs::remove_file(&susp_flag);
+            notify_service_loop_wakeup();
+        }
     } else if control == SERVICE_CONTROL_SESSIONCHANGE {
         notify_service_loop_wakeup();
     } else if control == SERVICE_CONTROL_INTERROGATE {
@@ -1389,9 +1420,9 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
-        RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
-        SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
-        SERVICE_STOP_PENDING,
+        RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STOPPED, SERVICE_STOP_PENDING,
     };
     use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
@@ -1416,13 +1447,17 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     report_scm_state(SERVICE_START_PENDING, 0);
     report_scm_state(
         SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_STOP
+            | SERVICE_ACCEPT_SHUTDOWN
+            | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_POWEREVENT,
     );
 
     let handoff = PathBuf::from(HANDOFF_DIR);
     let _ = fs::create_dir_all(&handoff);
     let yield_flag = handoff.join("user_session_yield.flag");
     let _ = fs::remove_file(&yield_flag);
+    let _ = fs::remove_file(handoff.join("power_suspended.flag"));
     let uac_ep_path = uac_bridge_endpoint_path();
 
     let mut worker_proc: Option<(HANDLE, u32)> = None;
@@ -1561,6 +1596,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     }
     let _ = fs::remove_file(&uac_ep_path);
     let _ = fs::remove_file(handoff.join("prelogin_listening.flag"));
+    let _ = fs::remove_file(handoff.join("power_suspended.flag"));
     let _ = fs::remove_file(&yield_flag);
     report_scm_state(SERVICE_STOPPED, 0);
 }

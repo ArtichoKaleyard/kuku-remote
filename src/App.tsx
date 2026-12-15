@@ -645,6 +645,7 @@ export default function App() {
   const [portMappingPrefill, setPortMappingPrefill] =
     useState<PortMappingPrefillRequest | null>(null);
   const [disconnectConfirmHostId, setDisconnectConfirmHostId] = useState<string | null>(null);
+  const [disconnectAllConfirmOpen, setDisconnectAllConfirmOpen] = useState<boolean>(false);
   const localRelaySyncOptOutRef = useRef<boolean>(
     typeof window !== "undefined" &&
       window.localStorage.getItem("kuku-remote-relay-sync-local-optout") === "1"
@@ -938,6 +939,7 @@ export default function App() {
   const stageTransformDomRef = useRef<HTMLDivElement | null>(null);
   const streamDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const stageBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const dashboardBackHandlerRef = useRef<(() => boolean) | null>(null);
   const lastRootBackPressRef = useRef<number>(0);
   const cachedCanvasRectRef = useRef<DOMRect | null>(null);
   const cachedStageRectRef = useRef<DOMRect | null>(null);
@@ -2267,8 +2269,47 @@ export default function App() {
   // then returns from Stage/Settings/Transfer to the Device List instead of exiting to launcher!
   const androidBackImplRef = useRef<() => "handled" | "minimize">(() => "minimize");
   androidBackImplRef.current = () => {
+    if (disconnectAllConfirmOpen) {
+      setDisconnectAllConfirmOpen(false);
+      return "handled";
+    }
     if (announcementsOpen) {
       setAnnouncementsOpen(false);
+      return "handled";
+    }
+    if (aboutModalOpen) {
+      setAboutModalOpen(false);
+      return "handled";
+    }
+    if (portMappingModalOpen) {
+      setPortMappingModalOpen(false);
+      setPortMappingPrefill(null);
+      return "handled";
+    }
+    if (wirelessSecondDisplayOpen) {
+      if (!wirelessSecondDisplayBusy) {
+        setWirelessSecondDisplayOpen(false);
+        setWirelessSecondDisplayError(null);
+      }
+      return "handled";
+    }
+    if (disconnectConfirmHostId) {
+      setDisconnectConfirmHostId(null);
+      return "handled";
+    }
+    if (fallbackConsentPrompt) {
+      setFallbackConsentBusy(false);
+      setFallbackConsentPrompt(null);
+      return "handled";
+    }
+    if (hostKeyChangedPrompt) {
+      if (!hostKeyRetrustBusy) {
+        setHostKeyChangedPrompt(null);
+      }
+      return "handled";
+    }
+    if (pendingEnableHostAction !== null) {
+      setPendingEnableHostAction(null);
       return "handled";
     }
     if (pendingStageConnect) {
@@ -2284,6 +2325,9 @@ export default function App() {
       return "handled";
     }
     if (activeSection === "settings" && settingsBackHandlerRef.current?.()) {
+      return "handled";
+    }
+    if (activeSection === "devices" && dashboardBackHandlerRef.current?.()) {
       return "handled";
     }
     if (pinPrompt) {
@@ -13819,6 +13863,45 @@ export default function App() {
     [disconnectHostCleanly, portMappingActiveCountByDevice]
   );
 
+  const outgoingConnectedHosts = useMemo(
+    () => hosts.filter((h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)),
+    [hosts, selfDeviceId]
+  );
+  const outgoingConnectedCount = outgoingConnectedHosts.length;
+
+  const disconnectAllActiveTunnelCount = useMemo(() => {
+    const connectedIds = new Set(outgoingConnectedHosts.map((h) => h.host_id));
+    let total = 0;
+    for (const hid of connectedIds) {
+      total += portMappingActiveCountByDevice[hid] ?? 0;
+    }
+    for (const tun of ephemeralTunnels) {
+      if (connectedIds.has(tun.host_id)) {
+        total += 1;
+      }
+    }
+    return total;
+  }, [ephemeralTunnels, outgoingConnectedHosts, portMappingActiveCountByDevice]);
+
+  const executeDisconnectAllHosts = useCallback(async () => {
+    const targets = hosts.filter(
+      (h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)
+    );
+    if (targets.length === 0) return;
+    const count = targets.length;
+    await Promise.allSettled(targets.map((h) => disconnectHostCleanly(h.host_id)));
+    showToast(t("desk.disconnectAllDone", { count }));
+  }, [disconnectHostCleanly, hosts, selfDeviceId, showToast, t]);
+
+  const handleDisconnectAllHosts = useCallback(() => {
+    if (outgoingConnectedHosts.length === 0) return;
+    if (disconnectAllActiveTunnelCount > 0) {
+      setDisconnectAllConfirmOpen(true);
+      return;
+    }
+    void executeDisconnectAllHosts();
+  }, [disconnectAllActiveTunnelCount, executeDisconnectAllHosts, outgoingConnectedHosts.length]);
+
   const handleRemoveCloudDevice = useCallback(
     (
       deviceId: string,
@@ -16822,6 +16905,28 @@ export default function App() {
         />
       )}
 
+      {disconnectAllConfirmOpen && (
+        <DecisionDialog icon={ShieldAlert} warning
+          title={t("portMapping.disconnectConfirmTitle")}
+          description={t("desk.disconnectAllTunnelConfirm", {
+            count: disconnectAllActiveTunnelCount,
+          })}
+          onCancel={() => setDisconnectAllConfirmOpen(false)}
+          actions={<>
+            <Button type="button" variant="outline" data-initial-focus="" onClick={() => setDisconnectAllConfirmOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="button" variant="destructive"
+              onClick={() => {
+                setDisconnectAllConfirmOpen(false);
+                void executeDisconnectAllHosts();
+              }}>
+              {t("desk.disconnectAllBtn")}
+            </Button>
+          </>}
+        />
+      )}
+
       <PanelErrorBoundary onReset={() => setAboutModalOpen(false)}>
         <AboutAndFeedbackModal
           open={aboutModalOpen}
@@ -17516,7 +17621,7 @@ export default function App() {
         setSelectedTargetId(targetId);
       }}
       onConnectCloudHostForTransfer={(node, targetId) =>
-        handleConnectCloudMesh(node, targetId, "transfer")
+        handleConnectCloudMesh(node, targetId, activeSection === "apps" ? "none" : "transfer")
       }
       onReconnectHost={async (hostId) => {
         const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
@@ -18249,14 +18354,20 @@ export default function App() {
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
         {activeSection !== "settings" && (
         <header className="kr-mobile-header ku-mobile-header" data-tauri-drag-region={macOverlay || undefined}>
-          <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-            <span aria-label={t("app.brand")} role="img"><KuKuBotLogo size={24} /></span>
-            <span style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-              {activeSection === "devices" ? t("mobile.tabDevices")
-                  : activeSection === "apps" ? t("mobile.tabApps")
-                  : activeSection === "assist" ? t("mobile.tabAssist")
-                  : activeSection === "transfer" ? t("mobile.tabTools")
-                  : t("app.brand")}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 auto", overflow: "hidden" }}>
+            <span aria-label={t("app.brand")} role="img" style={{ flexShrink: 0, display: "inline-flex" }}><KuKuBotLogo size={24} /></span>
+            <span
+              style={{
+                fontSize: "clamp(15px, 4.2vw, 17px)",
+                fontWeight: 700,
+                color: "var(--text-strong)",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                minWidth: 0,
+              }}
+            >
+              {t("app.brand")}
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
@@ -18473,6 +18584,8 @@ export default function App() {
                 });
             }}
             onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
+            outgoingConnectedCount={outgoingConnectedCount}
+            onDisconnectAllHosts={handleDisconnectAllHosts}
             deviceMetaMap={deviceMetaMap}
             onSetDeviceRemark={setDeviceRemark}
             onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
@@ -18496,6 +18609,7 @@ export default function App() {
             portMappingActiveCountByDevice={portMappingActiveCountByDevice}
             portMappingTotalActiveCount={portMappingTotalActiveCount}
             onWakeSuccess={handleWolWakeSuccess}
+            backHandlerRef={dashboardBackHandlerRef}
           />
         )}
 

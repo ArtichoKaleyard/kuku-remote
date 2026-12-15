@@ -51,6 +51,7 @@ import {
   STAGE_PREFS_SYNC_EVENT,
   type MacWinKeymapMode,
   type StageShortcutPreferences,
+  type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
 import {
   clampStagePanOffset,
@@ -373,6 +374,29 @@ interface RemoteStageViewProps {
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v3-seen";
 const MOUSE_BTN_POS_KEY = "kuku.remote.mouseBtnPos.v1";
 const SHOW_HUD_STATS_KEY = "kuku.remote.showHudStats.v1";
+
+function isAllDisplaysTarget(target: RemoteTargetSummary): boolean {
+  const norm = target.id.trim().toLowerCase();
+  return norm === "all" || norm === "desktop-all";
+}
+
+function formatDisplayShortName(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  target: RemoteTargetSummary
+): string {
+  if (isAllDisplaysTarget(target)) {
+    return t("stage.allDisplaysTab");
+  }
+  const displayMatch = /^display-(\d+)$/i.exec(target.id.trim());
+  if (displayMatch) {
+    return t("stage.displayShortLabel", { index: Number(displayMatch[1]) + 1 });
+  }
+  const nameDisplayMatch = /display\s*(\d+)/i.exec(target.name);
+  if (nameDisplayMatch) {
+    return t("stage.displayShortLabel", { index: Number(nameDisplayMatch[1]) });
+  }
+  return target.name;
+}
 
 interface MouseBtnCoord {
   xPct: number;
@@ -1199,6 +1223,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     loadTouchVirtualMouseEnabled()
   );
   const touchVmouseBackRef = useRef<(() => boolean) | null>(null);
+  const mobileControlCenterBackRef = useRef<(() => boolean) | null>(null);
   const localViewportFallbackRef = useRef<ViewportTransform>(viewport);
   localViewportFallbackRef.current = viewport;
   const [micEnabled, setMicEnabled] = useState(false);
@@ -1221,6 +1246,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     startY: number;
     startRatio: number;
   }>({ active: false, moved: false, pointerId: -1, startX: 0, startY: 0, startRatio: 0.26 });
+  const [edgeDisplayDragOffsetPx, setEdgeDisplayDragOffsetPx] = useState(0);
+  const edgeDisplaySwipeRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    triggered: boolean;
+  }>({ active: false, pointerId: -1, startX: 0, startY: 0, triggered: false });
 
   useEffect(() => {
     setMobileTopHudCollapsed(false);
@@ -1450,6 +1483,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         return true;
       }
       if (mobileActionsOpen) {
+        if (mobileControlCenterBackRef.current?.()) {
+          return true;
+        }
         setMobileActionsOpen(false);
         return true;
       }
@@ -3733,6 +3769,34 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   // Expose active host displays (Display 1 / Display 2 / virtual displays) for quick switching
   const switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> =
     activeHost ? activeHost.targets.map((tg) => ({ host: activeHost, target: tg })) : [];
+  const individualTargets: RemoteTargetSummary[] = activeHost
+    ? activeHost.targets.filter((tg) => !isAllDisplaysTarget(tg))
+    : [];
+  const switchIndividualDisplayByStep = (step: number, showToast = false) => {
+    if (!activeHost || !activeTarget || individualTargets.length <= 1) return;
+    const curIdx = individualTargets.findIndex((tg) => tg.id === activeTarget.id);
+    const nextIdx =
+      curIdx < 0
+        ? step >= 0
+          ? 0
+          : individualTargets.length - 1
+        : (curIdx + step + individualTargets.length) % individualTargets.length;
+    const nextTg = individualTargets[nextIdx];
+    if (!nextTg) return;
+    onSelectTarget(activeHost, nextTg);
+    if (showToast) {
+      const msg = t("stage.edgeDisplaySwitchedToast", {
+        name: formatDisplayShortName(t, nextTg),
+        cur: nextIdx + 1,
+        total: individualTargets.length,
+      });
+      if (onShowStageHudToast) {
+        onShowStageHudToast(msg, 1400);
+      } else {
+        onShowToast?.(msg);
+      }
+    }
+  };
 
   const desktopLockedPointerActive = Boolean(!isMobile && isDesktopTarget && relativeMouseLocked);
   const shouldForwardLockedMainEvent = (target: EventTarget | null) =>
@@ -4563,45 +4627,45 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             </Button>
                           )}
 
-                          {activeHost.targets.length > 1 && (
-                            <Button variant="ghost" size="sm"
-                              type="button"
-                              className="kr-kuku-hud-pill kr-kuku-floating-ctl"
-                              style={{
-                                whiteSpace: "nowrap",
-                                flexShrink: 0,
-                                gap: 5,
-                                borderColor: "rgba(56, 189, 248, 0.45)",
-                                background: "rgba(15, 23, 42, 0.84)",
-                              }}
-                              onClick={() => {
-                                const curIdx = activeHost.targets.findIndex(
-                                  (tg) => tg.id === activeTarget.id
-                                );
-                                const nextTg =
-                                  activeHost.targets[
-                                    (curIdx >= 0 ? curIdx + 1 : 0) % activeHost.targets.length
-                                  ];
-                                if (nextTg) {
-                                  onSelectTarget(activeHost, nextTg);
-                                }
-                              }}
-                            >
-                              <span style={{ color: "#fafafa", fontWeight: 700 }}>
-                                {t("stage.quickMonitorPill", {
-                                  cur:
-                                    Math.max(
-                                      0,
-                                      activeHost.targets.findIndex(
-                                        (tg) => tg.id === activeTarget.id
-                                      )
-                                    ) + 1,
-                                  total: activeHost.targets.length,
-                                })}
-                              </span>
-                              <span style={{ opacity: 0.85 }}>⟳</span>
-                            </Button>
-                          )}
+                          {individualTargets.length > 1 && (() => {
+                            const curIndividualIdx = individualTargets.findIndex(
+                              (tg) => tg.id === activeTarget.id
+                            );
+                            const isAllActive = isAllDisplaysTarget(activeTarget);
+                            return (
+                              <Button variant="ghost" size="sm"
+                                type="button"
+                                className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                                style={{
+                                  whiteSpace: "nowrap",
+                                  flexShrink: 0,
+                                  gap: 5,
+                                  borderColor: "rgba(56, 189, 248, 0.45)",
+                                  background: "rgba(15, 23, 42, 0.84)",
+                                }}
+                                onClick={() => {
+                                  const nextTg =
+                                    individualTargets[
+                                      (curIndividualIdx >= 0 ? curIndividualIdx + 1 : 0) %
+                                        individualTargets.length
+                                    ];
+                                  if (nextTg) {
+                                    onSelectTarget(activeHost, nextTg);
+                                  }
+                                }}
+                              >
+                                <span style={{ color: "#fafafa", fontWeight: 700 }}>
+                                  {isAllActive
+                                    ? t("stage.allDisplaysTab")
+                                    : t("stage.quickMonitorPill", {
+                                        cur: curIndividualIdx >= 0 ? curIndividualIdx + 1 : 1,
+                                        total: individualTargets.length,
+                                      })}
+                                </span>
+                                <span style={{ opacity: 0.85 }}>⟳</span>
+                              </Button>
+                            );
+                          })()}
 
                           {viewOnlyMode && onToggleViewOnlyMode && (
                             <Button variant="ghost" size="sm"
@@ -4622,6 +4686,72 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               </span>
                             </Button>
                           )}
+
+                          {(() => {
+                            const isTopHudPinned = stagePrefs.stageTopBarMode === "pinned";
+                            const pinAria = isTopHudPinned
+                              ? t("stage.unpinTopHudAria")
+                              : t("stage.pinTopHudAria");
+                            return (
+                              <Button variant="ghost" size="sm"
+                                type="button"
+                                title={pinAria}
+                                aria-label={pinAria}
+                                aria-pressed={isTopHudPinned}
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => {
+                                  const nextMode: StageTopBarMode = isTopHudPinned
+                                    ? "auto"
+                                    : "pinned";
+                                  const saved = saveStageShortcutPreferences({
+                                    stageTopBarMode: nextMode,
+                                  });
+                                  setStagePrefs(saved);
+                                  if (nextMode === "pinned") {
+                                    setMobileTopHudCollapsed(false);
+                                    setMobileTopHudTempExpanded(false);
+                                  }
+                                }}
+                                style={{
+                                  pointerEvents: "auto",
+                                  width: 28,
+                                  height: 28,
+                                  padding: 0,
+                                  borderRadius: 7,
+                                  border: isTopHudPinned
+                                    ? "1px solid rgba(56, 189, 248, 0.55)"
+                                    : "1px solid rgba(255, 255, 255, 0.14)",
+                                  background: isTopHudPinned
+                                    ? "rgba(14, 116, 144, 0.48)"
+                                    : "rgba(24, 26, 34, 0.84)",
+                                  color: isTopHudPinned
+                                    ? "#e0f2fe"
+                                    : "rgba(244, 244, 245, 0.88)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  cursor: "pointer",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <svg
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                  style={isTopHudPinned ? undefined : { transform: "rotate(38deg)" }}
+                                >
+                                  <line x1="12" y1="17" x2="12" y2="22" />
+                                  <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
+                                </svg>
+                              </Button>
+                            );
+                          })()}
 
                           <Button variant="ghost" size="sm"
                             type="button"
@@ -4677,8 +4807,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               position: "absolute",
                               top: "calc(100% + 8px)",
                               left: 0,
-                              width: 282,
-                              maxWidth: "calc(100vw - 36px)",
+                              width: "min(308px, calc(100vw - 24px))",
+                              maxWidth: "calc(100vw - 24px)",
+                              boxSizing: "border-box",
+                              overflow: "hidden",
                               padding: "13px 15px 11px",
                               borderRadius: 14,
                               background: "rgba(22, 24, 34, 0.96)",
@@ -4693,16 +4825,67 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               zIndex: 32,
                             }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                              <span style={{ fontSize: 13, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                <span style={{ width: 8, height: 8, borderRadius: 999, background: signalColor }} />
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                columnGap: 8,
+                                rowGap: 6,
+                                minWidth: 0,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: 700,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  whiteSpace: "nowrap",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <span style={{ width: 8, height: 8, borderRadius: 999, background: signalColor, flexShrink: 0 }} />
                                 {t("proHome.telemTitle")}
                               </span>
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                <span className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}>
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  flexWrap: "wrap",
+                                  alignItems: "center",
+                                  justifyContent: "flex-end",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  maxWidth: "100%",
+                                  marginLeft: "auto",
+                                }}
+                              >
+                                <span
+                                  className={`kr-pro-transport-chip on-dark ${transportBadge.tone}`}
+                                  style={{
+                                    height: "auto",
+                                    minHeight: 18,
+                                    padding: "2px 6px",
+                                    lineHeight: 1.35,
+                                    whiteSpace: "normal",
+                                    overflowWrap: "anywhere",
+                                    maxWidth: "100%",
+                                    flexShrink: 1,
+                                  }}
+                                >
                                   {transportBadge.label}
                                 </span>
-                                <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
+                                <span
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "rgba(161, 161, 170, 0.9)",
+                                    fontVariantNumeric: "tabular-nums",
+                                    whiteSpace: "nowrap",
+                                    flexShrink: 0,
+                                  }}
+                                >
                                   {frameW}×{frameH}
                                 </span>
                               </span>
@@ -4725,35 +4908,35 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 </div>
                               </div>
                             </div>
-                            <div style={{ fontSize: 11.5, color: "rgba(212, 212, 216, 0.9)", display: "flex", justifyContent: "space-between", fontVariantNumeric: "tabular-nums" }}>
-                              <span>{t("kuku.signalSpeedLabel")}</span>
-                              <strong>{liveSpeedText}</strong>
+                            <div style={{ fontSize: 11.5, color: "rgba(212, 212, 216, 0.9)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0, fontVariantNumeric: "tabular-nums" }}>
+                              <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("kuku.signalSpeedLabel")}</span>
+                              <strong style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>{liveSpeedText}</strong>
                             </div>
-                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
-                              <span>{t("proHome.telemCodec")}</span>
-                              <span>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0 }}>
+                              <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("proHome.telemCodec")}</span>
+                              <span style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>
                                 {activeCodecLabel}
                                 {yuv444StatusBadge ? ` · ${yuv444StatusBadge}` : ""}
                               </span>
                             </div>
-                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
-                              <span>{t("proHome.telemEncryption")}</span>
-                              <span>{t("proHome.telemEncryptionVal")}</span>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0 }}>
+                              <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("proHome.telemEncryption")}</span>
+                              <span style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>{t("proHome.telemEncryptionVal")}</span>
                             </div>
-                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8 }}>
-                              <span>{t("kuku.signalChannelLabel")}</span>
-                              <span style={{ textAlign: "right" }}>{transportText}</span>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0 }}>
+                              <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("kuku.signalChannelLabel")}</span>
+                              <span style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>{transportText}</span>
                             </div>
                             {cleanLanAddr && (
-                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8, fontVariantNumeric: "tabular-nums" }}>
-                                <span>{t("proHome.telemLanAddr")}</span>
-                                <span>{cleanLanAddr}</span>
+                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0, fontVariantNumeric: "tabular-nums" }}>
+                                <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("proHome.telemLanAddr")}</span>
+                                <span style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>{cleanLanAddr}</span>
                               </div>
                             )}
                             {cleanP2pAddr && (
-                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8, fontVariantNumeric: "tabular-nums" }}>
-                                <span>{t("proHome.telemP2pAddr")}</span>
-                                <span>{cleanP2pAddr}</span>
+                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", columnGap: 10, rowGap: 2, minWidth: 0, fontVariantNumeric: "tabular-nums" }}>
+                                <span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>{t("proHome.telemP2pAddr")}</span>
+                                <span style={{ marginLeft: "auto", textAlign: "right", minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>{cleanP2pAddr}</span>
                               </div>
                             )}
                             {activeHost?.host_id && (
@@ -4977,6 +5160,135 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       onModifierHold={onModifierHold}
                     />
                   )}
+
+                {/* UU-Style Mobile Side-Edge Vertical-Swipe Quick Display Switcher */}
+                {isMobile && individualTargets.length > 1 && !mobileKeyboardOpen && (() => {
+                  const curIndIdx = individualTargets.findIndex((tg) => tg.id === activeTarget.id);
+                  const badgeCur = curIndIdx >= 0 ? String(curIndIdx + 1) : "·";
+                  const badgeTotal = String(individualTargets.length);
+                  const computeVerticalDelta = (
+                    clientX: number,
+                    clientY: number,
+                    startX: number,
+                    startY: number
+                  ) =>
+                    cssRotDeg === 90
+                      ? -(clientX - startX)
+                      : cssRotDeg === -90
+                      ? clientX - startX
+                      : clientY - startY;
+                  return (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="kr-kuku-edge-display-switcher kr-kuku-floating-ctl"
+                      aria-label={t("stage.edgeDisplaySwitchAria")}
+                      title={t("stage.edgeDisplaySwitchAria")}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        capturePointerSafe(e.currentTarget, e.pointerId);
+                        edgeDisplaySwipeRef.current = {
+                          active: true,
+                          pointerId: e.pointerId,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          triggered: false,
+                        };
+                        setEdgeDisplayDragOffsetPx(0);
+                      }}
+                      onPointerMove={(e) => {
+                        e.stopPropagation();
+                        const g = edgeDisplaySwipeRef.current;
+                        if (!g.active || g.pointerId !== e.pointerId || g.triggered) return;
+                        const dy = computeVerticalDelta(e.clientX, e.clientY, g.startX, g.startY);
+                        if (Math.abs(dy) >= 18) {
+                          g.triggered = true;
+                          setEdgeDisplayDragOffsetPx(0);
+                          navigator.vibrate?.(10);
+                          switchIndividualDisplayByStep(dy < 0 ? 1 : -1, true);
+                          return;
+                        }
+                        setEdgeDisplayDragOffsetPx(Math.max(-14, Math.min(14, dy * 0.55)));
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        const g = edgeDisplaySwipeRef.current;
+                        if (!g.active || g.pointerId !== e.pointerId) return;
+                        g.active = false;
+                        setEdgeDisplayDragOffsetPx(0);
+                        if (g.triggered) return;
+                        const dy = computeVerticalDelta(e.clientX, e.clientY, g.startX, g.startY);
+                        const dist = Math.hypot(e.clientX - g.startX, e.clientY - g.startY);
+                        if (Math.abs(dy) >= 14) {
+                          navigator.vibrate?.(10);
+                          switchIndividualDisplayByStep(dy < 0 ? 1 : -1, true);
+                        } else if (dist <= 8) {
+                          navigator.vibrate?.(8);
+                          switchIndividualDisplayByStep(1, true);
+                        }
+                      }}
+                      onPointerCancel={(e) => {
+                        e.stopPropagation();
+                        edgeDisplaySwipeRef.current.active = false;
+                        setEdgeDisplayDragOffsetPx(0);
+                      }}
+                      onLostPointerCapture={(e) => {
+                        e.stopPropagation();
+                        edgeDisplaySwipeRef.current.active = false;
+                        setEdgeDisplayDragOffsetPx(0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          switchIndividualDisplayByStep(-1, true);
+                        } else if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          switchIndividualDisplayByStep(1, true);
+                        }
+                      }}
+                    >
+                      <span
+                        className="kr-kuku-edge-display-switcher-inner"
+                        style={
+                          edgeDisplayDragOffsetPx !== 0
+                            ? { transform: `translateY(${edgeDisplayDragOffsetPx}px)` }
+                            : undefined
+                        }
+                      >
+                        <svg
+                          width="10"
+                          height="10"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <polyline points="18 15 12 9 6 15" />
+                        </svg>
+                        <span className="kr-kuku-edge-display-badge">
+                          {badgeCur}/{badgeTotal}
+                        </span>
+                        <svg
+                          width="10"
+                          height="10"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                      </span>
+                    </Button>
+                  );
+                })()}
 
                 {/* Non-blocking warning if controlled Android phone has Accessibility touch disabled */}
                 {activeTarget.capabilities.node_kind === "android_device" &&
@@ -6689,6 +7001,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     t={t}
                     open={mobileActionsOpen}
                     onClose={() => setMobileActionsOpen(false)}
+                    backHandlerRef={mobileControlCenterBackRef}
                     activeHost={activeHost}
                     activeTarget={activeTarget}
                     isDesktopTarget={isDesktopTarget}
