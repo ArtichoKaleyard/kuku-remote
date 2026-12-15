@@ -2315,6 +2315,12 @@ pub fn is_cgnat_or_sdwan_ipv4(ip: std::net::Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
+/// Returns `true` when `ip` sits in Radmin VPN's `26.0.0.0/8` virtual pool and matches a local
+/// virtual NIC on this host.
+pub fn is_virtual_nic_owned_radmin_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 26 && find_local_virtual_nic_bind_v4(ip).is_some()
+}
+
 /// Returns the L3-routed campus/enterprise RFC1918 class identifier (`10` for `10.0.0.0/8`,
 /// `172` for `172.16.0.0/12` excluding common Clash/sing-box TUN `172.19.0.0/16`).
 #[inline]

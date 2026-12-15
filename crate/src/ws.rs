@@ -246,6 +246,36 @@ impl AsyncWrite for WsStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WsStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            WsStream::Tls(s) => Pin::new(&mut **s).poll_write_vectored(cx, bufs),
+            WsStream::Udp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            WsStream::Metered { inner, guard } => {
+                let poll = Pin::new(&mut **inner).poll_write_vectored(cx, bufs);
+                if let Poll::Ready(Ok(n)) = poll
+                    && n > 0
+                {
+                    guard.meter.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                poll
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            WsStream::Plain(s) => s.is_write_vectored(),
+            WsStream::Tls(s) => s.is_write_vectored(),
+            WsStream::Udp(s) => s.is_write_vectored(),
+            WsStream::Metered { inner, .. } => inner.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
@@ -338,8 +368,20 @@ pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStre
 pub async fn accept_ws_upgrade_with_leftover(
     stream: TcpStream,
 ) -> io::Result<(String, TcpStream, Vec<u8>)> {
+    let (path, raw, leftover, _proxied) =
+        accept_ws_upgrade_with_leftover_and_proxy_check(stream).await?;
+    Ok((path, raw, leftover))
+}
+
+/// Same as [`accept_ws_upgrade_with_leftover`], additionally reporting `has_proxy_headers == true`
+/// when the HTTP Upgrade request carried reverse-proxy forwarding headers (`X-Forwarded-For`,
+/// `X-Real-IP`, `Forwarded`, `Via`, `CF-Connecting-IP`) so `serve_krp_ws_stream` clamps reverse-proxied
+/// sessions to mandatory `DirectCipherMode::Full`.
+pub async fn accept_ws_upgrade_with_leftover_and_proxy_check(
+    stream: TcpStream,
+) -> io::Result<(String, TcpStream, Vec<u8>, bool)> {
     configure_low_latency_tcp(&stream);
-    accept_ws_upgrade_stream_with_leftover(stream).await
+    accept_ws_upgrade_stream_with_leftover_and_proxy_check(stream).await
 }
 
 /// Generic HTTP/1.1 WebSocket server upgrade over any async byte stream (`TcpStream` or `UdpReliableStream`).
@@ -355,6 +397,16 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
 ) -> io::Result<(String, S, Vec<u8>)> {
+    let (path, raw, leftover, _proxied) =
+        accept_ws_upgrade_stream_with_leftover_and_proxy_check(stream).await?;
+    Ok((path, raw, leftover))
+}
+
+pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
+    S: AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: S,
+) -> io::Result<(String, S, Vec<u8>, bool)> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     let first_n = tokio::time::timeout(
@@ -373,6 +425,7 @@ pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + 
         .to_owned();
 
     let mut ws_key: Option<String> = None;
+    let mut has_proxy_headers = false;
     let mut saw_header_end = false;
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
@@ -386,10 +439,19 @@ pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + 
             saw_header_end = true;
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+        if let Some((k, v)) = line.split_once(':') {
+            let key_trimmed = k.trim();
+            if key_trimmed.eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(v.trim().to_owned());
+            } else if key_trimmed.eq_ignore_ascii_case("x-forwarded-for")
+                || key_trimmed.eq_ignore_ascii_case("x-real-ip")
+                || key_trimmed.eq_ignore_ascii_case("forwarded")
+                || key_trimmed.eq_ignore_ascii_case("via")
+                || key_trimmed.eq_ignore_ascii_case("cf-connecting-ip")
+            {
+                has_proxy_headers = true;
             }
+        }
     }
     if !saw_header_end {
         return Err(io::Error::new(
@@ -416,7 +478,7 @@ pub async fn accept_ws_upgrade_stream_with_leftover<S: AsyncRead + AsyncWrite + 
     );
     raw.write_all(resp.as_bytes()).await?;
     raw.flush().await?;
-    Ok((path, raw, leftover))
+    Ok((path, raw, leftover, has_proxy_headers))
 }
 
 fn strip_port_for_sni(authority: &str) -> &str {
@@ -1897,6 +1959,87 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
     } else {
         writer.write_all(&header).await?;
         writer.write_all(payload).await?;
+    }
+    writer.flush().await
+}
+
+/// Writes a split `[head, tail]` WebSocket frame using zero-copy vectored `IoSlice` I/O on unmasked
+/// Direct server->client streams (`mask_client == false`), avoiding any heap allocation or `memcpy`
+/// of large `Weak` (`0x7D`) or `None` (`0x7C`) video/file frame tails.
+pub async fn write_ws_frame_split<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    head: &[u8],
+    tail: &[u8],
+    mask_client: bool,
+) -> io::Result<()> {
+    let total_len = head.len() + tail.len();
+    if mask_client {
+        let mut combined = Vec::with_capacity(total_len);
+        combined.extend_from_slice(head);
+        combined.extend_from_slice(tail);
+        return write_ws_frame(writer, opcode, &combined, true).await;
+    }
+
+    let mut ws_hdr = [0u8; 10];
+    ws_hdr[0] = 0x80 | (opcode & 0x0f);
+    let ws_hdr_len = if total_len < 126 {
+        ws_hdr[1] = total_len as u8;
+        2
+    } else if total_len <= u16::MAX as usize {
+        ws_hdr[1] = 126;
+        ws_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        4
+    } else {
+        ws_hdr[1] = 127;
+        ws_hdr[2..10].copy_from_slice(&(total_len as u64).to_be_bytes());
+        10
+    };
+
+    let mut s0 = &ws_hdr[..ws_hdr_len];
+    let mut s1 = head;
+    let mut s2 = tail;
+    while !s0.is_empty() || !s1.is_empty() || !s2.is_empty() {
+        let mut slices = [
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+        ];
+        let mut count = 0usize;
+        if !s0.is_empty() {
+            slices[count] = io::IoSlice::new(s0);
+            count += 1;
+        }
+        if !s1.is_empty() {
+            slices[count] = io::IoSlice::new(s1);
+            count += 1;
+        }
+        if !s2.is_empty() {
+            slices[count] = io::IoSlice::new(s2);
+            count += 1;
+        }
+        let written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write vectored WebSocket frame",
+            ));
+        }
+        let mut rem = written;
+        if rem > 0 && !s0.is_empty() {
+            let take = rem.min(s0.len());
+            s0 = &s0[take..];
+            rem -= take;
+        }
+        if rem > 0 && !s1.is_empty() {
+            let take = rem.min(s1.len());
+            s1 = &s1[take..];
+            rem -= take;
+        }
+        if rem > 0 && !s2.is_empty() {
+            let take = rem.min(s2.len());
+            s2 = &s2[take..];
+        }
     }
     writer.flush().await
 }

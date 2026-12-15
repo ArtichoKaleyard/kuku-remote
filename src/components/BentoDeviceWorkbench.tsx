@@ -10,7 +10,7 @@ import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
   FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
   MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
-  SquareTerminal, Star, Trash2, Unplug, Upload, Video,
+  SquareTerminal, Star, Trash2, Unplug, Upload, Video, Webhook,
 } from "lucide-react";
 import { DevicePicture } from "./DevicePicture";
 import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
@@ -58,6 +58,13 @@ import {
   setDeviceRouteModeOverride,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import {
+  DEVICE_POWER_WEBHOOK_EVENT,
+  getDevicePowerWebhook,
+  hasActiveDevicePowerWebhook,
+  validateDevicePowerWebhook,
+} from "../utils/devicePowerWebhook";
+import { PowerWebhookModal } from "./PowerWebhookModal";
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
@@ -183,30 +190,151 @@ export async function dispatchWakeOnLanWithFeedback(params: {
   onWakeSuccess?: (deviceId: string) => void;
 }): Promise<boolean> {
   const { t, deviceId, macs, broadcastAddrs, onShowToast, onWakeSuccess } = params;
-  const res = await remoteApi.wakeRemoteDevice(deviceId, {
-    macs: macs?.length ? macs : undefined,
-    broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : undefined,
-  });
-  const wokenMacs = res.normalized_macs.length > 0 ? res.normalized_macs : (macs ?? []);
+  const rawWebhook = getDevicePowerWebhook(deviceId);
+  const validatedWebhook = rawWebhook?.enabled ? validateDevicePowerWebhook(rawWebhook) : null;
+  const activeWebhook = validatedWebhook?.ok ? validatedWebhook.payload : null;
+
+  if (activeWebhook?.triggerMode === "webhook_only") {
+    try {
+      const whRes = await remoteApi.triggerCustomPowerWebhook({
+        url: activeWebhook.url,
+        method: activeWebhook.method,
+        headers: activeWebhook.headers,
+        body: activeWebhook.body,
+        timeoutMs: 10_000,
+      });
+      if (whRes.ok) {
+        onShowToast(t("bento.wolWebhookSentToast", { status: whRes.status }));
+        onWakeSuccess?.(deviceId);
+        return true;
+      }
+      onShowToast(
+        t("bento.wolWebhookFailedToast", {
+          err: `HTTP ${whRes.status}${whRes.responsePreview ? ` · ${whRes.responsePreview}` : ""}`,
+        })
+      );
+      return false;
+    } catch (err) {
+      onShowToast(
+        t("bento.wolWebhookFailedToast", {
+          err: localizeRemoteError(err, t),
+        })
+      );
+      return false;
+    }
+  }
+
+  if (!activeWebhook) {
+    const res = await remoteApi.wakeRemoteDevice(deviceId, {
+      macs: macs?.length ? macs : undefined,
+      broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : undefined,
+    });
+    const wokenMacs = res.normalized_macs.length > 0 ? res.normalized_macs : (macs ?? []);
+    const macsText = wokenMacs.join(", ");
+    if (wokenMacs.length === 0) {
+      onShowToast(t("bento.wolMissingMacToast"));
+      return false;
+    }
+    if (res.local_packets_sent === 0 && res.peer_forwarded_count === 0) {
+      const errSuffix = res.cloud_error ? ` (${res.cloud_error})` : "";
+      onShowToast(t("bento.wolNoRelayPeerToast", { macs: macsText, err: errSuffix }));
+      return false;
+    }
+    onShowToast(
+      t("bento.wolSentSummaryToast", {
+        macs: macsText,
+        local: res.local_packets_sent,
+        peers: res.peer_forwarded_count,
+      })
+    );
+    onWakeSuccess?.(deviceId);
+    return true;
+  }
+
+  const hasMacs = Boolean(macs && macs.length > 0);
+  const [wolSettled, whSettled] = await Promise.allSettled([
+    hasMacs
+      ? remoteApi.wakeRemoteDevice(deviceId, {
+          macs,
+          broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : undefined,
+        })
+      : Promise.resolve(null),
+    remoteApi.triggerCustomPowerWebhook({
+      url: activeWebhook.url,
+      method: activeWebhook.method,
+      headers: activeWebhook.headers,
+      body: activeWebhook.body,
+      timeoutMs: 10_000,
+    }),
+  ]);
+
+  const wolRes = wolSettled.status === "fulfilled" ? wolSettled.value : null;
+  const wolSucceeded = Boolean(
+    wolRes && (wolRes.local_packets_sent > 0 || wolRes.peer_forwarded_count > 0)
+  );
+  const wokenMacs = wolRes
+    ? wolRes.normalized_macs.length > 0
+      ? wolRes.normalized_macs
+      : (macs ?? [])
+    : (macs ?? []);
   const macsText = wokenMacs.join(", ");
-  if (wokenMacs.length === 0) {
-    onShowToast(t("bento.wolMissingMacToast"));
-    return false;
+
+  let webhookSucceeded = false;
+  let webhookStatus = 0;
+  let webhookErr = "";
+  if (whSettled.status === "fulfilled") {
+    webhookStatus = whSettled.value.status;
+    if (whSettled.value.ok) {
+      webhookSucceeded = true;
+    } else {
+      webhookErr = `HTTP ${whSettled.value.status}${
+        whSettled.value.responsePreview ? ` · ${whSettled.value.responsePreview}` : ""
+      }`;
+    }
+  } else {
+    webhookErr = localizeRemoteError(whSettled.reason, t);
   }
-  if (res.local_packets_sent === 0 && res.peer_forwarded_count === 0) {
-    const errSuffix = res.cloud_error ? ` (${res.cloud_error})` : "";
-    onShowToast(t("bento.wolNoRelayPeerToast", { macs: macsText, err: errSuffix }));
-    return false;
+
+  if (wolSucceeded && webhookSucceeded) {
+    onShowToast(
+      t("bento.wolAndWebhookSentToast", {
+        macs: macsText,
+        local: wolRes?.local_packets_sent ?? 0,
+        peers: wolRes?.peer_forwarded_count ?? 0,
+        status: webhookStatus,
+      })
+    );
+    onWakeSuccess?.(deviceId);
+    return true;
   }
+  if (webhookSucceeded) {
+    onShowToast(t("bento.wolWebhookSentToast", { status: webhookStatus }));
+    onWakeSuccess?.(deviceId);
+    return true;
+  }
+  if (wolSucceeded && wolRes) {
+    onShowToast(
+      t("bento.wolOkWebhookFailedToast", {
+        macs: macsText,
+        local: wolRes.local_packets_sent,
+        peers: wolRes.peer_forwarded_count,
+        err: webhookErr,
+      })
+    );
+    onWakeSuccess?.(deviceId);
+    return true;
+  }
+
+  const wolErr =
+    wolSettled.status === "rejected"
+      ? localizeRemoteError(wolSettled.reason, t)
+      : wolRes?.cloud_error || "";
   onShowToast(
-    t("bento.wolSentSummaryToast", {
-      macs: macsText,
-      local: res.local_packets_sent,
-      peers: res.peer_forwarded_count,
+    t("bento.wolWebhookFailedToast", {
+      err: wolErr ? `${webhookErr}; WoL: ${wolErr}` : webhookErr,
     })
   );
-  onWakeSuccess?.(deviceId);
-  return true;
+  return false;
 }
 
 const telemetryMemoryCache = new Map<string, RemoteSystemTelemetry>();
@@ -350,6 +478,20 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [wolModalOpen, setWolModalOpen] = useState(false);
   const [wolMacInput, setWolMacInput] = useState("");
   const [wolMacError, setWolMacError] = useState<string | null>(null);
+  const [webhookModalOpen, setWebhookModalOpen] = useState(false);
+  const [webhookActive, setWebhookActive] = useState(() => hasActiveDevicePowerWebhook(routeDeviceId));
+
+  useEffect(() => {
+    setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId));
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ deviceId?: string }>).detail;
+      if (!detail?.deviceId || detail.deviceId === routeDeviceId) {
+        setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId));
+      }
+    };
+    window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
+    return () => window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
+  }, [routeDeviceId]);
   const [latestChangelog, setLatestChangelog] = useState<PublicChangelogEntry | null>(null);
   const quickSendFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -527,7 +669,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const triggerWolSend = async (customMacs?: string[]) => {
     if (wolBusy || selectedItem.kind !== "cloud") return;
     const macsToSend = customMacs?.length ? customMacs : knownWolMacs;
-    if (macsToSend.length === 0) {
+    if (macsToSend.length === 0 && !hasActiveDevicePowerWebhook(selectedItem.node.device_id)) {
       openCustomWolDialog();
       return;
     }
@@ -967,6 +1109,11 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <Button variant="outline" size="sm" disabled={wolBusy} title={t("bento.wolCustomMacBtn")} onClick={openCustomWolDialog}>
                 <Pencil />{t("bento.wolCustomMacBtn")}
               </Button>
+              <Button variant="outline" size="sm" disabled={wolBusy} onClick={() => setWebhookModalOpen(true)}>
+                <Webhook />
+                {t("powerWebhook.entryBtn")}
+                {webhookActive && <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">{t("powerWebhook.enabledBadge")}</Badge>}
+              </Button>
             </div>
           )}
           {selectedItem.kind === "connected" && <Button variant="destructive" disabled={!isDeviceConnected}
@@ -1033,6 +1180,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       <Pencil className="size-3" />{t("bento.wolCustomMacBtn")}
                     </Button>
                   )}
+                </dd>
+              </div>
+            )}
+            {isDesktop && !isVm && !isHandheldMarker(marker) && !isBrowserMarker(marker) && (
+              <div>
+                <dt>{t("powerWebhook.entryBtn")}</dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setWebhookModalOpen(true)}>
+                    <Webhook className="size-3" />
+                    {webhookActive ? t("powerWebhook.configuredActionBtn") : t("powerWebhook.configureActionBtn")}
+                  </Button>
+                  {webhookActive && <Badge variant="secondary" className="text-[10px]">{t("powerWebhook.enabledBadge")}</Badge>}
                 </dd>
               </div>
             )}
@@ -1225,18 +1384,42 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <p className="text-xs text-muted-foreground">{t("bento.wolMacInputHint")}</p>
               {wolMacError && <p className="text-xs text-destructive" role="alert">{wolMacError}</p>}
             </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" disabled={wolBusy} onClick={() => setWolModalOpen(false)}>
-                {t("bento.cancelBtn")}
+            <DialogFooter className="flex-wrap gap-2 sm:justify-between">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={wolBusy}
+                onClick={() => {
+                  setWolModalOpen(false);
+                  setWebhookModalOpen(true);
+                }}
+              >
+                <Webhook />
+                {t("powerWebhook.entryBtn")}
               </Button>
-              <Button type="submit" disabled={wolBusy}>
-                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
-                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolSendNowBtn")}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" disabled={wolBusy} onClick={() => setWolModalOpen(false)}>
+                  {t("bento.cancelBtn")}
+                </Button>
+                <Button type="submit" disabled={wolBusy}>
+                  {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                  {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolSendNowBtn")}
+                </Button>
+              </div>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
+      <PowerWebhookModal
+        open={webhookModalOpen}
+        onOpenChange={setWebhookModalOpen}
+        t={t}
+        deviceId={routeDeviceId}
+        deviceName={selectedItem.displayTitle}
+        onShowToast={onShowToast}
+        onSaved={() => setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId))}
+      />
     </div>
   );
 }

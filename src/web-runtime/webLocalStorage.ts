@@ -89,6 +89,9 @@ export interface WebUiPreferences {
   connection_route_mode: "p2p_first" | "force_relay";
   relay_transport_mode: "auto" | "tcp_ws_only";
   relay_disable_dscp: boolean;
+  direct_encryption_mode: "full" | "weak" | "none";
+  allow_wan_p2p_unencrypted: boolean;
+  host_min_direct_encryption_mode: "full" | "weak" | "none";
 }
 
 export interface WebPrivateCloudConfig {
@@ -291,6 +294,16 @@ export function loadWebUiPreferences(): WebUiPreferences {
     relay_transport_mode:
       parsed?.relay_transport_mode === "tcp_ws_only" ? "tcp_ws_only" : "auto",
     relay_disable_dscp: Boolean(parsed?.relay_disable_dscp),
+    direct_encryption_mode:
+      parsed?.direct_encryption_mode === "full" || parsed?.direct_encryption_mode === "none"
+        ? parsed.direct_encryption_mode
+        : "weak",
+    allow_wan_p2p_unencrypted: Boolean(parsed?.allow_wan_p2p_unencrypted),
+    host_min_direct_encryption_mode:
+      parsed?.host_min_direct_encryption_mode === "full" ||
+      parsed?.host_min_direct_encryption_mode === "weak"
+        ? parsed.host_min_direct_encryption_mode
+        : "none",
   };
 }
 
@@ -358,6 +371,23 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
       partial.relay_disable_dscp !== undefined
         ? Boolean(partial.relay_disable_dscp)
         : cur.relay_disable_dscp,
+    direct_encryption_mode:
+      partial.direct_encryption_mode !== undefined
+        ? partial.direct_encryption_mode === "full" || partial.direct_encryption_mode === "none"
+          ? partial.direct_encryption_mode
+          : "weak"
+        : cur.direct_encryption_mode,
+    allow_wan_p2p_unencrypted:
+      partial.allow_wan_p2p_unencrypted !== undefined
+        ? Boolean(partial.allow_wan_p2p_unencrypted)
+        : cur.allow_wan_p2p_unencrypted,
+    host_min_direct_encryption_mode:
+      partial.host_min_direct_encryption_mode !== undefined
+        ? partial.host_min_direct_encryption_mode === "full" ||
+          partial.host_min_direct_encryption_mode === "weak"
+          ? partial.host_min_direct_encryption_mode
+          : "none"
+        : cur.host_min_direct_encryption_mode,
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;

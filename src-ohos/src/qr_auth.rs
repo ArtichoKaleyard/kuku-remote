@@ -583,6 +583,7 @@ pub async fn poll_qr_challenge(
     let tm_str = match trust_mode {
         DeviceTrustMode::Temporary => "temporary",
         DeviceTrustMode::Trusted => "trusted",
+        DeviceTrustMode::PivPortable => "piv_portable",
     }
     .to_owned();
 

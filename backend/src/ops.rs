@@ -42,9 +42,13 @@ pub fn persist_account_respecting_trust_mode(
     data_dir: &Path,
     session: &AccountSessionView,
 ) {
-    if session.signed_in && session.trust_mode == "temporary" {
+    if session.signed_in
+        && (session.trust_mode == "temporary" || session.trust_mode == "piv_portable")
+    {
         clear_cloud_session(data_dir);
-        save_account(data_dir, &AccountSessionView::default());
+        if !kuku_remote::portable::is_portable_mode() {
+            save_account(data_dir, &AccountSessionView::default());
+        }
         kuku_remote::set_active_cloud_lease(session.lease.clone());
     } else {
         save_account(data_dir, session);
@@ -409,8 +413,16 @@ pub fn activate_logged_in_session(
     trust_mode: kuku_proto::DeviceTrustMode,
     idle_timeout_mins: u32,
 ) -> AccountSessionView {
-    let is_temp = trust_mode == kuku_proto::DeviceTrustMode::Temporary;
-    let tm_str = if is_temp { "temporary" } else { "trusted" }.to_owned();
+    let is_ephemeral = matches!(
+        trust_mode,
+        kuku_proto::DeviceTrustMode::Temporary | kuku_proto::DeviceTrustMode::PivPortable
+    );
+    let tm_str = match trust_mode {
+        kuku_proto::DeviceTrustMode::Temporary => "temporary",
+        kuku_proto::DeviceTrustMode::PivPortable => "piv_portable",
+        kuku_proto::DeviceTrustMode::Trusted => "trusted",
+    }
+    .to_owned();
     let clamped_idle = idle_timeout_mins.clamp(5, 720);
     let node_kind = current_node_kind();
 
@@ -418,7 +430,7 @@ pub fn activate_logged_in_session(
     let mut cloud_err = None;
 
     if let Some(ref url) = cloud_url {
-        if !is_temp {
+        if !is_ephemeral {
             let _ = save_cloud_session(
                 &state.data_dir,
                 &PersistedCloudSession {
@@ -534,7 +546,7 @@ pub fn activate_logged_in_session(
         cloud_url,
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token).filter(|s| !s.is_empty()),
-        refresh_token: if is_temp {
+        refresh_token: if is_ephemeral {
             None
         } else {
             Some(res.refresh_token).filter(|s| !s.is_empty())
@@ -834,8 +846,8 @@ async fn refresh_cloud_session_inner(
         .read()
         .map(|a| (a.trust_mode.clone(), a.temp_idle_timeout_mins))
         .unwrap_or_else(|_| ("trusted".into(), 30));
-    let is_temp = cur_trust == "temporary";
-    if !is_temp {
+    let is_ephemeral = cur_trust == "temporary" || cur_trust == "piv_portable";
+    if !is_ephemeral {
         let _ = save_cloud_session(
             &state.data_dir,
             &PersistedCloudSession {
@@ -859,7 +871,7 @@ async fn refresh_cloud_session_inner(
         cloud_url: Some(url),
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token),
-        refresh_token: if is_temp { None } else { Some(next_refresh) },
+        refresh_token: if is_ephemeral { None } else { Some(next_refresh) },
         lease: Some(res.lease),
         policy: res.policy,
         cloud_online: false,
@@ -1903,6 +1915,11 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
 /// previously enabled hosting (`hosting_remembered && remember_hosting_state`) and OS permissions
 /// are granted.
 pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
+    if kuku_remote::portable::is_portable_mode()
+        && !kuku_remote::portable::portable_allow_host_mode()
+    {
+        return;
+    }
     #[cfg(all(
         feature = "role-agent",
         any(

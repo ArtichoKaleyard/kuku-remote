@@ -19,6 +19,9 @@ use kuku_remote_backend::ops::{
     self, NetworkProxySettingsView, NetworkProxyTestResult, PrivateCloudStatusView,
 };
 use kuku_remote_backend::ota_updater::AppUpdateProgressEvent;
+use kuku_remote_backend::piv_auth::{
+    PivDetectedCardView, PivRuntimeStatusView, PivSyncOutcome,
+};
 use kuku_remote_backend::qr_login::DesktopQrLoginChallengeView;
 use kuku_remote_backend::ui_port::UiPort;
 use kuku_remote_backend::win_service::WindowsPreloginStatus;
@@ -97,6 +100,10 @@ pub enum LiteMsg {
         reason: String,
     },
     RemoteClipboardPulled(Result<String, String>),
+    PivCard(PivDetectedCardView),
+    PivUnlocked(Result<PivRuntimeStatusView, String>),
+    PivSyncDone(Result<PivSyncOutcome, String>),
+    PivProvisioned(Result<String, String>),
     ShowMainWindow,
     RequestExit(i32),
 }
@@ -160,7 +167,9 @@ impl UiPort for LiteUiPort {
                 let parsed = serde_json::from_value::<PendingControlApprovalView>(payload).ok();
                 self.send(LiteMsg::IncomingApproval(parsed));
             }
-            "agent-host-guard-updated" | "agent-host-status-updated" => {
+            "agent-host-guard-updated"
+            | "agent-host-status-updated"
+            | "piv-status-updated" => {
                 self.send(LiteMsg::RefreshAll);
             }
             "account-sso-approved" => {
@@ -372,6 +381,7 @@ pub struct LiteAppState {
     pub manual_approval_toggle: bool,
     pub same_account_verify_toggle: bool,
     pub lan_only_toggle: bool,
+    pub forbid_unencrypted_direct_toggle: bool,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
     pub mcp_allowed_toggle: bool,
@@ -404,6 +414,8 @@ pub struct LiteAppState {
     pub proxy_custom_url_input: String,
     pub proxy_control_only_toggle: bool,
     pub proxy_bypass_input: String,
+    pub direct_encryption_mode: String,
+    pub allow_wan_p2p_unencrypted_toggle: bool,
 
     // Service tab inputs
     pub launch_at_login_toggle: bool,
@@ -434,6 +446,13 @@ pub struct LiteAppState {
     pub remote_hud_hover_revealed: bool,
     pub remote_hud_bottom_px: Option<f32>,
     pub remote_needs_focus: bool,
+    pub piv_status: PivRuntimeStatusView,
+    pub piv_card: Option<PivDetectedCardView>,
+    pub piv_pin_input: String,
+    pub piv_force_retry: bool,
+    pub piv_sync_passphrase: String,
+    pub piv_provision_dir: String,
+    pub piv_provision_label: String,
     #[cfg(feature = "readme-demo")]
     pub demo_active: bool,
     #[cfg(feature = "readme-demo")]
@@ -465,6 +484,7 @@ impl LiteAppState {
         };
         let trusted_controllers = ops::list_trusted_controllers(&backend);
         let bookmarks = kuku_remote_backend::load_bookmarks(&backend.data_dir);
+        let piv_status = backend.piv.status();
 
         Self {
             rt,
@@ -483,6 +503,7 @@ impl LiteAppState {
             manual_approval_toggle: host_status.manual_approval_enabled,
             same_account_verify_toggle: host_status.require_verify_for_same_account,
             lan_only_toggle: host_status.lan_only_mode,
+            forbid_unencrypted_direct_toggle: ui_prefs.host_min_direct_encryption_mode != "none",
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
             mcp_allowed_toggle: host_status.mcp_allowed,
@@ -516,6 +537,8 @@ impl LiteAppState {
             proxy_custom_url_input: proxy_settings.custom_url.clone(),
             proxy_control_only_toggle: proxy_settings.control_plane_only,
             proxy_bypass_input: proxy_settings.bypass_hosts.clone(),
+            direct_encryption_mode: ui_prefs.direct_encryption_mode.clone(),
+            allow_wan_p2p_unencrypted_toggle: ui_prefs.allow_wan_p2p_unencrypted,
 
             launch_at_login_toggle: host_status.launch_at_login,
             close_to_tray_toggle: host_status.close_to_tray,
@@ -559,6 +582,13 @@ impl LiteAppState {
             remote_hud_hover_revealed: false,
             remote_hud_bottom_px: None,
             remote_needs_focus: false,
+            piv_status,
+            piv_card: None,
+            piv_pin_input: String::new(),
+            piv_force_retry: false,
+            piv_sync_passphrase: String::new(),
+            piv_provision_dir: String::new(),
+            piv_provision_label: String::new(),
             #[cfg(feature = "readme-demo")]
             demo_active: false,
             #[cfg(feature = "readme-demo")]
@@ -568,6 +598,10 @@ impl LiteAppState {
 
     pub fn is_busy(&self, key: &str) -> bool {
         self.busy_flags.get(key).copied().unwrap_or(false)
+    }
+
+    pub fn set_busy(&mut self, key: &'static str, busy: bool) {
+        self.busy_flags.insert(key, busy);
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {

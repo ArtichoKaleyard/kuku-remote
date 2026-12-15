@@ -515,6 +515,11 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun exportFilesToDownloadsAndClipboard(invoke: Invoke) {
+        com.kukuvm.remote.KukuClipboardBridge.handleExportFilesToDownloadsAndClipboard(activity, invoke)
+    }
+
+    @Command
     fun listInstalledApps(invoke: Invoke) {
         val pm = activity.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)

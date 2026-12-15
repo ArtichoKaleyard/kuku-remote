@@ -18,12 +18,17 @@ use kuku_proto::{
     CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
     CloudQrConfirmRequest, CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse,
     CloudRefreshRequest, CloudRegisterRequest, CloudRemoteDeviceSignOutRequest,
-    CloudResetPasswordRequest, DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration,
-    MeshNodeSummary, OfficialRelayNodeCert, PublicChangelogEntry, PublicOAuthProviderBrief,
+    CloudResetPasswordRequest, DeviceMeshLease, EncryptedVaultSyncConflict,
+    EncryptedVaultSyncPayload, EntitlementPolicy, MeshDeviceRegistration,
+    MeshNodeSummary, OfficialRelayNodeCert, PivChallengeRequest, PivChallengeResponse,
+    PivCredentialSummary, PivEnrollFinishRequest, PivEnrollFinishResponse, PivEnrollStartRequest,
+    PivEnrollStartResponse, PivRenewRequest, PivRevokeRequest, PivVerifyRequest,
+    PublicChangelogEntry, PublicOAuthProviderBrief,
     RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RemoteNodeKind,
     SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse,
     SelfHostedPunchRequest, SelfHostedPunchResponse, SelfHostedRelayNode,
-    SelfHostedSignalEnvelope, SignalEnvelope, TransportPathKind, derive_peer_code, percent_encode,
+    SelfHostedSignalEnvelope, SignalEnvelope, SyncKeyringPayload, SyncPrefsV2Payload,
+    TransportPathKind, derive_peer_code, percent_encode,
     private_node_scope_id, ws_to_http_base,
 };
 use serde::{Deserialize, Serialize};
@@ -3072,6 +3077,295 @@ impl CloudClient {
         resp.json::<kuku_proto::CloudUserProfileResponse>()
             .await
             .map_err(|e| format!("decode update profile response failed: {e}"))
+    }
+
+    pub async fn piv_enroll_start(
+        &self,
+        access_token: &str,
+    ) -> Result<PivEnrollStartResponse, String> {
+        let url = format!("{}/v1/auth/piv/enroll/start", self.base_url);
+        let resp = self
+            .send_resilient(|c| {
+                c.post(&url)
+                    .bearer_auth(access_token)
+                    .json(&PivEnrollStartRequest {})
+            })
+            .await
+            .map_err(|e| format!("piv_enroll_start failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<PivEnrollStartResponse>()
+            .await
+            .map_err(|e| format!("decode piv_enroll_start failed: {e}"))
+    }
+
+    pub async fn piv_enroll_finish(
+        &self,
+        access_token: &str,
+        req: &PivEnrollFinishRequest,
+    ) -> Result<PivEnrollFinishResponse, String> {
+        let url = format!("{}/v1/auth/piv/enroll/finish", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(req))
+            .await
+            .map_err(|e| format!("piv_enroll_finish failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<PivEnrollFinishResponse>()
+            .await
+            .map_err(|e| format!("decode piv_enroll_finish failed: {e}"))
+    }
+
+    pub async fn piv_challenge(
+        &self,
+        req: &PivChallengeRequest,
+    ) -> Result<PivChallengeResponse, String> {
+        let url = format!("{}/v1/auth/piv/challenge", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).json(req))
+            .await
+            .map_err(|e| format!("piv_challenge failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<PivChallengeResponse>()
+            .await
+            .map_err(|e| format!("decode piv_challenge failed: {e}"))
+    }
+
+    pub async fn piv_verify(&self, req: &PivVerifyRequest) -> Result<CloudLoginResponse, String> {
+        let url = format!("{}/v1/auth/piv/verify", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).json(req))
+            .await
+            .map_err(|e| format!("piv_verify failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudLoginResponse>()
+            .await
+            .map_err(|e| format!("decode piv_verify failed: {e}"))
+    }
+
+    pub async fn piv_renew(
+        &self,
+        access_token: &str,
+        req: &PivRenewRequest,
+    ) -> Result<CloudLoginResponse, String> {
+        let url = format!("{}/v1/auth/piv/renew", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(req))
+            .await
+            .map_err(|e| format!("piv_renew failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudLoginResponse>()
+            .await
+            .map_err(|e| format!("decode piv_renew failed: {e}"))
+    }
+
+    pub async fn piv_list_keys(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<PivCredentialSummary>, String> {
+        let url = format!("{}/v1/auth/piv/keys", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
+            .await
+            .map_err(|e| format!("piv_list_keys failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            keys: Vec<PivCredentialSummary>,
+        }
+        let w: Wrap = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode piv_list_keys failed: {e}"))?;
+        Ok(w.keys)
+    }
+
+    pub async fn piv_revoke_key(
+        &self,
+        access_token: &str,
+        key_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/v1/auth/piv/keys/{}/revoke",
+            self.base_url,
+            percent_encode(key_id.trim())
+        );
+        let resp = self
+            .send_resilient(|c| {
+                c.post(&url)
+                    .bearer_auth(access_token)
+                    .json(&PivRevokeRequest {
+                        reason: reason.to_owned(),
+                    })
+            })
+            .await
+            .map_err(|e| format!("piv_revoke_key failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
+
+    pub async fn sync_get_prefs(&self, access_token: &str) -> Result<SyncPrefsV2Payload, String> {
+        let url = format!("{}/v1/sync/prefs", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
+            .await
+            .map_err(|e| format!("sync_get_prefs failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<SyncPrefsV2Payload>()
+            .await
+            .map_err(|e| format!("decode sync_get_prefs failed: {e}"))
+    }
+
+    pub async fn sync_put_prefs(
+        &self,
+        access_token: &str,
+        payload: &SyncPrefsV2Payload,
+    ) -> Result<SyncPrefsV2Payload, String> {
+        let url = format!("{}/v1/sync/prefs", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.put(&url).bearer_auth(access_token).json(payload))
+            .await
+            .map_err(|e| format!("sync_put_prefs failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<SyncPrefsV2Payload>()
+            .await
+            .map_err(|e| format!("decode sync_put_prefs failed: {e}"))
+    }
+
+    pub async fn sync_get_keyring(
+        &self,
+        access_token: &str,
+    ) -> Result<Option<SyncKeyringPayload>, String> {
+        let url = format!("{}/v1/sync/keyring", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
+            .await
+            .map_err(|e| format!("sync_get_keyring failed: {e}"))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<Option<SyncKeyringPayload>>()
+            .await
+            .map_err(|e| format!("decode sync_get_keyring failed: {e}"))
+    }
+
+    pub async fn sync_put_keyring(
+        &self,
+        access_token: &str,
+        keyring: &SyncKeyringPayload,
+    ) -> Result<SyncKeyringPayload, String> {
+        let url = format!("{}/v1/sync/keyring", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.put(&url).bearer_auth(access_token).json(keyring))
+            .await
+            .map_err(|e| format!("sync_put_keyring failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<SyncKeyringPayload>()
+            .await
+            .map_err(|e| format!("decode sync_put_keyring failed: {e}"))
+    }
+
+    pub async fn sync_get_vault(
+        &self,
+        access_token: &str,
+    ) -> Result<Option<EncryptedVaultSyncPayload>, String> {
+        let url = format!("{}/v1/sync/vault", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
+            .await
+            .map_err(|e| format!("sync_get_vault failed: {e}"))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<Option<EncryptedVaultSyncPayload>>()
+            .await
+            .map_err(|e| format!("decode sync_get_vault failed: {e}"))
+    }
+
+    pub async fn sync_put_vault(
+        &self,
+        access_token: &str,
+        expected_revision: u64,
+        payload: &EncryptedVaultSyncPayload,
+    ) -> Result<VaultPutResult, String> {
+        let url = format!("{}/v1/sync/vault", self.base_url);
+        let if_match = format!("\"{expected_revision}\"");
+        let resp = self
+            .send_resilient(|c| {
+                c.put(&url)
+                    .bearer_auth(access_token)
+                    .header("If-Match", &if_match)
+                    .json(payload)
+            })
+            .await
+            .map_err(|e| format!("sync_put_vault failed: {e}"))?;
+        if resp.status().as_u16() == 409 {
+            let conflict: EncryptedVaultSyncConflict = resp
+                .json()
+                .await
+                .map_err(|e| format!("decode 409 vault conflict failed: {e}"))?;
+            return Ok(VaultPutResult::Conflict(conflict.current));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let updated: EncryptedVaultSyncPayload = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode sync_put_vault failed: {e}"))?;
+        Ok(VaultPutResult::Updated(updated))
     }
 
     pub async fn request_password_reset(
@@ -6595,6 +6889,18 @@ impl ProbeStageAbortGuard {
         self.0.as_ref().map_or(0, |s| s.handshake_rtt_ms())
     }
 
+    fn transport_proto(&self) -> &'static str {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|s| s.is_udp_control_transport())
+        {
+            "udp"
+        } else {
+            "tcp"
+        }
+    }
+
     fn take(mut self) -> crate::client::KrpProbeStage {
         self.0.take().expect("probe stage guard already taken")
     }
@@ -6661,7 +6967,10 @@ pub(crate) fn classify_peer_lan_locality(
         match ip {
             std::net::IpAddr::V4(v4) => {
                 let o = v4.octets();
-                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+                let is_radmin_virtual = o[0] == 26
+                    && (crate::discovery::is_virtual_nic_owned_radmin_ipv4(v4)
+                        || !my_public_wan_v4s.contains(&v4));
+                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) || is_radmin_virtual {
                     my_has_cgnat_overlay = true;
                 } else if v4.is_private() && !(o[0] == 172 && o[1] == 19 && tun_active) {
                     my_rfc1918_24.insert([o[0], o[1], o[2]]);
@@ -6692,7 +7001,11 @@ pub(crate) fn classify_peer_lan_locality(
     let mut peer_has_shared_ula = false;
     let mut has_same_global_v6_64 = false;
 
-    for raw in peer_lan_addrs.iter().chain(peer_wan_addrs.iter()) {
+    for (from_peer_lan, raw) in peer_lan_addrs
+        .iter()
+        .map(|s| (true, s))
+        .chain(peer_wan_addrs.iter().map(|s| (false, s)))
+    {
         let Some(ip) = parse_endpoint_ip(raw) else {
             continue;
         };
@@ -6702,7 +7015,10 @@ pub(crate) fn classify_peer_lan_locality(
         match ip {
             std::net::IpAddr::V4(v4) => {
                 let o = v4.octets();
-                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+                let is_radmin_virtual = o[0] == 26
+                    && (from_peer_lan
+                        || crate::discovery::is_virtual_nic_owned_radmin_ipv4(v4));
+                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) || is_radmin_virtual {
                     peer_has_cgnat_overlay = true;
                 } else if v4.is_private() && !(o[0] == 172 && o[1] == 19 && tun_active) {
                     peer_has_rfc1918 = true;
@@ -7466,7 +7782,29 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let (prflx_tx, mut prflx_rx) =
             tokio::sync::mpsc::unbounded_channel::<std::net::SocketAddr>();
         let mut latched_prflx_addr: Option<String> = None;
-        let spawn_probe = |set: &mut tokio::task::JoinSet<_>, addr: String| {
+        struct LanTcpInflightGuard {
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for LanTcpInflightGuard {
+            fn drop(&mut self) {
+                if self
+                    .count
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                    == 1
+                {
+                    self.notify.notify_one();
+                }
+            }
+        }
+        let lan_tcp_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lan_tcp_done_notify = Arc::new(tokio::sync::Notify::new());
+        let spawn_probe = |set: &mut tokio::task::JoinSet<_>,
+                           addr: String,
+                           track_lan_tcp: Option<(
+                               Arc<std::sync::atomic::AtomicUsize>,
+                               Arc<tokio::sync::Notify>,
+                           )>| {
             let cname = dname_for_p2p.clone();
             let cos = os_for_p2p.clone();
             let pin_c = pin_for_p2p.clone();
@@ -7508,7 +7846,12 @@ async fn smart_connect_mesh_node_internal_unboxed(
             };
             let inherited_attempt_id = crate::client::current_connect_attempt_id();
             let inherited_auto_reconnect = crate::client::is_current_connect_auto_reconnect();
+            let lan_guard = track_lan_tcp.map(|(count, notify)| {
+                count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                LanTcpInflightGuard { count, notify }
+            });
             set.spawn(async move {
+                let _lan_guard = lan_guard;
                 let probe_fut = tokio::time::timeout(probe_timeout, async move {
                     crate::client::KrpRemoteClient::connect_probe_with_account(
                         &addr, &cname, &cos, pin_c, tok_c, uid_c,
@@ -7528,18 +7871,48 @@ async fn smart_connect_mesh_node_internal_unboxed(
             });
         };
 
-        // Tier 1 (`t=0ms`, Pure LAN First):
-        // 1. Immediately dial all physical-NIC same-subnet LAN TCP/UDP & same-/64 IPv6 candidates in
+        // Tier 1 (`t=0ms`, Pure LAN TCP First with 150ms head-start over `lan_udp_direct`):
+        // 1. Immediately dial all physical-NIC same-subnet LAN TCP & same-/64 IPv6 candidates in
         //    parallel (`ExplicitPinHelloGate` serializes ONLY the encrypted `Hello`, so dead virtual
-        //    NICs never stall live LAN IPs!).
+        //    NICs never stall live LAN IPs!). Hold `udp://` LAN candidates for up to 150ms (or
+        //    launch immediately if all LAN TCP dials finish/fail) so reachable TCP wins cleanly over
+        //    `UdpReliableStream` while keeping `KRP-UDP` media fast-path active.
         // 2. Always fire multi-NIC + OS ARP neighbor + CIDR broadcast UDP discovery (`probe_lan_peer_instant`)
         //    whenever `target_device_id` is known so peers with stale/empty Cloud `lan_addrs` or
         //    proxy-polluted `wan_addrs` are still discovered directly on the local LAN!
+        let mut lan_tcp_candidates: Vec<String> = Vec::new();
+        let mut lan_udp_candidates: Vec<String> = Vec::new();
         for addr in &lan_only_direct {
-            if tried.insert(addr.clone()) {
-                spawn_probe(&mut set, addr.clone());
+            if addr.starts_with("udp://") {
+                lan_udp_candidates.push(addr.clone());
+            } else {
+                lan_tcp_candidates.push(addr.clone());
             }
         }
+        let has_lan_tcp_cands = !lan_tcp_candidates.is_empty();
+        for addr in &lan_tcp_candidates {
+            if tried.insert(addr.clone()) {
+                spawn_probe(
+                    &mut set,
+                    addr.clone(),
+                    Some((
+                        Arc::clone(&lan_tcp_inflight),
+                        Arc::clone(&lan_tcp_done_notify),
+                    )),
+                );
+            }
+        }
+        let mut lan_udp_launched = !has_lan_tcp_cands || lan_udp_candidates.is_empty();
+        if lan_udp_launched {
+            for addr in &lan_udp_candidates {
+                if tried.insert(addr.clone()) {
+                    spawn_probe(&mut set, addr.clone(), None);
+                }
+            }
+        }
+        let lan_udp_defer_sleep =
+            tokio::time::sleep(Duration::from_millis(if lan_udp_launched { 0 } else { 150 }));
+        tokio::pin!(lan_udp_defer_sleep);
         let mut lan_beacon_pending = !target_for_p2p.trim().is_empty();
         let target_for_lan_beacon = target_for_p2p.clone();
         let lan_beacon_fut = async move {
@@ -7562,7 +7935,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         if wan_launched {
             for addr in &wan_direct {
                 if tried.insert(addr.clone()) {
-                    spawn_probe(&mut set, addr.clone());
+                    spawn_probe(&mut set, addr.clone(), None);
                 }
             }
         }
@@ -8590,28 +8963,61 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let mut punch_fut = Box::pin(punch_fut);
 
         loop {
-            if !wan_launched && set.is_empty() && !lan_beacon_pending {
+            if !lan_udp_launched
+                && lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0
+            {
+                lan_udp_launched = true;
+                for addr in &lan_udp_candidates {
+                    if tried.insert(addr.clone()) {
+                        spawn_probe(&mut set, addr.clone(), None);
+                    }
+                }
+            }
+            if !wan_launched && lan_udp_launched && set.is_empty() && !lan_beacon_pending {
                 wan_launched = true;
                 for addr in &wan_direct {
                     if tried.insert(addr.clone()) {
-                        spawn_probe(&mut set, addr.clone());
+                        spawn_probe(&mut set, addr.clone(), None);
                     }
                 }
                 if want_wan_punch {
                     punch_pending = true;
                 }
             }
-            if !punch_pending && !lan_beacon_pending && wan_launched && set.is_empty() {
+            if !punch_pending
+                && !lan_beacon_pending
+                && lan_udp_launched
+                && wan_launched
+                && set.is_empty()
+            {
                 return Err::<(ProbeStageAbortGuard, TransportPathKind), String>(
                     best_auth_err.unwrap_or_else(|| "direct P2P unreachable".into()),
                 );
             }
             tokio::select! {
+                _ = &mut lan_udp_defer_sleep, if !lan_udp_launched => {
+                    lan_udp_launched = true;
+                    for addr in &lan_udp_candidates {
+                        if tried.insert(addr.clone()) {
+                            spawn_probe(&mut set, addr.clone(), None);
+                        }
+                    }
+                }
+                _ = lan_tcp_done_notify.notified(), if !lan_udp_launched => {
+                    if lan_tcp_inflight.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        lan_udp_launched = true;
+                        for addr in &lan_udp_candidates {
+                            if tried.insert(addr.clone()) {
+                                spawn_probe(&mut set, addr.clone(), None);
+                            }
+                        }
+                    }
+                }
                 _ = &mut wan_defer_sleep, if !wan_launched => {
                     wan_launched = true;
                     for addr in &wan_direct {
                         if tried.insert(addr.clone()) {
-                            spawn_probe(&mut set, addr.clone());
+                            spawn_probe(&mut set, addr.clone(), None);
                         }
                     }
                     if want_wan_punch {
@@ -8626,7 +9032,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     {
                         let mut spawned_live_lan = false;
                         if tried.insert(live_lan_addr.clone()) {
-                            spawn_probe(&mut set, live_lan_addr.clone());
+                            spawn_probe(&mut set, live_lan_addr.clone(), None);
                             spawned_live_lan = true;
                         }
                         if enable_udp_punch_flag
@@ -8634,9 +9040,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             && sa.is_ipv4()
                         {
                             let live_udp = format!("udp://{sa}");
-                            if tried.insert(live_udp.clone()) {
-                                spawn_probe(&mut set, live_udp);
-                                spawned_live_lan = true;
+                            if lan_udp_launched {
+                                if tried.insert(live_udp.clone()) {
+                                    spawn_probe(&mut set, live_udp, None);
+                                    spawned_live_lan = true;
+                                }
+                            } else if !lan_udp_candidates.contains(&live_udp) {
+                                lan_udp_candidates.push(live_udp);
                             }
                         }
                         if spawned_live_lan && !wan_launched {
@@ -8650,7 +9060,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let prflx_cand = format!("udp://{prflx_sa}");
                     latched_prflx_addr = Some(prflx_cand.clone());
                     if tried.insert(prflx_cand.clone()) {
-                        spawn_probe(&mut set, prflx_cand);
+                        spawn_probe(&mut set, prflx_cand, None);
                     }
                 }
                 (extra, latched_prflx) = &mut punch_fut, if punch_pending => {
@@ -8659,7 +9069,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let prflx_cand = format!("udp://{prflx_sa}");
                         latched_prflx_addr = Some(prflx_cand.clone());
                         if tried.insert(prflx_cand.clone()) {
-                            spawn_probe(&mut set, prflx_cand);
+                            spawn_probe(&mut set, prflx_cand, None);
                         }
                     }
                     let has_wan_cands = !wan_direct.is_empty()
@@ -8716,7 +9126,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let is_freshly_punched_udp = a.starts_with("udp://")
                             && latched_prflx_addr.as_deref() != Some(a.as_str());
                         if tried.insert(a.clone()) || is_freshly_punched_udp {
-                            spawn_probe(&mut set, a);
+                            spawn_probe(&mut set, a, None);
                         }
                     }
                 }
@@ -8821,8 +9231,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 kuku_proto::DiagLevel::Info,
                 "net.connect",
                 &format!(
-                    "smart_connect head_winner={:?} target={} rtt={}ms",
+                    "smart_connect head_winner={:?} proto={} target={} rtt={}ms",
                     winner.1,
+                    winner.0.transport_proto(),
                     node.device_id,
                     winner.0.handshake_rtt_ms()
                 ),
@@ -8893,8 +9304,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 kuku_proto::DiagLevel::Info,
                                 "net.connect",
                                 &format!(
-                                    "smart_connect winner={:?} target={} rtt={}ms",
+                                    "smart_connect winner={:?} proto={} target={} rtt={}ms",
                                     ok.1,
+                                    ok.0.transport_proto(),
                                     node.device_id,
                                     ok.0.handshake_rtt_ms()
                                 ),
@@ -8945,8 +9357,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     kuku_proto::DiagLevel::Info,
                                     "net.connect",
                                     &format!(
-                                        "smart_connect tiebreak_winner={:?} target={} rtt={}ms",
+                                        "smart_connect tiebreak_winner={:?} proto={} target={} rtt={}ms",
                                         p2p_kind,
+                                        p2p_stage.transport_proto(),
                                         node.device_id,
                                         p2p_stage.handshake_rtt_ms()
                                     ),
@@ -9089,6 +9502,12 @@ async fn collect_host_signal_addrs(
     (lan_addrs, wan_addrs)
 }
 
+#[derive(Debug, Clone)]
+pub enum VaultPutResult {
+    Updated(EncryptedVaultSyncPayload),
+    Conflict(EncryptedVaultSyncPayload),
+}
+
 /// Live runtime handle returned by [`spawn_cloud_mesh_agent`].
 pub struct CloudMeshHandle {
     pub nodes: Arc<RwLock<Vec<MeshNodeSummary>>>,
@@ -9099,6 +9518,8 @@ pub struct CloudMeshHandle {
     pub profile_rev: Arc<std::sync::atomic::AtomicU64>,
     pub feedback_rev: Arc<std::sync::atomic::AtomicU64>,
     pub latest_feedback_event: Arc<RwLock<Option<serde_json::Value>>>,
+    pub vault_sync_rev: Arc<std::sync::atomic::AtomicU64>,
+    pub revoked_piv_key_id: Arc<RwLock<Option<String>>>,
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
@@ -9230,6 +9651,17 @@ impl CloudMeshHandle {
         (rev, ev)
     }
 
+    pub fn latest_vault_sync_revision(&self) -> u64 {
+        self.vault_sync_rev.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn take_revoked_piv_key_id(&self) -> Option<String> {
+        self.revoked_piv_key_id
+            .write()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     pub fn is_online(&self) -> bool {
         self.connected.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -9322,6 +9754,8 @@ fn spawn_cloud_mesh_agent_inner(
     let profile_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let feedback_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let latest_feedback_event = Arc::new(RwLock::new(None));
+    let vault_sync_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let revoked_piv_key_id = Arc::new(RwLock::new(None));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -9342,6 +9776,8 @@ fn spawn_cloud_mesh_agent_inner(
     let profile_rev_task = Arc::clone(&profile_rev);
     let feedback_rev_task = Arc::clone(&feedback_rev);
     let latest_feedback_event_task = Arc::clone(&latest_feedback_event);
+    let vault_sync_rev_task = Arc::clone(&vault_sync_rev);
+    let revoked_piv_key_task = Arc::clone(&revoked_piv_key_id);
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
@@ -9690,6 +10126,34 @@ fn spawn_cloud_mesh_agent_inner(
                                                 );
                                                 let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
                                                 return;
+                                            }
+                                        }
+                                        SignalEnvelope::PeerDeviceRevoked {
+                                            revoked_device_id,
+                                            revoked_pubkey_hex,
+                                            reason,
+                                            revoked_at_ms,
+                                        } => {
+                                            if revoked_device_id != reg_now.device_id
+                                                && let Some(ref b) = host_backend
+                                            {
+                                                b.on_peer_device_revoked(
+                                                    &revoked_device_id,
+                                                    revoked_pubkey_hex.as_deref(),
+                                                    &reason,
+                                                    revoked_at_ms,
+                                                );
+                                            }
+                                        }
+                                        SignalEnvelope::VaultSyncUpdated { revision, .. } => {
+                                            vault_sync_rev_task.store(
+                                                revision.max(1),
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                        }
+                                        SignalEnvelope::PivKeyRevoked { key_id, .. } => {
+                                            if let Ok(mut g) = revoked_piv_key_task.write() {
+                                                *g = Some(key_id);
                                             }
                                         }
                                         SignalEnvelope::PunchHoleReady {
@@ -10401,6 +10865,8 @@ fn spawn_cloud_mesh_agent_inner(
         profile_rev,
         feedback_rev,
         latest_feedback_event,
+        vault_sync_rev,
+        revoked_piv_key_id,
         connected,
         last_error,
         auth_expired,
@@ -11597,6 +12063,36 @@ mod tests {
             "global ISP IPv6 and STUN WAN candidates must race immediately in wan_direct: {:?}",
             part.wan_direct
         );
+
+        // 7. Radmin VPN (`26.0.0.0/8` virtual NIC) in local/peer `lan_addrs` must NOT pollute
+        //    `my_wan_v4s` / `peer_wan_v4s` into false `DifferentWan` across a shared LAN, nor
+        //    prevent `OverlayMesh` classification across different ISP WANs.
+        let my_radmin_lan = vec![
+            "192.168.10.2:0".to_owned(),
+            "26.14.88.5:0".to_owned(),
+        ];
+        let peer_radmin_same_lan = vec![
+            "192.168.10.9:17582".to_owned(),
+            "26.99.4.12:17582".to_owned(),
+        ];
+        assert_eq!(
+            classify_peer_lan_locality(
+                &my_radmin_lan,
+                &[Ipv4Addr::new(114, 240, 10, 20)],
+                &peer_radmin_same_lan,
+                &[],
+            ),
+            PeerLanLocality::SameLan
+        );
+        assert_eq!(
+            classify_peer_lan_locality(
+                &my_radmin_lan,
+                &[Ipv4Addr::new(114, 240, 10, 20)],
+                &peer_radmin_same_lan,
+                &["180.168.55.90:17582".to_owned()],
+            ),
+            PeerLanLocality::OverlayMesh
+        );
     }
 
     #[test]
@@ -12786,6 +13282,8 @@ mod tests {
             profile_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             feedback_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             latest_feedback_event: Arc::new(std::sync::RwLock::new(None)),
+            vault_sync_rev: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            revoked_piv_key_id: Arc::new(std::sync::RwLock::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             last_error: Arc::new(std::sync::RwLock::new(None)),
             auth_expired: Arc::new(std::sync::atomic::AtomicBool::new(false)),

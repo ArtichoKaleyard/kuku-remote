@@ -74,6 +74,36 @@ pub const ALL_REMOTE_KEYS: &[Key] = &[
     Key::F12,
 ];
 
+/// Converts `cpui` scroll deltas into KRP wire wheel scroll parameters `(line_units, dx, dy)`,
+/// returning `None` when both axes are effectively zero.
+pub fn compute_remote_wheel_scroll(
+    scroll_x: f32,
+    scroll_y: f32,
+    scroll_notches: bool,
+) -> Option<(bool, f32, f32)> {
+    let has_x = scroll_x.is_finite() && scroll_x.abs() > 0.01;
+    let has_y = scroll_y.is_finite() && scroll_y.abs() > 0.01;
+    if !has_x && !has_y {
+        return None;
+    }
+    let mult = if scroll_notches || cfg!(target_os = "windows") {
+        2.2
+    } else {
+        4.2
+    };
+    let dx = if has_x {
+        (-scroll_x * mult).clamp(-480.0, 480.0)
+    } else {
+        0.0
+    };
+    let dy = if has_y {
+        (-scroll_y * mult).clamp(-480.0, 480.0)
+    } else {
+        0.0
+    };
+    Some((false, dx, dy))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecPref {
     AutoH264,
@@ -840,20 +870,12 @@ pub fn handle_remote_input(
         }
     }
 
-    if pointer_active && (input.scroll.abs() > 0.01 || input.scroll_x.abs() > 0.01) {
-        let dx = if input.scroll_x.abs() > 0.01 {
-            -input.scroll_x / 40.0
-        } else {
-            0.0
-        };
-        let dy = if input.scroll.abs() > 0.01 {
-            -input.scroll / 40.0
-        } else {
-            0.0
-        };
-        if let Err(err) = session.client.send_wheel_scroll(true, dx, dy) {
-            record_input_send_error_throttled("send_wheel_scroll", &err);
-        }
+    if pointer_active
+        && let Some((line_units, dx, dy)) =
+            compute_remote_wheel_scroll(input.scroll_x, input.scroll, input.scroll_notches)
+        && let Err(err) = session.client.send_wheel_scroll(line_units, dx, dy)
+    {
+        record_input_send_error_throttled("send_wheel_scroll", &err);
     }
 
     if !area.focused() {
@@ -1301,6 +1323,26 @@ mod tests {
         assert_eq!(resolve_cpui_key_hid(Key::SelectAll, true), Some((0x04, 0x08)));
         assert_eq!(resolve_cpui_key_hid(Key::Copy, false), Some((0x06, 0x01)));
         assert_eq!(resolve_cpui_key_hid(Key::Copy, true), Some((0x06, 0x08)));
+    }
+
+    #[test]
+    fn compute_remote_wheel_scroll_scales_and_clamps_axes() {
+        assert_eq!(compute_remote_wheel_scroll(0.0, 0.0, true), None);
+        assert_eq!(compute_remote_wheel_scroll(0.005, -0.009, false), None);
+
+        let notched = compute_remote_wheel_scroll(0.0, 40.0, true).expect("notched y");
+        assert!(!notched.0);
+        assert_eq!(notched.1, 0.0);
+        assert!((notched.2 - (-88.0)).abs() < 0.01);
+
+        let expected_smooth_mult = if cfg!(target_os = "windows") { 2.2 } else { 4.2 };
+        let smooth = compute_remote_wheel_scroll(-10.0, 20.0, false).expect("smooth xy");
+        assert!(!smooth.0);
+        assert!((smooth.1 - 10.0 * expected_smooth_mult).abs() < 0.01);
+        assert!((smooth.2 - (-20.0 * expected_smooth_mult)).abs() < 0.01);
+
+        let clamped = compute_remote_wheel_scroll(-500.0, 500.0, true).expect("clamped");
+        assert_eq!(clamped, (false, 480.0, -480.0));
     }
 
     #[test]

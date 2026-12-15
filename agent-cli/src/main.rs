@@ -63,6 +63,10 @@ fn default_port_mapping_scope() -> String {
     "routable".to_owned()
 }
 
+fn default_min_direct_enc() -> String {
+    "none".to_owned()
+}
+
 pub fn normalize_port_mapping_scope(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "routable" => "routable",
@@ -105,6 +109,9 @@ pub struct AgentDaemonConfig {
     /// Optional non-root Unix username to drop privileges to when spawning interactive shells.
     #[serde(default)]
     pub run_shell_as_user: Option<String>,
+    /// Minimum direct LAN/P2P encryption floor (`"none"` default | `"weak"` | `"full"`).
+    #[serde(default = "default_min_direct_enc")]
+    pub min_direct_encryption_mode: String,
 }
 
 impl Default for AgentDaemonConfig {
@@ -125,6 +132,7 @@ impl Default for AgentDaemonConfig {
             mcp_allow_file_read: true,
             mcp_allow_file_write: false,
             run_shell_as_user: None,
+            min_direct_encryption_mode: default_min_direct_enc(),
         }
     }
 }
@@ -888,6 +896,13 @@ impl RemoteHostBackend for HeadlessServerBackend {
 
     fn port_mapping_scope(&self) -> &'static str {
         self.effective_port_mapping_scope()
+    }
+
+    fn min_direct_encryption_mode(&self) -> kuku_proto::DirectCipherMode {
+        self.cfg
+            .read()
+            .map(|c| kuku_proto::DirectCipherMode::parse_min_floor(&c.min_direct_encryption_mode))
+            .unwrap_or(kuku_proto::DirectCipherMode::None)
     }
 
     fn port_mapping_blocked_local_ports(&self) -> Vec<u16> {

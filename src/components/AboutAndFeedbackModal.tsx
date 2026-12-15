@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
+import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
 import type {
   BuildFlavorInfo,
@@ -221,6 +222,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [fuShowLogPreview, setFuShowLogPreview] = useState(false);
   const [fuSubmitting, setFuSubmitting] = useState(false);
   const fuFileInputRef = useRef<HTMLInputElement | null>(null);
+  const backdropProps = useBackdropClose(onClose);
 
   const appVersion = flavorInfo?.app_version ?? "0.1.8.0010";
   const isZh = language.toLowerCase().startsWith("zh");
@@ -526,7 +528,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   };
 
   return (
-    <div className="kr-modal-backdrop" onClick={onClose}>
+    <div className="kr-modal-backdrop" {...backdropProps}>
       <Card className="ku-feedback" role="dialog" aria-modal="true" aria-labelledby="ku-feedback-title"
         onClick={(e) => e.stopPropagation()}>
         <div className="flex shrink-0 items-center justify-between gap-2">

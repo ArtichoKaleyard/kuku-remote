@@ -1653,8 +1653,13 @@ struct StartupCliArgs {
     ota_relaunch: bool,
     handoff: bool,
     loginwindow_agent: bool,
+    portable: bool,
+    data_dir: Option<PathBuf>,
     crash_dialog_file: Option<PathBuf>,
 }
+
+#[cfg(target_os = "windows")]
+static PORTABLE_EPHEMERAL_WV2_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn parse_startup_cli() -> StartupCliArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1681,6 +1686,19 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
             i += 1;
         } else if a == "--handoff" {
             parsed.handoff = true;
+            i += 1;
+        } else if a == "--portable" {
+            parsed.portable = true;
+            i += 1;
+        } else if a == "--data-dir" && i + 1 < args.len() {
+            if !args[i + 1].trim().is_empty() {
+                parsed.data_dir = Some(PathBuf::from(&args[i + 1]));
+            }
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--data-dir=") {
+            if !val.trim().is_empty() {
+                parsed.data_dir = Some(PathBuf::from(val));
+            }
             i += 1;
         } else if a == "--crash-dialog" && i + 1 < args.len() {
             parsed.crash_dialog_file = Some(PathBuf::from(&args[i + 1]));
@@ -1755,8 +1773,18 @@ pub fn run() {
         ota_relaunch: cli_ota_relaunch,
         handoff: cli_handoff,
         loginwindow_agent: cli_loginwindow_agent,
+        portable: cli_portable,
+        data_dir: cli_data_dir,
         crash_dialog_file: cli_crash_dialog,
     } = parse_startup_cli();
+    #[cfg(not(mobile))]
+    let _portable_resolved = kuku_remote::portable::init_portable_runtime(
+        cli_data_dir.as_deref(),
+        cli_portable,
+        false,
+    );
+    #[cfg(mobile)]
+    let _ = (&cli_portable, &cli_data_dir);
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
@@ -1791,6 +1819,7 @@ pub fn run() {
     }
     #[cfg(target_os = "windows")]
     if !is_crash_dialog
+        && !kuku_remote::portable::is_portable_mode()
         && (!is_fast_handoff_boot
             || Path::new(r"C:\Users\Public\KuKuRemote\prelogin_listening.flag").exists())
     {
@@ -1821,13 +1850,25 @@ pub fn run() {
         #[cfg(target_os = "windows")]
         {
             if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
-                let folder_name = if is_crash_dialog {
-                    "webview2-crash-dialog"
+                let wv2_dir = if kuku_remote::portable::is_portable_mode() {
+                    let ephemeral = std::env::temp_dir().join(format!(
+                        "kuku-wv2-{}-{}",
+                        std::process::id(),
+                        kuku_remote::now_epoch_ms()
+                    ));
+                    let _ = fs::create_dir_all(&ephemeral);
+                    let _ = PORTABLE_EPHEMERAL_WV2_DIR.set(ephemeral.clone());
+                    ephemeral
                 } else {
-                    "webview2-elevated"
+                    let folder_name = if is_crash_dialog {
+                        "webview2-crash-dialog"
+                    } else {
+                        "webview2-elevated"
+                    };
+                    let dir = boot_data_dir.join(folder_name);
+                    let _ = fs::create_dir_all(&dir);
+                    dir
                 };
-                let wv2_dir = boot_data_dir.join(folder_name);
-                let _ = fs::create_dir_all(&wv2_dir);
                 // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
                 unsafe {
                     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2_dir);
@@ -2370,7 +2411,7 @@ pub fn run() {
             if let Some(st) = app.try_state::<RemoteAppState>() {
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);
-                } else {
+                } else if kuku_remote::portable::portable_allow_host_mode() {
                     commands::try_auto_restore_agent_hosting(&st);
                 }
             }
@@ -2666,6 +2707,7 @@ pub fn run() {
             commands::set_agent_terminal_and_mcp_options,
             commands::host_power_control,
             commands::wake_remote_device,
+            commands::trigger_custom_power_webhook,
             commands::list_port_mapping_rules,
             commands::upsert_port_mapping_rule,
             commands::delete_port_mapping_rule,
@@ -2819,6 +2861,12 @@ pub fn run() {
             commands::report_hot_ui_boot_failure,
             commands::open_external_url,
             commands::fetch_official_announcements,
+            commands::get_piv_runtime_status,
+            commands::detect_piv_card,
+            commands::unlock_with_piv,
+            commands::lock_piv_session,
+            commands::provision_portable_usb,
+            commands::trigger_two_plane_sync,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
@@ -2890,6 +2938,10 @@ pub fn run() {
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
+            #[cfg(target_os = "windows")]
+            if let Some(ephemeral_dir) = PORTABLE_EPHEMERAL_WV2_DIR.get() {
+                let _ = fs::remove_dir_all(ephemeral_dir);
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);

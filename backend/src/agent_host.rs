@@ -154,6 +154,8 @@ pub struct PersistedHostSecuritySettings {
     pub external_wan_port: u16,
     #[serde(default)]
     pub enable_local_upnp: bool,
+    #[serde(default)]
+    pub require_piv_hardware_controller: bool,
 }
 
 impl Default for PersistedHostSecuritySettings {
@@ -186,6 +188,7 @@ impl Default for PersistedHostSecuritySettings {
             external_wan_host: None,
             external_wan_port: 0,
             enable_local_upnp: false,
+            require_piv_hardware_controller: false,
         }
     }
 }
@@ -428,6 +431,7 @@ pub struct LocalAgentHostBackend {
     external_wan_host: RwLock<Option<String>>,
     external_wan_port: AtomicU16,
     enable_local_upnp: AtomicBool,
+    require_piv_hardware_controller: AtomicBool,
     targets_policy_epoch: AtomicU64,
     host_identity_key: Option<HostIdentityKeypair>,
     pty_mgr: PtySessionManager,
@@ -436,6 +440,8 @@ pub struct LocalAgentHostBackend {
     session_kick_epoch: AtomicU64,
     kick_notify: Arc<tokio::sync::Notify>,
     kicked_client_cooldowns: Mutex<HashMap<String, u64>>,
+    targeted_kicked_sessions: RwLock<HashMap<String, (String, String)>>,
+    revoked_peer_devices: RwLock<HashMap<String, u64>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
     session_virtual_displays: RwLock<HashMap<String, Vec<String>>>,
     controller_connect_gen: AtomicU64,
@@ -676,6 +682,9 @@ impl LocalAgentHostBackend {
             allow_guest_power_control: AtomicBool::new(saved_sec.allow_guest_power_control),
             filesystem_scope: RwLock::new(initial_filesystem_scope),
             mcp_allowed: AtomicBool::new(saved_sec.mcp_allowed),
+            require_piv_hardware_controller: AtomicBool::new(
+                saved_sec.require_piv_hardware_controller,
+            ),
             mcp_allow_terminal_exec: AtomicBool::new(saved_sec.mcp_allow_terminal_exec),
             mcp_allow_file_read: AtomicBool::new(saved_sec.mcp_allow_file_read),
             mcp_allow_file_write: AtomicBool::new(saved_sec.mcp_allow_file_write),
@@ -698,6 +707,8 @@ impl LocalAgentHostBackend {
             session_kick_epoch: AtomicU64::new(0),
             kick_notify: Arc::new(tokio::sync::Notify::new()),
             kicked_client_cooldowns: Mutex::new(HashMap::new()),
+            targeted_kicked_sessions: RwLock::new(HashMap::new()),
+            revoked_peer_devices: RwLock::new(HashMap::new()),
             active_controllers: RwLock::new(Vec::new()),
             session_virtual_displays: RwLock::new(HashMap::new()),
             controller_connect_gen: AtomicU64::new(0),
@@ -1224,6 +1235,9 @@ impl LocalAgentHostBackend {
                 .and_then(|g| g.clone()),
             external_wan_port: self.external_wan_port.load(Ordering::SeqCst),
             enable_local_upnp: self.enable_local_upnp.load(Ordering::SeqCst),
+            require_piv_hardware_controller: self
+                .require_piv_hardware_controller
+                .load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
@@ -2250,6 +2264,147 @@ impl LocalAgentHostBackend {
     /// Evicts all currently connected remote controllers immediately via `SessionKicked` (so the
     /// controller stops auto-retrying cleanly) while keeping LAN & Cloud standby online for
     /// instant manual reconnection at any time.
+    /// Evicts active inbound sessions belonging to `revoked_device_id` / `revoked_pubkey_hex`,
+    /// revokes their local `trusted_controllers.json` enrollment, rotates reconnect tickets, and
+    /// records a revocation cutoff so stale 7-day `DeviceMeshLease` tokens cannot reconnect.
+    pub fn revoke_peer_controller(
+        &self,
+        revoked_device_id: &str,
+        revoked_pubkey_hex: Option<&str>,
+        reason: &str,
+        revoked_at_ms: u64,
+    ) {
+        let clean_did = revoked_device_id.trim();
+        let clean_pk = revoked_pubkey_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if clean_did.is_empty() && clean_pk.is_none() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let cutoff_ms = if revoked_at_ms > 0 { revoked_at_ms } else { now_ms };
+
+        let mut matched_sessions: Vec<String> = Vec::new();
+        let mut matched_pubkeys: Vec<String> = Vec::new();
+        let mut matched_cids: Vec<String> = Vec::new();
+        if let Ok(meta) = self.session_handoff_meta.read() {
+            for (sid, entry) in meta.iter() {
+                let entry_cid = entry.client_id.trim();
+                let entry_pk = entry
+                    .controller_pubkey_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let cid_hit = !clean_did.is_empty() && entry_cid == clean_did;
+                let pk_hit = clean_pk
+                    .as_ref()
+                    .is_some_and(|pk| entry_pk.as_ref() == Some(pk));
+                if cid_hit || pk_hit {
+                    matched_sessions.push(sid.clone());
+                    if !entry_cid.is_empty() && !matched_cids.iter().any(|c| c == entry_cid) {
+                        matched_cids.push(entry_cid.to_owned());
+                    }
+                    if let Some(epk) = entry_pk
+                        && !matched_pubkeys.iter().any(|p| p == &epk)
+                    {
+                        matched_pubkeys.push(epk);
+                    }
+                }
+            }
+        }
+        if !clean_did.is_empty() && !matched_cids.iter().any(|c| c == clean_did) {
+            matched_cids.push(clean_did.to_owned());
+        }
+        if let Some(ref pk) = clean_pk
+            && !matched_pubkeys.iter().any(|p| p == pk)
+        {
+            matched_pubkeys.push(pk.clone());
+        }
+
+        if let Ok(mut rev) = self.revoked_peer_devices.write() {
+            if rev.len() > 1024 {
+                let prune_before = now_ms.saturating_sub(7 * 86_400_000);
+                rev.retain(|_, &mut ts| ts > prune_before);
+            }
+            for cid in &matched_cids {
+                let entry = rev.entry(format!("cid:{cid}")).or_insert(0);
+                if cutoff_ms > *entry {
+                    *entry = cutoff_ms;
+                }
+            }
+            for pk in &matched_pubkeys {
+                let entry = rev.entry(format!("pk:{pk}")).or_insert(0);
+                if cutoff_ms > *entry {
+                    *entry = cutoff_ms;
+                }
+            }
+        }
+
+        for cid in &matched_cids {
+            let _ = self.trusted_controllers.revoke(cid, now_ms);
+        }
+        for pk in &matched_pubkeys {
+            let _ = self.trusted_controllers.revoke(pk, now_ms);
+        }
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+
+        if !matched_sessions.is_empty() {
+            let expire_at = now_ms.saturating_add(KICKED_RECONNECT_COOLDOWN_MS);
+            if let Ok(mut cd) = self.kicked_client_cooldowns.lock() {
+                cd.retain(|_, &mut exp| exp > now_ms);
+                for cid in &matched_cids {
+                    cd.insert(format!("cid:{cid}"), expire_at);
+                }
+                for pk in &matched_pubkeys {
+                    cd.insert(format!("pk:{pk}"), expire_at);
+                }
+            }
+            if let Ok(mut tk) = self.targeted_kicked_sessions.write() {
+                let msg = (
+                    "device_revoked_remotely".to_owned(),
+                    "该控制端设备已被移出账号，远程控制已立即中断".to_owned(),
+                );
+                for sid in &matched_sessions {
+                    tk.insert(sid.clone(), msg.clone());
+                }
+            }
+            if let Ok(mut pend) = self.pending_handoffs.write() {
+                for sid in &matched_sessions {
+                    pend.remove(sid);
+                }
+            }
+            if let Ok(mut armed) = self.armed_handoff_tokens.lock() {
+                armed.retain(|a| {
+                    !matched_cids.iter().any(|c| c == a.client_id.trim())
+                        && !a
+                            .controller_pubkey_hex
+                            .as_deref()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .is_some_and(|pk| matched_pubkeys.iter().any(|m| m == &pk))
+                });
+            }
+            self.kick_notify.notify_waiters();
+        }
+
+        self.record_local_audit(
+            "peer_device_revoked",
+            if clean_did.is_empty() {
+                clean_pk.as_deref().unwrap_or("unknown")
+            } else {
+                clean_did
+            },
+            Some(&format!(
+                "reason={reason} kicked_sessions={} revoked_pubkeys={}",
+                matched_sessions.len(),
+                matched_pubkeys.len()
+            )),
+        );
+        self.notify_guard_ui_changed();
+    }
+
     pub fn disconnect_active_controllers(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
         let now_ms = now_epoch_ms();
@@ -3193,6 +3348,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         kuku_remote::trusted_cloud_authority_pubkey()
     }
 
+    fn requires_piv_hardware_controller(&self) -> bool {
+        self.require_piv_hardware_controller.load(Ordering::SeqCst)
+    }
+
     fn requires_verification_for(
         &self,
         verified_client_account_uid: Option<&str>,
@@ -3465,6 +3624,61 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             "kicked_by_host_user".into(),
             "被控端用户已主动断开本次远程连接".into(),
         )
+    }
+
+    fn session_kick_reason_for(&self, session_id: &str) -> Option<(String, String)> {
+        self.targeted_kicked_sessions
+            .read()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())
+    }
+
+    fn on_peer_device_revoked(
+        &self,
+        revoked_device_id: &str,
+        revoked_pubkey_hex: Option<&str>,
+        reason: &str,
+        revoked_at_ms: u64,
+    ) {
+        self.revoke_peer_controller(revoked_device_id, revoked_pubkey_hex, reason, revoked_at_ms);
+    }
+
+    fn is_peer_lease_revoked(
+        &self,
+        client_id: &str,
+        controller_pubkey_hex: Option<&str>,
+        lease_issued_at_ms: u64,
+    ) -> bool {
+        let clean_cid = client_id.trim();
+        let clean_pk = controller_pubkey_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let Ok(mut rev) = self.revoked_peer_devices.write() else {
+            return false;
+        };
+        if rev.is_empty() {
+            return false;
+        }
+        let cid_key = (!clean_cid.is_empty()).then(|| format!("cid:{clean_cid}"));
+        let pk_key = clean_pk.map(|pk| format!("pk:{pk}"));
+        let mut stale_keys: Vec<String> = Vec::new();
+        let mut blocked = false;
+        for key in cid_key.iter().chain(pk_key.iter()) {
+            if let Some(&cut_ms) = rev.get(key) {
+                if cut_ms >= lease_issued_at_ms {
+                    blocked = true;
+                } else {
+                    stale_keys.push(key.clone());
+                }
+            }
+        }
+        if !blocked {
+            for k in stale_keys {
+                rev.remove(&k);
+            }
+        }
+        blocked
     }
 
     fn check_client_connection_allowed(
@@ -3840,6 +4054,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let gen_snapshot = self.controller_connect_gen.load(Ordering::Acquire);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.remove(session_id);
+        }
+        if let Ok(mut tk) = self.targeted_kicked_sessions.write() {
+            tk.remove(session_id);
         }
         if let Ok(mut pend) = self.pending_handoffs.write() {
             pend.remove(session_id);
@@ -10078,6 +10295,83 @@ mod tests {
             assert!(!mcp.allow_screen_capture);
             assert!(!backend.has_native_h264_ring(&targets[0].id));
         }
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn peer_device_revoked_kicks_only_target_revokes_trust_and_blocks_stale_lease() {
+        let staging = temp_staging_dir("peer-revoked");
+        let backend = LocalAgentHostBackend::new(
+            "host-peer-revoke".into(),
+            "Peer Revoke Host".into(),
+            "windows".into(),
+            staging.clone(),
+            Some("user-1".into()),
+        );
+        let pk_web = "aa".repeat(32);
+        let pk_mob = "bb".repeat(32);
+
+        assert!(
+            backend
+                .enroll_trusted_controller("web-1", &pk_web, "KuKu Web", "web")
+                .is_some()
+        );
+        assert!(
+            backend
+                .enroll_trusted_controller("mob-1", &pk_mob, "KuKu Mobile", "android")
+                .is_some()
+        );
+        backend.update_controller_session_state(
+            "sess-web",
+            Some("web-1"),
+            Some(&pk_web),
+            Some("user-1"),
+            None,
+            None,
+            None,
+            None,
+        );
+        backend.update_controller_session_state(
+            "sess-mob",
+            Some("mob-1"),
+            Some(&pk_mob),
+            Some("user-1"),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let revoked_at = now_epoch_ms();
+        backend.on_peer_device_revoked("web-1", Some(&pk_web), "signed_out_remotely", revoked_at);
+
+        let web_kick = backend.session_kick_reason_for("sess-web");
+        assert!(
+            matches!(web_kick, Some((ref code, _)) if code == "device_revoked_remotely"),
+            "revoked controller session must be marked for targeted SessionKicked"
+        );
+        assert!(
+            backend.session_kick_reason_for("sess-mob").is_none(),
+            "non-revoked peer session must remain untouched"
+        );
+
+        let trusted = backend.list_trusted_controllers();
+        assert_eq!(trusted.len(), 1);
+        assert_eq!(trusted[0].pubkey_hex, pk_mob);
+
+        assert!(
+            backend.is_peer_lease_revoked("web-1", Some(&pk_web), revoked_at.saturating_sub(1_000)),
+            "stale DeviceMeshLease issued before revocation must be rejected"
+        );
+        assert!(
+            !backend.is_peer_lease_revoked("web-1", Some(&pk_web), revoked_at.saturating_add(1_000)),
+            "fresh DeviceMeshLease issued after re-login must be accepted and clear tombstone"
+        );
+        assert!(
+            !backend.is_peer_lease_revoked("web-1", Some(&pk_web), revoked_at.saturating_sub(1_000)),
+            "tombstone should have been cleared once newer lease succeeded"
+        );
+
         let _ = fs::remove_dir_all(&staging);
     }
 }

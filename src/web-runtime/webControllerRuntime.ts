@@ -445,6 +445,39 @@ function httpToWsOrigin(httpOrigin: string): string {
   return httpOrigin;
 }
 
+class CloudHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message || `HTTP ${status}`);
+    this.name = "CloudHttpError";
+    this.status = status;
+  }
+}
+
+function isAuthRevokedHttpError(err: unknown): boolean {
+  if (!(err instanceof CloudHttpError)) return false;
+  if (err.status === 401) return true;
+  if (err.status === 403) {
+    return /device not registered|revoked|not active|unauthorized/i.test(err.message);
+  }
+  return false;
+}
+
+function forceSignOutWebSession(reason: string): void {
+  const hadSession = Boolean(loadWebAuthSession()?.access_token);
+  saveWebAuthSession(null);
+  cachedMeshNodes = [];
+  cachedOfficialRelayNodes = [];
+  teardownSignalSocket();
+  if (transportWorker !== null) {
+    void callWorker("disconnect_all", {}).catch(() => {});
+  }
+  emitWebHostEvent("cloud-nodes-updated", []);
+  if (hadSession) {
+    emitWebHostEvent("account-remotely-signed-out", { by: reason });
+  }
+}
+
 async function cloudFetchJson<T>(
   url: string,
   init: RequestInit = {},
@@ -474,7 +507,7 @@ async function cloudFetchJson<T>(
     } catch {
       errText = resp.statusText;
     }
-    throw new Error(errText || `HTTP ${resp.status}`);
+    throw new CloudHttpError(resp.status, errText || `HTTP ${resp.status}`);
   }
   lastSuccessfulCloudHttpAtMs = Date.now();
   return (await resp.json()) as T;
@@ -635,11 +668,12 @@ function ensureSignalSocketConnected(): void {
       } else if (t === "remote_account_sign_out") {
         const targetDevId = String(p.target_device_id ?? "");
         if (!targetDevId || targetDevId === dev.device_id) {
-          saveWebAuthSession(null);
-          teardownSignalSocket();
-          emitWebHostEvent("account-remotely-signed-out", {
-            by: String(p.reason ?? "remote"),
-          });
+          forceSignOutWebSession(String(p.reason ?? "remote"));
+        }
+      } else if (t === "error") {
+        const errCode = String(p.code ?? "");
+        if (errCode === "unauthorized" || errCode === "register_denied") {
+          forceSignOutWebSession(errCode);
         }
       } else if (t === "krp_extension" && p.schema === "kuku.feedback.updated.v1") {
         emitWebHostEvent("feedback-updated", p.payload ?? {});
@@ -957,6 +991,10 @@ async function notifySelfHostedRelayBridge(
     );
     return true;
   } catch (err) {
+    if (isAuthRevokedHttpError(err)) {
+      forceSignOutWebSession("unauthorized");
+      throw err;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     if (isDeterministicBridgeRejectionError(errMsg)) {
       throw err;
@@ -1053,6 +1091,7 @@ async function openRelayConnectedSession(
         pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
         clientName: dev.device_name,
         clientPlatform: "web",
+        controllerDeviceId: dev.device_id,
         securityPin,
         accountToken: null,
         accountUserId: sess.user_id,
@@ -1162,6 +1201,7 @@ async function openRelayConnectedSession(
       pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
       clientName: dev.device_name,
       clientPlatform: "web",
+      controllerDeviceId: dev.device_id,
       securityPin,
       accountToken: null,
       accountUserId: sess.user_id,
@@ -1186,6 +1226,10 @@ async function openRelayConnectedSession(
     try {
       connected = await dialCloudRelayAttempt(false, "auto");
     } catch (firstErr) {
+      if (isAuthRevokedHttpError(firstErr)) {
+        forceSignOutWebSession("unauthorized");
+        throw firstErr;
+      }
       const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       const isAuthOrPolicyReject =
         /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|target_hosting_disabled|target_offline_signaling/i.test(
@@ -1600,7 +1644,11 @@ export async function webInvoke<T>(
       }
       saveWebAuthSession(null);
       cachedMeshNodes = [];
+      cachedOfficialRelayNodes = [];
       teardownSignalSocket();
+      if (transportWorker !== null) {
+        await callWorker("disconnect_all", {}).catch(() => {});
+      }
       return buildAccountSessionView(null) as unknown as T;
     }
 
@@ -1627,6 +1675,10 @@ export async function webInvoke<T>(
             cur.temp_idle_timeout_mins
           ) as unknown as T;
         } catch (err) {
+          if (isAuthRevokedHttpError(err)) {
+            forceSignOutWebSession("unauthorized");
+            return buildAccountSessionView(null, String(err)) as unknown as T;
+          }
           return buildAccountSessionView(cur, String(err)) as unknown as T;
         }
       }
@@ -1636,6 +1688,7 @@ export async function webInvoke<T>(
     case "refresh_cloud_policy": {
       const cur = loadWebAuthSession();
       if (!cur?.access_token) return buildAccountSessionView(null) as unknown as T;
+      const dev = getOrCreateWebDeviceIdentity();
       try {
         const res = await cloudFetchJson<{
           display_name?: string;
@@ -1643,7 +1696,11 @@ export async function webInvoke<T>(
           client_prefs_json?: string;
           policy: EntitlementPolicy;
           lease: Record<string, unknown>;
-        }>(`${cur.cloud_base_url}/v1/mesh/policy`, {}, cur.access_token);
+        }>(
+          `${cur.cloud_base_url}/v1/mesh/policy?device_id=${encodeURIComponent(dev.device_id)}`,
+          {},
+          cur.access_token
+        );
         cur.policy = res.policy ?? cur.policy;
         cur.lease = res.lease ?? cur.lease;
         if (res.display_name) cur.display_name = res.display_name;
@@ -1652,6 +1709,10 @@ export async function webInvoke<T>(
         saveWebAuthSession(cur);
         return buildAccountSessionView(cur) as unknown as T;
       } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+          return buildAccountSessionView(null, String(err)) as unknown as T;
+        }
         return buildAccountSessionView(cur, String(err)) as unknown as T;
       }
     }
@@ -1743,7 +1804,12 @@ export async function webInvoke<T>(
         cur.access_token
       );
       saveWebAuthSession(null);
+      cachedMeshNodes = [];
+      cachedOfficialRelayNodes = [];
       teardownSignalSocket();
+      if (transportWorker !== null) {
+        await callWorker("disconnect_all", {}).catch(() => {});
+      }
       return buildAccountSessionView(null) as unknown as T;
     }
 
@@ -2050,6 +2116,22 @@ export async function webInvoke<T>(
             : undefined,
         relay_disable_dscp:
           typeof args.relayDisableDscp === "boolean" ? args.relayDisableDscp : undefined,
+        direct_encryption_mode:
+          args.directEncryptionMode === "full" ||
+          args.directEncryptionMode === "weak" ||
+          args.directEncryptionMode === "none"
+            ? args.directEncryptionMode
+            : undefined,
+        allow_wan_p2p_unencrypted:
+          typeof args.allowWanP2pUnencrypted === "boolean"
+            ? args.allowWanP2pUnencrypted
+            : undefined,
+        host_min_direct_encryption_mode:
+          args.hostMinDirectEncryptionMode === "full" ||
+          args.hostMinDirectEncryptionMode === "weak" ||
+          args.hostMinDirectEncryptionMode === "none"
+            ? args.hostMinDirectEncryptionMode
+            : undefined,
       });
       emitWebHostEvent("kuku-ui-preferences-updated", updated);
       return updated as unknown as T;
@@ -2089,7 +2171,11 @@ export async function webInvoke<T>(
         const filtered = nodes.filter((n) => n.device_id !== dev.device_id);
         cachedMeshNodes = filtered;
         return filtered as unknown as T;
-      } catch {
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+          return [] as unknown as T;
+        }
         return cachedMeshNodes as unknown as T;
       }
     }
@@ -2103,7 +2189,11 @@ export async function webInvoke<T>(
           cur.access_token
         );
         return filtered as unknown as T;
-      } catch {
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+          return [] as unknown as T;
+        }
         return cachedOfficialRelayNodes as unknown as T;
       }
     }
@@ -2136,14 +2226,21 @@ export async function webInvoke<T>(
       const cur = loadWebAuthSession();
       if (!cur?.access_token) throw new Error("unauthorized");
       const targetDeviceId = String(args.targetDeviceId ?? "");
-      await cloudFetchJson(
-        `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/signout`,
-        {
-          method: "POST",
-          body: JSON.stringify({ caller_platform: "web" }),
-        },
-        cur.access_token
-      );
+      try {
+        await cloudFetchJson(
+          `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/signout`,
+          {
+            method: "POST",
+            body: JSON.stringify({ caller_platform: "web" }),
+          },
+          cur.access_token
+        );
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+        }
+        throw err;
+      }
       cachedMeshNodes = cachedMeshNodes.filter((n) => n.device_id !== targetDeviceId);
       return undefined as unknown as T;
     }
@@ -2468,6 +2565,7 @@ export async function webInvoke<T>(
         pinnedHostPubkeyHex: null,
         clientName: dev.device_name,
         clientPlatform: "web",
+        controllerDeviceId: dev.device_id,
         securityPin,
         accountToken: null,
         accountUserId: sess?.user_id ?? null,
@@ -2559,6 +2657,7 @@ export async function webInvoke<T>(
         pinnedHostPubkeyHex: null,
         clientName: dev.device_name,
         clientPlatform: "web",
+        controllerDeviceId: dev.device_id,
         securityPin,
         accountToken: sess?.access_token ?? null,
         accountUserId: sess?.user_id ?? null,

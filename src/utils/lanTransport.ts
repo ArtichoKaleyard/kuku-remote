@@ -1,6 +1,7 @@
 import type {
   ActiveControllerSessionView,
   ConnectedHostView,
+  DirectCipherMode,
   TransportPathKind,
 } from "../types/remote";
 
@@ -305,67 +306,119 @@ function directNetworkLabel(
   }
 }
 
+function formatEncryptionSuffix(
+  t: TranslateFn,
+  tier: TransportTier,
+  mode?: DirectCipherMode | null
+): { short: string; tooltip: string } | null {
+  if (!mode) return null;
+  // Relay sessions are unconditionally locked to Full E2EE regardless of any field value.
+  const effective: DirectCipherMode = tier === "relay" ? "full" : mode;
+  switch (effective) {
+    case "weak":
+      return {
+        short: t("stage.encWeakShort"),
+        tooltip: t("stage.encWeakTooltip"),
+      };
+    case "none":
+      return {
+        short: t("stage.encNoneShort"),
+        tooltip: t("stage.encNoneTooltip"),
+      };
+    case "full":
+      return {
+        short: t("stage.encFullShort"),
+        tooltip:
+          tier === "relay"
+            ? t("stage.encFullRelayForcedTooltip")
+            : t("stage.encFullTooltip"),
+      };
+  }
+}
+
 export function resolveStageTransportBadge(
   t: TranslateFn,
-  host: Pick<ConnectedHostView, "addr" | "host_name" | "transport_kind" | "is_lan" | "direct_network">,
+  host: Pick<
+    ConnectedHostView,
+    | "addr"
+    | "host_name"
+    | "transport_kind"
+    | "is_lan"
+    | "direct_network"
+    | "effective_encryption_mode"
+  >,
   udpFastActive: boolean
 ): { label: string; tooltip: string; tone: "lan" | "p2p" | "udp" | "relay" } {
   const cleanAddr = formatCleanPeerAddr(host.addr) || host.addr || host.host_name;
   const tier = resolveHostTransportTier(host);
+  const enc = formatEncryptionSuffix(t, tier, host.effective_encryption_mode);
+  const withEnc = (base: {
+    label: string;
+    tooltip: string;
+    tone: "lan" | "p2p" | "udp" | "relay";
+  }) =>
+    enc
+      ? {
+          label: `${base.label} · ${enc.short}`,
+          tooltip: `${base.tooltip} · ${enc.tooltip}`,
+          tone: base.tone,
+        }
+      : base;
+
   const path = directNetworkLabel(t, host);
   if (path) {
-    return {
+    return withEnc({
       label: udpFastActive ? `${path} · UDP` : path,
       tooltip: udpFastActive
         ? t("stage.transportTooltipDirectUdp", { path, addr: cleanAddr })
         : t("stage.transportTooltipDirect", { path, addr: cleanAddr }),
       tone: tier,
-    };
+    });
   }
 
   if (tier === "lan") {
-    return {
+    return withEnc({
       label: udpFastActive ? t("stage.badgeLanUdp") : t("stage.badgeLanDirect"),
       tooltip: udpFastActive
         ? t("stage.transportTooltipLanUdp", { addr: cleanAddr })
         : t("stage.transportTooltipLan", { addr: cleanAddr }),
       tone: "lan",
-    };
+    });
   }
 
   if (tier === "p2p") {
-    return {
+    return withEnc({
       label: udpFastActive ? t("stage.badgeP2pUdp") : t("stage.badgeP2pDirect"),
       tooltip: udpFastActive
         ? t("stage.transportTooltipUdp", { addr: cleanAddr })
         : t("stage.transportTooltipP2p", { addr: cleanAddr }),
       tone: "p2p",
-    };
+    });
   }
 
   const isSelfRelay = host.transport_kind === "self_hosted_relay";
   if (isSelfRelay) {
-    return {
+    return withEnc({
       label: udpFastActive ? t("stage.badgeSelfRelayUdp") : t("stage.badgeSelfRelay"),
       tooltip: udpFastActive
         ? t("stage.transportTooltipSelfRelayUdp")
         : t("stage.transportTooltipSelfRelay"),
       tone: "relay",
-    };
+    });
   }
 
   if (udpFastActive) {
-    return {
+    return withEnc({
       label: t("stage.badgeRelayUdp"),
       tooltip: t("stage.transportTooltipRelayUdp"),
       tone: "relay",
-    };
+    });
   }
-  return {
+  return withEnc({
     label: t("stage.badgeRelay"),
     tooltip: t("stage.transportTooltipOfficialRelay"),
     tone: "relay",
-  };
+  });
 }
 
 export function formatStageConnectionMode(

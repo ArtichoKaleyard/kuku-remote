@@ -130,41 +130,40 @@ pub struct SavedHostBookmark {
     pub host_identity_pubkey_hex: Option<String>,
 }
 
-/// Resolves the canonical `KuKu Remote` local data directory across macOS, Windows, and Linux:
-/// 1. `KUKU_REMOTE_DATA_DIR` environment override (if non-empty)
-/// 2. macOS: `$HOME/Library/Application Support/com.kukuvm.remote`
-/// 3. Windows: `%APPDATA%\KuKuRemote` (fallback `%LOCALAPPDATA%\KuKuRemote` -> `%USERPROFILE%\KuKuRemote`)
-/// 4. Linux / Unix: `$HOME/.config/kuku-remote`
+/// Resolves the canonical `KuKu Remote` local data directory across macOS, Windows, and Linux,
+/// honoring USB Portable Mode discovery (`docs/22` §3.1) before standard OS directories.
 pub fn resolve_remote_data_dir() -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("KUKU_REMOTE_DATA_DIR") {
-        let p = PathBuf::from(override_dir);
-        if !p.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(&p);
-            return p;
-        }
+    crate::portable::resolve_remote_data_dir()
+}
+
+/// Best-effort page-locking for sensitive RAM buffers (`VMK`, `SyncDEK`, `access_token`).
+pub fn mlock_bytes(buf: &[u8]) {
+    if buf.is_empty() {
+        return;
     }
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("LOCALAPPDATA"))
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    };
-    let dir = if cfg!(target_os = "macos") {
-        base.join("Library/Application Support/com.kukuvm.remote")
-    } else if cfg!(target_os = "windows") {
-        base.join("KuKuRemote")
-    } else {
-        base.join(".config/kuku-remote")
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::mlock(buf.as_ptr().cast::<libc::c_void>(), buf.len());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = buf;
+    }
+}
+
+/// Releases a prior best-effort page lock before dropping/zeroizing.
+pub fn munlock_bytes(buf: &[u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::munlock(buf.as_ptr().cast::<libc::c_void>(), buf.len());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = buf;
+    }
 }
 
 fn master_key_path(data_dir: &Path) -> PathBuf {
@@ -182,6 +181,9 @@ fn set_owner_only_perms(_path: &Path) {}
 
 /// Writes `bytes` atomically to `path` via a sibling temp file + rename, applying `0600` on Unix.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if crate::portable::is_read_only_portable() {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create parent directory {}: {e}", parent.display()))?;

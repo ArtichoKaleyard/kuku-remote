@@ -423,5 +423,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 }
             });
         });
+
+        crate::ui_piv::render_piv_portable_panel(state, ui);
     });
 }

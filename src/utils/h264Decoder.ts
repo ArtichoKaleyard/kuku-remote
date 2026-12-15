@@ -21,10 +21,12 @@ export interface H264CodecSupport {
 }
 
 let cachedCodecProbe: Promise<H264CodecSupport | null> | null = null;
+let earlyNonHwProbeRetried = false;
 
 export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
   if (cachedCodecProbe) return cachedCodecProbe;
-  cachedCodecProbe = (async () => {
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 9999;
+  const probePromise = (async (): Promise<H264CodecSupport | null> => {
     if (
       typeof window === "undefined" ||
       typeof VideoDecoder === "undefined" ||
@@ -99,7 +101,21 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
       ? { codec: hevcCodec, hardwareAcceleration: "prefer-hardware", hevcCodec }
       : null;
   })();
-  return cachedCodecProbe;
+  const wrappedProbe = probePromise.then((res) => {
+    if (
+      !earlyNonHwProbeRetried &&
+      startedAt < 4000 &&
+      (!res || res.hardwareAcceleration !== "prefer-hardware")
+    ) {
+      earlyNonHwProbeRetried = true;
+      if (cachedCodecProbe === wrappedProbe) {
+        cachedCodecProbe = null;
+      }
+    }
+    return res;
+  });
+  cachedCodecProbe = wrappedProbe;
+  return wrappedProbe;
 }
 
 function hexByte(b: number): string {
@@ -786,6 +802,8 @@ export class HardwareH264StreamDecoder {
   private fallbackCodec: string;
   private hevcFallbackCodec: string | null;
   private hardwareAcceleration: HardwareAcceleration;
+  private readonly initialHardwareAcceleration: HardwareAcceleration;
+  private swFallbackPixels = 0;
   private decoder: VideoDecoder | null = null;
   private configuredW = 0;
   private configuredH = 0;
@@ -874,6 +892,7 @@ export class HardwareH264StreamDecoder {
     this.cachedCodec = codec;
     this.cachedHevcCodec = hevcFallbackCodec || "hvc1.1.6.L120.B0";
     this.hardwareAcceleration = hardwareAcceleration;
+    this.initialHardwareAcceleration = hardwareAcceleration;
     this.onFrame = onFrame;
     this.onNeedKeyframe = onNeedKeyframe;
     this.onFatalFallback = onFatalFallback;
@@ -906,6 +925,37 @@ export class HardwareH264StreamDecoder {
     }
   }
 
+  private handleH264DecoderError(w: number, h: number, closeFirst: boolean): boolean {
+    this.errorCount++;
+    if (closeFirst) {
+      this.closeDecoder();
+    }
+    this.waitingForKey = true;
+    if (this.errorCount >= 2 && this.hardwareAcceleration !== "prefer-software") {
+      const prevAccel = this.hardwareAcceleration;
+      this.hardwareAcceleration = "prefer-software";
+      this.swFallbackPixels = Math.max(this.swFallbackPixels, Math.max(1, w) * Math.max(1, h));
+      logDiag(
+        "warn",
+        "video.decoder",
+        `H264 switching from ${prevAccel} to prefer-software after ${this.errorCount} errors (${w}x${h})`
+      );
+    }
+    if (!this.hasDecodedAnyFrame) {
+      if (!this.useAnnexBFallback && this.errorCount === 4) {
+        this.useAnnexBFallback = true;
+      } else if (this.errorCount >= 10) {
+        this.onFatalFallback();
+        return true;
+      }
+    } else if (this.errorCount > 6) {
+      // Once H.264 has decoded frames on this device, NEVER downgrade mid-session
+      // to software RGB565 on poor networks — hold the last crisp frame and wait for next IDR!
+      this.errorCount = 6;
+    }
+    return false;
+  }
+
   private ensureDecoder(
     w: number,
     h: number,
@@ -914,6 +964,22 @@ export class HardwareH264StreamDecoder {
     isHevc: boolean
   ): boolean {
     if (this.disposed) return false;
+    if (
+      !isHevc &&
+      this.hardwareAcceleration === "prefer-software" &&
+      this.initialHardwareAcceleration !== "prefer-software" &&
+      this.swFallbackPixels > 1920 * 1200 &&
+      w * h <= 1920 * 1200
+    ) {
+      this.hardwareAcceleration = this.initialHardwareAcceleration;
+      this.errorCount = 0;
+      this.swFallbackPixels = 0;
+      logDiag(
+        "info",
+        "video.decoder",
+        `H264 restoring ${this.initialHardwareAcceleration} mode after resolution drop (${w}x${h})`
+      );
+    }
     const sameDesc =
       description === null
         ? this.activeAvcC === null
@@ -1004,22 +1070,8 @@ export class HardwareH264StreamDecoder {
             this.requestKeyframeThrottled();
             return;
           }
-          this.errorCount++;
-          this.closeDecoder();
-          this.waitingForKey = true;
-          if (!this.hasDecodedAnyFrame) {
-            if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-              this.hardwareAcceleration = "no-preference";
-            } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-              this.useAnnexBFallback = true;
-            } else if (this.errorCount >= 10) {
-              this.onFatalFallback();
-              return;
-            }
-          } else if (this.errorCount > 6) {
-            // Once hardware H.264 has decoded frames on this device, NEVER downgrade mid-session
-            // to software RGB565 on poor networks — hold the last crisp frame and wait for next IDR!
-            this.errorCount = 6;
+          if (this.handleH264DecoderError(cfgW, cfgH, true)) {
+            return;
           }
           this.requestKeyframeThrottled();
         },
@@ -1048,6 +1100,8 @@ export class HardwareH264StreamDecoder {
       const accelAttempts: HardwareAcceleration[] =
         this.hardwareAcceleration === "prefer-hardware"
           ? ["prefer-hardware", "no-preference"]
+          : this.hardwareAcceleration === "prefer-software"
+          ? ["prefer-software", "no-preference"]
           : [this.hardwareAcceleration];
       let configured = false;
       let chosenCodec = codec;
@@ -1109,19 +1163,8 @@ export class HardwareH264StreamDecoder {
         this.requestKeyframeThrottled();
         return false;
       }
-      this.errorCount++;
-      this.waitingForKey = true;
-      if (!this.hasDecodedAnyFrame) {
-        if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-          this.hardwareAcceleration = "no-preference";
-        } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-          this.useAnnexBFallback = true;
-        } else if (this.errorCount >= 10) {
-          this.onFatalFallback();
-          return false;
-        }
-      } else if (this.errorCount > 6) {
-        this.errorCount = 6;
+      if (this.handleH264DecoderError(w, h, false)) {
+        return false;
       }
       this.requestKeyframeThrottled();
       return false;
@@ -1460,20 +1503,8 @@ export class HardwareH264StreamDecoder {
         this.requestKeyframeThrottled();
         return true;
       }
-      this.errorCount++;
-      this.closeDecoder();
-      this.waitingForKey = true;
-      if (!this.hasDecodedAnyFrame) {
-        if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-          this.hardwareAcceleration = "no-preference";
-        } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-          this.useAnnexBFallback = true;
-        } else if (this.errorCount >= 10) {
-          this.onFatalFallback();
-          return true;
-        }
-      } else if (this.errorCount > 6) {
-        this.errorCount = 6;
+      if (this.handleH264DecoderError(w, h, true)) {
+        return true;
       }
       this.requestKeyframeThrottled();
     }

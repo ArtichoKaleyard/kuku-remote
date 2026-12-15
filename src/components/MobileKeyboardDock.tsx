@@ -467,6 +467,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   onSetModifiersRef.current = onSetModifiers;
   const onHoldHidKeyRef = useRef(onHoldHidKey);
   onHoldHidKeyRef.current = onHoldHidKey;
+  const triggerKeyPressRef = useRef<(usage: number) => void>(() => {});
 
   const stopKeyRepeat = useCallback(() => {
     if (repeatDelayTimerRef.current) {
@@ -800,7 +801,6 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       }
     }
   };
-  const triggerKeyPressRef = useRef(triggerKeyPress);
   triggerKeyPressRef.current = triggerKeyPress;
 
   const toggleImeQuickModifier = (bit: number) => {

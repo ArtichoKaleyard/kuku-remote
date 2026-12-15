@@ -517,5 +517,80 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 }
             });
         });
+
+        // Card 4: Direct LAN / P2P Encryption Tier (Relays always locked to Full E2EE)
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::ShieldCheck)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.heading(lang.pick(
+                        "局域网与 P2P 直连加密策略（中继强制完全加密）",
+                        "LAN & P2P Direct Encryption (Relay Locked to Full E2EE)",
+                    ));
+                });
+                ui.text(lang.pick(
+                    "控制指令、键鼠、终端与端口映射始终保持完全加密；弱加密与不加密仅卸载音视频与大文件块以提升吞吐与帧率。所有中继连接无条件强制完全加密。",
+                    "Control, input, PTY, and port mapping always use Full AEAD; Light/Unencrypted offload bulk media & file chunks on direct links only. Relays enforce Full E2EE.",
+                ))
+                .text_sm()
+                .muted();
+
+                let mut next_mode: Option<&'static str> = None;
+                ui.row().gap(8).flex_wrap().children(|ui| {
+                    for (code, zh, en) in [
+                        ("weak", "弱加密（默认推荐）", "Light Enc (Default)"),
+                        ("none", "不加密（默认仅局域网）", "Unencrypted (LAN Default)"),
+                        ("full", "完全加密", "Full E2EE"),
+                    ] {
+                        let active = state.direct_encryption_mode == code;
+                        let btn = if active {
+                            ui.button(lang.pick(zh, en)).primary().small()
+                        } else {
+                            ui.button(lang.pick(zh, en)).outline().small()
+                        };
+                        if btn.clicked() && !active {
+                            next_mode = Some(code);
+                        }
+                    }
+                });
+                if let Some(chosen) = next_mode {
+                    state.direct_encryption_mode = chosen.to_owned();
+                    ops::sync_ui_preferences_patch(
+                        kuku_remote_backend::UiPreferencesPatch {
+                            direct_encryption_mode: Some(chosen),
+                            ..Default::default()
+                        },
+                        &backend,
+                    );
+                    state.toast(
+                        lang.pick("直连加密档位已保存", "Direct encryption tier saved"),
+                        false,
+                    );
+                }
+
+                if state.direct_encryption_mode == "none"
+                    && ui
+                        .switch(
+                            &mut state.allow_wan_p2p_unencrypted_toggle,
+                            lang.pick(
+                                "允许跨公网 P2P 直连也使用不加密（关闭时公网 P2P 自动保底弱加密）",
+                                "Allow unencrypted on public WAN P2P (off = floor at Light Enc on WAN)",
+                            ),
+                        )
+                        .changed()
+                {
+                    let allow_wan = state.allow_wan_p2p_unencrypted_toggle;
+                    ops::sync_ui_preferences_patch(
+                        kuku_remote_backend::UiPreferencesPatch {
+                            allow_wan_p2p_unencrypted: Some(allow_wan),
+                            ..Default::default()
+                        },
+                        &backend,
+                    );
+                }
+            });
+        });
     });
 }

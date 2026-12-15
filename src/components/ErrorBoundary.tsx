@@ -3,6 +3,7 @@ import { CircleAlert, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { reportHotUiBootFailure } from "../api/remote";
+import { logDiag } from "../utils/diagLogger";
 import enMessages from "../i18n/locales/en-US.json";
 import zhMessages from "../i18n/locales/zh-CN.json";
 
@@ -27,7 +28,16 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  override componentDidCatch(error: Error): void {
+  override componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
+    const errMsg = error?.message || String(error) || "render_crash";
+    const stackSnippet = (errorInfo?.componentStack || "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(" <- ");
+    logDiag("error", "react.error", stackSnippet ? `${errMsg} | ${stackSnippet}` : errMsg);
+
     if (
       typeof window !== "undefined" &&
       window.__KUKU_ACTIVE_HOT_UI_VERSION__ &&
@@ -37,7 +47,7 @@ export class ErrorBoundary extends React.Component<
       window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
       void reportHotUiBootFailure(
         window.__KUKU_ACTIVE_HOT_UI_VERSION__,
-        error?.message || String(error) || "render_crash"
+        errMsg
       ).finally(() => {
         window.location.reload();
       });

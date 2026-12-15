@@ -902,6 +902,17 @@ fn render_hud_bar(
                 _ => session.transport_label(),
             };
             ui.badge(transport).success();
+            match session.client.effective_encryption_mode {
+                kuku_proto::DirectCipherMode::Full => {
+                    ui.badge(lang.pick("完全加密", "Full E2EE")).primary();
+                }
+                kuku_proto::DirectCipherMode::Weak => {
+                    ui.badge(lang.pick("弱加密", "Light Enc"));
+                }
+                kuku_proto::DirectCipherMode::None => {
+                    ui.badge(lang.pick("不加密", "Unencrypted")).warning();
+                }
+            }
             ui.text(format!(
                 "{} [{}] · {} ms",
                 session.host_name, session.host_platform, rtt

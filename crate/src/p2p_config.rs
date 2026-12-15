@@ -55,7 +55,7 @@ impl RelayTransportMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalNetworkTransportConfig {
     /// Custom local TCP + UDP KRP listen port (`0` = default `17582`).
     pub custom_p2p_port: u16,
@@ -71,6 +71,32 @@ pub struct LocalNetworkTransportConfig {
     pub relay_transport_mode: RelayTransportMode,
     /// Skip `IP_TOS = 0x88` (DSCP AF41) marking when ISPs throttle non-default TOS traffic.
     pub relay_disable_dscp: bool,
+    /// Controller's preferred bulk-media cipher tier on physical LAN & Direct P2P links
+    /// (`Weak` default; relays always enforce `Full`).
+    pub direct_encryption_mode: kuku_proto::DirectCipherMode,
+    /// Scheme B safeguard: when `false` (default), `DirectCipherMode::None` only applies on LAN
+    /// (`Lan`/`RoutedLan`), while public WAN P2P automatically floors at `DirectCipherMode::Weak`.
+    pub allow_wan_p2p_unencrypted: bool,
+    /// Controlled host's minimum direct encryption floor (`None` default; `Weak` forbids unencrypted
+    /// direct sessions; `Full` requires full AEAD even on LAN/P2P).
+    pub host_min_direct_encryption_mode: kuku_proto::DirectCipherMode,
+}
+
+impl Default for LocalNetworkTransportConfig {
+    fn default() -> Self {
+        Self {
+            custom_p2p_port: 0,
+            external_wan_host: None,
+            external_wan_port: 0,
+            enable_local_upnp: false,
+            connection_route_mode: ConnectionRouteMode::default(),
+            relay_transport_mode: RelayTransportMode::default(),
+            relay_disable_dscp: false,
+            direct_encryption_mode: kuku_proto::DirectCipherMode::Weak,
+            allow_wan_p2p_unencrypted: false,
+            host_min_direct_encryption_mode: kuku_proto::DirectCipherMode::None,
+        }
+    }
 }
 
 static CONFIG_SLOT: OnceLock<RwLock<LocalNetworkTransportConfig>> = OnceLock::new();
@@ -176,6 +202,39 @@ pub fn is_relay_dscp_disabled() -> bool {
     snapshot().relay_disable_dscp
 }
 
+pub fn apply_direct_encryption_prefs(
+    direct_encryption_mode: Option<&str>,
+    allow_wan_p2p_unencrypted: Option<bool>,
+    host_min_direct_encryption_mode: Option<&str>,
+) -> LocalNetworkTransportConfig {
+    if let Ok(mut g) = slot().write() {
+        if let Some(m) = direct_encryption_mode {
+            g.direct_encryption_mode = kuku_proto::DirectCipherMode::parse_pref(m);
+        }
+        if let Some(allow_wan) = allow_wan_p2p_unencrypted {
+            g.allow_wan_p2p_unencrypted = allow_wan;
+        }
+        if let Some(floor) = host_min_direct_encryption_mode {
+            g.host_min_direct_encryption_mode =
+                kuku_proto::DirectCipherMode::parse_min_floor(floor);
+        }
+        return g.clone();
+    }
+    LocalNetworkTransportConfig::default()
+}
+
+pub fn active_direct_encryption_mode() -> kuku_proto::DirectCipherMode {
+    snapshot().direct_encryption_mode
+}
+
+pub fn is_wan_p2p_unencrypted_allowed() -> bool {
+    snapshot().allow_wan_p2p_unencrypted
+}
+
+pub fn active_host_min_direct_encryption_mode() -> kuku_proto::DirectCipherMode {
+    snapshot().host_min_direct_encryption_mode
+}
+
 /// Formats both TCP (`ip:port`) and UDP (`udp://ip:port`) candidates for a manually forwarded
 /// external host/IP and port.
 pub fn format_manual_wan_addrs(host: IpAddr, port: u16) -> Vec<String> {
@@ -267,6 +326,14 @@ mod tests {
         assert_eq!(RelayTransportMode::parse("tcp_ws_only"), RelayTransportMode::TcpWsOnly);
         assert_eq!(RelayTransportMode::parse("auto"), RelayTransportMode::Auto);
         assert_eq!(RelayTransportMode::parse("weird"), RelayTransportMode::Auto);
+
+        let def = LocalNetworkTransportConfig::default();
+        assert_eq!(def.direct_encryption_mode, kuku_proto::DirectCipherMode::Weak);
+        assert!(!def.allow_wan_p2p_unencrypted);
+        assert_eq!(
+            def.host_min_direct_encryption_mode,
+            kuku_proto::DirectCipherMode::None
+        );
     }
 
     #[test]

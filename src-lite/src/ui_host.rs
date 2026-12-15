@@ -418,6 +418,29 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     {
                         security_changed = true;
                     }
+                    if ui
+                        .switch(
+                            &mut state.forbid_unencrypted_direct_toggle,
+                            lang.pick(
+                                "禁止无加密连入本机（直连最低弱加密）",
+                                "Forbid unencrypted direct connections (min Light Enc)",
+                            ),
+                        )
+                        .changed()
+                    {
+                        let floor = if state.forbid_unencrypted_direct_toggle {
+                            "weak"
+                        } else {
+                            "none"
+                        };
+                        ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                host_min_direct_encryption_mode: Some(floor),
+                                ..Default::default()
+                            },
+                            &backend,
+                        );
+                    }
                 });
 
                 if security_changed {

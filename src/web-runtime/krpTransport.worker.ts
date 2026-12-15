@@ -99,6 +99,7 @@ export interface WorkerConnectOptions {
   pinnedHostPubkeyHex: string | null;
   clientName: string;
   clientPlatform: string;
+  controllerDeviceId?: string;
   securityPin: string | null;
   accountToken: string | null;
   accountUserId: string | null;
@@ -975,6 +976,7 @@ function toHostView(sess: WorkerHostSession): ConnectedHostView {
     policy: sess.policy,
     targets: sess.targets,
     is_lan: sess.transportKind === "direct_p2p" && isLanEndpointAddr(sess.addr),
+    effective_encryption_mode: "full",
   };
 }
 
@@ -1114,7 +1116,8 @@ async function connectKrpSessionOverWire(
         }, 45_000);
         stage = "hello_wait";
         helloSentAt = performance.now();
-        const clientId = crypto.randomUUID();
+        const clientId =
+          (opts.controllerDeviceId && opts.controllerDeviceId.trim()) || crypto.randomUUID();
         const ctrlPubkey = wasm.ctrlPubkeyFromSeed(ctrlSeed);
         const ctrlSig = wasm.ctrlSignTranscript(ctrlSeed, transcriptId, clientId);
         const pinBinding =
@@ -1533,6 +1536,13 @@ async function dispatchWorkerRpc(
     case "disconnect": {
       const hostId = String(params.hostId ?? "");
       teardownSession(hostId, true);
+      return null;
+    }
+
+    case "disconnect_all": {
+      for (const hostId of Array.from(activeSessions.keys())) {
+        teardownSession(hostId, true);
+      }
       return null;
     }
 

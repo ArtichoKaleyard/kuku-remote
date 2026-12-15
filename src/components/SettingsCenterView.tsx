@@ -41,6 +41,7 @@ import {
   type ConnectedHostView,
   type ConnectionRouteMode,
   type DesktopPermissionStatus,
+  type DirectCipherMode,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type MacosPreloginStatus,
@@ -588,6 +589,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [connectionRouteMode, setConnectionRouteMode] = useState<ConnectionRouteMode>("p2p_first");
   const [relayTransportMode, setRelayTransportMode] = useState<RelayTransportMode>("auto");
   const [relayDisableDscp, setRelayDisableDscp] = useState(false);
+  const [directEncryptionMode, setDirectEncryptionMode] = useState<DirectCipherMode>("weak");
+  const [allowWanP2pUnencrypted, setAllowWanP2pUnencrypted] = useState(false);
+  const [hostMinDirectEncryptionMode, setHostMinDirectEncryptionMode] =
+    useState<DirectCipherMode>("none");
   const [bossKeyEnabled, setBossKeyEnabled] = useState(false);
   const [bossKeyShortcut, setBossKeyShortcut] = useState("Ctrl+Alt+Q");
   const [bossKeyMuteAudio, setBossKeyMuteAudio] = useState(true);
@@ -733,6 +738,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       prefs.relay_transport_mode === "tcp_ws_only" ? "tcp_ws_only" : "auto"
     );
     setRelayDisableDscp(Boolean(prefs.relay_disable_dscp));
+    setDirectEncryptionMode(
+      prefs.direct_encryption_mode === "full" || prefs.direct_encryption_mode === "none"
+        ? prefs.direct_encryption_mode
+        : "weak"
+    );
+    setAllowWanP2pUnencrypted(Boolean(prefs.allow_wan_p2p_unencrypted));
+    setHostMinDirectEncryptionMode(
+      prefs.host_min_direct_encryption_mode === "full" ||
+        prefs.host_min_direct_encryption_mode === "weak"
+        ? prefs.host_min_direct_encryption_mode
+        : "none"
+    );
     setBossKeyEnabled(Boolean(prefs.boss_key_enabled));
     if (typeof prefs.boss_key_shortcut === "string" && prefs.boss_key_shortcut.trim()) {
       setBossKeyShortcut(prefs.boss_key_shortcut.trim());
@@ -838,6 +855,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       connectionRouteMode?: ConnectionRouteMode;
       relayTransportMode?: RelayTransportMode;
       relayDisableDscp?: boolean;
+      directEncryptionMode?: DirectCipherMode;
+      allowWanP2pUnencrypted?: boolean;
+      hostMinDirectEncryptionMode?: DirectCipherMode;
     }) => {
       if (patch.connectionRouteMode !== undefined) {
         setConnectionRouteMode(patch.connectionRouteMode);
@@ -847,6 +867,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       }
       if (patch.relayDisableDscp !== undefined) {
         setRelayDisableDscp(patch.relayDisableDscp);
+      }
+      if (patch.directEncryptionMode !== undefined) {
+        setDirectEncryptionMode(patch.directEncryptionMode);
+      }
+      if (patch.allowWanP2pUnencrypted !== undefined) {
+        setAllowWanP2pUnencrypted(patch.allowWanP2pUnencrypted);
+      }
+      if (patch.hostMinDirectEncryptionMode !== undefined) {
+        setHostMinDirectEncryptionMode(patch.hostMinDirectEncryptionMode);
       }
       try {
         const updated = await remoteApi.syncUiPreferences(patch);
@@ -3317,7 +3346,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 defaultOpen={
                   connectionRouteMode === "force_relay" ||
                   relayTransportMode === "tcp_ws_only" ||
-                  relayDisableDscp
+                  relayDisableDscp ||
+                  directEncryptionMode !== "weak" ||
+                  allowWanP2pUnencrypted
                 }
               >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -3465,6 +3496,118 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }
                     />
                   </label>
+
+                  {!isWebControllerRuntime() && (
+                    <>
+                      <div style={{ paddingTop: 10, borderTop: "1px solid var(--border-subtle)" }}>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                          {t("relayQoS.directEncTitle")}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
+                          {t("relayQoS.directEncDesc")}
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 175px), 1fr))",
+                          gap: 8,
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              mode: "weak" as DirectCipherMode,
+                              title: t("relayQoS.directEncWeakTitle"),
+                              desc: t("relayQoS.directEncWeakDesc"),
+                            },
+                            {
+                              mode: "none" as DirectCipherMode,
+                              title: t("relayQoS.directEncNoneTitle"),
+                              desc: t("relayQoS.directEncNoneDesc"),
+                            },
+                            {
+                              mode: "full" as DirectCipherMode,
+                              title: t("relayQoS.directEncFullTitle"),
+                              desc: t("relayQoS.directEncFullDesc"),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = directEncryptionMode === opt.mode;
+                          return (
+                            <Button
+                              key={opt.mode}
+                              type="button"
+                              variant={active ? "default" : "outline"}
+                              aria-pressed={active}
+                              style={{
+                                height: "auto",
+                                padding: "9px 11px",
+                                justifyContent: "flex-start",
+                                textAlign: "left",
+                                whiteSpace: "normal",
+                                flexDirection: "column",
+                                alignItems: "flex-start",
+                                gap: 2,
+                              }}
+                              onClick={() =>
+                                void handleSaveRouteAndRelayPrefs({
+                                  directEncryptionMode: opt.mode,
+                                })
+                              }
+                            >
+                              <span style={{ fontSize: 12.5, fontWeight: 700 }}>{opt.title}</span>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  opacity: active ? 0.92 : 0.72,
+                                  fontWeight: 400,
+                                }}
+                              >
+                                {opt.desc}
+                              </span>
+                            </Button>
+                          );
+                        })}
+                      </div>
+
+                      {directEncryptionMode === "none" && (
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            paddingTop: 6,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("relayQoS.allowWanP2pUnencTitle")}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {t("relayQoS.allowWanP2pUnencDesc")}
+                            </span>
+                          </span>
+                          <Switch
+                            checked={allowWanP2pUnencrypted}
+                            onCheckedChange={(checked) =>
+                              void handleSaveRouteAndRelayPrefs({
+                                allowWanP2pUnencrypted: checked,
+                              })
+                            }
+                          />
+                        </label>
+                      )}
+                    </>
+                  )}
                 </Card>
               </SettingsDisclosure>
 
@@ -4971,6 +5114,25 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.forbidUnencryptedDirectTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.forbidUnencryptedDirectDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={hostMinDirectEncryptionMode !== "none"}
+                                  onCheckedChange={(checked) =>
+                                    void handleSaveRouteAndRelayPrefs({
+                                      hostMinDirectEncryptionMode: checked ? "weak" : "none",
+                                    })
+                                  }
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                                     {t("kuku.launchAtLoginTitle")}
                                   </div>
                                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
@@ -5583,6 +5745,33 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                       .then(() => onRefreshAgentStatus());
                                   }
                                 }}
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.forbidUnencryptedDirectTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.forbidUnencryptedDirectDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={hostMinDirectEncryptionMode !== "none"}
+                                onCheckedChange={(checked) =>
+                                  void handleSaveRouteAndRelayPrefs({
+                                    hostMinDirectEncryptionMode: checked ? "weak" : "none",
+                                  })
+                                }
                               />
                             </label>
 

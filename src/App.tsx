@@ -166,6 +166,7 @@ import {
   PinPromptModal,
   SelfHostedFallbackConsentModal,
   type SelfHostedFallbackPromptState,
+  useBackdropClose,
   VmSwitchGuardModal,
   type LivePendingAuthState,
   type VmSwitchGuardState,
@@ -672,6 +673,8 @@ export default function App() {
   );
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountManageOpen, setAccountManageOpen] = useState(false);
+  const accountModalBackdropProps = useBackdropClose(() => setAccountModalOpen(false));
+  const accountManageBackdropProps = useBackdropClose(() => setAccountManageOpen(false));
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [localAvatar, setLocalAvatar] = useState<string>(() => loadLocalAvatar());
   const [authMode, setAuthMode] = useState<"qr" | "login" | "register" | "private">(() =>
@@ -2383,6 +2386,12 @@ export default function App() {
       unlistenNavSection = fn;
     });
     void listen<{ by?: string }>("account-remotely-signed-out", (ev) => {
+      void remoteApi
+        .listConnectedHosts()
+        .then((list) =>
+          Promise.all(list.map((h) => remoteApi.disconnectRemoteHost(h.host_id).catch(() => {})))
+        )
+        .catch(() => {});
       void remoteApi.getAccountSession().then(setAccount).catch(() => {});
       cloudSyncSeqRef.current += 1;
       setCloudNodesLoaded(false);
@@ -5597,9 +5606,21 @@ export default function App() {
         lastLocalSeqAtRemoteCopyRef.current = res.seq;
       }
       const count = res.stagedPaths.length || paths.length;
-      showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count }));
+      if (res.savedDir || isMobileClient()) {
+        const fallbackDir = isIosClient() ? "Documents/KuKuRemote" : "Download/KuKuRemote";
+        showToast(
+          tFuncRef.current("stage.remoteClipboardSavedMobile", {
+            count,
+            dir: res.savedDir || fallbackDir,
+          })
+        );
+      } else {
+        showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count }));
+      }
     } catch (err) {
       showToast(localizeRemoteError(err, tFuncRef.current));
+    } finally {
+      setStageTransferProgress(null);
     }
   }, [pendingRemoteClipboardBanner, showToast]);
 
@@ -8819,6 +8840,13 @@ export default function App() {
           }
         }
       } else {
+        if (!support) {
+          logDiag(
+            "warn",
+            "video.decoder",
+            "probeWebCodecsH264 returned null; falling back to RGB565-Fast"
+          );
+        }
         preProbeH264Queue.length = 0;
         setActiveCodecLabel("RGB565-Fast");
       }
@@ -14092,7 +14120,11 @@ export default function App() {
       active_file_name?: string;
     }>("remote-drag-download-progress", (ev) => {
       const p = ev.payload;
-      if (!p || !p.active) return;
+      if (!p) return;
+      if (!p.active) {
+        setStageTransferProgress(null);
+        return;
+      }
       setStageTransferProgress((prev) => ({
         active: true,
         direction: "download",
@@ -15719,7 +15751,7 @@ export default function App() {
       />
 
       {accountModalOpen && (
-        <div className="kr-modal-backdrop" onClick={() => setAccountModalOpen(false)}>
+        <div className="kr-modal-backdrop" {...accountModalBackdropProps}>
           <Card className="ku-auth-modal gap-0 p-0" role="dialog" aria-modal="true" aria-labelledby="ku-account-title">
           <form className="ku-auth-form"
             onClick={(e) => e.stopPropagation()}
@@ -16055,7 +16087,7 @@ export default function App() {
       )}
 
       {accountManageOpen && account?.signed_in && (
-        <div className="kr-modal-backdrop" onClick={() => setAccountManageOpen(false)}>
+        <div className="kr-modal-backdrop" {...accountManageBackdropProps}>
           <Card
             className="ku-manage-modal p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("app.accountManageBtn")}
             style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
@@ -17088,6 +17120,7 @@ export default function App() {
     }
     return (
       <RemoteTerminalView
+        clientPlatform={flavorInfo?.os_platform}
         t={t}
         isMobile={isMobileUi}
         host={termHost}
@@ -17880,6 +17913,7 @@ export default function App() {
             onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
             portMappingActiveCountByDevice={portMappingActiveCountByDevice}
             portMappingTotalActiveCount={portMappingTotalActiveCount}
+            onWakeSuccess={handleWolWakeSuccess}
           />
         )}
 

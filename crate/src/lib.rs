@@ -15,12 +15,17 @@ pub mod h264_vt;
 pub mod mcp_core;
 pub mod net_profile;
 pub mod p2p_config;
+#[cfg(feature = "piv")]
+pub mod piv;
 pub mod portmap;
+pub mod portable;
 pub mod preflight;
 pub mod pty;
 pub mod relay_bundle;
 pub mod server;
 pub mod shortcut;
+#[cfg(feature = "piv")]
+pub mod sync;
 pub mod system_proxy;
 pub mod udp_fast;
 pub mod udp_stream;
@@ -79,7 +84,7 @@ pub use client::{
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
     OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter,
-    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig,
+    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig, VaultPutResult,
     active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
     connect_self_hosted_room, connect_self_hosted_room_relay_only, http_base_to_ws_signal,
     init_cloud_authority_cache_dir,
@@ -101,11 +106,13 @@ pub use discovery::{
 };
 pub use e2ee::{
     ControllerIdentityKeypair, DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS, E2EE_HANDSHAKE_LEN,
-    E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake, HostIdentityKeypair,
+    E2EE_HANDSHAKE_MAGIC, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2EE_SEALED_FRAME_MAGIC,
+    E2eeClientHandshake, HostIdentityKeypair, KRP_CLEAR_FRAME_MAGIC, KRP_WEAK_FRAME_MAGIC,
     KrpE2eeHalfCipher, TrustedControllerVault, accept_client_e2ee_init,
     active_controller_identity, append_security_audit_record, compute_pin_channel_binding,
     default_trusted_controller_scopes, ed25519_pubkey_fingerprint, get_global_pinned_host_key,
     init_global_controller_identity, init_global_pinned_hosts, is_client_e2ee_init_frame,
+    is_direct_bulk_file_chunk_json, is_direct_bulk_media_binary, is_relay_allowed_krp_ws_frame,
     is_sealed_secret_at_rest, open_secret_at_rest, read_recent_security_audit_records,
     remove_global_pinned_host_key, seal_secret_at_rest, transcript_sas_code,
     verify_controller_transcript_signature, verify_dynamic_token_channel_binding,

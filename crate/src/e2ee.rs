@@ -25,10 +25,61 @@ pub const E2EE_MEDIA_HOST_BIND: u8 = 0x12;
 pub const E2EE_HANDSHAKE_LEN: usize = 34;
 
 pub const E2EE_SEALED_FRAME_MAGIC: u8 = 0x7F;
+/// Direct-only selective prefix AEAD frame (`14B` header + `<= 256B` encrypted prefix + `16B` Poly1305 tag + raw tail).
+/// Strictly forbidden on all Relay and proxy-tunneled links (`Close 4403`).
+pub const KRP_WEAK_FRAME_MAGIC: u8 = 0x7D;
+/// Direct-only unencrypted bulk-media frame (`10B` header + raw payload, `0B` tag).
+/// Strictly forbidden on all Relay and proxy-tunneled links (`Close 4403`).
+pub const KRP_CLEAR_FRAME_MAGIC: u8 = 0x7C;
 pub const E2EE_INNER_TEXT: u8 = 0x01;
 pub const E2EE_INNER_BINARY: u8 = 0x02;
 const E2EE_HEADER_LEN: usize = 10;
+const WEAK_E2EE_HEADER_LEN: usize = 14;
+pub const WEAK_WS_PREFIX_MAX: usize = 256;
 const E2EE_TAG_LEN: usize = 16;
+/// Stack buffer capacity (`14 + 256 + 16 = 286` bytes) for zero-copy split `0x7D` / `0x7C` framing.
+pub const WEAK_SPLIT_HEAD_BUF_LEN: usize =
+    WEAK_E2EE_HEADER_LEN + WEAK_WS_PREFIX_MAX + E2EE_TAG_LEN;
+
+/// Stateless `O(1)` relay edge wire check: returns `true` iff `frame` begins with an allowed
+/// Relay E2EE magic byte (`0x7E` X25519/media-bind handshake or `0x7F` full `ChaCha20-Poly1305`).
+/// Immediately rejects `0x7D` (`Weak`), `0x7C` (`None`), and plaintext JSON/binary frames.
+#[inline]
+pub fn is_relay_allowed_krp_ws_frame(frame: &[u8]) -> bool {
+    matches!(
+        frame.first().copied(),
+        Some(E2EE_HANDSHAKE_MAGIC | E2EE_SEALED_FRAME_MAGIC)
+    )
+}
+
+/// Returns `true` strictly for high-throughput server->client media binary frames (`OP_VIDEO_FRAME`,
+/// `OP_CURSOR_SHAPE`, `OP_AUDIO_FRAME`) eligible for `Weak` (`0x7D`) or `None` (`0x7C`) direct offload.
+/// Input (`OP_INPUT_*`), PTY terminal (`OP_TERM_*`), and TCP port mapping (`OP_TUNNEL_*`) return `false`
+/// and ALWAYS remain inside `0x7F` Full AEAD.
+#[inline]
+pub fn is_direct_bulk_media_binary(payload: &[u8]) -> bool {
+    matches!(
+        payload.first().copied(),
+        Some(
+            kuku_proto::OP_VIDEO_FRAME
+                | kuku_proto::OP_CURSOR_SHAPE_SYNC
+                | kuku_proto::OP_AUDIO_FRAME
+        )
+    )
+}
+
+/// Fast `O(1)` check (`<= 256B` header scan) identifying bulk file upload/download chunk JSON frames
+/// (`UploadPackageChunk` / `DownloadChunk`) eligible for `Weak` / `None` direct offload on TX.
+/// Receivers independently enforce AST-level `serde_json` enum variant checks after deserialization.
+#[inline]
+pub fn is_direct_bulk_file_chunk_json(json: &str) -> bool {
+    if json.len() <= 512 {
+        return false;
+    }
+    let scan_end = json.floor_char_boundary(256.min(json.len()));
+    let head = &json[..scan_end];
+    head.contains("\"upload_package_chunk\"") || head.contains("\"download_chunk\"")
+}
 
 struct HkdfLen32;
 impl KeyType for HkdfLen32 {
@@ -42,6 +93,8 @@ impl KeyType for HkdfLen32 {
 pub struct KrpE2eeHalfCipher {
     key: LessSafeKey,
     seq: u64,
+    mode: kuku_proto::DirectCipherMode,
+    relay_locked: bool,
 }
 
 impl KrpE2eeHalfCipher {
@@ -51,7 +104,46 @@ impl KrpE2eeHalfCipher {
         Ok(Self {
             key: LessSafeKey::new(unbound),
             seq: 0,
+            mode: kuku_proto::DirectCipherMode::Full,
+            relay_locked: false,
         })
+    }
+
+    /// Irreversibly locks this cipher half to [`kuku_proto::DirectCipherMode::Full`] (`0x7F` only).
+    /// Must be called on all Relay and proxy-tunneled sockets before any handshake or data I/O.
+    pub fn lock_relay_full_only(&mut self) {
+        self.relay_locked = true;
+        self.mode = kuku_proto::DirectCipherMode::Full;
+    }
+
+    #[inline]
+    pub fn is_relay_locked(&self) -> bool {
+        self.relay_locked
+    }
+
+    #[inline]
+    pub fn direct_cipher_mode(&self) -> kuku_proto::DirectCipherMode {
+        if self.relay_locked {
+            kuku_proto::DirectCipherMode::Full
+        } else {
+            self.mode
+        }
+    }
+
+    /// Activates the post-`Welcome` negotiated direct cipher tier on verified physical Direct sockets.
+    /// Fails if `self.relay_locked` is set and `mode != DirectCipherMode::Full`.
+    pub fn set_direct_cipher_mode(
+        &mut self,
+        mode: kuku_proto::DirectCipherMode,
+    ) -> Result<(), String> {
+        if self.relay_locked && mode != kuku_proto::DirectCipherMode::Full {
+            return Err(
+                "SECURITY_VIOLATION: relay cipher is locked to Full E2EE and cannot downgrade"
+                    .to_owned(),
+            );
+        }
+        self.mode = mode;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -106,45 +198,259 @@ impl KrpE2eeHalfCipher {
         Ok(out)
     }
 
+    /// Encodes a bulk media or file-chunk frame into `[head, tail]` slices according to the active
+    /// [`kuku_proto::DirectCipherMode`]:
+    /// - `Full` (or `relay_locked`): seals the entire payload into `full_scratch` (`0x7F`) and returns `(&full_scratch, &[])`.
+    /// - `Weak`: seals ONLY the first `<= 256` bytes on the stack `head_buf` (`0x7D` + `14B` AAD + `16B` tag)
+    ///   and returns `(&head_buf[..], &plaintext[prefix_len..])` with **zero heap allocation and zero tail copy**.
+    /// - `None`: writes the `10B` `0x7C` header into `head_buf` and returns `(&head_buf[..10], plaintext)`
+    ///   with **zero encryption, zero tag, and zero copy**.
+    pub fn seal_bulk_split<'a>(
+        &mut self,
+        inner_opcode: u8,
+        plaintext: &'a [u8],
+        head_buf: &'a mut [u8; WEAK_SPLIT_HEAD_BUF_LEN],
+        full_scratch: &'a mut Vec<u8>,
+    ) -> Result<(&'a [u8], &'a [u8]), String> {
+        match self.direct_cipher_mode() {
+            kuku_proto::DirectCipherMode::Full => {
+                self.seal_into(inner_opcode, plaintext, full_scratch)?;
+                Ok((full_scratch.as_slice(), &[]))
+            }
+            kuku_proto::DirectCipherMode::Weak => {
+                let total_len_u32 = u32::try_from(plaintext.len())
+                    .map_err(|_| "KRP Weak frame exceeds u32 max length".to_owned())?;
+                let next_seq = self
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+                let seq = self.seq;
+                self.seq = next_seq;
+
+                let prefix_len = plaintext.len().min(WEAK_WS_PREFIX_MAX);
+                let mut nonce_bytes = [0u8; 12];
+                nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+
+                head_buf[0] = KRP_WEAK_FRAME_MAGIC;
+                head_buf[1..9].copy_from_slice(&seq.to_le_bytes());
+                head_buf[9] = inner_opcode;
+                head_buf[10..14].copy_from_slice(&total_len_u32.to_le_bytes());
+                let aad: [u8; WEAK_E2EE_HEADER_LEN] =
+                    head_buf[..WEAK_E2EE_HEADER_LEN].try_into().unwrap();
+
+                let ct_end = WEAK_E2EE_HEADER_LEN + prefix_len;
+                head_buf[WEAK_E2EE_HEADER_LEN..ct_end].copy_from_slice(&plaintext[..prefix_len]);
+                let tag = self
+                    .key
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(nonce_bytes),
+                        Aad::from(&aad),
+                        &mut head_buf[WEAK_E2EE_HEADER_LEN..ct_end],
+                    )
+                    .map_err(|_| "KRP Weak prefix ChaCha20-Poly1305 seal failed".to_owned())?;
+                let head_end = ct_end + E2EE_TAG_LEN;
+                head_buf[ct_end..head_end].copy_from_slice(tag.as_ref());
+                Ok((&head_buf[..head_end], &plaintext[prefix_len..]))
+            }
+            kuku_proto::DirectCipherMode::None => {
+                let next_seq = self
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+                let seq = self.seq;
+                self.seq = next_seq;
+
+                head_buf[0] = KRP_CLEAR_FRAME_MAGIC;
+                head_buf[1..9].copy_from_slice(&seq.to_le_bytes());
+                head_buf[9] = inner_opcode;
+                Ok((&head_buf[..E2EE_HEADER_LEN], plaintext))
+            }
+        }
+    }
+
+    /// Convenience bulk sealer returning a single contiguous `Vec<u8>` (used by client C2H masked
+    /// bulk file-chunk uploads and unit tests).
+    pub fn seal_bulk(&mut self, inner_opcode: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        if self.direct_cipher_mode() == kuku_proto::DirectCipherMode::Full {
+            return self.seal(inner_opcode, plaintext);
+        }
+        let mut head_buf = [0u8; WEAK_SPLIT_HEAD_BUF_LEN];
+        let mut scratch = Vec::new();
+        let (head, tail) =
+            self.seal_bulk_split(inner_opcode, plaintext, &mut head_buf, &mut scratch)?;
+        let mut out = Vec::with_capacity(head.len() + tail.len());
+        out.extend_from_slice(head);
+        out.extend_from_slice(tail);
+        Ok(out)
+    }
+
+    /// Verifies sequence monotonicity + allowed direct cipher tier and opens `frame`, returning
+    /// `(inner_opcode, plaintext, is_full_aead)` where `is_full_aead == true` iff `frame[0] == 0x7F`.
+    ///
+    /// Security enforcement:
+    /// - `0x7F` (`Full` AEAD) is valid in all modes.
+    /// - `0x7D` (`Weak`) is accepted ONLY when `!self.relay_locked && self.mode == DirectCipherMode::Weak`.
+    /// - `0x7C` (`None`) is accepted ONLY when `!self.relay_locked && self.mode == DirectCipherMode::None`.
+    /// - Binary payloads inside `0x7D`/`0x7C` MUST pass [`is_direct_bulk_media_binary`] (`OP_VIDEO_FRAME`,
+    ///   `OP_CURSOR_SHAPE`, `OP_AUDIO_FRAME`), blocking any unauthenticated `OP_INPUT_*`, `OP_TERM_*`,
+    ///   or `OP_TUNNEL_*` injection at the wire layer.
+    pub fn open_with_auth_tier(&mut self, frame: &[u8]) -> Result<(u8, Vec<u8>, bool), String> {
+        let Some(&magic) = frame.first() else {
+            return Err("empty KRP frame".into());
+        };
+        match magic {
+            E2EE_SEALED_FRAME_MAGIC => {
+                if frame.len() < E2EE_HEADER_LEN + E2EE_TAG_LEN {
+                    return Err("malformed E2EE frame envelope".into());
+                }
+                let mut seq_bytes = [0u8; 8];
+                seq_bytes.copy_from_slice(&frame[1..9]);
+                let wire_seq = u64::from_le_bytes(seq_bytes);
+                if wire_seq != self.seq {
+                    return Err(format!(
+                        "E2EE sequence mismatch (expected {}, got {wire_seq})",
+                        self.seq
+                    ));
+                }
+                let next_seq = self
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+
+                let inner_opcode = frame[9];
+                let mut aad = [0u8; E2EE_HEADER_LEN];
+                aad.copy_from_slice(&frame[..E2EE_HEADER_LEN]);
+
+                let mut nonce_bytes = [0u8; 12];
+                nonce_bytes[4..12].copy_from_slice(&wire_seq.to_le_bytes());
+
+                let mut buf = frame[E2EE_HEADER_LEN..].to_vec();
+                let plain_len = self
+                    .key
+                    .open_in_place(
+                        Nonce::assume_unique_for_key(nonce_bytes),
+                        Aad::from(&aad),
+                        &mut buf,
+                    )
+                    .map_err(|_| {
+                        "E2EE authentication tag mismatch (tampered relay packet)".to_owned()
+                    })?
+                    .len();
+                buf.truncate(plain_len);
+                self.seq = next_seq;
+                Ok((inner_opcode, buf, true))
+            }
+            KRP_WEAK_FRAME_MAGIC => {
+                if self.relay_locked || self.mode != kuku_proto::DirectCipherMode::Weak {
+                    return Err(
+                        "SECURITY_VIOLATION: KRP Weak frame (0x7D) rejected on Full/Relay or mismatched session"
+                            .into(),
+                    );
+                }
+                if frame.len() < WEAK_E2EE_HEADER_LEN + E2EE_TAG_LEN {
+                    return Err("malformed KRP Weak (0x7D) frame envelope".into());
+                }
+                let mut seq_bytes = [0u8; 8];
+                seq_bytes.copy_from_slice(&frame[1..9]);
+                let wire_seq = u64::from_le_bytes(seq_bytes);
+                if wire_seq != self.seq {
+                    return Err(format!(
+                        "KRP Weak sequence mismatch (expected {}, got {wire_seq})",
+                        self.seq
+                    ));
+                }
+                let next_seq = self
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+                let inner_opcode = frame[9];
+                let total_len =
+                    u32::from_le_bytes([frame[10], frame[11], frame[12], frame[13]]) as usize;
+                let expected_wire_len = WEAK_E2EE_HEADER_LEN
+                    .checked_add(total_len)
+                    .and_then(|v| v.checked_add(E2EE_TAG_LEN))
+                    .ok_or_else(|| "KRP Weak frame length overflow".to_owned())?;
+                if frame.len() != expected_wire_len {
+                    return Err("KRP Weak frame length mismatch against authenticated header".into());
+                }
+                let prefix_len = total_len.min(WEAK_WS_PREFIX_MAX);
+                let aad: [u8; WEAK_E2EE_HEADER_LEN] =
+                    frame[..WEAK_E2EE_HEADER_LEN].try_into().unwrap();
+                let mut nonce_bytes = [0u8; 12];
+                nonce_bytes[4..12].copy_from_slice(&wire_seq.to_le_bytes());
+
+                let sealed_prefix_end = WEAK_E2EE_HEADER_LEN + prefix_len + E2EE_TAG_LEN;
+                let mut prefix_buf = frame[WEAK_E2EE_HEADER_LEN..sealed_prefix_end].to_vec();
+                let opened_prefix = self
+                    .key
+                    .open_in_place(
+                        Nonce::assume_unique_for_key(nonce_bytes),
+                        Aad::from(&aad),
+                        &mut prefix_buf,
+                    )
+                    .map_err(|_| "KRP Weak prefix Poly1305 authentication tag mismatch".to_owned())?;
+
+                let mut out = Vec::with_capacity(total_len);
+                out.extend_from_slice(opened_prefix);
+                out.extend_from_slice(&frame[sealed_prefix_end..]);
+                if inner_opcode == E2EE_INNER_BINARY && !is_direct_bulk_media_binary(&out) {
+                    return Err(
+                        "SECURITY_VIOLATION: non-media binary opcode forbidden in KRP Weak (0x7D) frame"
+                            .into(),
+                    );
+                }
+                self.seq = next_seq;
+                Ok((inner_opcode, out, false))
+            }
+            KRP_CLEAR_FRAME_MAGIC => {
+                if self.relay_locked || self.mode != kuku_proto::DirectCipherMode::None {
+                    return Err(
+                        "SECURITY_VIOLATION: KRP Clear frame (0x7C) rejected on Full/Weak/Relay session"
+                            .into(),
+                    );
+                }
+                if frame.len() < E2EE_HEADER_LEN {
+                    return Err("malformed KRP Clear (0x7C) frame envelope".into());
+                }
+                let mut seq_bytes = [0u8; 8];
+                seq_bytes.copy_from_slice(&frame[1..9]);
+                let wire_seq = u64::from_le_bytes(seq_bytes);
+                if wire_seq != self.seq {
+                    return Err(format!(
+                        "KRP Clear sequence mismatch (expected {}, got {wire_seq})",
+                        self.seq
+                    ));
+                }
+                let next_seq = self
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+                let inner_opcode = frame[9];
+                let plain = &frame[E2EE_HEADER_LEN..];
+                if inner_opcode == E2EE_INNER_BINARY && !is_direct_bulk_media_binary(plain) {
+                    return Err(
+                        "SECURITY_VIOLATION: non-media binary opcode forbidden in KRP Clear (0x7C) frame"
+                            .into(),
+                    );
+                }
+                self.seq = next_seq;
+                Ok((inner_opcode, plain.to_vec(), false))
+            }
+            _ => Err("malformed E2EE frame envelope".into()),
+        }
+    }
+
     /// Verifies sequence monotonicity + AEAD tag and decrypts `(inner_opcode, plaintext)`.
+    /// Rejects non-`0x7F` `E2EE_INNER_TEXT` frames unless opened via [`Self::open_with_auth_tier`]
+    /// with explicit AST-level bulk file-chunk verification.
     pub fn open(&mut self, frame: &[u8]) -> Result<(u8, Vec<u8>), String> {
-        if frame.len() < E2EE_HEADER_LEN + E2EE_TAG_LEN || frame[0] != E2EE_SEALED_FRAME_MAGIC {
-            return Err("malformed E2EE frame envelope".into());
+        let (inner_opcode, plain, is_full_aead) = self.open_with_auth_tier(frame)?;
+        if !is_full_aead && inner_opcode != E2EE_INNER_BINARY {
+            return Err(
+                "SECURITY_VIOLATION: control text frame requires 0x7F full AEAD".into(),
+            );
         }
-        let mut seq_bytes = [0u8; 8];
-        seq_bytes.copy_from_slice(&frame[1..9]);
-        let wire_seq = u64::from_le_bytes(seq_bytes);
-        if wire_seq != self.seq {
-            return Err(format!(
-                "E2EE sequence mismatch (expected {}, got {wire_seq})",
-                self.seq
-            ));
-        }
-        let next_seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
-
-        let inner_opcode = frame[9];
-        let mut aad = [0u8; E2EE_HEADER_LEN];
-        aad.copy_from_slice(&frame[..E2EE_HEADER_LEN]);
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&wire_seq.to_le_bytes());
-
-        let mut buf = frame[E2EE_HEADER_LEN..].to_vec();
-        let plain_len = self
-            .key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce_bytes),
-                Aad::from(&aad),
-                &mut buf,
-            )
-            .map_err(|_| "E2EE authentication tag mismatch (tampered relay packet)".to_owned())?
-            .len();
-        buf.truncate(plain_len);
-        self.seq = next_seq;
-        Ok((inner_opcode, buf))
+        Ok((inner_opcode, plain))
     }
 }
 
@@ -1704,5 +2010,77 @@ mod tests {
         assert!(derive_media_lane_ciphers(&zero_tid, 0).is_err());
         assert!(derive_media_lane_ciphers(&tid2, 16).is_err());
         assert!(derive_media_lane_ciphers(&tid2, 15).is_ok());
+    }
+
+    #[test]
+    fn weak_and_clear_direct_framing_interleaves_with_full_and_blocks_relay_or_input_injection() {
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        let (h_reply, mut h_rx, mut h_tx, _) = accept_client_e2ee_init(&c_init).unwrap();
+        let (mut c_tx, mut c_rx, _) = c_hs.finish(&h_reply).unwrap();
+
+        // Relay-locked ciphers refuse to downgrade and reject 0x7D / 0x7C frames.
+        c_tx.lock_relay_full_only();
+        h_rx.lock_relay_full_only();
+        assert!(c_tx
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .is_err());
+        assert!(is_relay_allowed_krp_ws_frame(&[E2EE_HANDSHAKE_MAGIC, 0x01]));
+        assert!(is_relay_allowed_krp_ws_frame(&[E2EE_SEALED_FRAME_MAGIC, 0x00]));
+        assert!(!is_relay_allowed_krp_ws_frame(&[KRP_WEAK_FRAME_MAGIC, 0x00]));
+        assert!(!is_relay_allowed_krp_ws_frame(&[KRP_CLEAR_FRAME_MAGIC, 0x00]));
+
+        // Direct H2C switched to Weak: 1500B video frame encrypts first 256B + raw tail, while
+        // interleaved 0x7F control/tunnel frames share the monotonic sequence counter cleanly.
+        h_tx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        c_rx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+
+        let mut video_frame = vec![0xABu8; 1500];
+        video_frame[0] = kuku_proto::OP_VIDEO_FRAME;
+        video_frame[1..25].copy_from_slice(&[0x11; 24]);
+        let weak_wire = h_tx.seal_bulk(E2EE_INNER_BINARY, &video_frame).unwrap();
+        assert_eq!(weak_wire[0], KRP_WEAK_FRAME_MAGIC);
+        // Prefix bytes [14..270] must be encrypted (not equal to plaintext), tail must be zero-copy clear.
+        assert_ne!(&weak_wire[14..38], &video_frame[..24]);
+        assert_eq!(&weak_wire[14 + 256 + 16..], &video_frame[256..]);
+
+        let (op, opened, is_full) = c_rx.open_with_auth_tier(&weak_wire).unwrap();
+        assert_eq!(op, E2EE_INNER_BINARY);
+        assert!(!is_full);
+        assert_eq!(opened, video_frame);
+
+        // Interleaved Full 0x7F PTY terminal frame on the exact same stream advances seq cleanly!
+        let mut pty_pkt = vec![kuku_proto::OP_TERM_DATA, 1, 2, 3, 4];
+        let full_pty = h_tx.seal(E2EE_INNER_BINARY, &pty_pkt).unwrap();
+        assert_eq!(full_pty[0], E2EE_SEALED_FRAME_MAGIC);
+        let (_, opened_pty, pty_full) = c_rx.open_with_auth_tier(&full_pty).unwrap();
+        assert!(pty_full);
+        assert_eq!(opened_pty, pty_pkt);
+
+        // Forging a non-media binary opcode (e.g., OP_TERM_DATA or OP_INPUT_KEY) inside 0x7D or 0x7C MUST fail!
+        pty_pkt[0] = kuku_proto::OP_TERM_DATA;
+        let bad_weak = h_tx.seal_bulk(E2EE_INNER_BINARY, &pty_pkt).unwrap();
+        assert!(c_rx.open_with_auth_tier(&bad_weak).is_err());
+
+        // Direct None (0x7C) mode roundtrip + rejects 0x7C when receiver is still in Weak/Full.
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, _, mut h_tx2, _) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (_, mut c_rx2, _) = c_hs2.finish(&h_reply2).unwrap();
+        h_tx2
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        let clear_wire = h_tx2.seal_bulk(E2EE_INNER_BINARY, &video_frame).unwrap();
+        assert_eq!(clear_wire[0], KRP_CLEAR_FRAME_MAGIC);
+        assert_eq!(clear_wire.len(), 10 + video_frame.len());
+        // c_rx2 is still Full -> MUST reject 0x7C!
+        assert!(c_rx2.open_with_auth_tier(&clear_wire).is_err());
+        c_rx2
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        let (op2, opened2, is_full2) = c_rx2.open_with_auth_tier(&clear_wire).unwrap();
+        assert_eq!(op2, E2EE_INNER_BINARY);
+        assert!(!is_full2);
+        assert_eq!(opened2, video_frame);
     }
 }

@@ -435,6 +435,15 @@ impl KrpProbeStage {
         }
     }
 
+    pub(crate) fn is_udp_control_transport(&self) -> bool {
+        match self {
+            KrpProbeStage::Ready(c) => c.addr.starts_with("udp://"),
+            KrpProbeStage::AuthPending(p) => {
+                p.shared_udp_transport.is_some() || p.endpoint.starts_with("udp://")
+            }
+        }
+    }
+
     pub(crate) fn abort(self) {
         match self {
             KrpProbeStage::Ready(c) => c.disconnect(),
@@ -456,6 +465,28 @@ struct ConnectedPeer {
     via_proxy: bool,
 }
 
+impl ConnectedPeer {
+    fn classify_direct_network(
+        &self,
+        via_relay: bool,
+        transport_kind: TransportPathKind,
+    ) -> Option<DirectNetwork> {
+        if via_relay || transport_kind != TransportPathKind::DirectP2p || self.via_proxy {
+            return None;
+        }
+        let ip = self.addr?.ip().to_canonical();
+        if crate::discovery::is_local_socket_peer(ip, self.local_ip) {
+            return Some(DirectNetwork::Lan);
+        }
+        Some(match ip {
+            IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4) => DirectNetwork::Wan,
+            IpAddr::V6(v6) if crate::discovery::is_global_unicast_ipv6(v6) => DirectNetwork::Wan,
+            _ if crate::is_lan_only_allowed_ip(ip) => DirectNetwork::RoutedLan,
+            _ => DirectNetwork::Other,
+        })
+    }
+}
+
 pub(crate) struct PendingKrpHandshake {
     attempt_id: String,
     endpoint: String,
@@ -463,6 +494,7 @@ pub(crate) struct PendingKrpHandshake {
     is_lan_endpoint: bool,
     peer: ConnectedPeer,
     transport_kind: TransportPathKind,
+    requested_direct_cipher: kuku_proto::DirectCipherMode,
     shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
     relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
     reader: tokio::io::ReadHalf<crate::ws::WsStream>,
@@ -668,6 +700,7 @@ impl PendingKrpHandshake {
             self.is_lan_endpoint,
             self.peer,
             self.transport_kind,
+            self.requested_direct_cipher,
             self.shared_udp_transport,
             self.relay_caps,
             self.reader,
@@ -2216,6 +2249,7 @@ pub struct KrpRemoteClient {
     pub via_relay: bool,
     pub is_lan_endpoint: bool,
     pub e2ee_active: bool,
+    pub effective_encryption_mode: kuku_proto::DirectCipherMode,
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
     live_rtt_ms: AtomicU32,
@@ -2274,6 +2308,8 @@ pub struct KrpRemoteClient {
     last_stream_sub_ms: AtomicU64,
     last_udp_video_rx_ms: AtomicU64,
     last_udp_video_frag_rx_ms: AtomicU64,
+    last_input_sent_ms: AtomicU64,
+    last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
     tcp_video_frames_rx: AtomicU64,
     tcp_frames_at_udp_act: AtomicU64,
@@ -2304,13 +2340,21 @@ fn should_demote_udp_on_post_activation_drought(
     sub_ms: u64,
     last_v_ms: u64,
     last_frag_ms: u64,
+    last_req_ms: u64,
 ) -> bool {
-    last_v_ms > 0
+    let frag_drought = last_v_ms > 0
         && now_ms.saturating_sub(last_v_ms) >= 2_500
         && last_frag_ms > last_v_ms
         && last_frag_ms >= act_ms.max(sub_ms)
         && now_ms.saturating_sub(last_frag_ms) <= 1_200
-        && last_frag_ms.saturating_sub(last_v_ms) >= 1_000
+        && last_frag_ms.saturating_sub(last_v_ms) >= 1_000;
+    let active_silence = last_v_ms > 0
+        && last_v_ms >= act_ms.max(sub_ms)
+        && now_ms.saturating_sub(last_v_ms) >= 3_000
+        && last_req_ms > last_v_ms
+        && last_req_ms >= act_ms.max(sub_ms)
+        && now_ms.saturating_sub(last_req_ms) <= 4_000;
+    frag_drought || active_silence
 }
 
 #[inline]
@@ -2841,6 +2885,21 @@ impl KrpRemoteClient {
             }
         };
         let is_lan_endpoint = is_physical_lan_endpoint;
+        let is_relay_or_proxied =
+            via_relay || transport_kind != TransportPathKind::DirectP2p || peer.via_proxy;
+        let is_lan_direct_for_cipher = !is_relay_or_proxied
+            && (peer
+                .classify_direct_network(via_relay, transport_kind)
+                .is_some_and(DirectNetwork::is_lan)
+                || is_lan_endpoint);
+        let p2p_cfg = crate::p2p_config::snapshot();
+        let requested_direct_cipher = kuku_proto::DirectCipherMode::resolve_effective(
+            is_relay_or_proxied,
+            p2p_cfg.direct_encryption_mode,
+            is_lan_direct_for_cipher,
+            p2p_cfg.allow_wan_p2p_unencrypted,
+            kuku_proto::DirectCipherMode::None,
+        );
         let e2ee_wait = if via_relay {
             Duration::from_secs(8)
         } else if is_lan_endpoint {
@@ -2892,7 +2951,11 @@ impl KrpRemoteClient {
             .await;
             match wait_res {
                 Ok(Ok(host_accept)) => {
-                    let (tx_c, rx_c, tid) = hs.finish(&host_accept)?;
+                    let (mut tx_c, mut rx_c, tid) = hs.finish(&host_accept)?;
+                    if is_relay_or_proxied {
+                        tx_c.lock_relay_full_only();
+                        rx_c.lock_relay_full_only();
+                    }
                     (Some(tx_c), Some(rx_c), Some(tid), tid)
                 }
                 Ok(Err(err)) => {
@@ -3022,6 +3085,7 @@ impl KrpRemoteClient {
             interactive_auth,
             hello_flags,
             handoff_token: clean_handoff_token,
+            preferred_direct_cipher: Some(requested_direct_cipher),
         };
         let pin_hello_gate = if has_sent_pin_proof {
             current_explicit_pin_hello_gate()
@@ -3138,6 +3202,7 @@ impl KrpRemoteClient {
                     is_lan_endpoint,
                     peer,
                     transport_kind,
+                    requested_direct_cipher,
                     shared_udp_transport,
                     relay_caps,
                     reader,
@@ -3189,6 +3254,7 @@ impl KrpRemoteClient {
                     is_lan_endpoint,
                     peer,
                     transport_kind,
+                    requested_direct_cipher,
                     shared_udp_transport,
                     relay_caps,
                     reader,
@@ -3215,6 +3281,7 @@ impl KrpRemoteClient {
         is_lan_endpoint: bool,
         peer: ConnectedPeer,
         transport_kind: TransportPathKind,
+        requested_direct_cipher: kuku_proto::DirectCipherMode,
         shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
         relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
         mut reader: tokio::io::ReadHalf<crate::ws::WsStream>,
@@ -3229,6 +3296,8 @@ impl KrpRemoteClient {
         handshake_rtt_ms: u32,
         welcome_msg: KrpRpcMessage,
     ) -> Result<Arc<Self>, String> {
+        let is_relay_or_proxied =
+            via_relay || transport_kind != TransportPathKind::DirectP2p || peer.via_proxy;
 
         let (
             host_id,
@@ -3245,6 +3314,7 @@ impl KrpRemoteClient {
             welcome_trusted_enrolled,
             welcome_host_app_version,
             welcome_supports_remote_ota,
+            selected_direct_cipher,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -3261,6 +3331,7 @@ impl KrpRemoteClient {
                 trusted_device_enrolled,
                 host_app_version,
                 supports_remote_ota,
+                selected_direct_cipher,
                 ..
             } => (
                 host_id,
@@ -3277,10 +3348,30 @@ impl KrpRemoteClient {
                 trusted_device_enrolled,
                 host_app_version,
                 supports_remote_ota,
+                selected_direct_cipher,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
+        if is_relay_or_proxied && selected_direct_cipher != kuku_proto::DirectCipherMode::Full {
+            return Err(
+                "SECURITY_VIOLATION: relay or proxied host attempted to downgrade mandatory Full E2EE"
+                    .to_owned(),
+            );
+        }
+        if selected_direct_cipher.security_rank() < requested_direct_cipher.security_rank() {
+            return Err(format!(
+                "SECURITY_VIOLATION: host attempted to downgrade controller direct encryption floor (requested {}, selected {})",
+                requested_direct_cipher.as_str(),
+                selected_direct_cipher.as_str(),
+            ));
+        }
+        if let Some(ref mut txc) = e2ee_tx {
+            txc.set_direct_cipher_mode(selected_direct_cipher)?;
+        }
+        if let Some(ref mut rxc) = e2ee_rx {
+            rxc.set_direct_cipher_mode(selected_direct_cipher)?;
+        }
         let (Some(pk_hex), Some(sig_hex)) =
             (welcome_host_pubkey.as_deref(), welcome_host_sig.as_deref())
         else {
@@ -3380,7 +3471,14 @@ impl KrpRemoteClient {
                     let res = match item {
                         OutboundItem::Text(s) => {
                             if let Some(ref mut cipher) = e2ee_tx {
-                                match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes()) {
+                                let sealed_res = if !cipher.is_relay_locked()
+                                    && crate::e2ee::is_direct_bulk_file_chunk_json(&s)
+                                {
+                                    cipher.seal_bulk(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes())
+                                } else {
+                                    cipher.seal(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes())
+                                };
+                                match sealed_res {
                                     Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, true).await,
                                     Err(_) => break,
                                 }
@@ -3444,7 +3542,11 @@ impl KrpRemoteClient {
             welcome_udp_key.as_deref(),
         )
             && let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex)
-                && let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
+                && let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new_with_mode(
+                    &ukey,
+                    selected_direct_cipher,
+                    is_relay_or_proxied,
+                ) {
                     if let Some(ref su) = shared_udp_transport {
                         udp_initial_allowed = true;
                         shared_udp_fast_rx = su.take_fast_rx();
@@ -3517,6 +3619,7 @@ impl KrpRemoteClient {
             via_relay,
             is_lan_endpoint,
             e2ee_active: e2ee_tid.is_some(),
+            effective_encryption_mode: selected_direct_cipher,
             transport_kind,
             handshake_rtt_ms,
             live_rtt_ms: AtomicU32::new(handshake_rtt_ms.clamp(1, 5000)),
@@ -3572,6 +3675,8 @@ impl KrpRemoteClient {
             last_stream_sub_ms: AtomicU64::new(0),
             last_udp_video_rx_ms: AtomicU64::new(0),
             last_udp_video_frag_rx_ms: AtomicU64::new(0),
+            last_input_sent_ms: AtomicU64::new(0),
+            last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
             tcp_video_frames_rx: AtomicU64::new(0),
             tcp_frames_at_udp_act: AtomicU64::new(0),
@@ -3675,6 +3780,10 @@ impl KrpRemoteClient {
                                     sub_ms,
                                     last_v_ms,
                                     last_frag_ms,
+                                    cli_bh
+                                        .last_input_sent_ms
+                                        .load(Ordering::Relaxed)
+                                        .max(cli_bh.last_keyframe_req_ms.load(Ordering::Relaxed)),
                                 ) {
                                     demote_reason = Some(format!(
                                         "post-activation UDP video drought ({}ms without complete frame, last_frag_ms={} > last_v_ms={})",
@@ -3900,6 +4009,9 @@ impl KrpRemoteClient {
                 let mut last_pli_at = Instant::now() - Duration::from_secs(2);
                 let mut tlp_tick = tokio::time::interval(Duration::from_millis(14));
                 tlp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut shared_silence_tick = tokio::time::interval(Duration::from_secs(2));
+                shared_silence_tick
+                    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut cur_sock = match ep_rx.sock.read().ok() {
                     Some(g) => Arc::clone(&g),
                     None => return,
@@ -4092,6 +4204,16 @@ impl KrpRemoteClient {
                                     };
                                     process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
                                 }
+                            }
+                        }
+                        _ = shared_silence_tick.tick(), if shared_udp_fast_rx.is_some() => {
+                            if last_udp_rx.elapsed() >= Duration::from_millis(4500)
+                                && cli_udp.udp_active.load(Ordering::Relaxed)
+                            {
+                                cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                cli_udp.clear_all_stores_reasm_inflight();
+                                let _ = cli_udp.rebind_udp_fast_path();
                             }
                         }
                         res = tokio::time::timeout(Duration::from_secs(2), cur_sock.recv(&mut buf)), if shared_udp_fast_rx.is_none() => {
@@ -4292,6 +4414,7 @@ impl KrpRemoteClient {
                         }
                     };
                     last_rx_r.store(session_started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    let mut frame_is_full_aead = true;
                     let ws_frame = match raw_ws_frame {
                         WsFrame::Close(_) => {
                             client_reader.connected.store(false, Ordering::SeqCst);
@@ -4331,7 +4454,9 @@ impl KrpRemoteClient {
                                     let _ = dead_tx_r.send(true);
                                     return;
                                 };
-                                let Ok((inner_op, plain)) = cipher.open(&sealed) else {
+                                let Ok((inner_op, plain, is_full_aead)) =
+                                    cipher.open_with_auth_tier(&sealed)
+                                else {
                                     client_reader.connected.store(false, Ordering::SeqCst);
                                     let _ = client_reader.close_local_port_forward(None);
                                     client_reader.abort_all_tunnel_streams();
@@ -4341,6 +4466,7 @@ impl KrpRemoteClient {
                                     let _ = dead_tx_r.send(true);
                                     return;
                                 };
+                                frame_is_full_aead = is_full_aead;
                                 match inner_op {
                                     crate::e2ee::E2EE_INNER_TEXT => match String::from_utf8(plain) {
                                         Ok(s) => WsFrame::Text(s),
@@ -4430,6 +4556,18 @@ impl KrpRemoteClient {
                                 .ok()
                                 .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
                             if let Ok(msg) = serde_json::from_str::<KrpRpcMessage>(&txt) {
+                                if !frame_is_full_aead
+                                    && !matches!(msg, KrpRpcMessage::DownloadChunk { .. })
+                                {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
                                 if let KrpRpcMessage::SessionKicked {
                                     reason_code,
                                     message,
@@ -4738,22 +4876,8 @@ impl KrpRemoteClient {
     /// With HTTP CONNECT the socket terminates at the proxy, so its IP cannot
     /// establish the remote host's network.
     pub fn direct_network(&self) -> Option<DirectNetwork> {
-        if self.via_relay || self.transport_kind != TransportPathKind::DirectP2p || self.peer.via_proxy
-        {
-            return None;
-        }
-        let ip = self.peer.addr?.ip().to_canonical();
-        if crate::discovery::is_local_socket_peer(ip, self.peer.local_ip) {
-            return Some(DirectNetwork::Lan);
-        }
-        Some(match ip {
-            IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4) => DirectNetwork::Wan,
-            IpAddr::V6(v6) if crate::discovery::is_global_unicast_ipv6(v6) => DirectNetwork::Wan,
-            // Only an established direct session can reach this branch. Reuse the
-            // private/overlay address checks without changing the host access policy.
-            _ if crate::is_lan_only_allowed_ip(ip) => DirectNetwork::RoutedLan,
-            _ => DirectNetwork::Other,
-        })
+        self.peer
+            .classify_direct_network(self.via_relay, self.transport_kind)
     }
 
     /// Returns `true` when this session runs over local physical LAN (excluding Official/Self-Hosted
@@ -5131,6 +5255,8 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+        self.last_input_sent_ms.store(now_ms, Ordering::Relaxed);
         let encoded = packet.encode();
         if self.try_send_udp_ctrl_now(&encoded) {
             return Ok(());
@@ -5320,9 +5446,10 @@ impl KrpRemoteClient {
         let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
         let demoted_ms = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
         let flags = if (self.udp_active.load(Ordering::Relaxed)
-            && act_ms > 0
-            && last_v_ms < baseline_ms
-            && now_ms.saturating_sub(baseline_ms) >= 250)
+            && ((act_ms > 0
+                && last_v_ms < baseline_ms
+                && now_ms.saturating_sub(baseline_ms) >= 250)
+                || (last_v_ms > 0 && now_ms.saturating_sub(last_v_ms) >= 1_500)))
             || demoted_ms > 0
         {
             VIDEO_ACK_FLAG_UDP_LOSS_HINT
@@ -5340,6 +5467,8 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+        self.last_keyframe_req_ms.store(now_ms, Ordering::Relaxed);
         let acked_seq = self.frames.last_delivered_h264_seq();
         let ack = VideoFrameAck {
             acked_seq,
@@ -6829,6 +6958,7 @@ impl KrpRemoteClient {
             local_dir,
             None,
             mcp_origin,
+            None,
         ))
         .await
     }
@@ -6867,6 +6997,35 @@ impl KrpRemoteClient {
             parent,
             override_name,
             mcp_origin,
+            None,
+        ))
+        .await
+    }
+
+    /// Downloads a remote file in 256 KiB chunks directly to `local_file_path`, invoking
+    /// `on_progress(written_bytes, total_bytes)` after each chunk is written and at completion.
+    pub async fn download_remote_file_to_path_with_progress<F>(
+        &self,
+        target_id: &str,
+        remote_path: &str,
+        local_file_path: &Path,
+        mut on_progress: F,
+    ) -> Result<(String, u64), String>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        let parent = local_file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let override_name = local_file_path.file_name().and_then(|s| s.to_str());
+        Box::pin(self.download_remote_file_unboxed(
+            target_id,
+            remote_path,
+            parent,
+            override_name,
+            false,
+            Some(&mut on_progress),
         ))
         .await
     }
@@ -6878,6 +7037,7 @@ impl KrpRemoteClient {
         local_dir: &Path,
         override_local_name: Option<&str>,
         mcp_origin: bool,
+        mut on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<(String, u64), String> {
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let init_resp = self
@@ -6962,6 +7122,9 @@ impl KrpRemoteClient {
                             out.write_all(&bytes)
                                 .map_err(|e| format!("local write failed: {e}"))?;
                             offset = offset.saturating_add(bytes.len() as u64);
+                            if let Some(cb) = on_progress.as_deref_mut() {
+                                cb(offset, total_bytes);
+                            }
                         }
                         if eof || bytes.is_empty() {
                             break;
@@ -6983,6 +7146,9 @@ impl KrpRemoteClient {
             }
             fs::rename(&temp_dest, &final_dest)
                 .map_err(|e| format!("unable to save {}: {e}", final_dest.display()))?;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(total_bytes, total_bytes);
+            }
             Ok((final_dest.to_string_lossy().into_owned(), total_bytes))
         }
         .await;
@@ -10085,22 +10251,30 @@ mod tests {
         // followed by a static desktop must NOT demote, while continuous partial fragments
         // spanning >= 1.0s and still arriving within 1.2s MUST demote.
         assert!(!should_demote_udp_on_post_activation_drought(
-            5_000, 500, 500, 1_000, 1_000
+            5_000, 500, 500, 1_000, 1_000, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            3_400, 500, 500, 1_000, 2_500
+            3_400, 500, 500, 1_000, 2_500, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            3_500, 500, 500, 1_000, 2_500
+            3_500, 500, 500, 1_000, 2_500, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            102_700, 50_000, 50_000, 100_000, 100_024
+            102_700, 50_000, 50_000, 100_000, 100_024, 0
         ));
         assert!(!should_demote_udp_on_post_activation_drought(
-            102_600, 50_000, 50_000, 100_000, 101_200
+            102_600, 50_000, 50_000, 100_000, 101_200, 0
         ));
         assert!(should_demote_udp_on_post_activation_drought(
-            102_600, 50_000, 50_000, 100_000, 102_400
+            102_600, 50_000, 50_000, 100_000, 102_400, 0
+        ));
+        // Sustained post-activation UDP silence (`now - last_v >= 3000ms`) with active input/PLI
+        // requests after `last_v_ms` MUST demote, while idle silence (`last_req_ms <= last_v_ms`) does not.
+        assert!(!should_demote_udp_on_post_activation_drought(
+            5_000, 500, 500, 1_000, 1_000, 900
+        ));
+        assert!(should_demote_udp_on_post_activation_drought(
+            4_100, 500, 500, 1_000, 1_000, 2_200
         ));
     }
 

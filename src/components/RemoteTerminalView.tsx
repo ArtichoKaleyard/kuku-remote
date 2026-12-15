@@ -7,6 +7,7 @@ import {
   useState,
   type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { copyTextSafe, pasteTextSafe, remoteApi } from "../api/remote";
 import type {
@@ -18,6 +19,7 @@ import type {
 } from "../types/remote";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
+import { terminalMouseAction } from "../utils/terminalMouse";
 import { terminalGridSize } from "../utils/terminalGrid";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
 import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Loader2, LockKeyhole, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
@@ -31,6 +33,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export interface RemoteTerminalViewProps {
+  clientPlatform?: string;
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
   host: ConnectedHostView;
@@ -147,6 +150,7 @@ function measureMonoCharWidth(fontSizePx: number): number {
 
 export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const {
+    clientPlatform,
     t,
     isMobile,
     host,
@@ -158,6 +162,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     portMappingActiveCount = 0,
     onShowToast,
   } = props;
+
+  const isMacDesktop = clientPlatform === "macos";
 
   const [lifecycleStage, setLifecycleStage] = useState<TerminalLifecycleStage>("system");
   const [envInfo, setEnvInfo] = useState<TerminalEnvironmentView | null>(null);
@@ -1068,7 +1074,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const splitRuntime = splitTermId ? runtimesRef.current.get(splitTermId) : undefined;
   const focusedRuntime = focusedPane === "split" && splitRuntime ? splitRuntime : activeRuntime;
 
-  const focusTerminalInput = (pane: "primary" | "split", force = false) => {
+  const focusTerminalInput = useCallback((pane: "primary" | "split", force = false) => {
     setFocusedPane(pane);
     if (!force) {
       const sel = window.getSelection();
@@ -1078,16 +1084,98 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     }
     const ref = pane === "split" ? splitInputRef.current : primaryInputRef.current;
     ref?.focus({ preventScroll: true });
-  };
+  }, []);
 
-  // Auto-focus active terminal input when entering ready state or switching tabs
+  // Auto-focus active terminal input when entering ready state or switching tabs (never clobber an active selection)
   useEffect(() => {
     if (lifecycleStage !== "ready" || !activeTermId) return;
     const timer = window.setTimeout(() => {
-      focusTerminalInput(focusedPane, true);
+      focusTerminalInput(focusedPane, false);
     }, 30);
     return () => window.clearTimeout(timer);
-  }, [lifecycleStage, activeTermId, focusedPane]);
+  }, [lifecycleStage, activeTermId, focusedPane, focusTerminalInput]);
+
+  // Window-level Copy/Paste fallback when drag-selection blurs the hidden capture textarea
+  useEffect(() => {
+    if (lifecycleStage !== "ready" || pendingMultilinePaste || closePromptSession || renamingTermId) {
+      return;
+    }
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.target === primaryInputRef.current || ev.target === splitInputRef.current) {
+        return;
+      }
+      if (
+        ev.target instanceof HTMLElement &&
+        ev.target.closest('input, textarea, select, [contenteditable="true"]')
+      ) {
+        return;
+      }
+      const isPlainCtrlC =
+        ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && (ev.key === "c" || ev.key === "C");
+      const isCopyShortcut =
+        (ev.metaKey && !ev.ctrlKey && !ev.altKey && (ev.key === "c" || ev.key === "C")) ||
+        (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && (ev.key === "c" || ev.key === "C")) ||
+        isPlainCtrlC;
+      if (isCopyShortcut) {
+        const sel = window.getSelection();
+        const selText = sel?.toString() ?? "";
+        const anchor = sel?.anchorNode ?? null;
+        const inTerminalGrid =
+          Boolean(selText) &&
+          Boolean(anchor) &&
+          Boolean(
+            primaryGridRef.current?.contains(anchor) || splitGridRef.current?.contains(anchor)
+          );
+        if (inTerminalGrid) {
+          ev.preventDefault();
+          void copyTextSafe(selText);
+          if (isPlainCtrlC) {
+            sel?.removeAllRanges();
+          }
+          onShowToast(t("terminal.copiedSelection"));
+        }
+        return;
+      }
+
+      const isMacCmdV =
+        isMacDesktop &&
+        ev.metaKey &&
+        !ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        (ev.key === "v" || ev.key === "V");
+      const isCtrlShiftV =
+        ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && (ev.key === "v" || ev.key === "V");
+      const isShiftInsert =
+        ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === "Insert";
+      if (isMacCmdV || isCtrlShiftV || isShiftInsert) {
+        ev.preventDefault();
+        if (Date.now() - lastPasteAtRef.current < 40) return;
+        lastPasteAtRef.current = Date.now();
+        void pasteTextSafe()
+          .then((txt) => {
+            if (txt) {
+              deliverPasteText(focusedPane, txt);
+            }
+          })
+          .catch(() => {});
+        focusTerminalInput(focusedPane, true);
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [
+    lifecycleStage,
+    pendingMultilinePaste,
+    closePromptSession,
+    renamingTermId,
+    isMacDesktop,
+    focusedPane,
+    deliverPasteText,
+    focusTerminalInput,
+    onShowToast,
+    t,
+  ]);
 
   // Cleanly detach active panes on unmount so unpolled term_nums never stall host PTY flow control
   useEffect(() => {
@@ -1187,6 +1275,29 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     const summary = sessions.find((s) => s.term_id === termId) ?? null;
     const isFocused = focusedPane === pane;
     const rows = rt ? rt.engine.getViewportSpans(rt.scrollOffset, isFocused) : [];
+
+    const forwardMouse = (ev: ReactMouseEvent<HTMLDivElement>) => {
+      if (!rt || !rt.engine.isMouseTrackingEnabled()) return;
+      const selection = ev.type === "click" ? window.getSelection() : null;
+      const hasSelection =
+        !!selection && !selection.isCollapsed && ev.currentTarget.contains(selection.anchorNode);
+      const action = terminalMouseAction(clientPlatform, ev, hasSelection);
+      if (!action) return;
+
+      const rect = ev.currentTarget.getBoundingClientRect();
+      const charW = measureMonoCharWidth(isMobile ? 12.5 : 13.5);
+      const lineH = isMobile ? 17 : 19;
+      const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
+      const row =
+        Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
+      const pressed = action !== "release";
+      const seq = rt.engine.encodeMouseEvent(ev.button, col, row, pressed);
+      if (!seq) return;
+      ev.preventDefault();
+      if (pressed) focusTerminalInput(pane, true);
+      const release = action === "click" ? rt.engine.encodeMouseEvent(ev.button, col, row, false) : "";
+      sendTextToPane(pane, seq + (release ?? ""));
+    };
 
     return (
       <div
@@ -1403,35 +1514,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         {/* VT Grid with SGR mouse forwarding, proportional scroll & Alternate-Screen wheel forwarding */}
         <div
           ref={pane === "split" ? splitGridRef : primaryGridRef}
-          onMouseDown={(ev) => {
-            if (!rt || !rt.engine.isMouseTrackingEnabled() || ev.shiftKey || ev.altKey) return;
-            const rect = ev.currentTarget.getBoundingClientRect();
-            const fontSizePx = isMobile ? 12.5 : 13.5;
-            const charW = measureMonoCharWidth(fontSizePx);
-            const lineH = isMobile ? 17 : 19;
-            const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-            const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
-            const seq = rt.engine.encodeMouseEvent(ev.button, col, row, true);
-            if (seq) {
-              ev.preventDefault();
-              focusTerminalInput(pane, true);
-              sendTextToPane(pane, seq);
-            }
-          }}
-          onMouseUp={(ev) => {
-            if (!rt || !rt.engine.isMouseTrackingEnabled() || ev.shiftKey || ev.altKey) return;
-            const rect = ev.currentTarget.getBoundingClientRect();
-            const fontSizePx = isMobile ? 12.5 : 13.5;
-            const charW = measureMonoCharWidth(fontSizePx);
-            const lineH = isMobile ? 17 : 19;
-            const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-            const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
-            const seq = rt.engine.encodeMouseEvent(ev.button, col, row, false);
-            if (seq) {
-              ev.preventDefault();
-              sendTextToPane(pane, seq);
-            }
-          }}
+          onMouseDown={forwardMouse}
+          onMouseUp={forwardMouse}
+          onClick={isMacDesktop ? forwardMouse : undefined}
           onWheel={(ev) => {
             if (!rt) return;
             const rawLines = Math.max(1, Math.min(6, Math.round(Math.abs(ev.deltaY) / 36)));
@@ -1476,6 +1561,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             fontSize: isMobile ? 12.5 : 13.5,
             lineHeight: isMobile ? "17px" : "19px",
             color: "#e2e8f0",
+            WebkitUserSelect: "text",
             userSelect: "text",
             cursor: "text",
           }}
@@ -1837,6 +1923,24 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                   {k.label}
                 </Button>
               ))}
+
+              <Button
+                size="sm"
+                variant="secondary"
+                type="button"
+                onMouseDown={(ev) => ev.preventDefault()}
+                onClick={() => {
+                  const sel = window.getSelection()?.toString() ?? "";
+                  if (!sel) {
+                    onShowToast(t("terminal.copySelectFirstHint"));
+                    return;
+                  }
+                  void copyTextSafe(sel);
+                  onShowToast(t("terminal.copiedSelection"));
+                }}
+              >
+                {t("terminal.copyBtn")}
+              </Button>
 
               <Button size="sm" variant="secondary"
                 type="button"

@@ -22,8 +22,6 @@ import {
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
   DEFAULT_TOUCH_VMOUSE_LAYOUT,
-  MOUSE_BODY_HEIGHT_PX,
-  MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
   TOUCH_VMOUSE_ENABLED_KEY,
   TOUCH_VMOUSE_LAYOUT_KEY,
@@ -128,7 +126,7 @@ describe("touchVirtualMouseEngine - clamping & safe areas", () => {
     assert.equal(lsMax.topPx, 390 - 21 - SILENT_FAB_SIZE_PX - 6);
   });
 
-  it("clamps expanded 104x120 mouse body inside touchable glass while allowing tip to reach (0,0)", () => {
+  it("clamps expanded mouse tip inside safe edges while allowing body overhang to reach right/bottom", () => {
     const zeroSafeBounds: VirtualMouseContainerBounds = {
       wrapWidth: 390,
       wrapHeight: 844,
@@ -148,11 +146,8 @@ describe("touchVirtualMouseEngine - clamping & safe areas", () => {
     assert.equal(minClamped.topPx + CURSOR_TIP_OFFSET_Y_PX, 0);
 
     const maxClamped = clampExpandedMousePos(999, 999, zeroSafeBounds);
-    assert.ok(maxClamped.leftPx + MOUSE_BODY_WIDTH_PX <= zeroSafeBounds.wrapWidth);
-    assert.ok(
-      maxClamped.topPx + MOUSE_BODY_HEIGHT_PX <=
-        zeroSafeBounds.wrapHeight - zeroSafeBounds.bottomBarHeight
-    );
+    assert.equal(maxClamped.leftPx + CURSOR_TIP_OFFSET_X_PX, zeroSafeBounds.wrapWidth);
+    assert.equal(maxClamped.topPx + CURSOR_TIP_OFFSET_Y_PX, zeroSafeBounds.wrapHeight);
 
     const cutoutLandscapeBounds: VirtualMouseContainerBounds = {
       wrapWidth: 844,
@@ -169,15 +164,13 @@ describe("touchVirtualMouseEngine - clamping & safe areas", () => {
     assert.equal(cutoutMin.leftPx + CURSOR_TIP_OFFSET_X_PX, 47);
 
     const cutoutMax = clampExpandedMousePos(2000, 2000, cutoutLandscapeBounds);
-    assert.ok(
-      cutoutMax.leftPx + MOUSE_BODY_WIDTH_PX <=
-        cutoutLandscapeBounds.wrapWidth -
-          cutoutLandscapeBounds.safeRight -
-          cutoutLandscapeBounds.rightRailWidth
+    assert.equal(
+      cutoutMax.leftPx + CURSOR_TIP_OFFSET_X_PX,
+      cutoutLandscapeBounds.wrapWidth - cutoutLandscapeBounds.safeRight
     );
-    assert.ok(
-      cutoutMax.topPx + MOUSE_BODY_HEIGHT_PX <=
-        cutoutLandscapeBounds.wrapHeight - cutoutLandscapeBounds.safeBottom
+    assert.equal(
+      cutoutMax.topPx + CURSOR_TIP_OFFSET_Y_PX,
+      cutoutLandscapeBounds.wrapHeight - cutoutLandscapeBounds.safeBottom
     );
   });
 });
@@ -297,24 +290,21 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
       const rawTop = pos.topPx + corner.pushY;
       const clamped = clampExpandedMousePos(rawLeft, rawTop, bounds);
 
-      // Mouse body (104x120) must NEVER leave touchable safe screen bounds.
       assert.ok(
-        clamped.leftPx >= bounds.safeLeft,
-        `${corner.label}: body left ${clamped.leftPx} < safeLeft ${bounds.safeLeft}`
+        clamped.leftPx + CURSOR_TIP_OFFSET_X_PX >= bounds.safeLeft,
+        `${corner.label}: tip X < safeLeft`
       );
       assert.ok(
-        clamped.topPx >= bounds.safeTop,
-        `${corner.label}: body top ${clamped.topPx} < safeTop ${bounds.safeTop}`
+        clamped.topPx + CURSOR_TIP_OFFSET_Y_PX >= bounds.safeTop,
+        `${corner.label}: tip Y < safeTop`
       );
       assert.ok(
-        clamped.leftPx + MOUSE_BODY_WIDTH_PX <=
-          bounds.wrapWidth - bounds.safeRight - bounds.rightRailWidth,
-        `${corner.label}: body right overlaps right rail or safeRight`
+        clamped.leftPx + CURSOR_TIP_OFFSET_X_PX <= bounds.wrapWidth - bounds.safeRight,
+        `${corner.label}: tip X > wrapWidth - safeRight`
       );
       assert.ok(
-        clamped.topPx + MOUSE_BODY_HEIGHT_PX <=
-          bounds.wrapHeight - bounds.safeBottom - bounds.bottomBarHeight,
-        `${corner.label}: body bottom overlaps bottom bar or safeBottom`
+        clamped.topPx + CURSOR_TIP_OFFSET_Y_PX <= bounds.wrapHeight - bounds.safeBottom,
+        `${corner.label}: tip Y > wrapHeight - safeBottom`
       );
 
       vp = computeVirtualMouseEdgePan({
@@ -330,6 +320,22 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
       });
       pos = clamped;
 
+      if (initialZoom <= 1.005) {
+        assert.equal(vp.zoom, 1, `${corner.label}: zoom=1 stays 1`);
+        assert.equal(vp.panX, 0, `${corner.label}: zoom=1 panX stays 0`);
+        assert.equal(vp.panY, 0, `${corner.label}: zoom=1 panY stays 0`);
+      } else {
+        const zoomBound = (initialZoom - 1) / (2 * initialZoom);
+        assert.ok(
+          Math.abs(vp.panX) <= zoomBound + 1e-6,
+          `${corner.label}: panX ${vp.panX} exceeds zoomBound ${zoomBound}`
+        );
+        assert.ok(
+          Math.abs(vp.panY) <= zoomBound + 1e-6,
+          `${corner.label}: panY ${vp.panY} exceeds zoomBound ${zoomBound}`
+        );
+      }
+
       const norm = resolveCursorTipRemoteNorm(
         pos.leftPx,
         pos.topPx,
@@ -343,7 +349,7 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
     }
   }
 
-  it("reaches all 4 corners (0,0), (1,0), (0,1), (1,1) in notched landscape with right rail at 1.0x and 3.0x", () => {
+  it("reaches all 4 corners (0,0), (1,0), (0,1), (1,1) in landscape with panX===0,panY===0 at 1.0x and no black-void overpan at 3.0x", () => {
     const bounds: VirtualMouseContainerBounds = {
       wrapWidth: 844,
       wrapHeight: 390,
@@ -355,10 +361,58 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
       bottomBarHeight: 0,
     };
     const wrapRect = makeRect(0, 0, 844, 390);
-    const stageRect = makeRect(0, 0, 844, 390);
+    // Stage fits inside safe-area insets [47..797] x [0..369]
+    const stageRect = makeRect(47, 0, 750, 369);
 
     verifyAllFourCornersReachable(bounds, wrapRect, stageRect, 1.0, false);
     verifyAllFourCornersReachable(bounds, wrapRect, stageRect, 3.0, false);
+  });
+
+  it("prevents panX/panY divergence at all 4 edges when zoomed (regression for sign-inversion bug)", () => {
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: 800,
+      wrapHeight: 450,
+      safeLeft: 0,
+      safeTop: 0,
+      safeRight: 0,
+      safeBottom: 0,
+      rightRailWidth: 0,
+      bottomBarHeight: 0,
+    };
+    const wrapRect = makeRect(0, 0, 800, 450);
+    const stageRect = makeRect(0, 0, 800, 450);
+    const zoom = 3.0;
+    const zoomBound = (zoom - 1) / (2 * zoom);
+
+    // Seed an over-panned state beyond right/bottom and verify edge pan pulls back to [-zoomBound, +zoomBound]
+    const pullFromRightBottom = computeVirtualMouseEdgePan({
+      bodyLeftPx: 800 + Math.abs(CURSOR_TIP_OFFSET_X_PX),
+      bodyTopPx: 450 + Math.abs(CURSOR_TIP_OFFSET_Y_PX),
+      overflowDxPx: 10,
+      overflowDyPx: 10,
+      viewport: { zoom, panX: -0.45, panY: -0.45 },
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assertApprox(pullFromRightBottom.panX, -zoomBound, 1e-6, "right edge clamped without divergence");
+    assertApprox(pullFromRightBottom.panY, -zoomBound, 1e-6, "bottom edge clamped without divergence");
+
+    // Seed an over-panned state beyond top/left and verify edge pan pulls back to +zoomBound
+    const pullFromLeftTop = computeVirtualMouseEdgePan({
+      bodyLeftPx: Math.abs(CURSOR_TIP_OFFSET_X_PX),
+      bodyTopPx: Math.abs(CURSOR_TIP_OFFSET_Y_PX),
+      overflowDxPx: -10,
+      overflowDyPx: -10,
+      viewport: { zoom, panX: 0.45, panY: 0.45 },
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assertApprox(pullFromLeftTop.panX, zoomBound, 1e-6, "left edge clamped without divergence");
+    assertApprox(pullFromLeftTop.panY, zoomBound, 1e-6, "top edge clamped without divergence");
   });
 
   it("reaches all 4 corners in portrait letterboxed 16:9 stage and cssRotated90 = true mode", () => {
@@ -407,27 +461,32 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
 });
 
 describe("touchVirtualMouseEngine - movement curves", () => {
-  it("keeps computeToggleMoveDelta strictly 1:1 and computePalmQuickDragDelta 1:1 slow vs accelerated brisk", () => {
+  it("keeps computeToggleMoveDelta and computePalmQuickDragDelta strictly linear (no acceleration curve)", () => {
     assert.deepEqual(computeToggleMoveDelta(14, -9, false), { dx: 14, dy: -9 });
     assert.deepEqual(computeToggleMoveDelta(14, -9, true), { dx: -9, dy: -14 });
     assert.deepEqual(computeToggleMoveDelta(14, -9, -90), { dx: 9, dy: 14 });
 
-    // Micro slow drag (speed = 1.0 <= 1.5px) stays exact 1:1 at pointerSpeed = 1.0
+    // Micro slow drag stays exact 1:1 at pointerSpeed = 1.0
     const micro = computePalmQuickDragDelta(0.6, 0.8, 1.0, false);
     assertApprox(micro.dx, 0.6);
     assertApprox(micro.dy, 0.8);
 
-    // Brisk swipe (speed = 20px) accelerates cleanly (> 1.3x, capped at 1.85x * pointerSpeed)
-    const brisk = computePalmQuickDragDelta(16, 12, 1.0, false);
-    const briskGain = Math.hypot(brisk.dx, brisk.dy) / 20;
-    assert.ok(briskGain > 1.3, `expected brisk gain ${briskGain} > 1.3`);
-    assertApprox(briskGain, 1.85);
-    // Isotropic angle preservation (4:3 ratio)
-    assertApprox(brisk.dx / brisk.dy, 16 / 12);
+    // Strict linearity: f(2*d) === 2 * f(d) at any speed (no 1.85x non-linear boost)
+    const d1 = computePalmQuickDragDelta(8, 6, 1.0, false);
+    const d2 = computePalmQuickDragDelta(16, 12, 1.0, false);
+    assertApprox(d1.dx, 8);
+    assertApprox(d1.dy, 6);
+    assertApprox(d2.dx, 2 * d1.dx);
+    assertApprox(d2.dy, 2 * d1.dy);
 
-    // Respects pointerSpeed clamping [0.4 .. 3.0] and cssRotated90
+    // Respects pointerSpeed clamping [0.4 .. 3.0] and cssRotated90 while preserving linearity
+    const scaled1 = computePalmQuickDragDelta(5, -3, 1.5, false);
+    const scaled2 = computePalmQuickDragDelta(10, -6, 1.5, false);
+    assertApprox(scaled2.dx, 2 * scaled1.dx);
+    assertApprox(scaled2.dy, 2 * scaled1.dy);
+
     const clampedHigh = computePalmQuickDragDelta(0, 25, 9.0, true);
-    assertApprox(clampedHigh.dx, 25 * 1.85 * 3.0);
+    assertApprox(clampedHigh.dx, 25 * 3.0);
     assert.equal(clampedHigh.dy, 0);
   });
 });
@@ -655,42 +714,13 @@ describe("kukuDesktopInput - panViewportByPixels 1:1 finger lock & ratchet clamp
     }
   });
 
-  it("ratchets smoothly without jump when starting 1-finger pan from a computeVirtualMouseEdgePan over-pan state", () => {
-    const bounds: VirtualMouseContainerBounds = {
-      wrapWidth: 844,
-      wrapHeight: 390,
-      safeLeft: 47,
-      safeTop: 0,
-      safeRight: 47,
-      safeBottom: 21,
-      rightRailWidth: 68,
-      bottomBarHeight: 0,
+  it("ratchets smoothly without jump when starting 1-finger pan from an over-panned state", () => {
+    const stdClamped = clampViewport({ zoom: 3.03, panX: -0.9, panY: -0.9 }, 844, 390, 844, 390);
+    const overPanned: ViewportTransform = {
+      zoom: 3.03,
+      panX: stdClamped.panX - 0.06,
+      panY: stdClamped.panY - 0.06,
     };
-    const wrapRect = makeRect(0, 0, 844, 390);
-    const stageRect = makeRect(0, 0, 844, 390);
-
-    const clampedPos = clampExpandedMousePos(4000, 4000, bounds);
-    const overPanned = computeVirtualMouseEdgePan({
-      bodyLeftPx: clampedPos.leftPx,
-      bodyTopPx: clampedPos.topPx,
-      overflowDxPx: 2400,
-      overflowDyPx: 2400,
-      viewport: { zoom: 3.03, panX: 0, panY: 0 },
-      bounds,
-      wrapRect,
-      stageRect,
-      cssRotated90: false,
-    });
-    const stdClamped = clampViewport(overPanned, 844, 390, 844, 390);
-    // Confirm `computeVirtualMouseEdgePan` genuinely exceeded standard `clampViewport` bounds:
-    assert.ok(
-      overPanned.panX < stdClamped.panX - 0.02,
-      `expected overPanned.panX ${overPanned.panX} < stdClamped.panX ${stdClamped.panX}`
-    );
-    assert.ok(
-      overPanned.panY < stdClamped.panY - 0.02,
-      `expected overPanned.panY ${overPanned.panY} < stdClamped.panY ${stdClamped.panY}`
-    );
 
     // 1px further outward (-1, -1) must block outward drift with zero jump:
     const blockedOutward = panViewportByPixels(overPanned, -1, -1, 844, 390, 844, 390, false);

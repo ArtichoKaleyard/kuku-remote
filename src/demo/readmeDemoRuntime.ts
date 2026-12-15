@@ -1058,6 +1058,18 @@ export async function demoInvoke<T>(
           typeof args.relayDisableDscp === "boolean"
             ? args.relayDisableDscp
             : uiPrefsState.relay_disable_dscp,
+        direct_encryption_mode:
+          typeof args.directEncryptionMode === "string"
+            ? args.directEncryptionMode
+            : uiPrefsState.direct_encryption_mode,
+        allow_wan_p2p_unencrypted:
+          typeof args.allowWanP2pUnencrypted === "boolean"
+            ? args.allowWanP2pUnencrypted
+            : uiPrefsState.allow_wan_p2p_unencrypted,
+        host_min_direct_encryption_mode:
+          typeof args.hostMinDirectEncryptionMode === "string"
+            ? args.hostMinDirectEncryptionMode
+            : uiPrefsState.host_min_direct_encryption_mode,
       };
       emitDemoEvent("kuku-ui-preferences-updated", uiPrefsState);
       return { ...uiPrefsState } as unknown as T;

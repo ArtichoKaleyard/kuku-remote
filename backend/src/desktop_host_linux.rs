@@ -1556,6 +1556,7 @@ fn has_x11_env() -> bool {
 #[cfg(target_os = "linux")]
 fn has_wayland_env() -> bool {
     non_empty_env("WAYLAND_DISPLAY").is_some()
+        || non_empty_env("KUKU_ORIG_WAYLAND_DISPLAY").is_some()
         || non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
         || non_empty_env("SWAYSOCK").is_some()
 }
@@ -1595,6 +1596,20 @@ fn monotonic_ms() -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+#[cfg(target_os = "linux")]
+fn apply_preserved_wayland_env(cmd: &mut Command) {
+    if non_empty_env("WAYLAND_DISPLAY").is_none()
+        && let Some(orig_display) = non_empty_env("KUKU_ORIG_WAYLAND_DISPLAY")
+    {
+        cmd.env("WAYLAND_DISPLAY", orig_display);
+        if non_empty_env("WAYLAND_SOCKET").is_none()
+            && let Some(orig_socket) = non_empty_env("KUKU_ORIG_WAYLAND_SOCKET")
+        {
+            cmd.env("WAYLAND_SOCKET", orig_socket);
+        }
+    }
+}
+
 /// Runs a subprocess capturing `stdout` (up to `max_bytes`) with a strict wall-clock `timeout`,
 /// killing the child if it hangs so frozen X11/Wayland utilities never stall host worker threads.
 #[cfg(target_os = "linux")]
@@ -1604,13 +1619,13 @@ fn run_command_stdout_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    apply_preserved_wayland_env(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     let _ = std::thread::Builder::new()
@@ -1650,13 +1665,13 @@ fn run_command_stdout_bounded(
 /// pipes open or block `wait_with_output`.
 #[cfg(target_os = "linux")]
 fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8], timeout: Duration) -> bool {
-    let Ok(mut child) = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    apply_preserved_wayland_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
 

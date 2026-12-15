@@ -230,4 +230,57 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       false
     );
   });
+
+  await it("surfaces active encryption tier on direct links and enforces Full E2EE display on relays", () => {
+    const lanWeak = resolveStageTransportBadge(
+      mockT,
+      {
+        host_name: "LAN-Mac",
+        addr: "192.168.1.8:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        is_lan: true,
+        effective_encryption_mode: "weak",
+      },
+      true
+    );
+    assert.equal(
+      lanWeak.label,
+      "stage.badgeSameSubnetDirect · UDP · stage.encWeakShort"
+    );
+
+    const lanClear = resolveStageTransportBadge(
+      mockT,
+      {
+        host_name: "LAN-NAS",
+        addr: "192.168.1.9:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        is_lan: true,
+        effective_encryption_mode: "none",
+      },
+      false
+    );
+    assert.equal(
+      lanClear.label,
+      "stage.badgeSameSubnetDirect · stage.encNoneShort"
+    );
+
+    // Relay tier always clamps effective badge display to Full E2EE even if passed a stale mode.
+    const relayForcedFull = resolveStageTransportBadge(
+      mockT,
+      {
+        host_name: "Relay-PC",
+        addr: "relay://dev-9",
+        transport_kind: "official_relay",
+        is_lan: false,
+        effective_encryption_mode: "none",
+      },
+      false
+    );
+    assert.equal(
+      relayForcedFull.label,
+      "stage.badgeRelay · stage.encFullShort"
+    );
+  });
 });

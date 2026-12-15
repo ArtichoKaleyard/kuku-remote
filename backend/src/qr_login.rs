@@ -628,6 +628,7 @@ pub async fn poll_desktop_qr_challenge(
     let tm_str = match trust_mode {
         DeviceTrustMode::Temporary => "temporary",
         DeviceTrustMode::Trusted => "trusted",
+        DeviceTrustMode::PivPortable => "piv_portable",
     }
     .to_owned();
 
@@ -1060,6 +1061,7 @@ pub async fn confirm_qr_login_from_mobile(
     let mode_label = match mode_enum {
         DeviceTrustMode::Temporary => "temporary",
         DeviceTrustMode::Trusted => "trusted",
+        DeviceTrustMode::PivPortable => "piv_portable",
     };
     let clamped_idle = idle_timeout_mins.clamp(5, 720);
     let has_cid = info.cloud_qr_id.is_some();

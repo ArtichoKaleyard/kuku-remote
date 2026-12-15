@@ -32,8 +32,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::h264_vt::VideoToolboxH264Encoder;
 use crate::ws::{
-    WsFrame, WsStream, accept_ws_upgrade_with_leftover, base64_decode, client_ws_connect,
-    client_ws_connect_with_caps, try_pop_ws_frame_stateful, write_ws_frame,
+    WsFrame, WsStream, base64_decode, client_ws_connect, client_ws_connect_with_caps,
+    try_pop_ws_frame_stateful, write_ws_frame,
 };
 
 /// Atomically increments `cell` up to `u8::MAX`, returning the post-increment value.
@@ -892,6 +892,12 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn send_key_combo(&self, _target_id: &str, _combo: &str) -> Result<String, String> {
         Err("key_combo_unsupported".into())
     }
+    /// Minimum bulk-media cipher tier permitted by this controlled host on verified physical Direct
+    /// LAN/P2P links (`None` default allows controller's choice; `Weak` forbids unencrypted direct
+    /// sessions; `Full` enforces full AEAD even on LAN/P2P). Relay links always enforce `Full`.
+    fn min_direct_encryption_mode(&self) -> kuku_proto::DirectCipherMode {
+        crate::p2p_config::active_host_min_direct_encryption_mode()
+    }
     /// Zero Server-Trust Security Gate (`安全第一`):
     /// Always requires end-to-end controller verification (enrolled `Ed25519` controller signature
     /// in `trusted_controllers.json`, E2EE transcript-bound Security Code / 5-minute dynamic token,
@@ -904,6 +910,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         _is_lan: bool,
     ) -> bool {
         true
+    }
+    /// Optional Level-3 zero-trust policy: rejects non-PIV controllers even if they hold a
+    /// standard account lease (`docs/22` §4.4 ④).
+    fn requires_piv_hardware_controller(&self) -> bool {
+        false
     }
     /// Checks whether `pubkey_hex` belongs to a trusted `Ed25519` controller enrolled on this host.
     fn verify_trusted_controller(
@@ -1005,7 +1016,31 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn session_kick_notify(&self) -> Option<&tokio::sync::Notify> {
         None
     }
-    /// Reason code and human-readable message pushed in `KrpRpcMessage::SessionKicked`.
+    /// Optional targeted per-session kick check (e.g., when a single remote peer device
+    /// is kicked/removed from the account while other peer sessions remain active).
+    fn session_kick_reason_for(&self, _session_id: &str) -> Option<(String, String)> {
+        None
+    }
+    /// Invoked when `KuKu Cloud` pushes `SignalEnvelope::PeerDeviceRevoked` so the host
+    /// immediately severs active KRP sessions from that device, revokes its local trusted
+    /// controller record, and rejects stale `DeviceMeshLease` credentials issued before revocation.
+    fn on_peer_device_revoked(
+        &self,
+        _revoked_device_id: &str,
+        _revoked_pubkey_hex: Option<&str>,
+        _reason: &str,
+        _revoked_at_ms: u64,
+    ) {
+    }
+    /// Returns `true` when `DeviceMeshLease` was issued before the peer device's revocation cutoff.
+    fn is_peer_lease_revoked(
+        &self,
+        _client_id: &str,
+        _controller_pubkey_hex: Option<&str>,
+        _lease_issued_at_ms: u64,
+    ) -> bool {
+        false
+    }
     fn session_kick_message(&self) -> (String, String) {
         (
             "kicked_by_host_user".into(),
@@ -2721,9 +2756,9 @@ async fn handle_krp_udp_stream_connection(
     udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
     pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
-    let (_path, raw_stream, mut leftover) = tokio::time::timeout(
+    let (_path, raw_stream, mut leftover, has_proxy_headers) = tokio::time::timeout(
         Duration::from_secs(3),
-        crate::ws::accept_ws_upgrade_stream_with_leftover(udp_stream),
+        crate::ws::accept_ws_upgrade_stream_with_leftover_and_proxy_check(udp_stream),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "pre-auth WS upgrade timeout"))??;
@@ -2735,6 +2770,7 @@ async fn handle_krp_udp_stream_connection(
         WsStream::Udp(raw_stream),
         leftover,
         false,
+        has_proxy_headers,
         backend,
         is_lan,
         peer_ip,
@@ -2761,9 +2797,9 @@ async fn handle_krp_connection(
     pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
     crate::ws::configure_low_latency_tcp(&stream);
-    let (_path, raw_stream, mut leftover) = tokio::time::timeout(
+    let (_path, raw_stream, mut leftover, has_proxy_headers) = tokio::time::timeout(
         Duration::from_secs(3),
-        accept_ws_upgrade_with_leftover(stream),
+        crate::ws::accept_ws_upgrade_with_leftover_and_proxy_check(stream),
     )
     .await
     .map_err(|_| {
@@ -2777,6 +2813,7 @@ async fn handle_krp_connection(
         WsStream::Plain(raw_stream),
         leftover,
         false,
+        has_proxy_headers,
         backend,
         is_lan,
         peer_ip,
@@ -2849,6 +2886,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
         stream,
         leftover,
         true,
+        false,
         backend,
         false,
         None,
@@ -2926,29 +2964,40 @@ struct RelayUdpQosHealth {
 }
 
 impl RelayUdpQosHealth {
-    fn record_ack(&mut self, ack: &VideoFrameAck, now: Instant) -> bool {
+    fn record_ack_for_link(&mut self, ack: &VideoFrameAck, is_relay: bool, now: Instant) -> bool {
         let start = *self.window_start.get_or_insert(now);
         self.total_acks = self.total_acks.saturating_add(1);
         if ack.has_udp_loss_hint() || ack.has_fec_recovered() || ack.jitter_ms >= 90 {
             self.degraded_acks = self.degraded_acks.saturating_add(1);
         }
+        let (window_ms, stale_reset_ms, degraded_pct_thresh) = if is_relay {
+            (2_500, 5_000, 18)
+        } else {
+            (3_000, 6_000, 25)
+        };
         let elapsed = now.saturating_duration_since(start);
-        if elapsed < Duration::from_millis(2500) {
+        if elapsed < Duration::from_millis(window_ms) {
             return false;
         }
         if self.total_acks < 10 {
-            if elapsed >= Duration::from_millis(5000) {
+            if elapsed >= Duration::from_millis(stale_reset_ms) {
                 self.window_start = Some(now);
                 self.total_acks = 0;
                 self.degraded_acks = 0;
             }
             return false;
         }
-        let degraded = (self.degraded_acks.saturating_mul(100) / self.total_acks) >= 18;
+        let degraded =
+            (self.degraded_acks.saturating_mul(100) / self.total_acks) >= degraded_pct_thresh;
         self.window_start = Some(now);
         self.total_acks = 0;
         self.degraded_acks = 0;
         degraded
+    }
+
+    #[cfg(test)]
+    fn record_ack(&mut self, ack: &VideoFrameAck, now: Instant) -> bool {
+        self.record_ack_for_link(ack, true, now)
     }
 
     fn reset(&mut self) {
@@ -2964,8 +3013,10 @@ fn process_inbound_video_ack(
     from_tcp: bool,
     is_relay: bool,
     now_ack: Instant,
+    session_epoch: Instant,
     first_udp_sent_seq: &std::sync::atomic::AtomicU32,
     any_udp_frame_acked: &std::sync::atomic::AtomicBool,
+    last_udp_ack_ms: &std::sync::atomic::AtomicU64,
     last_loss_pli_dedup: &mut LossPliDedupState,
     udp_loss_pli_window: &mut (Instant, u8),
     relay_udp_qos_health: &mut RelayUdpQosHealth,
@@ -2985,13 +3036,19 @@ fn process_inbound_video_ack(
         && ack.acked_seq >= first_udp_seq
     {
         any_udp_frame_acked.store(true, std::sync::atomic::Ordering::Relaxed);
+        let now_ms = (now_ack
+            .saturating_duration_since(session_epoch)
+            .as_millis() as u64)
+            .max(1);
+        last_udp_ack_ms.store(now_ms, std::sync::atomic::Ordering::Relaxed);
     }
     let mut triggered_demote = false;
     if ack.requests_keyframe() && ack.has_udp_loss_hint() {
         let is_dup = last_loss_pli_dedup.check_and_record(from_tcp, now_ack);
         if !is_dup {
+            let loss_window_ms = if is_relay { 5_000 } else { 6_000 };
             if now_ack.saturating_duration_since(udp_loss_pli_window.0)
-                <= Duration::from_millis(5000)
+                <= Duration::from_millis(loss_window_ms)
             {
                 udp_loss_pli_window.1 = udp_loss_pli_window.1.saturating_add(1);
             } else {
@@ -2999,7 +3056,7 @@ fn process_inbound_video_ack(
             }
             let required_strikes = if any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
             {
-                4
+                if is_relay { 4 } else { 3 }
             } else {
                 2
             };
@@ -3019,9 +3076,8 @@ fn process_inbound_video_ack(
                 triggered_demote = true;
             }
         }
-    } else if is_relay
-        && any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
-        && relay_udp_qos_health.record_ack(&ack, now_ack)
+    } else if any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
+        && relay_udp_qos_health.record_ack_for_link(&ack, is_relay, now_ack)
     {
         udp_loss_pli_window.1 = 0;
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3063,6 +3119,9 @@ enum ServerCtrlOutbound {
         handshake_reply: [u8; crate::e2ee::E2EE_HANDSHAKE_LEN],
         tx_cipher: crate::e2ee::KrpE2eeHalfCipher,
     },
+    SetDirectCipher {
+        mode: kuku_proto::DirectCipherMode,
+    },
     AttachUdp {
         handle: Arc<crate::udp_fast::HostUdpSessionHandle>,
     },
@@ -3081,6 +3140,7 @@ struct ServerVideoOutbound {
     seq: u32,
     fec_group_size: u8,
     target_bps: u32,
+    srtt_ms: u32,
 }
 
 struct ExtraStreamSlot {
@@ -3248,7 +3308,8 @@ pub(crate) fn compute_effective_shared_h264_qp_bounds(
     if u64::from(ew) * u64::from(eh) >= 1280 * 720 {
         let (auto_qmin, auto_qmax, _) =
             crate::h264_vt::calc_h264_q_values(ew, eh, target_bps);
-        let eff_min = qp_min.min(auto_qmin as u8);
+        let min_floor = if qp_min <= 10 { qp_min } else { 12 };
+        let eff_min = qp_min.min(auto_qmin as u8).max(min_floor);
         let eff_max = qp_max.min(auto_qmax as u8).max(eff_min);
         (eff_min, eff_max)
     } else {
@@ -3838,7 +3899,7 @@ impl SharedStreamHub {
                 // unlock explicit manual overrides up to `60 FPS / 20 Mbps` unless `ewma_sw_encode_ms > 30.0`
                 // indicates genuine CPU overload, step down `1080p -> 720p` under sustained overload with
                 // 8s hysteresis recovery, and push downscale + FPS directly into `backend`.
-                let is_original_mode = qp_min <= 14;
+                let is_original_mode = qp_min <= 10;
                 let preserve_native_2k =
                     is_original_mode || (!is_auto_bps && (max_h == 0 || max_h >= 1440));
                 if preserve_native_2k && sw_max_h < 1440 {
@@ -4927,6 +4988,7 @@ async fn serve_krp_ws_stream(
     raw_stream: WsStream,
     mut rx_buf: Vec<u8>,
     mask_outbound: bool,
+    has_proxy_headers: bool,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
     peer_ip: Option<IpAddr>,
@@ -4968,6 +5030,16 @@ async fn serve_krp_ws_stream(
     let mut last_input_activity_report: (Instant, &'static str) = (Instant::now(), "");
 
     let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
+    // Physical Socket Provenance Gate (Layer 2 Defense-in-Depth):
+    // Any outbound relay connection (`mask_outbound` / `relay_ws_url_opt` / `peer_ip.is_none()`),
+    // any HTTP Upgrade carrying reverse-proxy forwarding headers (`X-Forwarded-For`, etc.), or any
+    // non-test loopback tunnel (`127.0.0.1` / `::1`, e.g. FRP/SSH/cloudflared local forwarder)
+    // is irreversibly locked to `DirectCipherMode::Full`.
+    let is_relay_or_proxied_socket = mask_outbound
+        || relay_ws_url_opt.is_some()
+        || peer_ip.is_none()
+        || has_proxy_headers
+        || (!cfg!(test) && is_loopback);
     let is_self_hosted_relay = mask_outbound && policy_override.is_none();
     // Mandatory End-to-End Encryption (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`) on ALL paths
     // (LAN TCP, WAN P2P, Official Relay, Self-Hosted Relay) — zero plaintext fallback permitted!
@@ -5014,8 +5086,12 @@ async fn serve_krp_ws_stream(
     let mut relay_udp_qos_health = RelayUdpQosHealth::default();
     let udp_demote_strikes = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let writer_udp_demote_strikes = Arc::clone(&udp_demote_strikes);
+    let session_epoch = Instant::now();
+    let is_tcp_control = udp_stream_peer_addr.is_none();
     let any_udp_frame_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_any_udp_acked = Arc::clone(&any_udp_frame_acked);
+    let last_udp_ack_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writer_last_udp_ack_ms = Arc::clone(&last_udp_ack_ms);
     let first_udp_sent_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let writer_first_udp_seq = Arc::clone(&first_udp_sent_seq);
     let autonomous_udp_demote_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5060,6 +5136,8 @@ async fn serve_krp_ws_stream(
         fn trigger_autonomous_udp_demotion(
             now: Instant,
             first_udp_sent_at: &mut Option<Instant>,
+            rolling_udp_unacked: &mut Option<(Instant, u64)>,
+            writer_any_udp_acked: &std::sync::atomic::AtomicBool,
             writer_first_udp_seq: &std::sync::atomic::AtomicU32,
             writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
             udp_video_demotion: &mut HostUdpDemotion,
@@ -5068,8 +5146,11 @@ async fn serve_krp_ws_stream(
         ) {
             let elapsed_ms = first_udp_sent_at
                 .map(|t0| t0.elapsed().as_millis())
+                .or_else(|| rolling_udp_unacked.map(|(t0, _)| t0.elapsed().as_millis()))
                 .unwrap_or(0);
             *first_udp_sent_at = None;
+            *rolling_udp_unacked = None;
+            writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
             writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
             let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
             *udp_video_demotion = if strikes <= 1 {
@@ -5094,9 +5175,11 @@ async fn serve_krp_ws_stream(
         let mut media_pool_tx_opt = Some(media_pool_tx);
         let mut udp_video_demotion = HostUdpDemotion::Active;
         let mut first_udp_sent_at: Option<Instant> = None;
+        let mut rolling_udp_unacked: Option<(Instant, u64)> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
         let mut video_ready_at = tokio::time::Instant::now();
         let mut sealed_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
+        let mut weak_head_buf = [0u8; crate::e2ee::WEAK_SPLIT_HEAD_BUF_LEN];
         loop {
             #[allow(clippy::large_enum_variant)]
             enum WriterAction {
@@ -5107,14 +5190,29 @@ async fn serve_krp_ws_stream(
                 Exit,
             }
             let now_wall = Instant::now();
+            let cur_ack_ms = writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some((_, armed_ack_ms)) = rolling_udp_unacked
+                && cur_ack_ms > armed_ack_ms
+            {
+                rolling_udp_unacked = None;
+            }
             let udp_video_still_active = udp_video_demotion.is_udp_allowed(now_wall)
                 && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active());
-            let udp_unacked_deadline = if udp_video_still_active
-                && !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
-            {
-                first_udp_sent_at
-                    .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(1100)))
+            let udp_unacked_deadline = if udp_video_still_active {
+                if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                    && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
+                {
+                    first_udp_sent_at
+                        .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(1100)))
+                } else if is_tcp_control
+                    && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    rolling_udp_unacked.map(|(t0, _)| {
+                        tokio::time::Instant::from_std(t0 + Duration::from_millis(2500))
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -5151,6 +5249,13 @@ async fn serve_krp_ws_stream(
                     }
                     active_tx_cipher = Some(tx_cipher);
                 }
+                WriterAction::Ctrl(ServerCtrlOutbound::SetDirectCipher { mode }) => {
+                    if let Some(ref mut cipher) = active_tx_cipher
+                        && cipher.set_direct_cipher_mode(mode).is_err()
+                    {
+                        break;
+                    }
+                }
                 WriterAction::Ctrl(ServerCtrlOutbound::AttachUdp { handle }) => {
                     active_udp_handle = Some(handle);
                 }
@@ -5161,6 +5266,7 @@ async fn serve_krp_ws_stream(
                     };
                     writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                     first_udp_sent_at = None;
+                    rolling_udp_unacked = None;
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
                     drop(primary_lane_tx_opt.take());
@@ -5170,9 +5276,34 @@ async fn serve_krp_ws_stream(
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Text(json)) => {
                     let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                        match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, json.as_bytes()) {
-                            Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
-                            Err(_) => break,
+                        if !cipher.is_relay_locked()
+                            && crate::e2ee::is_direct_bulk_file_chunk_json(&json)
+                        {
+                            match cipher.seal_bulk_split(
+                                crate::e2ee::E2EE_INNER_TEXT,
+                                json.as_bytes(),
+                                &mut weak_head_buf,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok((head, tail)) => {
+                                    crate::ws::write_ws_frame_split(
+                                        &mut writer,
+                                        0x2,
+                                        head,
+                                        tail,
+                                        mask_outbound,
+                                    )
+                                    .await
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, json.as_bytes()) {
+                                Ok(sealed) => {
+                                    write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await
+                                }
+                                Err(_) => break,
+                            }
                         }
                     } else {
                         write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await
@@ -5183,9 +5314,34 @@ async fn serve_krp_ws_stream(
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin)) => {
                     let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                        match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &bin) {
-                            Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
-                            Err(_) => break,
+                        if !cipher.is_relay_locked()
+                            && crate::e2ee::is_direct_bulk_media_binary(&bin)
+                        {
+                            match cipher.seal_bulk_split(
+                                crate::e2ee::E2EE_INNER_BINARY,
+                                &bin,
+                                &mut weak_head_buf,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok((head, tail)) => {
+                                    crate::ws::write_ws_frame_split(
+                                        &mut writer,
+                                        0x2,
+                                        head,
+                                        tail,
+                                        mask_outbound,
+                                    )
+                                    .await
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &bin) {
+                                Ok(sealed) => {
+                                    write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await
+                                }
+                                Err(_) => break,
+                            }
                         }
                     } else {
                         write_ws_frame(&mut writer, 0x2, &bin, mask_outbound).await
@@ -5204,9 +5360,21 @@ async fn serve_krp_ws_stream(
                     };
                     if !sent_udp {
                         let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                            match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &audio_pkt) {
-                                Ok(sealed) => {
-                                    write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await
+                            match cipher.seal_bulk_split(
+                                crate::e2ee::E2EE_INNER_BINARY,
+                                &audio_pkt,
+                                &mut weak_head_buf,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok((head, tail)) => {
+                                    crate::ws::write_ws_frame_split(
+                                        &mut writer,
+                                        0x2,
+                                        head,
+                                        tail,
+                                        mask_outbound,
+                                    )
+                                    .await
                                 }
                                 Err(_) => break,
                             }
@@ -5240,6 +5408,8 @@ async fn serve_krp_ws_stream(
                     if writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                         first_udp_sent_at = None;
                     }
+                    let cur_ack_ms_in =
+                        writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
                     if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                         && first_udp_sent_at
                             .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
@@ -5247,11 +5417,31 @@ async fn serve_krp_ws_stream(
                         trigger_autonomous_udp_demotion(
                             t_send,
                             &mut first_udp_sent_at,
+                            &mut rolling_udp_unacked,
+                            &writer_any_udp_acked,
                             &writer_first_udp_seq,
                             &writer_udp_demote_strikes,
                             &mut udp_video_demotion,
                             &writer_autonomous_demote_kf,
                             "host UDP video unacked",
+                        );
+                    } else if is_tcp_control
+                        && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
+                            cur_ack_ms_in == armed_ack_ms
+                                && t0.elapsed() >= Duration::from_millis(2500)
+                        })
+                    {
+                        trigger_autonomous_udp_demotion(
+                            t_send,
+                            &mut first_udp_sent_at,
+                            &mut rolling_udp_unacked,
+                            &writer_any_udp_acked,
+                            &writer_first_udp_seq,
+                            &writer_udp_demote_strikes,
+                            &mut udp_video_demotion,
+                            &writer_autonomous_demote_kf,
+                            "host mid-session UDP video stalled",
                         );
                     }
                     let udp_video_ok = udp_video_demotion.is_udp_allowed(t_send);
@@ -5260,11 +5450,19 @@ async fn serve_krp_ws_stream(
                             if v.target_bps > 0 {
                                 uh.update_rtx_bitrate_bps(v.target_bps);
                             }
+                            uh.update_srtt_ms(v.srtt_ms);
                             uh.try_send_video_frame_with_fec(v.seq, &v.payload, v.fec_group_size)
                                 .await
                         }
                         _ => false,
                     };
+                    if sent_over_udp
+                        && is_tcp_control
+                        && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                        && rolling_udp_unacked.is_none()
+                    {
+                        rolling_udp_unacked = Some((t_send, cur_ack_ms_in));
+                    }
                     if sent_over_udp
                         && v.payload.len() >= kuku_proto::VIDEO_HEADER_LEN
                         && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0
@@ -5335,14 +5533,21 @@ async fn serve_krp_ws_stream(
                     }
                     if !sent_over_udp && !sent_over_media_lane {
                         let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                            match cipher.seal_into(
+                            match cipher.seal_bulk_split(
                                 crate::e2ee::E2EE_INNER_BINARY,
                                 &shared_payload,
+                                &mut weak_head_buf,
                                 &mut sealed_scratch,
                             ) {
-                                Ok(()) => {
-                                    write_ws_frame(&mut writer, 0x2, &sealed_scratch, mask_outbound)
-                                        .await
+                                Ok((head, tail)) => {
+                                    crate::ws::write_ws_frame_split(
+                                        &mut writer,
+                                        0x2,
+                                        head,
+                                        tail,
+                                        mask_outbound,
+                                    )
+                                    .await
                                 }
                                 Err(_) => break,
                             }
@@ -5364,21 +5569,44 @@ async fn serve_krp_ws_stream(
                 }
                 WriterAction::DemoteUnackedUdp => {
                     let now = Instant::now();
-                    if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
-                        first_udp_sent_at = None;
-                    } else if first_udp_sent_at.is_some()
-                        && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    let cur_ack_ms_dl =
+                        writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+                        if first_udp_sent_at.is_some()
+                            && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
+                            && udp_video_demotion.is_udp_allowed(now)
+                            && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active())
+                        {
+                            trigger_autonomous_udp_demotion(
+                                now,
+                                &mut first_udp_sent_at,
+                                &mut rolling_udp_unacked,
+                                &writer_any_udp_acked,
+                                &writer_first_udp_seq,
+                                &writer_udp_demote_strikes,
+                                &mut udp_video_demotion,
+                                &writer_autonomous_demote_kf,
+                                "host static-screen UDP video unacked timer",
+                            );
+                        }
+                    } else if is_tcp_control
                         && udp_video_demotion.is_udp_allowed(now)
                         && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active())
+                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
+                            cur_ack_ms_dl == armed_ack_ms
+                                && t0.elapsed() >= Duration::from_millis(2500)
+                        })
                     {
                         trigger_autonomous_udp_demotion(
                             now,
                             &mut first_udp_sent_at,
+                            &mut rolling_udp_unacked,
+                            &writer_any_udp_acked,
                             &writer_first_udp_seq,
                             &writer_udp_demote_strikes,
                             &mut udp_video_demotion,
                             &writer_autonomous_demote_kf,
-                            "host static-screen UDP video unacked timer",
+                            "host mid-session UDP video stall timer",
                         );
                     }
                 }
@@ -5389,6 +5617,8 @@ async fn serve_krp_ws_stream(
                         if writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                             first_udp_sent_at = None;
                         }
+                        let cur_ack_ms_p =
+                            writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
                         if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                             && first_udp_sent_at
                                 .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
@@ -5396,11 +5626,31 @@ async fn serve_krp_ws_stream(
                             trigger_autonomous_udp_demotion(
                                 t_send,
                                 &mut first_udp_sent_at,
+                                &mut rolling_udp_unacked,
+                                &writer_any_udp_acked,
                                 &writer_first_udp_seq,
                                 &writer_udp_demote_strikes,
                                 &mut udp_video_demotion,
                                 &writer_autonomous_demote_kf,
                                 "host UDP video unacked",
+                            );
+                        } else if is_tcp_control
+                            && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                            && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
+                                cur_ack_ms_p == armed_ack_ms
+                                    && t0.elapsed() >= Duration::from_millis(2500)
+                            })
+                        {
+                            trigger_autonomous_udp_demotion(
+                                t_send,
+                                &mut first_udp_sent_at,
+                                &mut rolling_udp_unacked,
+                                &writer_any_udp_acked,
+                                &writer_first_udp_seq,
+                                &writer_udp_demote_strikes,
+                                &mut udp_video_demotion,
+                                &writer_autonomous_demote_kf,
+                                "host mid-session UDP video stalled",
                             );
                         }
                         let udp_video_ok = udp_video_demotion.is_udp_allowed(t_send);
@@ -5409,11 +5659,19 @@ async fn serve_krp_ws_stream(
                                 if v.target_bps > 0 {
                                     uh.update_rtx_bitrate_bps(v.target_bps);
                                 }
+                                uh.update_srtt_ms(v.srtt_ms);
                                 uh.try_send_video_frame_with_fec(v.seq, &v.payload, v.fec_group_size)
                                     .await
                             }
                             _ => false,
                         };
+                        if sent_over_udp
+                            && is_tcp_control
+                            && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                            && rolling_udp_unacked.is_none()
+                        {
+                            rolling_udp_unacked = Some((t_send, cur_ack_ms_p));
+                        }
                         let mut sent_over_media_lane = false;
                         let shared_payload = Arc::new(v.payload);
                         if sent_over_udp
@@ -5480,8 +5738,22 @@ async fn serve_krp_ws_stream(
                         }
                         if !sent_over_udp && !sent_over_media_lane {
                             let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                                match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &shared_payload) {
-                                    Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                                match cipher.seal_bulk_split(
+                                    crate::e2ee::E2EE_INNER_BINARY,
+                                    &shared_payload,
+                                    &mut weak_head_buf,
+                                    &mut sealed_scratch,
+                                ) {
+                                    Ok((head, tail)) => {
+                                        crate::ws::write_ws_frame_split(
+                                            &mut writer,
+                                            0x2,
+                                            head,
+                                            tail,
+                                            mask_outbound,
+                                        )
+                                        .await
+                                    }
                                     Err(_) => break,
                                 }
                             } else {
@@ -5577,12 +5849,14 @@ async fn serve_krp_ws_stream(
             let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
             break;
         }
-        if backend.session_kick_epoch() != initial_kick_epoch {
+        let targeted_kick = backend.session_kick_reason_for(&session_id);
+        if backend.session_kick_epoch() != initial_kick_epoch || targeted_kick.is_some() {
             if let Some(mut pa) = pending_auth.take() {
                 pa.cancel_now();
             }
             if authenticated {
-                let (reason_code, message) = backend.session_kick_message();
+                let (reason_code, message) =
+                    targeted_kick.unwrap_or_else(|| backend.session_kick_message());
                 if let Ok(json) = serialize_rpc_reply(
                     &KrpRpcMessage::SessionKicked {
                         reason_code,
@@ -5600,6 +5874,13 @@ async fn serve_krp_ws_stream(
             break;
         }
         if let Some(welcome_msg) = deferred_welcome.take() {
+            let negotiated_cipher = match &welcome_msg {
+                KrpRpcMessage::Welcome {
+                    selected_direct_cipher,
+                    ..
+                } => *selected_direct_cipher,
+                _ => kuku_proto::DirectCipherMode::Full,
+            };
             let mut resp_list = vec![welcome_msg];
             attach_newly_authenticated_session(
                 &session_id,
@@ -5623,11 +5904,20 @@ async fn serve_krp_ws_stream(
                 &video_sent_tx,
                 &shared_media_rx,
                 &active_media_lane_count,
+                negotiated_cipher,
             );
             for msg in resp_list {
                 if let Ok(json) = serialize_rpc_reply(&msg, None) {
                     send_ctrl!(ServerCtrlOutbound::Text(json));
                 }
+            }
+            if negotiated_cipher != kuku_proto::DirectCipherMode::Full {
+                if let Some(ref mut rxc) = rx_cipher {
+                    let _ = rxc.set_direct_cipher_mode(negotiated_cipher);
+                }
+                send_ctrl!(ServerCtrlOutbound::SetDirectCipher {
+                    mode: negotiated_cipher,
+                });
             }
         }
         while let Ok((sent_seq, sent_bytes, send_dur)) = video_sent_rx.try_recv() {
@@ -5643,8 +5933,10 @@ async fn serve_krp_ws_stream(
                                 false,
                                 mask_outbound,
                                 Instant::now(),
+                                session_epoch,
                                 &first_udp_sent_seq,
                                 &any_udp_frame_acked,
+                                &last_udp_ack_ms,
                                 &mut last_loss_pli_dedup,
                                 &mut udp_loss_pli_window,
                                 &mut relay_udp_qos_health,
@@ -5774,6 +6066,7 @@ async fn serve_krp_ws_stream(
         }
         let mut should_close = false;
         while let Some(raw_frame) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag)? {
+            let mut frame_is_full_aead = true;
             let frame = match raw_frame {
                 WsFrame::Close(_) => {
                     let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
@@ -5791,7 +6084,11 @@ async fn serve_krp_ws_stream(
                         && crate::e2ee::is_client_e2ee_init_frame(&bin) =>
                 {
                     match crate::e2ee::accept_client_e2ee_init(&bin) {
-                        Ok((reply, host_rx, host_tx, tid)) => {
+                        Ok((reply, mut host_rx, mut host_tx, tid)) => {
+                            if is_relay_or_proxied_socket {
+                                host_rx.lock_relay_full_only();
+                                host_tx.lock_relay_full_only();
+                            }
                             rx_cipher = Some(host_rx);
                             e2ee_transcript_id = Some(tid);
                             send_ctrl!(ServerCtrlOutbound::EnableE2ee {
@@ -5815,11 +6112,21 @@ async fn serve_krp_ws_stream(
                             should_close = true;
                             break;
                         };
-                        let Ok((inner_op, plain)) = cipher.open(&sealed) else {
+                        let Ok((inner_op, plain, is_full_aead)) =
+                            cipher.open_with_auth_tier(&sealed)
+                        else {
                             let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
                             should_close = true;
                             break;
                         };
+                        // Host RX never accepts C2H binary input/PTY/tunnel frames without 0x7F Full AEAD;
+                        // non-0x7F text frames are further restricted to `UploadPackageChunk` in `handle_rpc_text`.
+                        if !is_full_aead && inner_op != crate::e2ee::E2EE_INNER_TEXT {
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                            should_close = true;
+                            break;
+                        }
+                        frame_is_full_aead = is_full_aead;
                         match inner_op {
                             crate::e2ee::E2EE_INNER_TEXT => match String::from_utf8(plain) {
                                 Ok(s) => WsFrame::Text(s),
@@ -5857,8 +6164,10 @@ async fn serve_krp_ws_stream(
                                     true,
                                     mask_outbound,
                                     Instant::now(),
+                                    session_epoch,
                                     &first_udp_sent_seq,
                                     &any_udp_frame_acked,
+                                    &last_udp_ack_ms,
                                     &mut last_loss_pli_dedup,
                                     &mut udp_loss_pli_window,
                                     &mut relay_udp_qos_health,
@@ -6081,11 +6390,12 @@ async fn serve_krp_ws_stream(
                     let was_auth = authenticated;
                     let (mut resp_list, fatal_auth) = handle_rpc_text(
                         &txt,
+                        frame_is_full_aead,
                         req_id,
                         &session_id,
                         &backend,
                         is_lan,
-                        mask_outbound,
+                        is_relay_or_proxied_socket,
                         is_self_hosted_relay,
                         e2ee_transcript_id.as_ref(),
                         peer_ip,
@@ -6132,7 +6442,19 @@ async fn serve_krp_ws_stream(
                         &mut pending_auth,
                     )
                     .await;
+                    let mut newly_negotiated_cipher: Option<kuku_proto::DirectCipherMode> = None;
                     if !was_auth && authenticated {
+                        let neg = resp_list
+                            .iter()
+                            .find_map(|m| match m {
+                                KrpRpcMessage::Welcome {
+                                    selected_direct_cipher,
+                                    ..
+                                } => Some(*selected_direct_cipher),
+                                _ => None,
+                            })
+                            .unwrap_or(kuku_proto::DirectCipherMode::Full);
+                        newly_negotiated_cipher = Some(neg);
                         attach_newly_authenticated_session(
                             &session_id,
                             &backend,
@@ -6155,6 +6477,7 @@ async fn serve_krp_ws_stream(
                             &video_sent_tx,
                             &shared_media_rx,
                             &active_media_lane_count,
+                            neg,
                         );
                     }
                     let did_subscribe_stream = resp_list.iter().any(|m| {
@@ -6176,6 +6499,7 @@ async fn serve_krp_ws_stream(
                         h264_failed = false;
                         last_sent_cursor = None;
                         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
+                        last_udp_ack_ms.store(0, std::sync::atomic::Ordering::Relaxed);
                         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                         udp_loss_pli_window.1 = 0;
                         last_loss_pli_dedup.reset();
@@ -6202,6 +6526,14 @@ async fn serve_krp_ws_stream(
                         if let Ok(json) = serialize_rpc_reply(&msg, req_id) {
                             send_ctrl!(ServerCtrlOutbound::Text(json));
                         }
+                    }
+                    if let Some(neg) = newly_negotiated_cipher
+                        && neg != kuku_proto::DirectCipherMode::Full
+                    {
+                        if let Some(ref mut rxc) = rx_cipher {
+                            let _ = rxc.set_direct_cipher_mode(neg);
+                        }
+                        send_ctrl!(ServerCtrlOutbound::SetDirectCipher { mode: neg });
                     }
                     if fatal_auth {
                         let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
@@ -6501,6 +6833,7 @@ async fn serve_krp_ws_stream(
                                 seq: wire_seq,
                                 fec_group_size: fec_grp,
                                 target_bps,
+                                srtt_ms: qos.srtt_ms(),
                             })
                             .is_ok()
                         {
@@ -6576,6 +6909,7 @@ async fn serve_krp_ws_stream(
                                     seq: wire_seq,
                                     fec_group_size: fec_grp,
                                     target_bps,
+                                    srtt_ms: qos.srtt_ms(),
                                 })
                                 .is_ok()
                             {
@@ -6656,6 +6990,7 @@ async fn serve_krp_ws_stream(
                                                 seq: wire_seq,
                                                 fec_group_size: fec_grp,
                                                 target_bps: 0,
+                                                srtt_ms: qos.srtt_ms(),
                                             })
                                             .is_ok()
                                     {
@@ -6845,6 +7180,7 @@ async fn serve_krp_ws_stream(
                                     seq: wire_seq,
                                     fec_group_size: fec_grp,
                                     target_bps,
+                                    srtt_ms: qos.srtt_ms(),
                                 })
                                 .is_ok()
                             {
@@ -6915,6 +7251,7 @@ async fn serve_krp_ws_stream(
                                         seq: wire_seq,
                                         fec_group_size: fec_grp,
                                         target_bps,
+                                        srtt_ms: qos.srtt_ms(),
                                     })
                                     .is_ok()
                                 {
@@ -7013,6 +7350,7 @@ async fn serve_krp_ws_stream(
                                         seq: wire_seq,
                                         fec_group_size: fec_grp,
                                         target_bps: 0,
+                                        srtt_ms: qos.srtt_ms(),
                                     })
                                     .is_ok()
                                 {
@@ -7111,8 +7449,10 @@ async fn serve_krp_ws_stream(
                                     false,
                                     mask_outbound,
                                     Instant::now(),
+                                    session_epoch,
                                     &first_udp_sent_seq,
                                     &any_udp_frame_acked,
+                                    &last_udp_ack_ms,
                                     &mut last_loss_pli_dedup,
                                     &mut udp_loss_pli_window,
                                     &mut relay_udp_qos_health,
@@ -7370,6 +7710,7 @@ async fn serve_krp_ws_stream(
                                         seq: wire_seq,
                                         fec_group_size: fec_grp,
                                         target_bps: cur_bps,
+                                        srtt_ms: qos.srtt_ms(),
                                     })
                                     .is_ok()
                                 {
@@ -7404,6 +7745,7 @@ async fn serve_krp_ws_stream(
                                         seq: wire_seq,
                                         fec_group_size: fec_grp,
                                         target_bps: cur_bps,
+                                        srtt_ms: qos.srtt_ms(),
                                     })
                                     .is_ok()
                                 {
@@ -7479,6 +7821,7 @@ async fn serve_krp_ws_stream(
                                 pa.verified_ctrl_pubkey.as_deref(),
                                 trusted_enrolled,
                                 pa.trust_this_device,
+                                pa.selected_direct_cipher,
                             ));
                         }
                         _ => {
@@ -7599,6 +7942,7 @@ struct PendingHandshakeAuth {
     trust_this_device: bool,
     effective_policy: EntitlementPolicy,
     controller_supports_handoff: bool,
+    selected_direct_cipher: kuku_proto::DirectCipherMode,
     disarmed: bool,
 }
 
@@ -7623,6 +7967,7 @@ impl Drop for PendingHandshakeAuth {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_welcome_message(
     backend: &Arc<dyn RemoteHostBackend>,
     effective_policy: EntitlementPolicy,
@@ -7631,6 +7976,7 @@ fn build_welcome_message(
     verified_ctrl_pubkey: Option<&str>,
     trusted_enrolled: bool,
     issue_reconnect_ticket: bool,
+    selected_direct_cipher: kuku_proto::DirectCipherMode,
 ) -> KrpRpcMessage {
     let (host_id, host_name, host_platform) = backend.host_identity();
     let reconnect_ticket = if issue_reconnect_ticket {
@@ -7668,6 +8014,7 @@ fn build_welcome_message(
         trusted_device_enrolled: trusted_enrolled,
         host_app_version: backend.host_app_version(),
         supports_remote_ota: backend.supports_remote_ota(),
+        selected_direct_cipher,
     }
 }
 
@@ -7704,6 +8051,7 @@ fn attach_newly_authenticated_session(
     video_sent_tx: &mpsc::UnboundedSender<(u32, usize, Duration)>,
     shared_media_rx: &SharedEncodedMediaRx,
     active_media_lane_count: &Arc<std::sync::atomic::AtomicUsize>,
+    selected_direct_cipher: kuku_proto::DirectCipherMode,
 ) {
     session_disconnect_guard.mark_active();
     if let Some(pty_mgr) = backend.pty_manager() {
@@ -7743,7 +8091,9 @@ fn attach_newly_authenticated_session(
                     (k, s, h, mux.local_port)
                 }
             };
-            if let Ok((uhandle, urx)) = mux.register_session(&ukey) {
+            if let Ok((uhandle, urx)) =
+                mux.register_session_with_mode(&ukey, selected_direct_cipher)
+            {
                 if let Some(confirmed_sa) = udp_stream_peer_addr {
                     uhandle.preconfirm_peer(confirmed_sa);
                 }
@@ -8170,6 +8520,7 @@ fn sync_qos_to_stream_hub_and_backend(
 #[allow(clippy::too_many_arguments)]
 async fn handle_rpc_text(
     txt: &str,
+    frame_is_full_aead: bool,
     req_id: Option<u64>,
     session_id: &str,
     backend: &Arc<dyn RemoteHostBackend>,
@@ -8232,6 +8583,15 @@ async fn handle_rpc_text(
             );
         }
     };
+    if !frame_is_full_aead && !matches!(req, KrpRpcRequest::UploadPackageChunk { .. }) {
+        return (
+            vec![KrpRpcMessage::Error {
+                code: "e2ee_full_required".into(),
+                message: "control RPC requires 0x7F full AEAD".into(),
+            }],
+            true,
+        );
+    }
 
     let effective_policy = policy_override
         .cloned()
@@ -8253,8 +8613,20 @@ async fn handle_rpc_text(
         interactive_auth,
         hello_flags,
         handoff_token,
+        preferred_direct_cipher,
     } = &req
     {
+        // Legacy controllers (`preferred_direct_cipher == None`) only understand `0x7F` Full AEAD.
+        // Relay / reverse-proxied sockets (`is_relay`) unconditionally clamp to `Full`.
+        let client_requested_cipher =
+            preferred_direct_cipher.unwrap_or(kuku_proto::DirectCipherMode::Full);
+        let negotiated_direct_cipher = kuku_proto::DirectCipherMode::resolve_effective(
+            is_relay,
+            client_requested_cipher,
+            is_lan || peer_ip.is_some_and(is_lan_only_allowed_ip),
+            true,
+            backend.min_direct_encryption_mode(),
+        );
         *controller_supports_handoff =
             (*hello_flags & kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF) != 0;
         if let Some(mut prev_pa) = pending_auth.take() {
@@ -8360,7 +8732,7 @@ async fn handle_rpc_text(
         // Cryptographically verify `DeviceMeshLease` against Official Cloud's Ed25519 Authority key
         // across ALL transports (Official, LAN, AND Self-Hosted):
         // raw unsigned `Hello.account_user_id` strings NEVER satisfy same-account verification!
-        let verified_cloud_uid: Option<&str> = match (
+        let (verified_cloud_uid, certified_lease_device_id): (Option<&str>, Option<&str>) = match (
             account_lease.as_deref(),
             backend.trusted_cloud_authority_pubkey(),
         ) {
@@ -8370,12 +8742,48 @@ async fn handle_rpc_text(
                     .is_ok()
                     && account_user_id.as_deref().is_none_or(|u| {
                         u == lease.user_id.as_str() || u.starts_with("private:")
-                    }) =>
+                    })
+                    && !backend.is_peer_lease_revoked(
+                        client_id.trim(),
+                        verified_ctrl_pubkey.as_deref(),
+                        lease.issued_at_ms,
+                    )
+                    && !backend.is_peer_lease_revoked(
+                        lease.device_id.trim(),
+                        Some(lease.public_key_hex.as_str()),
+                        lease.issued_at_ms,
+                    ) =>
             {
-                Some(lease.user_id.as_str())
+                let lease_did = lease.device_id.trim();
+                (
+                    Some(lease.user_id.as_str()),
+                    (!lease_did.is_empty()).then_some(lease_did),
+                )
             }
-            _ => None,
+            _ => (None, None),
         };
+        let effective_client_id = certified_lease_device_id
+            .filter(|_| !client_id.trim().is_empty() || certified_lease_device_id.is_some())
+            .unwrap_or(client_id.as_str());
+
+        if backend.requires_piv_hardware_controller()
+            && !certified_lease_device_id.is_some_and(kuku_proto::is_piv_portable_device_id)
+        {
+            *authenticated = false;
+            backend.on_security_event(
+                "auth_piv_required_rejected",
+                session_id,
+                Some(&format!("client={client_name} platform={client_platform}")),
+            );
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "piv_required".into(),
+                    message: "该主机已启用硬件安全密钥 (PIV) 强认证门禁，请通过安全密钥登录后再连接"
+                        .into(),
+                }],
+                true,
+            );
+        }
 
         let same_bound_account = matches!(
             (
@@ -8410,7 +8818,7 @@ async fn handle_rpc_text(
             && let Some(ref cpk) = verified_ctrl_pubkey
         {
             trusted_enrolled = backend
-                .enroll_trusted_controller(client_id, cpk, client_name, client_platform)
+                .enroll_trusted_controller(effective_client_id, cpk, client_name, client_platform)
                 .is_some();
         }
         if needs_verify {
@@ -8588,7 +8996,7 @@ async fn handle_rpc_text(
                         request_id: req_id_str.clone(),
                         manual_rx,
                         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
-                        client_id: client_id.clone(),
+                        client_id: effective_client_id.to_owned(),
                         client_name: client_name.clone(),
                         client_platform: client_platform.clone(),
                         account_user_id: effective_uid_for_reconn,
@@ -8596,6 +9004,7 @@ async fn handle_rpc_text(
                         trust_this_device: trust_this_device.unwrap_or(true),
                         effective_policy,
                         controller_supports_handoff: *controller_supports_handoff,
+                        selected_direct_cipher: negotiated_direct_cipher,
                         disarmed: false,
                     });
                     if *interactive_auth {
@@ -8617,7 +9026,7 @@ async fn handle_rpc_text(
         }
         *authenticated = true;
         *authenticated_ctrl_pubkey = verified_ctrl_pubkey.clone();
-        *authenticated_client_id = Some(client_id.clone());
+        *authenticated_client_id = Some(effective_client_id.to_owned());
         *authenticated_account_user_id = verified_cloud_uid.map(str::to_owned);
         let trimmed_name = client_name.trim();
         *authenticated_client_name = if trimmed_name.is_empty() {
@@ -8629,7 +9038,7 @@ async fn handle_rpc_text(
         *failed_auth_attempts = 0;
         backend.update_controller_session_state(
             session_id,
-            Some(client_id.as_str()),
+            Some(effective_client_id),
             verified_ctrl_pubkey.as_deref(),
             verified_cloud_uid,
             None,
@@ -8647,6 +9056,7 @@ async fn handle_rpc_text(
                 verified_ctrl_pubkey.as_deref(),
                 trusted_enrolled,
                 issue_reconn,
+                negotiated_direct_cipher,
             )],
             false,
         );
@@ -8765,6 +9175,7 @@ async fn handle_rpc_text(
                     pa.verified_ctrl_pubkey.as_deref(),
                     trusted_enrolled,
                     want_trust,
+                    pa.selected_direct_cipher,
                 )],
                 false,
             );
@@ -12512,6 +12923,7 @@ pub(crate) struct VideoQosController {
     queue_delay_samples: VecDeque<f64>,
     congestion_scale: f64,
     latest_rtt_ms: f64,
+    srtt_ms: f64,
     last_ack_at: Option<Instant>,
     ewma_goodput_bps: Option<f64>,
     slow_send_streak: u8,
@@ -12524,6 +12936,7 @@ pub(crate) struct VideoQosController {
     last_pli_ratio_step_at: Option<Instant>,
     last_pli_emitted_seq: u32,
     last_keyframe_sent_seq: u32,
+    last_keyframe_sent_at: Option<Instant>,
     pending_pli_recovery: bool,
     deferred_pli_pending: bool,
     deferred_pli_since: Option<Instant>,
@@ -12604,6 +13017,7 @@ impl VideoQosController {
             queue_delay_samples: VecDeque::with_capacity(8),
             congestion_scale: 1.0,
             latest_rtt_ms: 0.0,
+            srtt_ms: 0.0,
             last_ack_at: None,
             ewma_goodput_bps: None,
             slow_send_streak: 0,
@@ -12616,6 +13030,7 @@ impl VideoQosController {
             last_pli_ratio_step_at: None,
             last_pli_emitted_seq: 0,
             last_keyframe_sent_seq: 0,
+            last_keyframe_sent_at: None,
             pending_pli_recovery: false,
             deferred_pli_pending: false,
             deferred_pli_since: None,
@@ -12666,6 +13081,7 @@ impl VideoQosController {
         self.queue_delay_samples.clear();
         self.congestion_scale = 1.0;
         self.latest_rtt_ms = 0.0;
+        self.srtt_ms = 0.0;
         self.last_ack_at = None;
         self.ewma_goodput_bps = None;
         self.slow_send_streak = 0;
@@ -12691,6 +13107,7 @@ impl VideoQosController {
         self.last_pli_ratio_step_at = None;
         self.last_pli_emitted_seq = 0;
         self.last_keyframe_sent_seq = 0;
+        self.last_keyframe_sent_at = None;
         self.pending_pli_recovery = false;
         self.deferred_pli_pending = false;
         self.deferred_pli_since = None;
@@ -13236,9 +13653,14 @@ impl VideoQosController {
             self.fec.on_packet_loss(false);
         }
         if ack.requests_keyframe() {
+            let grace_ms = ((self.srtt_ms * 2.0) as u64).clamp(250, 900);
+            let within_kf_grace = self.last_keyframe_sent_at.is_some_and(|sent_at| {
+                now.saturating_duration_since(sent_at) < Duration::from_millis(grace_ms)
+            });
             if (ack.acked_seq > 0
                 && self.last_keyframe_sent_seq > 0
-                && ack.acked_seq < self.last_keyframe_sent_seq)
+                && ack.acked_seq < self.last_keyframe_sent_seq
+                && within_kf_grace)
                 || self.force_keyframe
             {
                 return;
@@ -13339,6 +13761,11 @@ impl VideoQosController {
             raw_rtt_ms
         };
         self.latest_rtt_ms = rtt_ms;
+        self.srtt_ms = if self.srtt_ms <= 0.0 {
+            rtt_ms
+        } else {
+            self.srtt_ms * 0.875 + rtt_ms * 0.125
+        };
 
         // 2-sample `delay_history` (`old_avg` vs `avg_delay`) + `SlidingMinRttEstimator` (20 samples & 10s):
         let prev_avg = if self.delay_history.is_empty() {
@@ -13621,7 +14048,7 @@ impl VideoQosController {
         if self.force_keyframe {
             return true;
         }
-        if is_lan_direct {
+        if is_lan_direct && (!self.h264_active || self.srtt_ms < 15.0) {
             if !self.peer_supports_ack {
                 return true;
             }
@@ -13740,8 +14167,13 @@ impl VideoQosController {
         self.force_keyframe
     }
 
+    pub fn srtt_ms(&self) -> u32 {
+        self.srtt_ms.round().clamp(0.0, 60_000.0) as u32
+    }
+
     pub fn note_keyframe_enqueued(&mut self, seq: u32, now: Instant) {
         self.last_keyframe_sent_seq = seq;
+        self.last_keyframe_sent_at = Some(now);
         self.last_pli_keyframe_at = Some(now);
     }
 
@@ -13980,12 +14412,13 @@ impl VideoQosController {
                 }
             }
             StreamQualityPreset::Auto => {
+                let effective_low_rtt_lan = is_lan && !is_relay && self.srtt_ms < 15.0;
                 let lan_ceil = if cfg!(target_os = "windows") {
                     45_000_000
                 } else {
                     60_000_000
                 };
-                let unscaled_base_bps = if is_lan && !is_relay {
+                let unscaled_base_bps = if effective_low_rtt_lan {
                     prof.lan_auto_bitrate_kbps
                         .saturating_mul(1000)
                         .clamp(8_000_000, lan_ceil)
@@ -14020,7 +14453,7 @@ impl VideoQosController {
                     Some(h) if h > 1080 => {
                         let res_scale = ((f64::from(h) / 1080.0).powi(2)).clamp(1.0, 2.75);
                         let scaled = (f64::from(unscaled_base_bps) * res_scale).round() as u32;
-                        let link_ceil = if is_lan && !is_relay {
+                        let link_ceil = if effective_low_rtt_lan {
                             lan_ceil
                         } else if !is_relay {
                             36_000_000
@@ -14034,7 +14467,7 @@ impl VideoQosController {
                 let ratio = f64::from(self.target_ratio);
                 // Smoothly blend toward a 4.35 Mbps 1080p reference when `ratio < 1.0` so `ratio = 0.2`
                 // hits ~870 kbps at normal FPS and ~240–550 kbps at 1..5 FPS under extreme congestion!
-                let eff_base = if ratio < 1.0 && (!is_lan || is_relay) {
+                let eff_base = if ratio < 1.0 && !effective_low_rtt_lan {
                     let t = ((ratio - 0.2) / 0.8).clamp(0.0, 1.0);
                     4_350_000.0 + (f64::from(base_bps) - 4_350_000.0).max(0.0) * t
                 } else {
@@ -14050,7 +14483,8 @@ impl VideoQosController {
                 (eff_base * ratio * fps_scale).round() as u32
             }
         };
-        if is_auto && (!is_lan || is_relay) {
+        let effective_low_rtt_lan = is_lan && !is_relay && self.srtt_ms < 15.0;
+        if is_auto && !effective_low_rtt_lan {
             if self.congestion_scale < 0.999 && self.target_ratio >= 0.95 {
                 raw_bps = (f64::from(raw_bps) * self.congestion_scale).round() as u32;
             }
@@ -19313,6 +19747,15 @@ mod tests {
             compute_effective_shared_h264_qp_bounds(1920, 1080, 45_000_000, 10, 22);
         assert_eq!((orig_min, orig_max), (10, 22));
 
+        // Auto mode (`qp_min = 15 > 10`) at 2400x1600 @ 32 Mbps must floor `eff_min` at 12 so
+        // CPU MFT fallback never misinterprets Auto as Original (`<= 10`) and ping-pongs dims!
+        let (auto_2k_min, _) =
+            compute_effective_shared_h264_qp_bounds(2400, 1600, 32_000_000, default_qmin, default_qmax);
+        assert!(
+            auto_2k_min >= 12,
+            "Auto mode eff_min must stay >= 12 (got {auto_2k_min})"
+        );
+
         // Low-bitrate WAN congestion (`ratio = 0.2`, `~850 kbps` @ 1080p) must keep relaxed MaxQP (`>= 40`)
         // so LowDelayVBR never suffers VBV buffer overflow.
         let (cong_in_min, cong_in_max) = calc_h264_qp_bounds(0.2);
@@ -20119,5 +20562,91 @@ mod tests {
             }
         }
         assert!(tripped, "sustained Relay UDP QoS degradation should demote to TCP/WSS");
+
+        // DirectP2p uses higher tolerance (25% over 3.0s) and also demotes on sustained loss
+        let mut p2p_health = RelayUdpQosHealth::default();
+        let mut p2p_tripped = false;
+        for i in 0..16u64 {
+            let ack = VideoFrameAck {
+                acked_seq: 200 + i as u32,
+                flags: if i % 3 == 0 {
+                    kuku_proto::VIDEO_ACK_FLAG_FEC_RECOVERED
+                } else {
+                    0
+                },
+                render_delay_ms: 12,
+                rx_kbps_div8: 0,
+                jitter_ms: 10,
+            };
+            if p2p_health.record_ack_for_link(&ack, false, t1 + Duration::from_millis(250 * i)) {
+                p2p_tripped = true;
+            }
+        }
+        assert!(p2p_tripped, "DirectP2p sustained >=25% UDP degradation over 3s should demote");
+    }
+
+    #[test]
+    fn stale_pli_is_suppressed_only_within_rtt_grace_and_honored_after_expiry() {
+        let mut qos = VideoQosController::new_for_link(false);
+        let t0 = Instant::now();
+        assert!(qos.take_force_keyframe());
+        qos.srtt_ms = 38.0;
+        qos.note_keyframe_enqueued(50, t0);
+
+        // Stale PLI (`acked_seq = 40 < 50`) within 250ms grace is suppressed
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 40,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(120),
+        );
+        assert!(!qos.take_force_keyframe(), "stale PLI within grace must stay suppressed");
+
+        // Once grace expires (`>= 250ms`), lost-IDR PLI MUST be honored instead of deadlocking
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 40,
+                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(300),
+        );
+        assert!(qos.take_force_keyframe(), "stale PLI after grace expiry must force a new IDR");
+    }
+
+    #[test]
+    fn lan_direct_with_high_srtt_engages_byte_window_can_send_and_wan_bitrate_cap() {
+        let mut qos = VideoQosController::new_for_link(false);
+        assert!(qos.take_force_keyframe());
+        qos.set_h264_mode(true);
+        let t0 = Instant::now();
+
+        qos.record_frame_enqueued(1, 1000, true, t0);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                render_delay_ms: 4,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(38),
+        );
+        assert!(qos.srtt_ms() >= 38);
+
+        // With srtt >= 15ms on LAN, byte-window flow control engages so huge in-flight bursts
+        // cannot queue 12 unbounded frames (use >8 MiB total so even max clamped wan_max_inflight_kb=8192 trips).
+        for seq in 2..=3u32 {
+            let ts = t0 + Duration::from_millis(40 + u64::from(seq));
+            qos.record_frame_enqueued(seq, 5_000_000, true, ts);
+        }
+        assert!(
+            !qos.can_send(t0 + Duration::from_millis(50), true),
+            "LAN direct with srtt>=15ms must enforce byte-window can_send"
+        );
+        assert!(
+            qos.target_h264_bitrate_bps(false, true, false) <= 35_000_000,
+            "LAN direct with srtt>=15ms must cap Auto bitrate cleanly instead of 45-60 Mbps"
+        );
     }
 }

@@ -192,6 +192,8 @@ export interface BossKeyStatusView {
   backend: string;
 }
 
+export type DirectCipherMode = "full" | "weak" | "none";
+
 export interface UiPreferencesView {
   language?: string | null;
   theme?: string | null;
@@ -208,6 +210,9 @@ export interface UiPreferencesView {
   connection_route_mode?: ConnectionRouteMode | string;
   relay_transport_mode?: RelayTransportMode | string;
   relay_disable_dscp?: boolean;
+  direct_encryption_mode?: DirectCipherMode | string;
+  allow_wan_p2p_unencrypted?: boolean;
+  host_min_direct_encryption_mode?: DirectCipherMode | string;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -657,6 +662,7 @@ export interface ConnectedHostView {
   supports_remote_ota?: boolean;
   is_lan?: boolean;
   direct_network?: DirectNetwork | null;
+  effective_encryption_mode?: DirectCipherMode | null;
 }
 
 export interface DiscoveredPeer {

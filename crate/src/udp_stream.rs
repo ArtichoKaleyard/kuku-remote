@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 
-use crate::udp_fast::KRP_UDP_MAGIC;
+use crate::udp_fast::{KRP_UDP_CLEAR_MAGIC, KRP_UDP_MAGIC, KRP_UDP_WEAK_MAGIC};
 
 pub const UDP_PKT_STREAM_SYN: u8 = 0x10;
 pub const UDP_PKT_STREAM_SYN_ACK: u8 = 0x11;
@@ -46,6 +46,49 @@ const MAX_HOST_UDP_STREAMS: usize = 64;
 pub const HOLE_PUNCH_WIRE_LEN: usize = 20;
 const IDLE_DEAD_TIMEOUT: Duration = Duration::from_secs(35);
 const UNACKED_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// RFC 6298-style RTT / RTO estimator for [`UdpReliableStream`] so 38ms+ multi-NIC LANs or
+/// WAN/cellular links never collapse into premature `32ms` retransmission storms.
+#[derive(Debug, Clone, Copy, Default)]
+struct UdpStreamRttEstimator {
+    srtt_ms: Option<f64>,
+    rttvar_ms: f64,
+}
+
+impl UdpStreamRttEstimator {
+    fn observe_sample_ms(&mut self, rtt_ms: f64) {
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+            return;
+        }
+        let sample = rtt_ms.clamp(1.0, 2_000.0);
+        match self.srtt_ms {
+            None => {
+                self.srtt_ms = Some(sample);
+                self.rttvar_ms = sample * 0.5;
+            }
+            Some(prev_srtt) => {
+                let err = (prev_srtt - sample).abs();
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
+                self.srtt_ms = Some(0.875 * prev_srtt + 0.125 * sample);
+            }
+        }
+    }
+
+    fn base_rto_ms(&self) -> u64 {
+        match self.srtt_ms {
+            None => 64,
+            Some(srtt) => {
+                let rto_f = (srtt + 4.0 * self.rttvar_ms).max(srtt * 2.0);
+                (rto_f.round() as u64).clamp(50, 500)
+            }
+        }
+    }
+
+    fn rto_ms(&self, retries: u8) -> u64 {
+        let shift = u32::from(retries.min(3));
+        (self.base_rto_ms() << shift).min(1_000)
+    }
+}
 
 #[inline]
 fn seq_lt(a: u32, b: u32) -> bool {
@@ -521,6 +564,7 @@ fn spawn_stream_driver(
         let mut peer_fin_seq: Option<u32> = None;
         let mut fin_sent = false;
         let mut unacked: VecDeque<SentSeg> = VecDeque::with_capacity(MAX_IN_FLIGHT_SEGS);
+        let mut rtt_est = UdpStreamRttEstimator::default();
         let mut ooo: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         const FAST_RTO_TICK: Duration = Duration::from_millis(20);
         const IDLE_KEEPALIVE_TICK: Duration = Duration::from_millis(5_000);
@@ -580,6 +624,7 @@ fn spawn_stream_driver(
                          sack_bits: u32,
                          snd_nxt_cur: u32,
                          unacked: &mut VecDeque<SentSeg>,
+                         rtt_est: &mut UdpStreamRttEstimator,
                          rcv_nxt: u32,
                          ooo: &BTreeMap<u32, Vec<u8>>|
          -> Vec<Vec<u8>> {
@@ -588,9 +633,18 @@ fn spawn_stream_driver(
             if !seq_le(ack, snd_nxt_cur) {
                 return fast_rtx;
             }
+            let now_ack = Instant::now();
             while let Some(front) = unacked.front() {
                 if seq_lt(front.seq, ack) {
-                    unacked.pop_front();
+                    if let Some(popped) = unacked.pop_front()
+                        && popped.retries == 0
+                        && !popped.sacked
+                    {
+                        let sample_ms =
+                            now_ack.saturating_duration_since(popped.first_sent_at).as_secs_f64()
+                                * 1000.0;
+                        rtt_est.observe_sample_ms(sample_ms);
+                    }
                 } else {
                     break;
                 }
@@ -599,6 +653,12 @@ fn spawn_stream_driver(
             for seg in unacked.iter_mut() {
                 let delta = seg.seq.wrapping_sub(ack);
                 if (1..=32).contains(&delta) && (sack_bits & (1u32 << (delta - 1))) != 0 {
+                    if !seg.sacked && seg.retries == 0 {
+                        let sample_ms =
+                            now_ack.saturating_duration_since(seg.first_sent_at).as_secs_f64()
+                                * 1000.0;
+                        rtt_est.observe_sample_ms(sample_ms);
+                    }
                     seg.sacked = true;
                     highest_sacked = Some(match highest_sacked {
                         Some(h) if seq_lt(seg.seq, h) => h,
@@ -625,6 +685,7 @@ fn spawn_stream_driver(
                             );
                             fast_rtx.push(dgram);
                             seg.last_sent_at = now;
+                            seg.retries = seg.retries.saturating_add(1);
                             seg.sacked_after_count = 0;
                         }
                     }
@@ -741,7 +802,7 @@ fn spawn_stream_driver(
                     fail_reason = Some("UDP reliable stream timed out".into());
                     break;
                 }
-                // Retransmit un-SACKed segments past adaptive RTO (`32ms * 2^retries`, capped at 360ms)
+                // Retransmit un-SACKed segments past RTT-adaptive RTO (`(base_rto << retries.min(3)).min(1000)`)
                 let mut aborted = false;
                 let sack = compute_sack_bits(rcv_nxt, &ooo);
                 let mut rto_dgrams: Vec<Vec<u8>> = Vec::new();
@@ -753,8 +814,7 @@ fn spawn_stream_driver(
                         aborted = true;
                         break;
                     }
-                    let shift = seg.retries.min(4);
-                    let rto_ms = (32u64 << shift).min(360);
+                    let rto_ms = rtt_est.rto_ms(seg.retries);
                     if now.saturating_duration_since(seg.last_sent_at)
                         >= Duration::from_millis(rto_ms)
                     {
@@ -831,13 +891,29 @@ fn spawn_stream_driver(
                             {
                                 *p = src_peer;
                             }
-                            let rtx = apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            let rtx = apply_ack(
+                                ack,
+                                sack_bits,
+                                snd_nxt,
+                                &mut unacked,
+                                &mut rtt_est,
+                                rcv_nxt,
+                                &ooo,
+                            );
                             for dgram in &rtx {
                                 send_raw_async(dgram, &peer_state).await;
                             }
                         }
                         InboundSegEvent::Data { seq, ack, sack_bits, payload } => {
-                            let rtx = apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
+                            let rtx = apply_ack(
+                                ack,
+                                sack_bits,
+                                snd_nxt,
+                                &mut unacked,
+                                &mut rtt_est,
+                                rcv_nxt,
+                                &ooo,
+                            );
                             for dgram in &rtx {
                                 send_raw_async(dgram, &peer_state).await;
                             }
@@ -1389,15 +1465,19 @@ pub async fn connect_udp_reliable_stream(
                         }
                     }
                 }
-                if src.ip() != expected_peer_ip || n < 16 || rbuf[0..2] != KRP_UDP_MAGIC {
+                if src.ip() != expected_peer_ip || n < 16 {
                     continue;
                 }
+                let magic = [rbuf[0], rbuf[1]];
                 let kind = rbuf[2];
-                if is_udp_stream_packet_kind(kind) {
+                if magic == KRP_UDP_MAGIC && is_udp_stream_packet_kind(kind) {
                     if let Some(ev) = parse_inbound_seg_event(&rbuf[..n], DIR_H2C, conn_id) {
                         let _ = seg_tx.send((src, ev));
                     }
-                } else {
+                } else if magic == KRP_UDP_MAGIC
+                    || magic == KRP_UDP_WEAK_MAGIC
+                    || magic == KRP_UDP_CLEAR_MAGIC
+                {
                     let _ = fast_tx.send(rbuf[..n].to_vec());
                 }
             }
@@ -1582,12 +1662,16 @@ pub async fn connect_udp_reliable_stream_over_mux(
                 Ok(None) => break,
                 Err(_) => continue,
             };
-            if pkt.len() >= 16 && pkt[0..2] == KRP_UDP_MAGIC {
-                if is_udp_stream_packet_kind(pkt[2]) {
+            if pkt.len() >= 16 {
+                let magic = [pkt[0], pkt[1]];
+                if magic == KRP_UDP_MAGIC && is_udp_stream_packet_kind(pkt[2]) {
                     if let Some(ev) = parse_inbound_seg_event(&pkt, DIR_H2C, conn_id) {
                         let _ = seg_tx.send((latched_peer, ev));
                     }
-                } else {
+                } else if magic == KRP_UDP_MAGIC
+                    || magic == KRP_UDP_WEAK_MAGIC
+                    || magic == KRP_UDP_CLEAR_MAGIC
+                {
                     let _ = fast_tx.send(pkt);
                 }
             }
@@ -2107,5 +2191,23 @@ mod tests {
 
         echo_task.await.unwrap();
         rx_task.abort();
+    }
+
+    #[test]
+    fn udp_stream_rtt_estimator_adapts_rto_to_38ms_lan_without_32ms_collapse() {
+        let mut est = UdpStreamRttEstimator::default();
+        assert_eq!(est.base_rto_ms(), 64);
+
+        for _ in 0..8 {
+            est.observe_sample_ms(38.0);
+        }
+        let base_rto = est.base_rto_ms();
+        assert!(
+            base_rto >= 76,
+            "38ms steady RTT must yield base_rto_ms >= 76, got {base_rto}"
+        );
+        assert!(est.rto_ms(0) == base_rto);
+        assert!(est.rto_ms(1) >= base_rto * 2 || est.rto_ms(1) == 1_000);
+        assert!(est.rto_ms(3) <= 1_000);
     }
 }

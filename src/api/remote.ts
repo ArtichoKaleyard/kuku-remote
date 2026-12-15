@@ -64,6 +64,10 @@ import type {
   UiPreferencesView,
   WakeRemoteDeviceResult,
 } from "../types/remote";
+
+export interface SyncRemoteClipboardResult extends RemoteClipboardSyncedFiles {
+  savedDir?: string | null;
+}
 import {
   decodeRelayBundleCode,
   encodeRelayBundleCode,
@@ -568,6 +572,9 @@ export const remoteApi = {
           connectionRouteMode?: ConnectionRouteMode | string | null;
           relayTransportMode?: RelayTransportMode | string | null;
           relayDisableDscp?: boolean | null;
+          directEncryptionMode?: string | null;
+          allowWanP2pUnencrypted?: boolean | null;
+          hostMinDirectEncryptionMode?: string | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -600,6 +607,9 @@ export const remoteApi = {
         connectionRouteMode: languageOrPatch.connectionRouteMode ?? null,
         relayTransportMode: languageOrPatch.relayTransportMode ?? null,
         relayDisableDscp: languageOrPatch.relayDisableDscp ?? null,
+        directEncryptionMode: languageOrPatch.directEncryptionMode ?? null,
+        allowWanP2pUnencrypted: languageOrPatch.allowWanP2pUnencrypted ?? null,
+        hostMinDirectEncryptionMode: languageOrPatch.hostMinDirectEncryptionMode ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -619,6 +629,9 @@ export const remoteApi = {
       connectionRouteMode: null,
       relayTransportMode: null,
       relayDisableDscp: null,
+      directEncryptionMode: null,
+      allowWanP2pUnencrypted: null,
+      hostMinDirectEncryptionMode: null,
     });
   },
 
@@ -735,6 +748,57 @@ export const remoteApi = {
         : [],
       cloud_error: null,
     };
+  },
+
+  async triggerCustomPowerWebhook(params: {
+    url: string;
+    method: "POST" | "GET" | "PUT";
+    headers: Array<{ key: string; value: string }>;
+    body?: string | null;
+    timeoutMs?: number;
+  }): Promise<{ ok: boolean; status: number; responsePreview: string }> {
+    if (README_DEMO_MODE) {
+      return { ok: true, status: 200, responsePreview: "demo ok" };
+    }
+    if (hasNativeRuntime()) {
+      const raw = await invoke<{
+        ok?: boolean;
+        status?: number;
+        response_preview?: string;
+        responsePreview?: string;
+      }>("trigger_custom_power_webhook", {
+        url: params.url,
+        method: params.method,
+        headers: params.headers,
+        body: params.body ?? null,
+        timeoutMs: params.timeoutMs ?? 10000,
+      });
+      return {
+        ok: Boolean(raw?.ok),
+        status: Number(raw?.status ?? 0),
+        responsePreview: String(raw?.response_preview ?? raw?.responsePreview ?? ""),
+      };
+    }
+    const headersInit: Record<string, string> = {};
+    for (const h of params.headers) {
+      headersInit[h.key] = h.value;
+    }
+    const resp = await fetch(params.url, {
+      method: params.method,
+      headers: headersInit,
+      body: params.method === "GET" ? undefined : (params.body ?? undefined),
+      signal:
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(params.timeoutMs ?? 10000)
+          : undefined,
+    });
+    let preview = "";
+    try {
+      preview = (await resp.text()).trim().slice(0, 240);
+    } catch {
+      preview = "";
+    }
+    return { ok: resp.ok, status: resp.status, responsePreview: preview };
   },
 
   refreshCloudPolicy(): Promise<AccountSessionView> {
@@ -3098,9 +3162,9 @@ export const remoteApi = {
     targetId: string | undefined,
     remotePaths: string[],
     hostId?: string | null
-  ): Promise<RemoteClipboardSyncedFiles> {
+  ): Promise<SyncRemoteClipboardResult> {
     if (!hasNativeRuntime() || remotePaths.length === 0) {
-      return { stagedPaths: [], totalBytes: 0, seq: 0 };
+      return { stagedPaths: [], totalBytes: 0, seq: 0, savedDir: null };
     }
     const raw = await invoke<{
       staged_paths?: string[];
@@ -3108,6 +3172,8 @@ export const remoteApi = {
       total_bytes?: number;
       totalBytes?: number;
       seq?: number;
+      saved_dir?: string | null;
+      savedDir?: string | null;
     }>("sync_remote_clipboard_files_to_local", {
       hostId: hostId ?? null,
       targetId: targetId ?? null,
@@ -3118,10 +3184,16 @@ export const remoteApi = {
       : Array.isArray(raw?.staged_paths)
       ? raw.staged_paths
       : [];
+    const savedDirRaw = raw?.savedDir ?? raw?.saved_dir ?? null;
+    const savedDir =
+      typeof savedDirRaw === "string" && savedDirRaw.trim()
+        ? savedDirRaw.trim()
+        : null;
     return {
       stagedPaths,
       totalBytes: Number(raw?.totalBytes ?? raw?.total_bytes ?? 0) || 0,
       seq: Number(raw?.seq ?? 0) || 0,
+      savedDir,
     };
   },
 

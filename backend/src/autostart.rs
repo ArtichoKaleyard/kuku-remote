@@ -332,6 +332,9 @@ fn query_windows_autostart_uncached() -> bool {
 }
 
 pub fn is_autostart_enabled() -> bool {
+    if kuku_remote::portable::is_portable_mode() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         macos_plist_path()
@@ -365,6 +368,12 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    if kuku_remote::portable::is_portable_mode() {
+        if enabled {
+            return Err("便携模式下禁止写入宿主机开机自启动（Zero-Host-Trace）".into());
+        }
+        return Ok(false);
+    }
     #[cfg(target_os = "macos")]
     {
         let plist = macos_plist_path().ok_or_else(|| "HOME directory unavailable".to_owned())?;

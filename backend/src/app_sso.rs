@@ -341,6 +341,7 @@ pub async fn poll_app_sso_flow(
     let tm_str = match poll_res.trust_mode {
         DeviceTrustMode::Temporary => "temporary",
         DeviceTrustMode::Trusted => "trusted",
+        DeviceTrustMode::PivPortable => "piv_portable",
     }
     .to_owned();
 

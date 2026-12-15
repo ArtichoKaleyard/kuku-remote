@@ -11,6 +11,7 @@ mod remote_session;
 mod state;
 mod ui_account;
 mod ui_host;
+mod ui_piv;
 mod ui_relay;
 mod ui_remote;
 mod ui_service;
@@ -47,11 +48,14 @@ struct KuKuLiteApp {
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
+    pending_reopen_main: bool,
+    pure_wayland_shell: bool,
     pending_quit: bool,
     allow_quit: bool,
     initial_refresh_started: bool,
     applied_dark_mode: Option<bool>,
     last_tab: Tab,
+    last_main_scroll_offset: f32,
     last_tick_refresh_ms: u64,
     last_perm_poll_ms: u64,
     pending_copy_text: Option<String>,
@@ -80,11 +84,14 @@ impl KuKuLiteApp {
             last_tray_listening: None,
             pending_hide_main: false,
             pending_reveal_main: false,
+            pending_reopen_main: false,
+            pure_wayland_shell: is_pure_wayland_shell(),
             pending_quit: false,
             allow_quit: false,
             initial_refresh_started: false,
             applied_dark_mode: None,
             last_tab: initial_tab,
+            last_main_scroll_offset: 0.0,
             last_tick_refresh_ms: now_ms,
             last_perm_poll_ms: now_ms,
             pending_copy_text: None,
@@ -102,6 +109,7 @@ impl KuKuLiteApp {
                 let st = ops::get_agent_host_status_inner(&self.state.backend);
                 self.state.apply_host_status(st);
                 self.state.account = ops::get_account_session(&self.state.backend);
+                self.state.piv_status = self.state.backend.piv.status();
             }
             LiteMsg::HostStatus(Ok(st)) => self.state.apply_host_status(st),
             LiteMsg::HostStatus(Err(err)) => {
@@ -114,6 +122,7 @@ impl KuKuLiteApp {
             }
             LiteMsg::AccountUpdated(Ok(acc)) => {
                 self.state.account = acc;
+                self.state.piv_status = self.state.backend.piv.status();
                 self.state.qr_challenge = None;
                 self.state.app_sso_challenge = None;
                 self.state.password_input.clear();
@@ -268,6 +277,71 @@ impl KuKuLiteApp {
                     self.pending_copy_text = Some(txt);
                 }
             }
+            LiteMsg::PivCard(card) => {
+                self.state.set_busy("piv_detect", false);
+                self.state.piv_card = Some(card);
+            }
+            LiteMsg::PivUnlocked(res) => {
+                self.state.set_busy("piv_unlock", false);
+                self.state.piv_status = self.state.backend.piv.status();
+                match res {
+                    Ok(st) => {
+                        self.state.piv_status = st;
+                        self.state.account = ops::get_account_session(&self.state.backend);
+                        self.state.bookmarks =
+                            kuku_remote_backend::load_bookmarks(&self.state.backend.data_dir);
+                        let ui_prefs = ops::get_ui_preferences(&self.state.backend);
+                        self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
+                        self.state.lang = match ui_prefs.language.as_deref() {
+                            Some("en") | Some("en-US") => crate::state::Lang::En,
+                            _ => crate::state::Lang::Zh,
+                        };
+                        self.state.refresh_all_async();
+                        self.state.toast(
+                            self.state
+                                .lang
+                                .pick("硬件安全密钥已解锁工作台", "Hardware PIV key unlocked"),
+                            false,
+                        );
+                    }
+                    Err(err) => self.state.toast(err, true),
+                }
+            }
+            LiteMsg::PivSyncDone(res) => {
+                self.state.set_busy("piv_sync", false);
+                self.state.piv_status = self.state.backend.piv.status();
+                match res {
+                    Ok(out) => {
+                        self.state.bookmarks =
+                            kuku_remote_backend::load_bookmarks(&self.state.backend.data_dir);
+                        let ui_prefs = ops::get_ui_preferences(&self.state.backend);
+                        self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
+                        self.state.lang = match ui_prefs.language.as_deref() {
+                            Some("en") | Some("en-US") => crate::state::Lang::En,
+                            _ => crate::state::Lang::Zh,
+                        };
+                        self.state.refresh_all_async();
+                        self.state.toast(
+                            format!(
+                                "{} (rev v{}, prefs {}, {} bookmarks)",
+                                self.state.lang.pick("双向加密同步完成", "Two-plane sync completed"),
+                                out.revision,
+                                out.prefs_fields_count,
+                                out.bookmarks_count
+                            ),
+                            false,
+                        );
+                    }
+                    Err(err) => self.state.toast(err, true),
+                }
+            }
+            LiteMsg::PivProvisioned(res) => {
+                self.state.set_busy("piv_provision", false);
+                match res {
+                    Ok(msg) => self.state.toast(msg, false),
+                    Err(err) => self.state.toast(err, true),
+                }
+            }
             LiteMsg::IncomingApproval(pending) => {
                 let has_pending = pending.is_some();
                 self.state.host_status.pending_approval = pending;
@@ -286,7 +360,7 @@ impl KuKuLiteApp {
             match self.process_state_msg(msg) {
                 Some(WindowAction::RevealMain) => {
                     if let Some(ref mut a) = app {
-                        reveal_main_window(a, &self.state);
+                        self.reveal_main_window(a);
                     } else {
                         self.pending_reveal_main = true;
                     }
@@ -358,9 +432,9 @@ impl KuKuLiteApp {
         let events: Vec<TrayEvent> = tray.events().collect();
         for ev in events {
             match ev {
-                TrayEvent::Clicked => reveal_main_window(app, &self.state),
+                TrayEvent::Clicked => self.reveal_main_window(app),
                 TrayEvent::Menu(id) => match id.as_str() {
-                    "show" => reveal_main_window(app, &self.state),
+                    "show" => self.reveal_main_window(app),
                     "toggle_host" => {
                         let b = Arc::clone(&self.state.backend);
                         if listening {
@@ -583,6 +657,17 @@ impl KuKuLiteApp {
                     {
                         self.state.lang = if lang == Lang::Zh { Lang::En } else { Lang::Zh };
                         self.last_tray_listening = None;
+                        ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                language: Some(if self.state.lang == Lang::Zh {
+                                    "zh-CN"
+                                } else {
+                                    "en-US"
+                                }),
+                                ..Default::default()
+                            },
+                            &self.state.backend,
+                        );
                     }
                     if ui
                         .button(if self.state.dark_mode {
@@ -601,6 +686,17 @@ impl KuKuLiteApp {
                         .clicked()
                     {
                         self.state.dark_mode = !self.state.dark_mode;
+                        ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                theme: Some(if self.state.dark_mode {
+                                    "dark"
+                                } else {
+                                    "light"
+                                }),
+                                ..Default::default()
+                            },
+                            &self.state.backend,
+                        );
                     }
                 });
 
@@ -801,6 +897,9 @@ impl App for KuKuLiteApp {
             }
         }
 
+        if self.state.tab != self.last_tab {
+            self.last_main_scroll_offset = 0.0;
+        }
         if self.state.tab == Tab::Service && self.last_tab != Tab::Service {
             #[cfg(feature = "readme-demo")]
             let skip_diag = self.state.demo_active;
@@ -814,6 +913,11 @@ impl App for KuKuLiteApp {
             }
         }
         self.last_tab = self.state.tab;
+
+        if self.state.piv_status.locked {
+            ui_piv::render_piv_lock_screen(&mut self.state, ui);
+            return;
+        }
 
         // Full-viewport viewer mode when an active remote screen session is running
         if self.state.tab == Tab::Remote && self.state.active_remote.is_some() {
@@ -835,20 +939,41 @@ impl App for KuKuLiteApp {
                 ui.column().w_fill().h_fill().min_w(0).children(|ui| {
                     self.render_content_header(ui);
                     ui.separator();
-                    ui.scroll().w_fill().h_fill().children(|ui| {
-                        ui.column()
-                            .w_fill()
-                            .px(22)
-                            .py(16)
-                            .gap(14)
-                            .children(|ui| match self.state.tab {
-                                Tab::Remote => ui_remote::render_remote_tab(&mut self.state, ui),
-                                Tab::Host => ui_host::render_host_tab(&mut self.state, ui),
-                                Tab::Account => ui_account::render_account_tab(&mut self.state, ui),
-                                Tab::Relay => ui_relay::render_relay_tab(&mut self.state, ui),
-                                Tab::Service => ui_service::render_service_tab(&mut self.state, ui),
-                            });
-                    });
+                    let (_, scroll_resp) =
+                        ui.scroll().w_fill().h_fill().children_with_response(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .px(22)
+                                .py(16)
+                                .gap(14)
+                                .children(|ui| match self.state.tab {
+                                    Tab::Remote => ui_remote::render_remote_tab(&mut self.state, ui),
+                                    Tab::Host => ui_host::render_host_tab(&mut self.state, ui),
+                                    Tab::Account => {
+                                        ui_account::render_account_tab(&mut self.state, ui)
+                                    }
+                                    Tab::Relay => ui_relay::render_relay_tab(&mut self.state, ui),
+                                    Tab::Service => {
+                                        ui_service::render_service_tab(&mut self.state, ui)
+                                    }
+                                });
+                        });
+                    let cur_offset = ui.scroll_offset(&scroll_resp);
+                    let max_offset = ui
+                        .scroll_metrics(&scroll_resp)
+                        .map_or(0.0, |m| m.max_offset());
+                    let boosted = compute_main_scroll_boost(
+                        cur_offset,
+                        self.last_main_scroll_offset,
+                        ui.input(),
+                        max_offset,
+                    );
+                    if let Some(clamped) = boosted {
+                        ui.set_scroll_offset(&scroll_resp, clamped);
+                        self.last_main_scroll_offset = clamped;
+                    } else {
+                        self.last_main_scroll_offset = cur_offset;
+                    }
                 });
             });
         }
@@ -917,12 +1042,17 @@ impl App for KuKuLiteApp {
         self.instance.wake_with(app.waker());
         if app.reopened() || self.instance.activations().count() > 0 || self.pending_reveal_main {
             self.pending_reveal_main = false;
-            reveal_main_window(app, &self.state);
+            self.reveal_main_window(app);
         }
         if self.pending_hide_main {
             self.pending_hide_main = false;
-            self.state.ui_port.set_window_visibility(true, false);
-            app.hide_window(Window::MAIN);
+            if self.pure_wayland_shell {
+                self.state.ui_port.set_window_visibility(false, false);
+                app.close_window(Window::MAIN);
+            } else {
+                self.state.ui_port.set_window_visibility(true, false);
+                app.hide_window(Window::MAIN);
+            }
         }
         self.drain_messages(Some(app));
         if self.pending_quit {
@@ -932,7 +1062,17 @@ impl App for KuKuLiteApp {
         }
         self.sync_tray(app);
 
-        if self.allow_quit || (!self.state.lite_hide_to_tray && app.windows().is_empty()) {
+        if self.pending_reopen_main && !app.windows().contains(&Window::MAIN) {
+            self.pending_reopen_main = false;
+            self.state.ui_port.set_window_visibility(true, true);
+            app.open_window(Window::MAIN, main_window_options(self.state.dark_mode));
+        }
+
+        if self.allow_quit
+            || (!self.state.lite_hide_to_tray
+                && !self.pending_reopen_main
+                && app.windows().is_empty())
+        {
             app.quit();
             return;
         }
@@ -944,6 +1084,30 @@ impl App for KuKuLiteApp {
         let now = kuku_remote::now_epoch_ms();
         if !skip_poll && now.saturating_sub(self.last_tick_refresh_ms) >= 3_500 {
             self.last_tick_refresh_ms = now;
+            let auth_expired = self
+                .state
+                .backend
+                .cloud_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
+                .unwrap_or(false);
+            if auth_expired {
+                let signed_out =
+                    ops::force_sign_out_state(&self.state.backend, "cloud_remote_signout");
+                self.state.account = signed_out;
+                self.state.mesh_nodes.clear();
+                if let Some(prev) = self.state.active_remote.take() {
+                    prev.shutdown();
+                }
+                self.state.toast(
+                    self.state.lang.pick(
+                        "当前设备已被移出账号，登录状态已失效",
+                        "This device was signed out remotely",
+                    ),
+                    true,
+                );
+            }
             let st = ops::get_agent_host_status_inner(&self.state.backend);
             self.state.apply_host_status(st);
             if self.state.tab == Tab::Service {
@@ -970,6 +1134,187 @@ impl App for KuKuLiteApp {
             }
         }
     }
+}
+
+impl KuKuLiteApp {
+    fn reveal_main_window(&mut self, app: &mut AppControl<'_>) {
+        self.state.ui_port.set_window_visibility(true, true);
+        if app.windows().contains(&Window::MAIN) {
+            if self.pure_wayland_shell {
+                self.pending_reopen_main = true;
+                app.close_window(Window::MAIN);
+            } else {
+                app.focus_window(Window::MAIN);
+            }
+        } else {
+            self.pending_reopen_main = false;
+            app.open_window(Window::MAIN, main_window_options(self.state.dark_mode));
+        }
+    }
+}
+
+fn compute_main_scroll_boost(
+    cur_offset: f32,
+    last_offset: f32,
+    input: &cpui::Input,
+    max_offset: f32,
+) -> Option<f32> {
+    if input.touch_scroll
+        || input.command
+        || input.pinch.is_some()
+        || input.scroll.abs() <= 0.01
+        || (cur_offset - last_offset) * input.scroll <= 0.0
+    {
+        return None;
+    }
+    let target = if input.scroll_notches {
+        last_offset + input.scroll * 1.9
+    } else {
+        let boost = if cfg!(target_os = "linux") { 2.0 } else { 1.0 };
+        cur_offset + input.scroll * boost
+    };
+    Some(target.clamp(0.0, max_offset.max(0.0)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_x11_display_number(display: &str) -> Option<u32> {
+    let trimmed = display.trim();
+    let after_colon = trimmed
+        .strip_prefix(':')
+        .or_else(|| trimmed.strip_prefix("unix:"))?;
+    let (disp_part, screen_part) = match after_colon.split_once('.') {
+        Some((d, s)) => (d, Some(s)),
+        None => (after_colon, None),
+    };
+    if disp_part.is_empty() || !disp_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(screen) = screen_part
+        && (screen.is_empty() || !screen.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    disp_part.parse::<u32>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn infer_xmodifiers_value(
+    current_xmodifiers: Option<&str>,
+    qt_im_module: Option<&str>,
+    gtk_im_module: Option<&str>,
+    has_fcitx_binary: bool,
+) -> Option<&'static str> {
+    let needs_override = match current_xmodifiers.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => v.eq_ignore_ascii_case("@im=none") || v.eq_ignore_ascii_case("@im=local"),
+    };
+    if !needs_override {
+        return None;
+    }
+
+    for candidate in [qt_im_module, gtk_im_module].into_iter().flatten() {
+        let low = candidate.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        if low.starts_with("fcitx") || low.starts_with("sogou") {
+            return Some("@im=fcitx");
+        }
+        if low.starts_with("ibus") {
+            return Some("@im=ibus");
+        }
+    }
+
+    if has_fcitx_binary {
+        Some("@im=fcitx")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_x11_socket(display_num: u32) -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let fs_path = format!("/tmp/.X11-unix/X{display_num}");
+    if UnixStream::connect(&fs_path).is_ok() {
+        return true;
+    }
+    if let Ok(abstract_addr) = SocketAddr::from_abstract_name(fs_path.as_bytes())
+        && UnixStream::connect_addr(&abstract_addr).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_desktop_env() {
+    let force_wayland = non_empty_env("KUKU_LITE_BACKEND")
+        .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
+
+    let orig_wayland_display = non_empty_env("WAYLAND_DISPLAY");
+    let orig_wayland_socket = non_empty_env("WAYLAND_SOCKET");
+
+    if !force_wayland
+        && (orig_wayland_display.is_some() || orig_wayland_socket.is_some())
+        && let Some(display) = non_empty_env("DISPLAY")
+        && let Some(disp_num) = parse_x11_display_number(&display)
+        && probe_x11_socket(disp_num)
+    {
+        // SAFETY: Called once in single-threaded `main()` before Tokio/cpui spawn any threads.
+        unsafe {
+            if let Some(val) = orig_wayland_display {
+                std::env::set_var("KUKU_ORIG_WAYLAND_DISPLAY", val);
+            }
+            if let Some(val) = orig_wayland_socket {
+                std::env::set_var("KUKU_ORIG_WAYLAND_SOCKET", val);
+            }
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("WAYLAND_SOCKET");
+        }
+    }
+
+    if non_empty_env("WAYLAND_DISPLAY").is_none() && non_empty_env("WAYLAND_SOCKET").is_none() {
+        let cur_xmod = non_empty_env("XMODIFIERS");
+        let qt_im = non_empty_env("QT_IM_MODULE");
+        let gtk_im = non_empty_env("GTK_IM_MODULE");
+        let has_fcitx = std::path::Path::new("/usr/bin/fcitx5").exists()
+            || std::path::Path::new("/usr/bin/fcitx").exists();
+        if let Some(xmod) = infer_xmodifiers_value(
+            cur_xmod.as_deref(),
+            qt_im.as_deref(),
+            gtk_im.as_deref(),
+            has_fcitx,
+        ) {
+            // SAFETY: Called once in single-threaded `main()` before Tokio/cpui spawn any threads.
+            unsafe {
+                std::env::set_var("XMODIFIERS", xmod);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_linux_desktop_env() {}
+
+#[cfg(target_os = "linux")]
+fn is_pure_wayland_shell() -> bool {
+    non_empty_env("WAYLAND_DISPLAY").is_some() || non_empty_env("WAYLAND_SOCKET").is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_pure_wayland_shell() -> bool {
+    false
 }
 
 fn build_kuku_theme(dark: bool) -> Theme {
@@ -1023,15 +1368,6 @@ fn main_window_options(dark_mode: bool) -> Options {
         } else {
             Appearance::Light
         })
-}
-
-fn reveal_main_window(app: &mut AppControl<'_>, state: &LiteAppState) {
-    state.ui_port.set_window_visibility(true, true);
-    if app.windows().contains(&Window::MAIN) {
-        app.focus_window(Window::MAIN);
-    } else {
-        app.open_window(Window::MAIN, main_window_options(state.dark_mode));
-    }
 }
 
 fn build_tray_icon() -> Bitmap {
@@ -1092,11 +1428,35 @@ fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> Option<Sing
     }
 }
 
+fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
+    let mut portable = false;
+    let mut data_dir = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--portable" {
+            portable = true;
+        } else if arg == "--data-dir" {
+            if let Some(val) = args.next()
+                && !val.is_empty()
+            {
+                data_dir = Some(std::path::PathBuf::from(val));
+            }
+        } else if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--data-dir=")
+            && !val.is_empty()
+        {
+            data_dir = Some(std::path::PathBuf::from(val));
+        }
+    }
+    (portable, data_dir)
+}
+
 fn main() -> Result<(), cpui::Error> {
     kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
     }
+    configure_linux_desktop_env();
     #[cfg(feature = "readme-demo")]
     if demo::should_run_headless() {
         if let Err(err) = demo::run_headless_demo() {
@@ -1112,6 +1472,12 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     };
 
+    let (cli_portable, cli_data_dir) = parse_portable_cli_args();
+    let _portable_resolved = kuku_remote::portable::init_portable_runtime(
+        cli_data_dir.as_deref(),
+        cli_portable,
+        cfg!(feature = "portable-default"),
+    );
     let data_dir = kuku_remote_backend::resolve_remote_data_dir();
     let disp_ver = kuku_proto::app_display_version();
     kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
@@ -1120,7 +1486,9 @@ fn main() -> Result<(), cpui::Error> {
     kuku_remote_backend::desktop_host::init_process_dpi_awareness();
     kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
     #[cfg(target_os = "windows")]
-    kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
+    if !kuku_remote::portable::is_portable_mode() {
+        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
+    }
 
     let hidden_boot = std::env::args().any(|a| a == "--hidden" || a == "--background");
     let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
@@ -1161,7 +1529,9 @@ fn main() -> Result<(), cpui::Error> {
     backend.set_ui_port(Arc::clone(&dyn_ui));
     backend.agent_backend.attach_ui_port(dyn_ui);
 
-    ops::try_auto_restore_agent_hosting(&backend);
+    if kuku_remote::portable::portable_allow_host_mode() {
+        ops::try_auto_restore_agent_hosting(&backend);
+    }
     ops::apply_effective_cloud_base_url(&backend);
     ops::sync_cloud_mesh_registration_inner(&backend);
 
@@ -1177,7 +1547,88 @@ fn main() -> Result<(), cpui::Error> {
 
 #[cfg(test)]
 mod tests {
+    use super::{compute_main_scroll_boost, infer_xmodifiers_value, parse_x11_display_number};
     use kuku_remote_backend::ops;
+
+    #[test]
+    fn parse_x11_display_number_handles_standard_and_screen_forms() {
+        assert_eq!(parse_x11_display_number(":0"), Some(0));
+        assert_eq!(parse_x11_display_number(":1.0"), Some(1));
+        assert_eq!(parse_x11_display_number("unix:0"), Some(0));
+        assert_eq!(parse_x11_display_number(" unix:12.3 "), Some(12));
+        assert_eq!(parse_x11_display_number(""), None);
+        assert_eq!(parse_x11_display_number(":"), None);
+        assert_eq!(parse_x11_display_number(":1."), None);
+        assert_eq!(parse_x11_display_number(":abc"), None);
+        assert_eq!(parse_x11_display_number("localhost:10.0"), None);
+    }
+
+    #[test]
+    fn infer_xmodifiers_value_handles_fcitx_sogou_and_ibus() {
+        assert_eq!(
+            infer_xmodifiers_value(None, Some("fcitx"), None, false),
+            Some("@im=fcitx")
+        );
+        assert_eq!(
+            infer_xmodifiers_value(Some("@im=none"), Some("sogoupinyin"), None, false),
+            Some("@im=fcitx")
+        );
+        assert_eq!(
+            infer_xmodifiers_value(Some("@im=local"), None, Some("fcitx5"), false),
+            Some("@im=fcitx")
+        );
+        assert_eq!(
+            infer_xmodifiers_value(Some(""), None, Some("ibus"), false),
+            Some("@im=ibus")
+        );
+        assert_eq!(
+            infer_xmodifiers_value(None, None, None, true),
+            Some("@im=fcitx")
+        );
+        assert_eq!(
+            infer_xmodifiers_value(Some("@im=ibus"), Some("fcitx"), None, true),
+            None
+        );
+        assert_eq!(infer_xmodifiers_value(None, None, None, false), None);
+    }
+
+    #[test]
+    fn compute_main_scroll_boost_boosts_wheel_and_skips_gestures() {
+        let mut wheel_inp = cpui::Input::default();
+        wheel_inp.scroll = 40.0;
+        wheel_inp.scroll_notches = true;
+        assert_eq!(
+            compute_main_scroll_boost(140.0, 100.0, &wheel_inp, 500.0),
+            Some(176.0)
+        );
+        // Clamped at max_offset
+        assert_eq!(
+            compute_main_scroll_boost(140.0, 100.0, &wheel_inp, 160.0),
+            Some(160.0)
+        );
+
+        let mut touch_inp = cpui::Input::default();
+        touch_inp.scroll = 40.0;
+        touch_inp.touch_scroll = true;
+        assert_eq!(
+            compute_main_scroll_boost(140.0, 100.0, &touch_inp, 500.0),
+            None
+        );
+
+        let mut cmd_inp = cpui::Input::default();
+        cmd_inp.scroll = 40.0;
+        cmd_inp.command = true;
+        assert_eq!(
+            compute_main_scroll_boost(140.0, 100.0, &cmd_inp, 500.0),
+            None
+        );
+
+        // No delta movement (e.g. already at boundary) -> no boost
+        assert_eq!(
+            compute_main_scroll_boost(100.0, 100.0, &wheel_inp, 500.0),
+            None
+        );
+    }
 
     #[test]
     fn diagnostic_logger_records_and_snapshots_non_empty_logs() {

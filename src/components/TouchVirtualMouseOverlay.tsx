@@ -721,7 +721,9 @@ export function TouchVirtualMouseOverlay({
           Math.abs(nextVp.zoom - curVp.zoom) > 1e-5
         ) {
           activeVp = nextVp;
-          didEdgePanDuringDragRef.current = true;
+          if (nextVp.zoom > 1.005) {
+            didEdgePanDuringDragRef.current = true;
+          }
           onApplyEdgeViewportPanRef.current?.(nextVp, false);
         }
         const norm = resolveCursorTipRemoteNorm(
@@ -1129,9 +1131,10 @@ export function TouchVirtualMouseOverlay({
       }
       return;
     }
-    const step = computeToggleMoveDelta(
+    const step = computePalmQuickDragDelta(
       e.clientX - g.lastClientX,
       e.clientY - g.lastClientY,
+      pointerSpeed,
       cssRotated90
     );
     g.lastClientX = e.clientX;
@@ -1237,7 +1240,8 @@ export function TouchVirtualMouseOverlay({
     heldButtonsMaskRef.current |= 0x01;
     setLeftPressed(true);
     triggerHapticSafe("light");
-    const norm = projectCurrentTipNorm();
+    const curVp = viewportLiveRef.current;
+    const norm = projectCurrentTipNorm(curVp ? resetZoom1EdgePan(curVp) : undefined);
     onPointerEvent(heldButtonsMaskRef.current, norm.nx, norm.ny);
   };
 
@@ -1282,7 +1286,8 @@ export function TouchVirtualMouseOverlay({
     g.dragging = false;
     heldButtonsMaskRef.current &= ~0x01;
     setLeftPressed(false);
-    const norm = projectCurrentTipNorm();
+    const curVp = viewportLiveRef.current;
+    const norm = projectCurrentTipNorm(curVp ? resetZoom1EdgePan(curVp) : undefined);
     onPointerEvent(heldButtonsMaskRef.current, norm.nx, norm.ny);
     if (wasDragging) {
       saveCurrentExpandedRatio();
@@ -1303,7 +1308,8 @@ export function TouchVirtualMouseOverlay({
     heldButtonsMaskRef.current |= 0x02;
     setRightPressed(true);
     triggerHapticSafe("light");
-    const norm = projectCurrentTipNorm();
+    const curVp = viewportLiveRef.current;
+    const norm = projectCurrentTipNorm(curVp ? resetZoom1EdgePan(curVp) : undefined);
     onPointerEvent(heldButtonsMaskRef.current, norm.nx, norm.ny);
   };
 
@@ -1313,7 +1319,8 @@ export function TouchVirtualMouseOverlay({
     rightPointerIdRef.current = null;
     heldButtonsMaskRef.current &= ~0x02;
     setRightPressed(false);
-    const norm = projectCurrentTipNorm();
+    const curVp = viewportLiveRef.current;
+    const norm = projectCurrentTipNorm(curVp ? resetZoom1EdgePan(curVp) : undefined);
     onPointerEvent(heldButtonsMaskRef.current, norm.nx, norm.ny);
   };
 

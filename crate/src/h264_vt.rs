@@ -1419,6 +1419,16 @@ pub(crate) fn h264_annex_b_is_continuation_slice(raw: &[u8]) -> bool {
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn append_h264_continuation_slices_annex_b(dst_au: &mut Vec<u8>, raw: &[u8]) -> bool {
     let spans = parse_annex_b_nal_spans(raw);
+    if spans.is_empty() {
+        if raw.is_empty() {
+            return false;
+        }
+        // Mid-NAL byte continuation (`MFT_OUTPUT_STATUS_INCOMPLETE` split inside a slice NAL
+        // across consecutive `ProcessOutput` buffers): append raw bytes directly without adding
+        // a synthetic start code.
+        dst_au.extend_from_slice(raw);
+        return true;
+    }
     let mut appended = false;
     for (s, e, nt) in spans {
         if matches!(nt, 7..=9) || s >= e {
@@ -2486,7 +2496,7 @@ pub(crate) fn effective_win_cpu_qp_min(
 ) -> u32 {
     if is_hw_mft {
         raw_qmin.clamp(10, 36)
-    } else if explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 14) {
+    } else if explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 10) {
         raw_qmin.clamp(12, 36)
     } else {
         raw_qmin.clamp(10, 36).max(18)
@@ -2921,14 +2931,27 @@ mod win_mf {
                 let (w_px, h_px) = dims;
                 let v_bps = make_variant_u32(bps_clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
-                // Tight 1.25x peak cap prevents multi-frame VBR bursts from queueing on WAN/Relay.
-                let max_bps =
-                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32;
+                let min_idr_bytes =
+                    ((u64::from(w_px) * u64::from(h_px)) / 4).clamp(256 * 1024, 4_000_000) as u32;
+                let max_bps = if is_hw_mft {
+                    ((u64::from(bps_clamped) * 3) / 2)
+                        .max(u64::from(min_idr_bytes) * 4)
+                        .clamp(500_000, 100_000_000) as u32
+                } else {
+                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
+                };
                 let v_max = make_variant_u32(max_bps);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
-                // `bps / 24` bytes == `(bps / 3)` bits (333ms HRD/CPB window; floor 64 KiB, cap 2.5 MB).
-                let vbv_bytes = (bps_clamped / 24).clamp(64 * 1024, 2_500_000);
+                // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
+                // of 2K/3K+ IDRs never starve into macroblock mosaic.
+                let vbv_bytes = if is_hw_mft {
+                    (bps_clamped / 8)
+                        .max(min_idr_bytes)
+                        .clamp(256 * 1024, 6_000_000)
+                } else {
+                    (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
+                };
                 let v_vbv = make_variant_u32(vbv_bytes);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
 
@@ -2936,10 +2959,14 @@ mod win_mf {
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
                 let qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
-                if !is_hw_mft && explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 14) {
+                if !is_hw_mft && explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 10) {
                     quality_pct = quality_pct.max(85);
                 }
-                let qp_max = raw_qmax.clamp(qp_min + 4, 48);
+                let qp_max = if is_hw_mft {
+                    raw_qmax.max(46).clamp(qp_min + 4, 48)
+                } else {
+                    raw_qmax.clamp(qp_min + 4, 48)
+                };
                 let v_qual = make_variant_u32(quality_pct);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                 if *prev_qp != (qp_min, qp_max) {
@@ -2979,7 +3006,7 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_AVEncMPVSceneDetection, &v_zero);
                 let v_refs = make_variant_u32(2);
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_refs);
-                let is_original_sw = !is_hw_mft && explicit_qp.is_some_and(|(qmin, _)| qmin <= 14);
+                let is_original_sw = !is_hw_mft && explicit_qp.is_some_and(|(qmin, _)| qmin <= 10);
                 if (is_hw_mft || is_original_sw) && chosen_prof >= H264_PROFILE_MAIN {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                 } else if !is_hw_mft {
@@ -3013,11 +3040,11 @@ mod win_mf {
                 // any transient driver/DPB glitch self-heals instead of persisting for 9.7 hours),
                 // while keeping long GOP on CPU fallback to avoid software IDR spikes.
                 let gop_candidates: &[u32] = if is_hw_mft {
-                    &[1_800, 3_600, 7_200]
+                    &[7_200, 14_400]
                 } else {
                     &[7_200, 65_535, 1_048_575]
                 };
-                let max_kdist = if is_hw_mft { 1_800u32 } else { 65_535u32 };
+                let max_kdist = if is_hw_mft { 7_200u32 } else { 65_535u32 };
                 for &gop in gop_candidates {
                     let v_gop = make_variant_u32(gop);
                     if api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop).is_ok() {
@@ -3027,22 +3054,23 @@ mod win_mf {
                 let v_kdist = make_variant_u32(max_kdist);
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxKeyframeDistance, &v_kdist);
 
-                let v_ldvbr =
-                    make_variant_u32(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32);
-                if api
-                    .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_ldvbr)
-                    .is_err()
-                {
-                    let v_pvbr = make_variant_u32(
+                let rc_order = if is_hw_mft {
+                    [
                         eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
-                    );
-                    if api
-                        .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_pvbr)
-                        .is_err()
-                    {
-                        let v_cbr =
-                            make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
-                        let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_cbr);
+                        eAVEncCommonRateControlMode_CBR.0 as u32,
+                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+                    ]
+                } else {
+                    [
+                        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
+                        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                        eAVEncCommonRateControlMode_CBR.0 as u32,
+                    ]
+                };
+                for rc_mode in rc_order {
+                    let v_rc = make_variant_u32(rc_mode);
+                    if api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc).is_ok() {
+                        break;
                     }
                 }
 
@@ -3124,7 +3152,7 @@ mod win_mf {
 
             let orig_even_w = (width & !1).max(16);
             let orig_even_h = (height & !1).max(16);
-            let allow_original_sw = explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+            let allow_original_sw = explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (hw_nominal_mft_fps, hw_runtime_fps, hw_bps_clamped) =
                 super::compute_win_mft_ceilings(false, fps, bitrate_bps);
             let (cpu_nominal_mft_fps, cpu_runtime_fps, cpu_bps_clamped) =
@@ -3229,7 +3257,7 @@ mod win_mf {
                     let base_prof = eAVEncH264VProfile_Base.0 as u32;
                     let mut chosen_prof = base_prof;
                     let mut accepted_fps = nominal_mft_fps;
-                    let is_original_sw = !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+                    let is_original_sw = !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
                     let prof_order: [u32; 3] = if is_hw || is_original_sw {
                         [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
                     } else {
@@ -3352,7 +3380,9 @@ mod win_mf {
                     let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)
                         | (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32);
                     let provides_output_samples = is_async || (out_info.dwFlags & provides_flags) != 0;
-                    let output_buf_size = out_info.cbSize.max(512 * 1024);
+                    let out_buf_floor =
+                        ((w_px as usize).saturating_mul(h_px as usize)).clamp(1024 * 1024, 8 * 1024 * 1024) as u32;
+                    let output_buf_size = out_info.cbSize.max(out_buf_floor);
 
                     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                     let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -4274,7 +4304,7 @@ mod win_mf {
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
             let allow_original_sw =
-                self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+                self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (_, _, clamped) = super::compute_win_mft_ceilings_for_mode(
                 self.is_sw_cpu_mft,
                 allow_original_sw,
@@ -4302,7 +4332,7 @@ mod win_mf {
 
         pub fn set_fps(&mut self, fps: u32) {
             let allow_original_sw =
-                self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+                self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (_, runtime_fps, _) = super::compute_win_mft_ceilings_for_mode(
                 self.is_sw_cpu_mft,
                 allow_original_sw,
@@ -4321,9 +4351,13 @@ mod win_mf {
                 !self.is_sw_cpu_mft,
                 self.explicit_qp_bounds,
             );
-            let qmax = raw_qmax.clamp(qmin + 4, 48);
+            let qmax = if !self.is_sw_cpu_mft {
+                raw_qmax.max(46).clamp(qmin + 4, 48)
+            } else {
+                raw_qmax.clamp(qmin + 4, 48)
+            };
             if self.is_sw_cpu_mft {
-                let want_original_sw = raw_qmin <= 14;
+                let want_original_sw = raw_qmin <= 10;
                 if want_original_sw != self.initialized_original_sw {
                     self.pending_sw_original_reinit = true;
                 }
@@ -4500,10 +4534,16 @@ mod win_mf {
                     return Ok(());
                 }
 
+                let incomplete_mid_nal_continuation = self.staging_incomplete_au.is_some()
+                    && (sample_pts.is_none() || sample_pts == self.last_output_pts_100ns)
+                    && super::parse_annex_b_nal_spans(&raw_bytes).is_empty();
                 let same_pts_continuation = sample_pts.is_some()
                     && sample_pts == self.last_output_pts_100ns
                     && (self.staging_incomplete_au.is_some() || !self.pending_outputs.is_empty());
-                if super::h264_annex_b_is_continuation_slice(&raw_bytes) || same_pts_continuation {
+                if super::h264_annex_b_is_continuation_slice(&raw_bytes)
+                    || same_pts_continuation
+                    || incomplete_mid_nal_continuation
+                {
                     if !self.saw_multi_slice_au {
                         self.saw_multi_slice_au = true;
                         kuku_proto::record_diag_verbose(
@@ -4563,6 +4603,59 @@ mod win_mf {
                 .map(|(b, k)| (b, k, self.width, self.height))
         }
 
+        fn trailing_slice_coalesce_wait_us(&self) -> Option<u64> {
+            let has_pending_or_staging =
+                !self.pending_outputs.is_empty() || self.staging_incomplete_au.is_some();
+            if !has_pending_or_staging {
+                return None;
+            }
+            if self.saw_multi_slice_au {
+                return Some(4_500);
+            }
+            let is_hi_res_kf = u64::from(self.width).saturating_mul(u64::from(self.height))
+                > 1920 * 1200
+                && (self.pending_outputs.iter().any(|(_, is_kf)| *is_kf)
+                    || self
+                        .staging_incomplete_au
+                        .as_ref()
+                        .is_some_and(|(_, is_kf, _)| *is_kf));
+            is_hi_res_kf.then_some(2_500)
+        }
+
+        unsafe fn coalesce_async_trailing_slices(&mut self, wait_us: u64) -> Result<(), String> {
+            if !self.is_async_mft || wait_us == 0 {
+                return Ok(());
+            }
+            use windows::Win32::Media::MediaFoundation::{
+                METransformHaveOutput, METransformNeedInput,
+            };
+            let slice_deadline =
+                std::time::Instant::now() + std::time::Duration::from_micros(wait_us);
+            let mut have_output_count = 0u32;
+            while std::time::Instant::now() < slice_deadline {
+                let rem = slice_deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let Some(et) = self
+                    .async_event_rx
+                    .as_ref()
+                    .and_then(|rx| rx.recv_timeout(rem).ok())
+                else {
+                    break;
+                };
+                if et == METransformNeedInput.0 as u32 {
+                    self.need_input_credits = self.need_input_credits.saturating_add(1);
+                } else if et == METransformHaveOutput.0 as u32 {
+                    have_output_count = have_output_count.saturating_add(1);
+                    unsafe {
+                        self.drain_async_outputs_once(&mut have_output_count)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// Polls non-blocking pending Async/Sync MFT encoder outputs without submitting a new input frame.
         #[allow(clippy::type_complexity)]
         pub fn poll_pending_outputs(
@@ -4589,6 +4682,9 @@ mod win_mf {
                     }
                     if have_output_count > 0 {
                         self.drain_async_outputs_once(&mut have_output_count)?;
+                    }
+                    if let Some(wait_us) = self.trailing_slice_coalesce_wait_us() {
+                        self.coalesce_async_trailing_slices(wait_us)?;
                     }
                 }
             }
@@ -4727,7 +4823,7 @@ mod win_mf {
                 && !is_win_async_mft_in_cooldown();
             let (scaled_even_w, scaled_even_h) =
                 super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
-            let allow_native_2k = self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+            let allow_native_2k = self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (mut even_w, mut even_h, _sw_ready_for_hw_retry, need_reinit) =
                 super::plan_win_mft_frame_encode(
                     self.width,
@@ -4863,7 +4959,7 @@ mod win_mf {
                                         .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf_bool);
                                 }
                                 self.forced_kf_latched = true;
-                            } else if !self.awaiting_forced_kf_output && self.forced_kf_latched {
+                            } else if self.forced_kf_latched {
                                 let v_kf = make_variant_u32(0);
                                 if api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf).is_err() {
                                     let v_kf_bool = make_variant_bool(false);
@@ -5020,31 +5116,10 @@ mod win_mf {
                     }
 
                     // When an MFT emits sub-frame slices without setting `MFT_OUTPUT_STATUS_INCOMPLETE`,
-                    // coalesce any trailing continuation slices arriving within <= 1.5ms before popping.
-                    if self.saw_multi_slice_au && !self.pending_outputs.is_empty() {
-                        let slice_deadline =
-                            std::time::Instant::now() + std::time::Duration::from_micros(1500);
-                        while std::time::Instant::now() < slice_deadline {
-                            let rem =
-                                slice_deadline.saturating_duration_since(std::time::Instant::now());
-                            if rem.is_zero() {
-                                break;
-                            }
-                            let Some(et) = self
-                                .async_event_rx
-                                .as_ref()
-                                .and_then(|rx| rx.recv_timeout(rem).ok())
-                            else {
-                                break;
-                            };
-                            if et == METransformNeedInput.0 as u32 {
-                                self.need_input_credits =
-                                    self.need_input_credits.saturating_add(1);
-                            } else if et == METransformHaveOutput.0 as u32 {
-                                have_output_count = have_output_count.saturating_add(1);
-                                self.drain_async_outputs_once(&mut have_output_count)?;
-                            }
-                        }
+                    // coalesce any trailing continuation slices arriving within <= 4.5ms (or <= 2.5ms
+                    // on high-res keyframes before `saw_multi_slice_au` latches) before popping.
+                    if let Some(wait_us) = self.trailing_slice_coalesce_wait_us() {
+                        self.coalesce_async_trailing_slices(wait_us)?;
                     }
 
                     if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
@@ -5101,7 +5176,7 @@ mod win_mf {
                             let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf_bool);
                         }
                         self.forced_kf_latched = true;
-                    } else if !self.awaiting_forced_kf_output && self.forced_kf_latched {
+                    } else if self.forced_kf_latched {
                         let v_kf = make_variant_u32(0);
                         if api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf).is_err() {
                             let v_kf_bool = make_variant_bool(false);
@@ -5608,6 +5683,7 @@ mod cross_platform_h264_tests {
             (60, 60, 32_000_000)
         );
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((10, 22))), 12);
+        assert_eq!(effective_win_cpu_qp_min(10, false, Some((12, 29))), 18);
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((15, 32))), 18);
     }
 
@@ -5791,6 +5867,12 @@ mod cross_platform_h264_tests {
         let p_slice1 = [0, 0, 1, 0x41, 0x02, 0x66, 0x77];
         assert!(!h264_annex_b_is_continuation_slice(&p_slice0));
         assert!(h264_annex_b_is_continuation_slice(&p_slice1));
+
+        // Mid-NAL continuation without start codes (`MFT_OUTPUT_STATUS_INCOMPLETE` split inside a slice)
+        // must append raw bytes directly rather than dropping them.
+        let mut mid_nal_au = p_slice0.to_vec();
+        assert!(append_h264_continuation_slices_annex_b(&mut mid_nal_au, &[0xaa, 0xbb, 0xcc]));
+        assert_eq!(mid_nal_au, vec![0, 0, 0, 1, 0x41, 0x9a, 0x55, 0xaa, 0xbb, 0xcc]);
     }
 
     #[test]

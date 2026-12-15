@@ -296,6 +296,8 @@ pub struct ConnectedHostView {
     #[serde(default)]
     pub is_lan: bool,
     pub direct_network: Option<kuku_remote::DirectNetwork>,
+    #[serde(default)]
+    pub effective_encryption_mode: kuku_proto::DirectCipherMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -811,6 +813,7 @@ fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
         targets: cli.cached_targets(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
+        effective_encryption_mode: cli.effective_encryption_mode,
     }
 }
 

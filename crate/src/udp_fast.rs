@@ -25,6 +25,14 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 pub const KRP_UDP_MAGIC: [u8; 2] = *b"KU";
+/// Direct-only `Weak` selective single-block (`<= 64B`) prefix AEAD datagram magic (`b"KW"`).
+/// Automatically dropped at line 1 by all Relay UDP forwarders (`pkt[0..2] != b"KU"`).
+pub const KRP_UDP_WEAK_MAGIC: [u8; 2] = *b"KW";
+/// Direct-only `None` zero-encryption media datagram magic (`b"KC"`).
+/// Automatically dropped at line 1 by all Relay UDP forwarders (`pkt[0..2] != b"KU"`).
+pub const KRP_UDP_CLEAR_MAGIC: [u8; 2] = *b"KC";
+pub const WEAK_UDP_PREFIX_MAX: usize = 64;
+const WEAK_UDP_WIRE_HDR_LEN: usize = 22;
 pub const UDP_PKT_PROBE: u8 = 0x01;
 pub const UDP_PKT_PROBE_ACK: u8 = 0x02;
 pub const UDP_PKT_CTRL_INPUT: u8 = 0x03;
@@ -372,11 +380,42 @@ fn build_nonce(dir: u8, session_id: u64, pkt_seq: u64) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
+#[inline]
+const fn is_udp_bulk_media_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        UDP_PKT_VIDEO_FRAG
+            | UDP_PKT_VIDEO_FEC_PARITY
+            | UDP_PKT_VIDEO_RTX
+            | UDP_PKT_AUDIO_FRAME
+    )
+}
+
+#[inline]
+const fn encode_udp_cipher_mode(mode: kuku_proto::DirectCipherMode) -> u8 {
+    match mode {
+        kuku_proto::DirectCipherMode::None => 0,
+        kuku_proto::DirectCipherMode::Weak => 1,
+        kuku_proto::DirectCipherMode::Full => 2,
+    }
+}
+
+#[inline]
+const fn decode_udp_cipher_mode(val: u8) -> kuku_proto::DirectCipherMode {
+    match val {
+        0 => kuku_proto::DirectCipherMode::None,
+        1 => kuku_proto::DirectCipherMode::Weak,
+        _ => kuku_proto::DirectCipherMode::Full,
+    }
+}
+
 pub struct KrpUdpCipher {
     aead: LessSafeKey,
     pub session_id: u64,
     tx_seq: AtomicU64,
     replay_guard: Mutex<ReplayWindow>,
+    mode: std::sync::atomic::AtomicU8,
+    relay_locked: bool,
 }
 
 #[derive(Default)]
@@ -437,14 +476,55 @@ impl ReplayWindow {
 
 impl KrpUdpCipher {
     pub fn new(key: &[u8; 32]) -> Result<Self, String> {
+        Self::new_with_mode(key, kuku_proto::DirectCipherMode::Full, false)
+    }
+
+    pub fn new_with_mode(
+        key: &[u8; 32],
+        mode: kuku_proto::DirectCipherMode,
+        relay_locked: bool,
+    ) -> Result<Self, String> {
         let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
             .map_err(|_| "failed to init ChaCha20-Poly1305 UDP key".to_owned())?;
+        let effective_mode = if relay_locked {
+            kuku_proto::DirectCipherMode::Full
+        } else {
+            mode
+        };
         Ok(Self {
             aead: LessSafeKey::new(unbound),
             session_id: session_id_from_key(key),
             tx_seq: AtomicU64::new(1),
             replay_guard: Mutex::new(ReplayWindow::default()),
+            mode: std::sync::atomic::AtomicU8::new(encode_udp_cipher_mode(effective_mode)),
+            relay_locked,
         })
+    }
+
+    #[inline]
+    pub fn is_relay_locked(&self) -> bool {
+        self.relay_locked
+    }
+
+    #[inline]
+    pub fn direct_cipher_mode(&self) -> kuku_proto::DirectCipherMode {
+        if self.relay_locked {
+            kuku_proto::DirectCipherMode::Full
+        } else {
+            decode_udp_cipher_mode(self.mode.load(Ordering::Relaxed))
+        }
+    }
+
+    pub fn set_direct_cipher_mode(
+        &self,
+        mode: kuku_proto::DirectCipherMode,
+    ) -> Result<(), String> {
+        if self.relay_locked && mode != kuku_proto::DirectCipherMode::Full {
+            return Err("SECURITY_VIOLATION: relay KRP-UDP cipher is locked to Full E2EE".into());
+        }
+        self.mode
+            .store(encode_udp_cipher_mode(mode), Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn seal_datagram(&self, kind: u8, dir: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -472,6 +552,74 @@ impl KrpUdpCipher {
         Ok(out)
     }
 
+    /// Seals H2C bulk media datagrams (`VIDEO_FRAG`, `VIDEO_FEC_PARITY`, `VIDEO_RTX`, `AUDIO_FRAME`)
+    /// using the negotiated [`kuku_proto::DirectCipherMode`] (`b"KU"` Full, `b"KW"` 1-block 64B prefix
+    /// AEAD, or `b"KC"` zero-encryption on verified Direct links). Control/input/probe packets and
+    /// all Relay sessions unconditionally use `b"KU"` Full AEAD.
+    pub fn seal_media_datagram(
+        &self,
+        kind: u8,
+        dir: u8,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let active_mode = self.direct_cipher_mode();
+        if active_mode == kuku_proto::DirectCipherMode::Full
+            || dir != DIR_HOST_TO_CLIENT
+            || !is_udp_bulk_media_kind(kind)
+        {
+            return self.seal_datagram(kind, dir, plaintext);
+        }
+        let seq = crate::atomic_u64_update(
+            &self.tx_seq,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| (cur < u64::MAX).then_some(cur + 1),
+        )
+        .map_err(|_| "UDP sequence counter exhausted".to_owned())?;
+
+        match active_mode {
+            kuku_proto::DirectCipherMode::Full => unreachable!(),
+            kuku_proto::DirectCipherMode::Weak => {
+                let total_len_u16 = u16::try_from(plaintext.len())
+                    .map_err(|_| "UDP Weak payload exceeds u16".to_owned())?;
+                let prefix_len = plaintext.len().min(WEAK_UDP_PREFIX_MAX);
+                let mut out =
+                    Vec::with_capacity(WEAK_UDP_WIRE_HDR_LEN + plaintext.len() + TAG_LEN);
+                out.extend_from_slice(&KRP_UDP_WEAK_MAGIC);
+                out.push(kind);
+                out.push(dir);
+                out.extend_from_slice(&self.session_id.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&total_len_u16.to_le_bytes());
+                let hdr_copy: [u8; WEAK_UDP_WIRE_HDR_LEN] =
+                    out[..WEAK_UDP_WIRE_HDR_LEN].try_into().unwrap();
+                out.extend_from_slice(&plaintext[..prefix_len]);
+                let nonce = build_nonce(dir, self.session_id, seq);
+                let tag = self
+                    .aead
+                    .seal_in_place_separate_tag(
+                        nonce,
+                        Aad::from(&hdr_copy),
+                        &mut out[WEAK_UDP_WIRE_HDR_LEN..],
+                    )
+                    .map_err(|_| "UDP Weak prefix AEAD seal error".to_owned())?;
+                out.extend_from_slice(tag.as_ref());
+                out.extend_from_slice(&plaintext[prefix_len..]);
+                Ok(out)
+            }
+            kuku_proto::DirectCipherMode::None => {
+                let mut out = Vec::with_capacity(WIRE_HDR_LEN + plaintext.len());
+                out.extend_from_slice(&KRP_UDP_CLEAR_MAGIC);
+                out.push(kind);
+                out.push(dir);
+                out.extend_from_slice(&self.session_id.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(plaintext);
+                Ok(out)
+            }
+        }
+    }
+
     pub fn open_datagram(&self, expected_dir: u8, packet: &[u8]) -> Option<(u8, Vec<u8>)> {
         let mut buf = packet.to_vec();
         let (kind, plain) = self.open_datagram_in_place(expected_dir, &mut buf)?;
@@ -496,35 +644,107 @@ impl KrpUdpCipher {
         expected_dir: u8,
         packet: &'a mut [u8],
     ) -> Option<(u8, &'a [u8], u64, bool)> {
-        if packet.len() < WIRE_HDR_LEN + TAG_LEN {
+        if packet.len() < WIRE_HDR_LEN || packet[3] != expected_dir {
             return None;
         }
-        if packet[0..2] != KRP_UDP_MAGIC || packet[3] != expected_dir {
-            return None;
-        }
+        let magic: [u8; 2] = [packet[0], packet[1]];
         let kind = packet[2];
         let sid = u64::from_le_bytes(packet[4..12].try_into().ok()?);
         if sid != self.session_id {
             return None;
         }
         let seq = u64::from_le_bytes(packet[12..20].try_into().ok()?);
-        let hdr: [u8; WIRE_HDR_LEN] = packet[..WIRE_HDR_LEN].try_into().ok()?;
-        let nonce = build_nonce(expected_dir, sid, seq);
-        let plain_len = self
-            .aead
-            .open_in_place(nonce, Aad::from(&hdr), &mut packet[WIRE_HDR_LEN..])
-            .ok()?
-            .len();
-        let is_newest_seq = match self.replay_guard.lock() {
-            Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
-            Err(_) => return None,
-        };
-        Some((
-            kind,
-            &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len],
-            seq,
-            is_newest_seq,
-        ))
+        if seq == 0 {
+            return None;
+        }
+
+        if magic == KRP_UDP_MAGIC {
+            if packet.len() < WIRE_HDR_LEN + TAG_LEN {
+                return None;
+            }
+            let hdr: [u8; WIRE_HDR_LEN] = packet[..WIRE_HDR_LEN].try_into().ok()?;
+            let nonce = build_nonce(expected_dir, sid, seq);
+            let plain_len = self
+                .aead
+                .open_in_place(nonce, Aad::from(&hdr), &mut packet[WIRE_HDR_LEN..])
+                .ok()?
+                .len();
+            let is_newest_seq = match self.replay_guard.lock() {
+                Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
+                Err(_) => return None,
+            };
+            return Some((
+                kind,
+                &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len],
+                seq,
+                is_newest_seq,
+            ));
+        }
+
+        if magic == KRP_UDP_WEAK_MAGIC {
+            if self.relay_locked
+                || self.direct_cipher_mode() != kuku_proto::DirectCipherMode::Weak
+                || expected_dir != DIR_HOST_TO_CLIENT
+                || !is_udp_bulk_media_kind(kind)
+                || packet.len() < WEAK_UDP_WIRE_HDR_LEN + TAG_LEN
+            {
+                return None;
+            }
+            let total_len = u16::from_le_bytes([packet[20], packet[21]]) as usize;
+            if packet.len() != WEAK_UDP_WIRE_HDR_LEN + total_len + TAG_LEN {
+                return None;
+            }
+            let prefix_len = total_len.min(WEAK_UDP_PREFIX_MAX);
+            let hdr: [u8; WEAK_UDP_WIRE_HDR_LEN] =
+                packet[..WEAK_UDP_WIRE_HDR_LEN].try_into().ok()?;
+            let nonce = build_nonce(expected_dir, sid, seq);
+            let sealed_prefix_end = WEAK_UDP_WIRE_HDR_LEN + prefix_len + TAG_LEN;
+            let opened_prefix_len = self
+                .aead
+                .open_in_place(
+                    nonce,
+                    Aad::from(&hdr),
+                    &mut packet[WEAK_UDP_WIRE_HDR_LEN..sealed_prefix_end],
+                )
+                .ok()?
+                .len();
+            if opened_prefix_len != prefix_len {
+                return None;
+            }
+            if total_len > prefix_len {
+                packet.copy_within(
+                    sealed_prefix_end..WEAK_UDP_WIRE_HDR_LEN + total_len + TAG_LEN,
+                    WEAK_UDP_WIRE_HDR_LEN + prefix_len,
+                );
+            }
+            let is_newest_seq = match self.replay_guard.lock() {
+                Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
+                Err(_) => return None,
+            };
+            return Some((
+                kind,
+                &packet[WEAK_UDP_WIRE_HDR_LEN..WEAK_UDP_WIRE_HDR_LEN + total_len],
+                seq,
+                is_newest_seq,
+            ));
+        }
+
+        if magic == KRP_UDP_CLEAR_MAGIC {
+            if self.relay_locked
+                || self.direct_cipher_mode() != kuku_proto::DirectCipherMode::None
+                || expected_dir != DIR_HOST_TO_CLIENT
+                || !is_udp_bulk_media_kind(kind)
+            {
+                return None;
+            }
+            let is_newest_seq = match self.replay_guard.lock() {
+                Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
+                Err(_) => return None,
+            };
+            return Some((kind, &packet[WIRE_HDR_LEN..], seq, is_newest_seq));
+        }
+
+        None
     }
 }
 
@@ -582,7 +802,7 @@ pub fn fragment_and_seal_video_frame_with_fec(
         plain.extend_from_slice(&frag_total.to_le_bytes());
         plain.extend_from_slice(chunk);
         let dgram = cipher
-            .seal_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &plain)
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &plain)
             .ok()?;
         out.push(dgram);
     }
@@ -613,7 +833,7 @@ pub fn fragment_and_seal_video_frame_with_fec(
                 plain.extend_from_slice(&len_xor.to_le_bytes());
                 plain.extend_from_slice(&xor_buf[..max_len]);
                 if let Ok(parity_dgram) =
-                    cipher.seal_datagram(UDP_PKT_VIDEO_FEC_PARITY, DIR_HOST_TO_CLIENT, &plain)
+                    cipher.seal_media_datagram(UDP_PKT_VIDEO_FEC_PARITY, DIR_HOST_TO_CLIENT, &plain)
                 {
                     out.push(parity_dgram);
                 }
@@ -1391,6 +1611,7 @@ struct HostUdpSessionSlot {
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
+    srtt_ms: std::sync::atomic::AtomicU32,
 }
 
 impl HostUdpSessionSlot {
@@ -1680,6 +1901,10 @@ impl HostUdpSessionHandle {
         }
     }
 
+    pub fn update_srtt_ms(&self, srtt_ms: u32) {
+        self.slot.srtt_ms.store(srtt_ms, Ordering::Relaxed);
+    }
+
     pub async fn try_send_video_frame(&self, frame_seq: u32, encoded: &[u8]) -> bool {
         self.try_send_video_frame_with_fec(frame_seq, encoded, 0).await
     }
@@ -1699,7 +1924,7 @@ impl HostUdpSessionHandle {
         let Ok(dgram) = self
             .slot
             .cipher
-            .seal_datagram(UDP_PKT_AUDIO_FRAME, DIR_HOST_TO_CLIENT, encoded_audio)
+            .seal_media_datagram(UDP_PKT_AUDIO_FRAME, DIR_HOST_TO_CLIENT, encoded_audio)
         else {
             return false;
         };
@@ -1791,24 +2016,14 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB), INCLUDING
-            // on LAN, so 60–500 packet window-drag / IDR bursts never overflow Wi-Fi, carrier, or
-            // VPN `utun`/`tun0` socket buffers (`<= 5ms` on local LAN; `25ms..=45ms` on WAN/Relay
-            // scaling smoothly for >100-fragment 2880x1800 IDRs so the tail never blasts unpaced).
+            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB), gating the
+            // aggressive `<= 5ms` / `96 Mbps` LAN profile strictly on `is_lan_peer && srtt_ms < 15`.
+            // Higher-RTT LANs (`srtt_ms >= 15`, e.g. 38ms multi-NIC/Wi-Fi) use smooth `25..=45ms`
+            // WAN pacing so IDR bursts never overflow OS/Wi-Fi queues.
+            let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
-            let pace_bps = if is_lan_peer {
-                96_000_000u64
-            } else {
-                (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
-            };
-            let burst_bits: u64 = 16 * (UDP_PROBE_WIRE_LEN as u64) * 8;
-            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
-            let max_pace_budget = if is_lan_peer {
-                Duration::from_millis(5)
-            } else {
-                let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
-                Duration::from_millis(25 + extra_ms)
-            };
+            let (pace_us, max_pace_budget) =
+                compute_udp_pacing_params(is_lan_peer, srtt_ms, cur_bps, total_dgrams);
             let pace_started = Instant::now();
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
@@ -1825,6 +2040,30 @@ impl HostUdpSessionHandle {
         }
         true
     }
+}
+
+#[inline]
+fn compute_udp_pacing_params(
+    is_lan_peer: bool,
+    srtt_ms: u32,
+    cur_bps: u32,
+    total_dgrams: usize,
+) -> (u64, Duration) {
+    let low_rtt_lan = is_lan_peer && srtt_ms < 15;
+    let pace_bps = if low_rtt_lan {
+        96_000_000u64
+    } else {
+        (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
+    };
+    let burst_bits: u64 = 16 * (UDP_PROBE_WIRE_LEN as u64) * 8;
+    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
+    let max_pace_budget = if low_rtt_lan {
+        Duration::from_millis(5)
+    } else {
+        let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
+        Duration::from_millis(25 + extra_ms)
+    };
+    (pace_us, max_pace_budget)
 }
 
 pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
@@ -2996,7 +3235,7 @@ impl HostUdpMux {
                     if let Ok(mut cache) = slot.rtx_cache.lock() {
                         for idx in indices {
                             if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now)
-                                && let Ok(dgram) = slot.cipher.seal_datagram(
+                                && let Ok(dgram) = slot.cipher.seal_media_datagram(
                                     UDP_PKT_VIDEO_RTX,
                                     DIR_HOST_TO_CLIENT,
                                     &frag_plain,
@@ -3023,7 +3262,16 @@ impl HostUdpMux {
         self: &Arc<Self>,
         key: &[u8; 32],
     ) -> Result<(HostUdpSessionHandle, mpsc::UnboundedReceiver<Vec<u8>>), String> {
-        let cipher = Arc::new(KrpUdpCipher::new(key)?);
+        self.register_session_with_mode(key, kuku_proto::DirectCipherMode::Full)
+    }
+
+    pub fn register_session_with_mode(
+        self: &Arc<Self>,
+        key: &[u8; 32],
+        requested_mode: kuku_proto::DirectCipherMode,
+    ) -> Result<(HostUdpSessionHandle, mpsc::UnboundedReceiver<Vec<u8>>), String> {
+        let is_relay = self.relay_info.is_some() || self.relay_bind_target.is_some();
+        let cipher = Arc::new(KrpUdpCipher::new_with_mode(key, requested_mode, is_relay)?);
         let sid = cipher.session_id;
         let (tx, rx) = mpsc::unbounded_channel();
         let now = Instant::now();
@@ -3037,6 +3285,7 @@ impl HostUdpMux {
             inbound_tx: tx,
             rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
+            srtt_ms: std::sync::atomic::AtomicU32::new(0),
         });
         if let Ok(mut map) = self.sessions.lock() {
             if map.len() >= 128 {
@@ -3979,5 +4228,83 @@ mod tests {
                 .expect("lock")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn rtt_aware_lan_pacing_gates_5ms_burst_on_srtt_under_15ms() {
+        let (_, budget_low_rtt) = compute_udp_pacing_params(true, 4, 24_000_000, 150);
+        assert_eq!(budget_low_rtt, Duration::from_millis(5));
+
+        let (pace_hi_rtt, budget_hi_rtt) = compute_udp_pacing_params(true, 38, 12_000_000, 150);
+        assert!(
+            budget_hi_rtt >= Duration::from_millis(25) && budget_hi_rtt <= Duration::from_millis(45),
+            "38ms RTT LAN must use smooth WAN-style pacing (25..=45ms), got {budget_hi_rtt:?}"
+        );
+        assert!(pace_hi_rtt >= 250);
+    }
+
+    #[test]
+    fn udp_weak_and_clear_media_modes_preserve_control_aead_and_block_relay_downgrade() {
+        let (key, _sid, _) = generate_udp_session_key();
+        let relay_cipher =
+            KrpUdpCipher::new_with_mode(&key, kuku_proto::DirectCipherMode::None, true).unwrap();
+        assert_eq!(
+            relay_cipher.direct_cipher_mode(),
+            kuku_proto::DirectCipherMode::Full
+        );
+        assert!(relay_cipher
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .is_err());
+
+        // Direct Weak mode: media uses b"KW" with 1-block 64B encrypted prefix + raw tail,
+        // while C2H control/input ALWAYS stays b"KU" full AEAD.
+        let host_tx =
+            KrpUdpCipher::new_with_mode(&key, kuku_proto::DirectCipherMode::Weak, false).unwrap();
+        let ctrl_rx =
+            KrpUdpCipher::new_with_mode(&key, kuku_proto::DirectCipherMode::Weak, false).unwrap();
+        let media_plain: Vec<u8> = (0..320u16).map(|i| (i & 0xFF) as u8).collect();
+        let mut kw_pkt = host_tx
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &media_plain)
+            .unwrap();
+        assert_eq!(&kw_pkt[0..2], &KRP_UDP_WEAK_MAGIC);
+        // Prefix [22..86] is encrypted; tail [22+64+16..] is raw unencrypted tail!
+        assert_ne!(&kw_pkt[22..86], &media_plain[..64]);
+        assert_eq!(&kw_pkt[22 + 64 + 16..], &media_plain[64..]);
+        // Relay-locked receiver MUST drop b"KW"!
+        assert!(relay_cipher
+            .open_datagram_in_place(DIR_HOST_TO_CLIENT, &mut kw_pkt.clone())
+            .is_none());
+        let (kind, opened) = ctrl_rx
+            .open_datagram_in_place(DIR_HOST_TO_CLIENT, &mut kw_pkt)
+            .unwrap();
+        assert_eq!(kind, UDP_PKT_VIDEO_FRAG);
+        assert_eq!(opened, media_plain.as_slice());
+
+        // C2H control packet even on Weak/None cipher MUST emit b"KU" full AEAD.
+        let ctrl_input = ctrl_rx
+            .seal_media_datagram(UDP_PKT_CTRL_INPUT, DIR_CLIENT_TO_HOST, &[1, 2, 3, 4])
+            .unwrap();
+        assert_eq!(&ctrl_input[0..2], &KRP_UDP_MAGIC);
+
+        // Direct None mode: media uses b"KC" (20B header + 0 tag), rejected by Weak/Full receivers.
+        host_tx
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        let mut kc_pkt = host_tx
+            .seal_media_datagram(UDP_PKT_VIDEO_FRAG, DIR_HOST_TO_CLIENT, &media_plain)
+            .unwrap();
+        assert_eq!(&kc_pkt[0..2], &KRP_UDP_CLEAR_MAGIC);
+        assert_eq!(kc_pkt.len(), 20 + media_plain.len());
+        assert!(ctrl_rx
+            .open_datagram_in_place(DIR_HOST_TO_CLIENT, &mut kc_pkt.clone())
+            .is_none());
+        ctrl_rx
+            .set_direct_cipher_mode(kuku_proto::DirectCipherMode::None)
+            .unwrap();
+        let (kind2, opened2) = ctrl_rx
+            .open_datagram_in_place(DIR_HOST_TO_CLIENT, &mut kc_pkt)
+            .unwrap();
+        assert_eq!(kind2, UDP_PKT_VIDEO_FRAG);
+        assert_eq!(opened2, media_plain.as_slice());
     }
 }

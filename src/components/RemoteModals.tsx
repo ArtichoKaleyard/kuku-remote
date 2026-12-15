@@ -6,7 +6,14 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { DecisionDialog } from "./DecisionDialog";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
@@ -32,6 +39,30 @@ export type AddDeviceTab = "peer_id" | "linux" | "lan" | "account";
 
 function shellQuoteDouble(raw: string): string {
   return `"${raw.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/**
+ * Prevents accidental modal dismissal when a pointer press starts inside the dialog
+ * or layout shifts mid-click: only closes when BOTH pointerDown and click land on the backdrop.
+ */
+export function useBackdropClose(onClose: () => void) {
+  const pressedOnBackdropRef = useRef(false);
+  return {
+    onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      pressedOnBackdropRef.current = e.target === e.currentTarget;
+    },
+    onPointerCancel: () => {
+      pressedOnBackdropRef.current = false;
+    },
+    onClick: (e: ReactMouseEvent<HTMLElement>) => {
+      const shouldClose =
+        pressedOnBackdropRef.current && e.target === e.currentTarget;
+      pressedOnBackdropRef.current = false;
+      if (shouldClose) {
+        onClose();
+      }
+    },
+  };
 }
 
 interface AddDeviceModalProps {
@@ -83,7 +114,7 @@ interface AddDeviceModalProps {
   setShLinkModeInput?: (v: RelayLinkMode) => void;
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
-  onScanLan: () => void;
+  onScanLan?: () => void;
   discoveredPeers?: DiscoveredPeer[];
   onConnectAddr?: (addr: string, pin?: string | null, label?: string) => void;
   onConnectManual: () => void;
@@ -168,6 +199,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [newlyOnlineNode, setNewlyOnlineNode] = useState<MeshNodeSummary | null>(null);
   const baselineOnlineIdsRef = useRef<Set<string> | null>(null);
+  const backdropProps = useBackdropClose(onClose);
 
   const mintEnrollToken = useCallback(
     async (customName?: string, allowMcpOverride?: boolean) => {
@@ -326,7 +358,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
   const handleTriggerLanScan = useCallback(() => {
     if (isWebControllerRuntime() || localScanning) return;
-    onScanLan();
+    if (onScanLan) {
+      onScanLan();
+      return;
+    }
     setLocalScanning(true);
     void remoteApi
       .scanLanHosts(650)
@@ -358,8 +393,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   if (!open) return null;
 
   return (
-    <div className="kr-modal-backdrop" onClick={onClose}>
-      <Card className="overflow-visible p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("desk.addTitle")}
+    <div className="kr-modal-backdrop" {...backdropProps}>
+      <Card className="min-w-0 overflow-x-hidden p-4 sm:p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("desk.addTitle")}
         style={{ width: "100%", maxWidth: 544, maxHeight: "90vh", overflowY: "auto", gap: 20 }}
         onClick={(e) => e.stopPropagation()}>
         <header className="flex items-center justify-between gap-2">
@@ -369,16 +404,16 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
           </Button>
         </header>
         {/* Manual activation: keyboard navigation alone must not start Linux enrollment. */}
-        <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="gap-5">
-          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-4" aria-label={t("desk.addTitle")}>
-            <TabsTrigger className="h-8" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
-            <TabsTrigger className="h-8" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
-            <TabsTrigger className="h-8" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
-            <TabsTrigger className="h-8" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+        <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="min-w-0 gap-5">
+          <TabsList className="grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 sm:grid-cols-4" aria-label={t("desk.addTitle")}>
+            <TabsTrigger className="h-8 min-w-0 truncate" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
+            <TabsTrigger className="h-8 min-w-0 truncate" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
+            <TabsTrigger className="h-8 min-w-0 truncate" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
+            <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
           </TabsList>
         {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
           <TabsContent value="linux" className="min-w-0">
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
             {!account?.signed_in ? (
               <div
                 style={{
@@ -474,7 +509,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   </div>
 
                   {/* Mode selector */}
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                  <div className="grid min-w-0 grid-cols-1 gap-1.5 sm:grid-cols-3">
                     {(
                       [
                         ["server", "linuxEnroll.modeServer"],
@@ -486,7 +521,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                         key={mKey}
                         type="button"
                         size="sm" variant={linuxInstallMode === mKey ? "default" : "outline"} aria-pressed={linuxInstallMode === mKey}
-                        style={{ fontSize: 11.5, padding: "0 6px", height: 30, minHeight: 30 }}
+                        className="h-auto min-h-[28px] min-w-0 whitespace-normal break-words px-2 py-1.5 text-[11.5px] leading-snug"
                         onClick={() => setLinuxInstallMode(mKey)}
                       >
                         {t(labelKey)}
@@ -495,11 +530,11 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   </div>
 
                   {/* Mirror selector */}
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <div className="grid min-w-0 grid-cols-1 gap-1.5 sm:grid-cols-2">
                     <Button
                       type="button"
                       size="sm" variant={linuxMirror === "cn" ? "default" : "outline"} aria-pressed={linuxMirror === "cn"}
-                      style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+                      className="h-auto min-h-[28px] min-w-0 whitespace-normal break-words px-2 py-1.5 text-[11.5px] leading-snug"
                       onClick={() => setLinuxMirror("cn")}
                     >
                       {t("linuxEnroll.mirrorCn")}
@@ -507,7 +542,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                     <Button
                       type="button"
                       size="sm" variant={linuxMirror === "intl" ? "default" : "outline"} aria-pressed={linuxMirror === "intl"}
-                      style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+                      className="h-auto min-h-[28px] min-w-0 whitespace-normal break-words px-2 py-1.5 text-[11.5px] leading-snug"
                       onClick={() => setLinuxMirror("intl")}
                     >
                       {t("linuxEnroll.mirrorGlobal")}
@@ -689,7 +724,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
         {/* ================= TAB 1: PASSWORD / 9-DIGIT PEER ID CONNECT (OFFICIAL + LAN + PRIVATE) ================= */}
           <TabsContent value="peer_id" className="min-w-0">
-          <div className="flex flex-col gap-5">
+          <div className="flex min-w-0 flex-col gap-5">
             {/* Target 9-Digit Peer ID / LAN IP / Hostname + Security Code / Custom Password */}
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <Label htmlFor="ku-add-id">{t("desk.peerId")}</Label>
@@ -737,6 +772,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  flexWrap: "wrap",
                   gap: 8,
                 }}
               >
@@ -901,7 +937,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
         {/* ================= TAB 3: LAN SCAN & MANUAL IP:PORT / HOSTNAME ================= */}
           <TabsContent value="lan" className="min-w-0">
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
                 {t("hosts.lanDirectFormTitle")}
@@ -1198,7 +1234,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
         {/* ================= TAB 4: OFFICIAL CLOUD ACCOUNT AUTO-SYNC & CLI QR PAIRING ================= */}
           <TabsContent value="account" className="min-w-0">
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
             <div
               style={{
                 padding: 12,

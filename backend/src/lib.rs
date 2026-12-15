@@ -20,6 +20,7 @@ pub mod frame_ws;
 pub mod ops;
 pub mod ota_updater;
 pub mod pin_vault;
+pub mod piv_auth;
 pub mod port_mapping;
 pub mod qr_login;
 pub mod ui_port;
@@ -196,6 +197,8 @@ pub struct ConnectedHostView {
     #[serde(default)]
     pub is_lan: bool,
     pub direct_network: Option<kuku_remote::DirectNetwork>,
+    #[serde(default)]
+    pub effective_encryption_mode: kuku_proto::DirectCipherMode,
 }
 
 #[derive(Clone)]
@@ -612,6 +615,7 @@ pub struct RemoteAppState {
     pub cached_update_check:
         RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
     pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
+    pub piv: Arc<piv_auth::PivSessionController>,
     pub ui_port: RwLock<Arc<dyn ui_port::UiPort>>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
@@ -1799,16 +1803,32 @@ impl RemoteAppState {
     }
 
     fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
-        let _ = fs::create_dir_all(&data_dir);
+        let piv = Arc::new(piv_auth::PivSessionController::new_for_data_dir(&data_dir));
+        let piv_locked_boot = piv.is_locked();
+        if !kuku_remote::portable::is_read_only_portable() {
+            let _ = fs::create_dir_all(&data_dir);
+        }
         kuku_remote::init_network_profile_cache(&data_dir);
-        let boot_proxy_settings = kuku_remote::vault::load_network_proxy_settings(&data_dir);
+        let boot_proxy_settings = if piv_locked_boot {
+            kuku_remote::system_proxy::NetworkProxySettings::default()
+        } else {
+            kuku_remote::vault::load_network_proxy_settings(&data_dir)
+        };
         kuku_remote::system_proxy::set_user_proxy_override(boot_proxy_settings);
         let _ = kuku_remote::init_global_controller_identity(&data_dir);
         kuku_remote::init_global_pinned_hosts(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
         let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
-        let bookmarks = load_bookmarks(&data_dir);
-        let mut account = load_account(&data_dir);
+        let bookmarks = if piv_locked_boot {
+            Vec::new()
+        } else {
+            load_bookmarks(&data_dir)
+        };
+        let mut account = if piv_locked_boot {
+            AccountSessionView::default()
+        } else {
+            load_account(&data_dir)
+        };
         let mut cloud_handle = None;
 
         #[cfg(feature = "role-agent")]
@@ -1846,6 +1866,11 @@ impl RemoteAppState {
             Some(&ui_prefs_boot.relay_transport_mode),
             Some(ui_prefs_boot.relay_disable_dscp),
         );
+        kuku_remote::p2p_config::apply_direct_encryption_prefs(
+            Some(&ui_prefs_boot.direct_encryption_mode),
+            Some(ui_prefs_boot.allow_wan_p2p_unencrypted),
+            Some(&ui_prefs_boot.host_min_direct_encryption_mode),
+        );
         let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
         let _has_self_hosted = standby_sh_config.is_some()
             || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
@@ -1853,14 +1878,18 @@ impl RemoteAppState {
         agent_backend.set_self_hosted_enforced(_has_self_hosted);
         let standby_sh_shutdown = None;
 
-        // Temporary device sessions MUST never survive an app close / restart!
-        if account.trust_mode == "temporary" {
+        // Temporary & PivPortable device sessions MUST never survive an app close / restart in plaintext!
+        if account.trust_mode == "temporary" || account.trust_mode == "piv_portable" || piv_locked_boot {
             kuku_remote::clear_cloud_session(&data_dir);
             account = AccountSessionView::default();
-            save_account(&data_dir, &account);
+            if !kuku_remote::portable::is_portable_mode() {
+                save_account(&data_dir, &account);
+            }
         }
 
-        if let Some(persisted) = load_cloud_session(&data_dir) {
+        if !piv_locked_boot
+            && let Some(persisted) = load_cloud_session(&data_dir)
+        {
             let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
             if persisted.lease.is_valid_at(now_epoch_ms()) {
                 account.signed_in = true;
@@ -1988,6 +2017,7 @@ impl RemoteAppState {
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
             port_mapping,
+            piv,
             ui_port: RwLock::new(Arc::new(ui_port::NoopUiPort)),
             #[cfg(feature = "role-agent")]
             agent_backend,
@@ -2181,6 +2211,9 @@ pub fn load_account(data_dir: &Path) -> AccountSessionView {
 pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
     kuku_remote::init_cloud_authority_cache_dir(data_dir);
     kuku_remote::set_active_cloud_lease(acc.lease.clone());
+    if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(acc) {
         let _ = fs::write(data_dir.join("account.json"), json);
     }
@@ -2204,6 +2237,14 @@ fn ui_pref_default_route_mode() -> String {
 
 fn ui_pref_default_relay_transport_mode() -> String {
     "auto".to_owned()
+}
+
+fn ui_pref_default_direct_encryption_mode() -> String {
+    "weak".to_owned()
+}
+
+fn ui_pref_default_host_min_direct_encryption_mode() -> String {
+    "none".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2238,6 +2279,12 @@ pub struct UiPreferencesView {
     pub relay_transport_mode: String,
     #[serde(default)]
     pub relay_disable_dscp: bool,
+    #[serde(default = "ui_pref_default_direct_encryption_mode")]
+    pub direct_encryption_mode: String,
+    #[serde(default)]
+    pub allow_wan_p2p_unencrypted: bool,
+    #[serde(default = "ui_pref_default_host_min_direct_encryption_mode")]
+    pub host_min_direct_encryption_mode: String,
 }
 
 impl Default for UiPreferencesView {
@@ -2258,6 +2305,9 @@ impl Default for UiPreferencesView {
             connection_route_mode: ui_pref_default_route_mode(),
             relay_transport_mode: ui_pref_default_relay_transport_mode(),
             relay_disable_dscp: false,
+            direct_encryption_mode: ui_pref_default_direct_encryption_mode(),
+            allow_wan_p2p_unencrypted: false,
+            host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
         }
     }
 }
@@ -2279,6 +2329,9 @@ pub struct UiPreferencesPatch<'a> {
     pub connection_route_mode: Option<&'a str>,
     pub relay_transport_mode: Option<&'a str>,
     pub relay_disable_dscp: Option<bool>,
+    pub direct_encryption_mode: Option<&'a str>,
+    pub allow_wan_p2p_unencrypted: Option<bool>,
+    pub host_min_direct_encryption_mode: Option<&'a str>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2381,10 +2434,29 @@ pub fn save_ui_preferences_patch(data_dir: &Path, patch: &UiPreferencesPatch<'_>
     if let Some(disable_dscp) = patch.relay_disable_dscp {
         prefs.relay_disable_dscp = disable_dscp;
     }
+    if let Some(direct_enc) = patch.direct_encryption_mode {
+        prefs.direct_encryption_mode = kuku_proto::DirectCipherMode::parse_pref(direct_enc)
+            .as_str()
+            .to_owned();
+    }
+    if let Some(allow_wan) = patch.allow_wan_p2p_unencrypted {
+        prefs.allow_wan_p2p_unencrypted = allow_wan;
+    }
+    if let Some(host_floor) = patch.host_min_direct_encryption_mode {
+        prefs.host_min_direct_encryption_mode =
+            kuku_proto::DirectCipherMode::parse_min_floor(host_floor)
+                .as_str()
+                .to_owned();
+    }
     kuku_remote::p2p_config::apply_transport_prefs(
         Some(&prefs.connection_route_mode),
         Some(&prefs.relay_transport_mode),
         Some(prefs.relay_disable_dscp),
+    );
+    kuku_remote::p2p_config::apply_direct_encryption_prefs(
+        Some(&prefs.direct_encryption_mode),
+        Some(prefs.allow_wan_p2p_unencrypted),
+        Some(&prefs.host_min_direct_encryption_mode),
     );
     if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let tmp = data_dir.join("ui_preferences.json.tmp");

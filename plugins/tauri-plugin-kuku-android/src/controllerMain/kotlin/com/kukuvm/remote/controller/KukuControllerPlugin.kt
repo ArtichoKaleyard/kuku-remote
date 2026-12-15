@@ -324,4 +324,9 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(KukuClipboardBridge.snapshotToJs(snap, ok = true))
         }
     }
+
+    @Command
+    fun exportFilesToDownloadsAndClipboard(invoke: Invoke) {
+        KukuClipboardBridge.handleExportFilesToDownloadsAndClipboard(activity, invoke)
+    }
 }

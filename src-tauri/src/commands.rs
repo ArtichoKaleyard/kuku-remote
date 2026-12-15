@@ -20,7 +20,7 @@ use kuku_remote::{
 };
 #[cfg(test)]
 use kuku_remote::{PersistedCloudSession, save_cloud_session};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     AccountSessionView, AgentHostStatusView, BuildFlavorInfo, BuiltinKeymapSummary,
@@ -101,6 +101,7 @@ fn build_connected_host_view(
         supports_remote_ota: client.supports_remote_ota(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
+        effective_encryption_mode: client.effective_encryption_mode,
     }
 }
 
@@ -693,6 +694,13 @@ pub async fn remote_sign_out_desktop_device(
         cloud_res?;
 
         purge_device_from_local_caches(&state, &target_device_id);
+        #[cfg(feature = "role-agent")]
+        state.agent_backend.revoke_peer_controller(
+            &target_device_id,
+            None,
+            "signed_out_remotely",
+            kuku_remote::now_epoch_ms(),
+        );
         if let Some(ref krp_cli) = connected_client {
             if matches!(caller_os, "android" | "ios") {
                 let _ = krp_cli.sign_out_host_account().await;
@@ -5245,6 +5253,8 @@ pub struct SyncRemoteClipboardResult {
     pub staged_paths: Vec<String>,
     pub total_bytes: u64,
     pub seq: u64,
+    #[serde(default)]
+    pub saved_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -5858,6 +5868,308 @@ async fn plan_remote_tree_pull(
     Ok((top_level_local_paths, ops, planned_bytes, planned_files))
 }
 
+struct RemoteDragProgressGuard<'a> {
+    app: &'a AppHandle,
+    enabled: bool,
+    total_files: usize,
+    planned_bytes: u64,
+    done_files: usize,
+    transferred_bytes: u64,
+    active_file_name: String,
+    last_emit: Option<std::time::Instant>,
+    finished: bool,
+}
+
+impl<'a> RemoteDragProgressGuard<'a> {
+    fn new(app: &'a AppHandle, enabled: bool, total_files: usize, planned_bytes: u64) -> Self {
+        Self {
+            app,
+            enabled,
+            total_files,
+            planned_bytes,
+            done_files: 0,
+            transferred_bytes: 0,
+            active_file_name: String::new(),
+            last_emit: None,
+            finished: false,
+        }
+    }
+
+    fn emit_active(&mut self, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && let Some(prev) = self.last_emit
+            && now.duration_since(prev) < std::time::Duration::from_millis(120)
+        {
+            return;
+        }
+        self.last_emit = Some(now);
+        let _ = self.app.emit(
+            "remote-drag-download-progress",
+            serde_json::json!({
+                "active": true,
+                "done_count": self.done_files,
+                "total_count": self.total_files.max(1),
+                "transferred_bytes": self.transferred_bytes,
+                "total_bytes": self.planned_bytes.max(self.transferred_bytes),
+                "active_file_name": self.active_file_name,
+            }),
+        );
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if !self.enabled {
+            return;
+        }
+        let _ = self.app.emit(
+            "remote-drag-download-progress",
+            serde_json::json!({
+                "active": false,
+                "done_count": self.done_files,
+                "total_count": self.total_files.max(1),
+                "transferred_bytes": self.transferred_bytes,
+                "total_bytes": self.transferred_bytes.max(self.planned_bytes),
+                "active_file_name": "",
+            }),
+        );
+    }
+}
+
+impl Drop for RemoteDragProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+struct ExecutedRemotePull {
+    downloaded_files: Vec<(PathBuf, String)>,
+    total_bytes: u64,
+}
+
+fn normalized_relative_path(dest_root: &Path, local_dest: &Path, fallback_name: &str) -> String {
+    local_dest
+        .strip_prefix(dest_root)
+        .ok()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned())
+}
+
+async fn execute_remote_tree_pull(
+    client: &KrpRemoteClient,
+    tid: &str,
+    dest_root: &Path,
+    ops: Vec<PlannedRemotePullNode>,
+    max_total_bytes: Option<u64>,
+    progress: &mut RemoteDragProgressGuard<'_>,
+) -> Result<ExecutedRemotePull, String> {
+    let mut total_bytes: u64 = 0;
+    let mut done_files: usize = 0;
+    let mut downloaded_files = Vec::new();
+
+    for op in ops {
+        match op {
+            PlannedRemotePullNode::CreateDir { local_dir } => {
+                std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+            }
+            PlannedRemotePullNode::DownloadFile {
+                remote_path,
+                local_dest,
+                display_name,
+            } => {
+                if let Some(parent) = local_dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let bytes_before_file = total_bytes;
+                progress.done_files = done_files;
+                progress.transferred_bytes = bytes_before_file;
+                progress.active_file_name = display_name.clone();
+                progress.emit_active(true);
+
+                let (_saved, bytes) = client
+                    .download_remote_file_to_path_with_progress(
+                        tid,
+                        &remote_path,
+                        &local_dest,
+                        |file_done_bytes, _file_total| {
+                            progress.transferred_bytes =
+                                bytes_before_file.saturating_add(file_done_bytes);
+                            progress.emit_active(false);
+                        },
+                    )
+                    .await?;
+                total_bytes = total_bytes.saturating_add(bytes);
+                if let Some(limit) = max_total_bytes
+                    && total_bytes > limit
+                {
+                    let _ = std::fs::remove_file(&local_dest);
+                    return Err(
+                        "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
+                    );
+                }
+                done_files += 1;
+                progress.done_files = done_files;
+                progress.transferred_bytes = total_bytes;
+                progress.emit_active(true);
+
+                let rel_path = normalized_relative_path(dest_root, &local_dest, &display_name);
+                downloaded_files.push((local_dest, rel_path));
+            }
+        }
+    }
+
+    Ok(ExecutedRemotePull {
+        downloaded_files,
+        total_bytes,
+    })
+}
+
+#[cfg(target_os = "android")]
+async fn android_export_clipboard_files_to_downloads(
+    app: AppHandle,
+    files: Vec<(PathBuf, String)>,
+    session_dir: PathBuf,
+) -> Result<(Vec<String>, String, u64), String> {
+    if files.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            if session_dir.exists() {
+                let _ = std::fs::remove_dir_all(&session_dir);
+            }
+        })
+        .await;
+        return Ok((Vec::new(), "Download/KuKuRemote".to_owned(), 0));
+    }
+    let payload_files: Vec<serde_json::Value> = files
+        .into_iter()
+        .map(|(local_path, rel_path)| {
+            serde_json::json!({
+                "localPath": local_path.to_string_lossy().into_owned(),
+                "relativePath": rel_path,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({ "files": payload_files });
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager;
+        #[cfg(feature = "role-controller")]
+        let res: serde_json::Value = {
+            let handle = app
+                .try_state::<crate::KukuAndroidControllerHandle>()
+                .ok_or_else(|| "KukuAndroidControllerHandle unavailable".to_owned())?;
+            handle
+                .0
+                .run_mobile_plugin("exportFilesToDownloadsAndClipboard", payload)
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(all(feature = "role-agent", not(feature = "role-controller")))]
+        let res: serde_json::Value = {
+            let handle = app
+                .try_state::<crate::KukuAndroidAgentHandle>()
+                .ok_or_else(|| "KukuAndroidAgentHandle unavailable".to_owned())?;
+            handle
+                .0
+                .run_mobile_plugin("exportFilesToDownloadsAndClipboard", payload)
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(not(any(feature = "role-controller", feature = "role-agent")))]
+        let res: serde_json::Value = {
+            let _ = (app, payload);
+            return Err("Android role plugin unavailable".to_owned());
+        };
+        if session_dir.exists() {
+            let _ = std::fs::remove_dir_all(&session_dir);
+        }
+        let display_paths: Vec<String> = res
+            .get("displayPaths")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved_dir = res
+            .get("savedDir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Download/KuKuRemote")
+            .to_owned();
+        let seq = res.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        Ok((display_paths, saved_dir, seq))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "ios")]
+async fn ios_export_clipboard_files_to_documents(
+    docs_dir: PathBuf,
+    files: Vec<(PathBuf, String)>,
+    session_dir: PathBuf,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let root = docs_dir.join("KuKuRemote");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let mut saved_paths = Vec::with_capacity(files.len());
+        let mut used_by_dir: std::collections::HashMap<PathBuf, HashSet<String>> =
+            std::collections::HashMap::new();
+        for (src_path, rel_path) in files {
+            if !src_path.is_file() {
+                continue;
+            }
+            let rel_clean = rel_path.replace('\\', "/");
+            let segments: Vec<&str> = rel_clean
+                .split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .collect();
+            let (target_dir, leaf_name) = if segments.is_empty() {
+                let fallback = src_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("kuku_file");
+                (root.clone(), fallback.to_owned())
+            } else {
+                let mut dir = root.clone();
+                for seg in &segments[..segments.len() - 1] {
+                    dir.push(seg);
+                }
+                (dir, segments[segments.len() - 1].to_owned())
+            };
+            std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+            let used = used_by_dir.entry(target_dir.clone()).or_default();
+            let dest_path = allocate_non_clobbering_dest(&target_dir, &leaf_name, used);
+            if std::fs::rename(&src_path, &dest_path).is_err() {
+                std::fs::copy(&src_path, &dest_path).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&src_path);
+            }
+            saved_paths.push(dest_path.to_string_lossy().into_owned());
+        }
+        if session_dir.exists() {
+            let _ = std::fs::remove_dir_all(&session_dir);
+        }
+        Ok(saved_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn sync_remote_clipboard_files_to_local(
     app: AppHandle,
@@ -5886,6 +6198,7 @@ pub async fn sync_remote_clipboard_files_to_local(
                 staged_paths: Vec::new(),
                 total_bytes: 0,
                 seq: 0,
+                saved_dir: None,
             });
         }
 
@@ -5909,6 +6222,7 @@ pub async fn sync_remote_clipboard_files_to_local(
                 staged_paths: Vec::new(),
                 total_bytes: 0,
                 seq: 0,
+                saved_dir: None,
             });
         }
 
@@ -5925,76 +6239,65 @@ pub async fn sync_remote_clipboard_files_to_local(
         .await
         .map_err(|e| e.to_string())??;
 
-        let mut total_bytes: u64 = 0;
-        let mut done_files: usize = 0;
-        let show_progress = planned_bytes >= 2 * 1024 * 1024 || total_files >= 4;
+        let show_progress = planned_bytes > 0 || total_files >= 1;
+        let mut progress =
+            RemoteDragProgressGuard::new(&app, show_progress, total_files, planned_bytes);
 
-        for op in ops {
-            match op {
-                PlannedRemotePullNode::CreateDir { local_dir } => {
-                    std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
-                }
-                PlannedRemotePullNode::DownloadFile {
-                    remote_path,
-                    local_dest,
-                    display_name,
-                } => {
-                    if let Some(parent) = local_dest.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    if show_progress {
-                        let _ = app.emit(
-                            "remote-drag-download-progress",
-                            serde_json::json!({
-                                "active": true,
-                                "done_count": done_files,
-                                "total_count": total_files.max(1),
-                                "transferred_bytes": total_bytes,
-                                "total_bytes": planned_bytes,
-                                "active_file_name": display_name,
-                            }),
-                        );
-                    }
-                    let (_saved, bytes) = client
-                        .download_remote_file_to_path(&tid, &remote_path, &local_dest)
-                        .await?;
-                    done_files += 1;
-                    total_bytes = total_bytes.saturating_add(bytes);
-                    if total_bytes > MAX_CLIPBOARD_SYNC_BYTES {
-                        let _ = std::fs::remove_file(&local_dest);
-                        return Err(
-                            "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
-                        );
-                    }
-                }
-            }
-        }
+        let pulled = execute_remote_tree_pull(
+            &client,
+            &tid,
+            &session_dir,
+            ops,
+            Some(MAX_CLIPBOARD_SYNC_BYTES),
+            &mut progress,
+        )
+        .await?;
+        let total_bytes = pulled.total_bytes;
 
-        if show_progress {
-            let _ = app.emit(
-                "remote-drag-download-progress",
-                serde_json::json!({
-                    "active": false,
-                    "done_count": total_files,
-                    "total_count": total_files.max(1),
-                    "transferred_bytes": total_bytes,
-                    "total_bytes": total_bytes.max(planned_bytes),
-                    "active_file_name": "",
-                }),
-            );
-        }
-
-        let staged_paths: Vec<String> = top_level_paths
-            .into_iter()
-            .filter(|p| std::path::Path::new(p).exists())
-            .collect();
-        let seq = if staged_paths.is_empty() {
-            0
-        } else {
-            let s = write_local_clipboard_files_blocking(staged_paths.clone()).await?;
-            record_suppressed_clipboard_echo(&staged_paths, s);
-            s
+        #[cfg(target_os = "android")]
+        let (staged_paths, seq, saved_dir) = {
+            let _ = top_level_paths;
+            let (display_paths, dir_label, s) = android_export_clipboard_files_to_downloads(
+                app.clone(),
+                pulled.downloaded_files,
+                session_dir,
+            )
+            .await?;
+            (display_paths, s, Some(dir_label))
         };
+
+        #[cfg(target_os = "ios")]
+        let (staged_paths, seq, saved_dir) = {
+            let _ = top_level_paths;
+            let docs_dir = default_local_home_dir(&state);
+            let saved_paths = ios_export_clipboard_files_to_documents(
+                docs_dir,
+                pulled.downloaded_files,
+                session_dir,
+            )
+            .await?;
+            (saved_paths, 0u64, Some("Documents/KuKuRemote".to_owned()))
+        };
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (staged_paths, seq, saved_dir) = {
+            let _ = (&pulled.downloaded_files, &session_dir);
+            let paths: Vec<String> = top_level_paths
+                .into_iter()
+                .filter(|p| std::path::Path::new(p).exists())
+                .collect();
+            let s = if paths.is_empty() {
+                0
+            } else {
+                let s = write_local_clipboard_files_blocking(paths.clone()).await?;
+                record_suppressed_clipboard_echo(&paths, s);
+                s
+            };
+            (paths, s, None)
+        };
+
+        progress.finish();
+
         let _ = app.emit(
             "remote-clipboard-synced-to-local",
             serde_json::json!({
@@ -6003,6 +6306,7 @@ pub async fn sync_remote_clipboard_files_to_local(
                 "staged_paths": staged_paths,
                 "total_bytes": total_bytes,
                 "seq": seq,
+                "saved_dir": saved_dir,
             }),
         );
 
@@ -6010,6 +6314,7 @@ pub async fn sync_remote_clipboard_files_to_local(
             staged_paths,
             total_bytes,
             seq,
+            saved_dir,
         })
     })
     .await
@@ -6088,6 +6393,7 @@ pub async fn pull_remote_drag_files_to_local(
                 staged_paths: Vec::new(),
                 total_bytes: 0,
                 seq: 0,
+                saved_dir: None,
             });
         }
 
@@ -6110,52 +6416,14 @@ pub async fn pull_remote_drag_files_to_local(
         )
         .await?;
 
-        let mut total_bytes: u64 = 0;
-        let mut done_files: usize = 0;
-        for op in ops {
-            match op {
-                PlannedRemotePullNode::CreateDir { local_dir } => {
-                    std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
-                }
-                PlannedRemotePullNode::DownloadFile {
-                    remote_path,
-                    local_dest,
-                    display_name,
-                } => {
-                    if let Some(parent) = local_dest.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    let _ = app.emit(
-                        "remote-drag-download-progress",
-                        serde_json::json!({
-                            "active": true,
-                            "done_count": done_files,
-                            "total_count": total_files.max(1),
-                            "transferred_bytes": total_bytes,
-                            "total_bytes": planned_bytes,
-                            "active_file_name": display_name,
-                        }),
-                    );
-                    let (_saved, bytes) = client
-                        .download_remote_file_to_path(&tid, &remote_path, &local_dest)
-                        .await?;
-                    done_files += 1;
-                    total_bytes = total_bytes.saturating_add(bytes);
-                }
-            }
-        }
-
-        let _ = app.emit(
-            "remote-drag-download-progress",
-            serde_json::json!({
-                "active": false,
-                "done_count": total_files,
-                "total_count": total_files.max(1),
-                "transferred_bytes": total_bytes,
-                "total_bytes": total_bytes.max(planned_bytes),
-                "active_file_name": "",
-            }),
-        );
+        let show_progress = planned_bytes > 0 || total_files >= 1;
+        let mut progress =
+            RemoteDragProgressGuard::new(&app, show_progress, total_files, planned_bytes);
+        let pulled =
+            execute_remote_tree_pull(&client, &tid, &dest_root, ops, None, &mut progress).await?;
+        let _ = &pulled.downloaded_files;
+        let total_bytes = pulled.total_bytes;
+        progress.finish();
 
         let staged_paths: Vec<String> = top_level_paths
             .into_iter()
@@ -6177,6 +6445,7 @@ pub async fn pull_remote_drag_files_to_local(
             staged_paths,
             total_bytes,
             seq,
+            saved_dir: None,
         })
     })
     .await
@@ -9862,6 +10131,131 @@ pub async fn host_power_control(
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CustomPowerWebhookHeader {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CustomPowerWebhookResult {
+    pub ok: bool,
+    pub status: u16,
+    pub response_preview: String,
+}
+
+fn validate_custom_power_webhook_input(
+    url: &str,
+    method: &str,
+    headers: &[CustomPowerWebhookHeader],
+    body: Option<&str>,
+) -> Result<(reqwest::Url, reqwest::Method, reqwest::header::HeaderMap, Option<String>), String> {
+    let trimmed_url = url.trim();
+    if trimmed_url.is_empty() {
+        return Err("webhook_url_empty".to_owned());
+    }
+    let parsed_url =
+        reqwest::Url::parse(trimmed_url).map_err(|e| format!("webhook_url_invalid: {e}"))?;
+    match parsed_url.scheme().to_ascii_lowercase().as_str() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!("webhook_url_unsupported_scheme: {other}"));
+        }
+    }
+    if parsed_url.host_str().is_none() {
+        return Err("webhook_url_missing_host".to_owned());
+    }
+
+    let parsed_method = match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        other => return Err(format!("webhook_method_unsupported: {other}")),
+    };
+
+    const MAX_HEADERS: usize = 16;
+    if headers.len() > MAX_HEADERS {
+        return Err(format!("webhook_too_many_headers: {} > {MAX_HEADERS}", headers.len()));
+    }
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for h in headers {
+        let k = h.key.trim();
+        let v = h.value.trim();
+        if k.is_empty() {
+            return Err("webhook_header_key_empty".to_owned());
+        }
+        if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+            return Err("webhook_header_control_chars".to_owned());
+        }
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| format!("webhook_header_name_invalid ({k}): {e}"))?;
+        let val = reqwest::header::HeaderValue::from_str(v)
+            .map_err(|e| format!("webhook_header_value_invalid ({k}): {e}"))?;
+        header_map.insert(name, val);
+    }
+
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+    let body_opt = if parsed_method == reqwest::Method::GET {
+        None
+    } else if let Some(b) = body {
+        if b.len() > MAX_BODY_BYTES {
+            return Err(format!("webhook_body_too_large: {} > {MAX_BODY_BYTES}", b.len()));
+        }
+        if b.is_empty() {
+            None
+        } else {
+            Some(b.to_owned())
+        }
+    } else {
+        None
+    };
+
+    Ok((parsed_url, parsed_method, header_map, body_opt))
+}
+
+#[tauri::command]
+pub async fn trigger_custom_power_webhook(
+    url: String,
+    method: String,
+    headers: Option<Vec<CustomPowerWebhookHeader>>,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<CustomPowerWebhookResult, String> {
+    Box::pin(async move {
+        let headers_vec = headers.unwrap_or_default();
+        let (parsed_url, parsed_method, header_map, body_opt) =
+            validate_custom_power_webhook_input(&url, &method, &headers_vec, body.as_deref())?;
+        let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(2_000, 15_000));
+        let http_client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .build()
+            .map_err(|e| format!("webhook_client_init_failed: {e}"))?;
+
+        let mut req_builder = http_client.request(parsed_method, parsed_url).headers(header_map);
+        if let Some(payload) = body_opt {
+            req_builder = req_builder.body(payload);
+        }
+
+        let resp = req_builder
+            .send()
+            .await
+            .map_err(|e| format!("webhook_request_failed: {e}"))?;
+        let status = resp.status();
+        let raw_bytes = resp.bytes().await.unwrap_or_default();
+        let capped = &raw_bytes[..raw_bytes.len().min(512)];
+        let decoded = String::from_utf8_lossy(capped);
+        let preview: String = decoded.trim().chars().take(240).collect();
+
+        Ok(CustomPowerWebhookResult {
+            ok: status.is_success(),
+            status: status.as_u16(),
+            response_preview: preview,
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn wake_remote_device(
     device_id: String,
@@ -10399,9 +10793,14 @@ pub fn sync_ui_preferences(
     connection_route_mode: Option<String>,
     relay_transport_mode: Option<String>,
     relay_disable_dscp: Option<bool>,
+    direct_encryption_mode: Option<String>,
+    allow_wan_p2p_unencrypted: Option<bool>,
+    host_min_direct_encryption_mode: Option<String>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
+    let direct_cipher_changed =
+        direct_encryption_mode.is_some() || allow_wan_p2p_unencrypted.is_some();
     let saved = kuku_remote_backend::ops::sync_ui_preferences_patch(
         kuku_remote_backend::UiPreferencesPatch {
             language: language.as_deref(),
@@ -10419,11 +10818,181 @@ pub fn sync_ui_preferences(
             connection_route_mode: connection_route_mode.as_deref(),
             relay_transport_mode: relay_transport_mode.as_deref(),
             relay_disable_dscp,
+            direct_encryption_mode: direct_encryption_mode.as_deref(),
+            allow_wan_p2p_unencrypted,
+            host_min_direct_encryption_mode: host_min_direct_encryption_mode.as_deref(),
         },
         &state,
     );
     let _ = crate::boss_key::reconfigure(&app, &saved);
+    if direct_cipher_changed {
+        spawn_live_direct_cipher_renegotiation(&app);
+    }
     saved
+}
+
+/// Performs a zero-black-screen Make-Before-Break local Direct re-handshake for any currently
+/// active `DirectP2p` session whose `effective_encryption_mode` differs from the user's newly
+/// saved direct cipher preference. Active Relay sessions remain untouched and locked to `Full`.
+fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
+    let Some(st) = app.try_state::<RemoteAppState>() else {
+        return;
+    };
+    let candidates: Vec<(String, Arc<KrpRemoteClient>)> = st
+        .clients
+        .lock()
+        .ok()
+        .map(|map| {
+            map.iter()
+                .filter(|(_, cli)| {
+                    !cli.via_relay
+                        && cli.transport_kind == TransportPathKind::DirectP2p
+                        && cli.is_connected()
+                })
+                .map(|(hid, cli)| (hid.clone(), Arc::clone(cli)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        return;
+    }
+    let p2p_cfg = kuku_remote::p2p_config::snapshot();
+    let local_client_name = crate::resolve_local_device_name(&st.data_dir);
+    let self_device_id = st.device_id.clone();
+    ensure_active_cloud_lease_synced(&st);
+    let (cloud_url_opt, tok_opt, acc_uid_opt, account_lease_opt) = st
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+                a.lease.clone(),
+            )
+        })
+        .unwrap_or((None, None, None, None));
+    let chosen_sh = resolve_preferred_self_hosted_relay(&st, None);
+    let effective_uid = acc_uid_opt.or_else(|| {
+        chosen_sh
+            .as_ref()
+            .filter(|_| cloud_url_opt.is_none())
+            .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+    });
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for (hid, existing) in candidates {
+            let is_lan = existing
+                .direct_network()
+                .is_some_and(kuku_remote::DirectNetwork::is_lan)
+                || existing.is_local_lan_session();
+            let desired = kuku_proto::DirectCipherMode::resolve_effective(
+                false,
+                p2p_cfg.direct_encryption_mode,
+                is_lan,
+                p2p_cfg.allow_wan_p2p_unencrypted,
+                kuku_proto::DirectCipherMode::None,
+            );
+            if desired == existing.effective_encryption_mode {
+                continue;
+            }
+            let (mut pin_opt, expected_pk) = if let Some(st_pre) =
+                app_clone.try_state::<RemoteAppState>()
+            {
+                let lease_opt = st_pre.lookup_authorized_session_lease(&hid);
+                let pin_val = lease_opt
+                    .as_ref()
+                    .and_then(|l| st_pre.unseal_lease_pin(l))
+                    .or_else(|| {
+                        st_pre.bookmarks.read().ok().and_then(|bms| {
+                            bms.iter()
+                                .find(|b| b.host_id == hid)
+                                .and_then(|b| b.security_pin.clone())
+                        })
+                    });
+                let pk_val = st_pre
+                    .bookmarks
+                    .read()
+                    .ok()
+                    .and_then(|bms| {
+                        bms.iter()
+                            .find(|b| b.host_id == hid)
+                            .and_then(|b| b.host_identity_pubkey_hex.clone())
+                    })
+                    .or_else(|| {
+                        lease_opt
+                            .as_ref()
+                            .and_then(|l| l.host_identity_pubkey_hex.clone())
+                    });
+                (pin_val, pk_val)
+            } else {
+                (None, None)
+            };
+            let connect_res = KrpRemoteClient::connect_probe_with_handoff(
+                &existing.addr,
+                Some(&hid),
+                &self_device_id,
+                &local_client_name,
+                pin_opt.as_deref(),
+                tok_opt.as_deref(),
+                effective_uid.as_deref(),
+                account_lease_opt.as_ref(),
+                false,
+                None,
+                2,
+            )
+            .await;
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            let Ok(new_direct) = connect_res else {
+                continue;
+            };
+            if let Some(ref expected) = expected_pk
+                && new_direct.verify_pinned_host_identity(expected).is_err()
+            {
+                new_direct.disconnect();
+                continue;
+            }
+            if new_direct.effective_encryption_mode == existing.effective_encryption_mode {
+                // Host minimum security floor clamped to the same tier; keep existing socket.
+                new_direct.disconnect();
+                continue;
+            }
+            let require_frame =
+                existing.is_stream_subscribed() || existing.frames.has_decodable_initial_frame();
+            new_direct.clone_stream_state_from(&existing).await;
+            if require_frame
+                && !new_direct
+                    .wait_for_initial_video_frame(std::time::Duration::from_millis(650))
+                    .await
+            {
+                new_direct.disconnect();
+                continue;
+            }
+            let Some(st_now) = app_clone.try_state::<RemoteAppState>() else {
+                new_direct.disconnect();
+                break;
+            };
+            let mut swapped = false;
+            if let Ok(mut map) = st_now.clients.lock()
+                && map
+                    .get(&hid)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+            {
+                map.insert(hid.clone(), Arc::clone(&new_direct));
+                swapped = true;
+            }
+            if swapped {
+                spawn_client_control_event_forwarder(&app_clone, &new_direct);
+                existing.disconnect();
+                spawn_port_mapping_reconcile_and_disconnect_watch(&app_clone, &new_direct);
+                emit_hosts_transport_updated(&app_clone, &new_direct, None);
+            } else {
+                new_direct.disconnect();
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -10507,6 +11076,75 @@ pub fn get_mcp_audit_recent(
 ) -> Vec<serde_json::Value> {
     let max_lines = limit.unwrap_or(50).clamp(1, 200);
     kuku_remote::vault::read_mcp_audit_tail(&state.data_dir, max_lines)
+}
+
+#[tauri::command]
+pub fn get_piv_runtime_status(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::piv_auth::PivRuntimeStatusView {
+    state.piv.status()
+}
+
+#[tauri::command]
+pub fn detect_piv_card() -> kuku_remote_backend::piv_auth::PivDetectedCardView {
+    kuku_remote_backend::piv_auth::detect_piv_card()
+}
+
+struct TauriPivHost(AppHandle);
+
+impl kuku_remote_backend::piv_auth::PivStateHost for TauriPivHost {
+    fn access(&self, f: &mut dyn FnMut(&RemoteAppState)) {
+        if let Some(st) = self.0.try_state::<RemoteAppState>() {
+            f(&st);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn unlock_with_piv(
+    req: kuku_remote_backend::piv_auth::PivUnlockRequest,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::piv_auth::PivRuntimeStatusView, String> {
+    Box::pin(kuku_remote_backend::piv_auth::unlock_with_piv(
+        &state,
+        Arc::new(TauriPivHost(app)),
+        req,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn lock_piv_session(reason: Option<String>, state: State<'_, RemoteAppState>) {
+    let why = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Locked by user");
+    kuku_remote_backend::piv_auth::lock_and_zeroize(&state, why);
+}
+
+#[tauri::command]
+pub async fn provision_portable_usb(
+    req: kuku_remote_backend::piv_auth::PivProvisionRequest,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(kuku_remote_backend::piv_auth::provision_portable_usb(
+        &state, req,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn trigger_two_plane_sync(
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::piv_auth::PivSyncOutcome, String> {
+    Box::pin(kuku_remote_backend::piv_auth::trigger_two_plane_sync(
+        &state,
+        passphrase.as_deref(),
+    ))
+    .await
 }
 
 #[cfg(test)]
@@ -10759,6 +11397,10 @@ mod ipc_stack_budget_tests {
             (
                 "wake_remote_device",
                 ret_sz_4::<_, _, _, St, _>(wake_remote_device),
+            ),
+            (
+                "trigger_custom_power_webhook",
+                ret_sz_5::<_, _, _, _, _, _>(trigger_custom_power_webhook),
             ),
             (
                 "subscribe_remote_stream",
@@ -11072,6 +11714,7 @@ mod tests {
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
             port_mapping,
+            piv: Arc::new(kuku_remote_backend::piv_auth::PivSessionController::new_for_data_dir(&dir)),
             ui_port: std::sync::RwLock::new(Arc::new(crate::ui_port::NoopUiPort)),
             #[cfg(feature = "role-agent")]
             agent_backend: Arc::new(crate::agent_host::LocalAgentHostBackend::new(
@@ -11581,5 +12224,84 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_remote_clipboard_result_deserializes_with_and_without_saved_dir() {
+        let legacy: SyncRemoteClipboardResult = serde_json::from_str(
+            r#"{"staged_paths":["/tmp/a.png"],"total_bytes":128,"seq":9}"#,
+        )
+        .expect("legacy payload without saved_dir must deserialize");
+        assert_eq!(legacy.staged_paths, vec!["/tmp/a.png"]);
+        assert_eq!(legacy.total_bytes, 128);
+        assert_eq!(legacy.seq, 9);
+        assert_eq!(legacy.saved_dir, None);
+
+        let mobile: SyncRemoteClipboardResult = serde_json::from_str(
+            r#"{"staged_paths":["Download/KuKuRemote/a.png"],"total_bytes":128,"seq":42,"saved_dir":"Download/KuKuRemote"}"#,
+        )
+        .expect("mobile payload with saved_dir must deserialize");
+        assert_eq!(mobile.saved_dir.as_deref(), Some("Download/KuKuRemote"));
+    }
+
+    #[test]
+    fn normalized_relative_path_preserves_nested_subdirectories() {
+        let root = Path::new("/tmp/kuku-session");
+        let nested = root.join("docs").join("2026").join("report.pdf");
+        assert_eq!(
+            normalized_relative_path(root, &nested, "report.pdf"),
+            "docs/2026/report.pdf"
+        );
+        let outside = Path::new("/other/place/fallback.txt");
+        assert_eq!(
+            normalized_relative_path(root, outside, "fallback.txt"),
+            "fallback.txt"
+        );
+    }
+
+    #[test]
+    fn custom_power_webhook_validator_enforces_scheme_method_headers_and_body() {
+        assert!(validate_custom_power_webhook_input("file:///etc/passwd", "POST", &[], None).is_err());
+        assert!(validate_custom_power_webhook_input("javascript:alert(1)", "GET", &[], None).is_err());
+        assert!(validate_custom_power_webhook_input("http://192.168.1.50:8123/api/services/switch/turn_on", "DELETE", &[], None).is_err());
+
+        let too_many: Vec<CustomPowerWebhookHeader> = (0..17)
+            .map(|i| CustomPowerWebhookHeader {
+                key: format!("X-K-{i}"),
+                value: "1".to_owned(),
+            })
+            .collect();
+        assert!(validate_custom_power_webhook_input("https://example.com/hook", "POST", &too_many, None).is_err());
+
+        let crlf = vec![CustomPowerWebhookHeader {
+            key: "Authorization".to_owned(),
+            value: "Bearer abc\r\nEvil: 1".to_owned(),
+        }];
+        assert!(validate_custom_power_webhook_input("https://example.com/hook", "POST", &crlf, None).is_err());
+
+        let big_body = "x".repeat(64 * 1024 + 1);
+        assert!(validate_custom_power_webhook_input("https://example.com/hook", "POST", &[], Some(&big_body)).is_err());
+
+        let ok = validate_custom_power_webhook_input(
+            "http://192.168.1.50:8123/api/webhook/pc_on",
+            "post",
+            &[CustomPowerWebhookHeader {
+                key: "Authorization".to_owned(),
+                value: "Bearer tok123".to_owned(),
+            }],
+            Some("{\"on\":true}"),
+        )
+        .expect("valid local LAN webhook must pass");
+        assert_eq!(ok.1, reqwest::Method::POST);
+        assert_eq!(ok.3.as_deref(), Some("{\"on\":true}"));
+
+        let get_ok = validate_custom_power_webhook_input(
+            "https://iot.example.com/wake",
+            "GET",
+            &[],
+            Some("ignored-on-get"),
+        )
+        .expect("GET request ignores body cleanly");
+        assert!(get_ok.3.is_none());
     }
 }

@@ -48,6 +48,7 @@ import {
   type WorkbenchDeviceItem,
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
+import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
@@ -1141,7 +1142,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onWakeDevice={(item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
                 const macs = item.node.wol_macs ?? [];
-                if (macs.length === 0) {
+                if (macs.length === 0 && !hasActiveDevicePowerWebhook(item.node.device_id)) {
                   setSelectedItemKey(item.key);
                   setPaneMode("device");
                   onShowToast(t("bento.wolMissingMacToast"));

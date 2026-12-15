@@ -265,26 +265,29 @@ export function computeExpandedClampRange(bounds: VirtualMouseContainerBounds): 
   minTop: number;
   maxTop: number;
 } {
-  const pad = 6;
   const safeL = Math.max(0, bounds.safeLeft || 0);
   const safeT = Math.max(0, bounds.safeTop || 0);
   const safeR = Math.max(0, bounds.safeRight || 0);
   const safeB = Math.max(0, bounds.safeBottom || 0);
-  const railW = Math.max(0, bounds.rightRailWidth || 0);
-  const barH = Math.max(0, bounds.bottomBarHeight || 0);
   const wrapW = Math.max(MOUSE_BODY_WIDTH_PX, bounds.wrapWidth || 0);
   const wrapH = Math.max(MOUSE_BODY_HEIGHT_PX, bounds.wrapHeight || 0);
 
   const stageOffL = Math.max(0, bounds.stageOffsetLeft ?? 0);
   const stageOffT = Math.max(0, bounds.stageOffsetTop ?? 0);
 
-  // Keep both the 104x120 mouse body and its (-26, -2) top-left cursor tip inside safe glass,
-  // while letting `(bodyLeftPx - 26, bodyTopPx - 2)` reach `(0, 0)` (or `(stageOffL, stageOffT)`)
-  // whenever safeLeft/safeTop are 0.
+  // Allow the mouse body to overhang gracefully past the right/bottom visual edges so the
+  // (-26, -2) top-left cursor tip can reach all 4 edges [0..1] at zoom=1 without hitting a
+  // mid-screen overhang wall or forcing stage pan into black void.
   const minLeft = Math.max(safeL, stageOffL) + Math.abs(CURSOR_TIP_OFFSET_X_PX);
-  const maxLeft = Math.max(minLeft, wrapW - safeR - railW - MOUSE_BODY_WIDTH_PX - pad);
+  const maxLeft = Math.max(
+    minLeft,
+    wrapW - safeR + Math.abs(CURSOR_TIP_OFFSET_X_PX)
+  );
   const minTop = Math.max(safeT, stageOffT) + Math.abs(CURSOR_TIP_OFFSET_Y_PX);
-  const maxTop = Math.max(minTop, wrapH - safeB - barH - MOUSE_BODY_HEIGHT_PX - pad);
+  const maxTop = Math.max(
+    minTop,
+    wrapH - safeB + Math.abs(CURSOR_TIP_OFFSET_Y_PX)
+  );
   return { minLeft, maxLeft, minTop, maxTop };
 }
 
@@ -387,9 +390,8 @@ export function computeToggleMoveDelta(
 }
 
 /**
- * Isotropic micro-accurate + brisk-accelerated palm touchpad translation (Fig. 5):
- * - Stays strictly `1:1 * pointerSpeed` when `speed <= 1.5px` for sub-pixel click targeting;
- * - Smoothly ramps up to `1.85x * clamp(pointerSpeed, 0.4, 3.0)` on brisk swipes.
+ * Strictly linear finger-locked virtual mouse translation (`delta * clamp(pointerSpeed, 0.4, 3.0)`),
+ * compensating for CSS ±90-degree software landscape rotation with zero frame-rate-dependent curves.
  */
 export function computePalmQuickDragDelta(
   rawDxPx: number,
@@ -400,16 +402,13 @@ export function computePalmQuickDragDelta(
   const rotDeg = toRotDeg(cssRotated90);
   const lx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
   const ly = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
-  const speed = Math.hypot(lx, ly);
   const baseSpeed = Math.min(
     3.0,
     Math.max(0.4, Number.isFinite(pointerSpeed) ? pointerSpeed : 1.0)
   );
-  const rampInput = speed <= 1.5 ? 0 : Math.min(1, (speed - 1.5) / 18.0);
-  const gain = baseSpeed * (1.0 + 0.85 * Math.pow(rampInput, 1.15));
   return {
-    dx: normalizeZero(lx * gain),
-    dy: normalizeZero(ly * gain),
+    dx: normalizeZero(lx * baseSpeed),
+    dy: normalizeZero(ly * baseSpeed),
   };
 }
 
@@ -536,101 +535,57 @@ export function computeVirtualMouseEdgePan(
     cssRotated90 = false,
   } = params;
 
-  const zoom = Math.min(5, Math.max(1, viewport.zoom));
+  const zoom = Math.min(
+    5,
+    Math.max(1, Number.isFinite(viewport.zoom) ? viewport.zoom : 1)
+  );
+  if (zoom <= 1.005) {
+    return { zoom: 1, panX: 0, panY: 0 };
+  }
+
   const { stageLeft, stageTop, stageWidth, stageHeight } = resolveLocalStageBox(
     bounds,
     wrapRect,
     stageRect,
     cssRotated90
   );
-  const stageRight = stageLeft + stageWidth;
-  const stageBottom = stageTop + stageHeight;
-
-  const { minLeft, maxLeft, minTop, maxTop } = computeExpandedClampRange(bounds);
-  const minTipX = minLeft + CURSOR_TIP_OFFSET_X_PX;
-  const maxTipX = maxLeft + CURSOR_TIP_OFFSET_X_PX;
-  const minTipY = minTop + CURSOR_TIP_OFFSET_Y_PX;
-  const maxTipY = maxTop + CURSOR_TIP_OFFSET_Y_PX;
-
-  const railW = Math.max(0, bounds.rightRailWidth || 0);
-  const barH = Math.max(0, bounds.bottomBarHeight || 0);
-
-  // Only grant extra edge over-pan on axes where the clamped cursor tip cannot already
-  // directly reach the stage edge (e.g. skip vertical over-pan at 1x when a 16:9 stage
-  // is vertically letterboxed inside a tall portrait viewport).
-  const rightGapPx = stageRight - maxTipX;
-  const rightAllowanceX =
-    rightGapPx > 0
-      ? Math.max(
-          (MOUSE_BODY_WIDTH_PX + railW + 32) / Math.max(1, stageWidth * zoom),
-          (rightGapPx + 6) / Math.max(1, stageWidth * zoom)
-        )
-      : 0;
-
-  const leftGapPx = minTipX - stageLeft;
-  const leftAllowanceX =
-    leftGapPx > 0 ? (leftGapPx + 4) / Math.max(1, stageWidth * zoom) : 0;
-
-  const bottomGapPx = stageBottom - maxTipY;
-  const bottomAllowanceY =
-    bottomGapPx > 0
-      ? Math.max(
-          (MOUSE_BODY_HEIGHT_PX + barH + 28) / Math.max(1, stageHeight * zoom),
-          (bottomGapPx + 6) / Math.max(1, stageHeight * zoom)
-        )
-      : 0;
-
-  const topGapPx = minTipY - stageTop;
-  const topAllowanceY =
-    topGapPx > 0 ? (topGapPx + 4) / Math.max(1, stageHeight * zoom) : 0;
 
   const zoomBoundX = (zoom - 1) / (2 * zoom);
   const zoomBoundY = (zoom - 1) / (2 * zoom);
 
-  const minPanX = -Math.min(0.92, zoomBoundX + rightAllowanceX);
-  const maxPanX = Math.min(0.92, zoomBoundX + leftAllowanceX);
-  const minPanY = -Math.min(0.92, zoomBoundY + bottomAllowanceY);
-  const maxPanY = Math.min(0.92, zoomBoundY + topAllowanceY);
+  const minPanX = -zoomBoundX;
+  const maxPanX = zoomBoundX;
+  const minPanY = -zoomBoundY;
+  const maxPanY = zoomBoundY;
 
   let nextPanX = viewport.panX - overflowDxPx / Math.max(1, stageWidth * zoom);
   let nextPanY = viewport.panY - overflowDyPx / Math.max(1, stageHeight * zoom);
 
-  // When already zoomed (> 1.005x), also gently follow the cursor tip if it crosses near the
-  // visible container edges before the mouse body hits the physical clamp boundary.
+  // Follow the cursor tip smoothly when zoomed (> 1.005x) while keeping pan strictly
+  // inside [0, 1] remote desktop bounds so the canvas never over-pans into black void.
   const clampedBody = clampExpandedMousePos(bodyLeftPx, bodyTopPx, bounds);
-  if (zoom > 1.005) {
-    const tipX = clampedBody.leftPx + CURSOR_TIP_OFFSET_X_PX;
-    const tipY = clampedBody.topPx + CURSOR_TIP_OFFSET_Y_PX;
-    const sx = (tipX - stageLeft) / Math.max(1, stageWidth);
-    const sy = (tipY - stageTop) / Math.max(1, stageHeight);
-    const nxUnclamped = 0.5 + (sx - 0.5) / zoom - nextPanX;
-    const nyUnclamped = 0.5 + (sy - 0.5) / zoom - nextPanY;
-    if (nxUnclamped > 1) {
-      nextPanX -= nxUnclamped - 1;
-    } else if (nxUnclamped < 0) {
-      nextPanX += 0 - nxUnclamped;
-    }
-    if (nyUnclamped > 1) {
-      nextPanY -= nyUnclamped - 1;
-    } else if (nyUnclamped < 0) {
-      nextPanY += 0 - nyUnclamped;
-    }
+  const tipX = clampedBody.leftPx + CURSOR_TIP_OFFSET_X_PX;
+  const tipY = clampedBody.topPx + CURSOR_TIP_OFFSET_Y_PX;
+  const sx = (tipX - stageLeft) / Math.max(1, stageWidth);
+  const sy = (tipY - stageTop) / Math.max(1, stageHeight);
+  const nxUnclamped = 0.5 + (sx - 0.5) / zoom - nextPanX;
+  const nyUnclamped = 0.5 + (sy - 0.5) / zoom - nextPanY;
+  if (nxUnclamped > 1) {
+    nextPanX += nxUnclamped - 1;
+  } else if (nxUnclamped < 0) {
+    nextPanX -= 0 - nxUnclamped;
+  }
+  if (nyUnclamped > 1) {
+    nextPanY += nyUnclamped - 1;
+  } else if (nyUnclamped < 0) {
+    nextPanY -= 0 - nyUnclamped;
   }
 
   nextPanX = Math.min(maxPanX, Math.max(minPanX, nextPanX));
   nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
 
-  const normZoom = zoom <= 1.005 ? 1 : zoom;
-  if (
-    normZoom === 1 &&
-    Math.abs(nextPanX) < 0.002 &&
-    Math.abs(nextPanY) < 0.002
-  ) {
-    return { zoom: 1, panX: 0, panY: 0 };
-  }
-
   return {
-    zoom: normZoom,
+    zoom,
     panX: normalizeZero(nextPanX),
     panY: normalizeZero(nextPanY),
   };
