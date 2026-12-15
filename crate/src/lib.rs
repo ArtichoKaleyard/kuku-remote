@@ -150,10 +150,11 @@ pub use relay_bundle::{
     normalize_relay_link_mode, normalize_self_hosted_relay_node, save_relay_sync_passphrase,
 };
 pub use server::{
-    AuthBruteForceGuard, RemoteHostBackend, clear_host_auth_brute_force_lockout,
-    compress_rgba_fast, connect_host_to_relay_ws, connect_host_to_relay_ws_with_paired_notify,
-    is_lan_only_allowed_ip, is_lan_only_allowed_peer_desc, is_lan_or_private_ip,
-    is_lan_or_private_peer_desc, rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
+    AuthBruteForceGuard, HostClipboardSnapshot, RemoteHostBackend,
+    clear_host_auth_brute_force_lockout, compress_rgba_fast, connect_host_to_relay_ws,
+    connect_host_to_relay_ws_with_paired_notify, is_lan_only_allowed_ip,
+    is_lan_only_allowed_peer_desc, is_lan_or_private_ip, is_lan_or_private_peer_desc,
+    rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,

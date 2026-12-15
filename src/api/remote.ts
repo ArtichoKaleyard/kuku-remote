@@ -34,6 +34,9 @@ import type {
   NetworkProxyMode,
   NetworkProxySettingsView,
   NetworkProxyTestResult,
+  OAuthBindStartResult,
+  OAuthBindStatusResult,
+  OAuthIdentitiesSnapshot,
   OfficialRelayNodeCert,
   PortMappingProbeResult,
   PortMappingRuleRuntimeView,
@@ -2022,7 +2025,8 @@ export const remoteApi = {
     maxFps?: number | null,
     maxHeightPx?: number | null,
     bitrateKbps?: number | null,
-    dynamicFps?: boolean | null
+    dynamicFps?: boolean | null,
+    yuv444?: boolean | null
   ): Promise<void> {
     return invoke<void>("set_remote_stream_quality", {
       hostId,
@@ -2032,6 +2036,7 @@ export const remoteApi = {
       maxHeightPx: maxHeightPx ?? null,
       bitrateKbps: bitrateKbps ?? null,
       dynamicFps: dynamicFps ?? null,
+      yuv444: yuv444 ?? null,
     });
   },
 
@@ -2136,6 +2141,18 @@ export const remoteApi = {
 
   setRemoteClipboard(hostId: string, targetId: string, text: string): Promise<void> {
     return invoke<void>("set_remote_clipboard", { hostId, targetId, text });
+  },
+
+  setRemoteClipboardImage(
+    hostId: string,
+    targetId: string,
+    imagePngBase64: string
+  ): Promise<void> {
+    return invoke<void>("set_remote_clipboard_image", {
+      hostId,
+      targetId,
+      imagePngBase64,
+    });
   },
 
   captureTargetThumbnail(hostId: string, targetId: string, maxWidth = 384): Promise<string> {
@@ -2683,6 +2700,28 @@ export const remoteApi = {
     return invoke<void>("cancel_control_app_sso_login");
   },
 
+  listMyOAuthIdentities(): Promise<OAuthIdentitiesSnapshot> {
+    return invoke<OAuthIdentitiesSnapshot>("list_my_oauth_identities");
+  },
+
+  startOAuthBindFlow(providerCode: string): Promise<OAuthBindStartResult> {
+    return invoke<OAuthBindStartResult>("start_oauth_bind_flow", {
+      providerCode,
+    });
+  },
+
+  pollOAuthBindStatus(state: string): Promise<OAuthBindStatusResult> {
+    return invoke<OAuthBindStatusResult>("poll_oauth_bind_status", {
+      oauthState: state,
+    });
+  },
+
+  unbindOAuthProvider(providerCode: string): Promise<void> {
+    return invoke<void>("unbind_oauth_provider", {
+      providerCode,
+    });
+  },
+
   startDesktopQrLogin(cloudUrl?: string | null) {
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "start_desktop_qr_login",
@@ -2911,6 +2950,32 @@ export const remoteApi = {
       "uninstall_windows_prelogin_service"
     );
   },
+  getLinuxPreloginStatus(): Promise<import("../types/remote").LinuxPreloginStatus> {
+    return invoke<import("../types/remote").LinuxPreloginStatus>(
+      "get_linux_prelogin_status"
+    );
+  },
+  installLinuxPreloginService(): Promise<import("../types/remote").LinuxPreloginStatus> {
+    return invoke<import("../types/remote").LinuxPreloginStatus>(
+      "install_linux_prelogin_service"
+    );
+  },
+  uninstallLinuxPreloginService(): Promise<import("../types/remote").LinuxPreloginStatus> {
+    return invoke<import("../types/remote").LinuxPreloginStatus>(
+      "uninstall_linux_prelogin_service"
+    );
+  },
+  setLinuxPreferDrmCapture(enabled: boolean): Promise<import("../types/remote").LinuxPreloginStatus> {
+    return invoke<import("../types/remote").LinuxPreloginStatus>(
+      "set_linux_prefer_drm_capture",
+      { enabled }
+    );
+  },
+  resetLinuxWaylandPortalToken(): Promise<import("../types/remote").DesktopPermissionStatus> {
+    return invoke<import("../types/remote").DesktopPermissionStatus>(
+      "reset_linux_wayland_portal_token"
+    );
+  },
 
   getVirtualDisplayHostStatus(): Promise<import("../types/remote").VirtualDisplayHostStatus> {
     return invoke<import("../types/remote").VirtualDisplayHostStatus>(
@@ -3097,7 +3162,10 @@ export const remoteApi = {
       .filter((item) => Boolean(item.localPath));
   },
 
-  async readLocalClipboardBundle(suppressEcho = false): Promise<LocalClipboardBundle> {
+  async readLocalClipboardBundle(
+    suppressEcho = false,
+    suppressHostId?: string | null
+  ): Promise<LocalClipboardBundle> {
     const raw = await invoke<{
       kind?: string;
       text?: string | null;
@@ -3115,7 +3183,14 @@ export const remoteApi = {
       updatedAtMs?: number;
       age_ms?: number | null;
       ageMs?: number | null;
-    }>("read_local_clipboard_bundle", { suppressEcho });
+      image_png_base64?: string | null;
+      imagePngBase64?: string | null;
+      image_sha256?: string | null;
+      imageSha256?: string | null;
+    }>("read_local_clipboard_bundle", {
+      suppressEcho,
+      suppressHostId: suppressHostId ?? null,
+    });
     const files = Array.isArray(raw?.files)
       ? raw.files
           .map((f) => ({
@@ -3127,12 +3202,20 @@ export const remoteApi = {
           .filter((f) => Boolean(f.localPath))
       : [];
     const text = typeof raw?.text === "string" ? raw.text : "";
+    const rawImageB64 = raw?.imagePngBase64 ?? raw?.image_png_base64;
+    const imagePngBase64 =
+      typeof rawImageB64 === "string" && rawImageB64.length > 0 ? rawImageB64 : null;
+    const rawImageSha = raw?.imageSha256 ?? raw?.image_sha256;
+    const imageSha256 =
+      typeof rawImageSha === "string" && rawImageSha.length > 0 ? rawImageSha : null;
     const rawKind = String(raw?.kind ?? "");
-    const kind: "files" | "text" | "empty" =
+    const kind: "files" | "text" | "image" | "empty" =
       rawKind === "files" || files.length > 0
         ? "files"
         : rawKind === "text" || Boolean(text)
         ? "text"
+        : rawKind === "image" || Boolean(imagePngBase64)
+        ? "image"
         : "empty";
     const updatedAtMs = Number(raw?.updatedAtMs ?? raw?.updated_at_ms ?? 0) || 0;
     const rawAge = raw?.ageMs ?? raw?.age_ms;
@@ -3145,6 +3228,32 @@ export const remoteApi = {
       seq: Number(raw?.seq ?? 0) || 0,
       updatedAtMs,
       ageMs,
+      imagePngBase64,
+      imageSha256,
+    };
+  },
+
+  async writeLocalClipboardImage(
+    imagePngBase64: string,
+    sourceHostId?: string | null
+  ): Promise<{ written: number; seq: number; imageSha256?: string | null }> {
+    if (!imagePngBase64) {
+      return { written: 0, seq: 0, imageSha256: null };
+    }
+    const raw = await invoke<{
+      written?: number;
+      seq?: number;
+      image_sha256?: string | null;
+      imageSha256?: string | null;
+    }>("write_local_clipboard_image", {
+      imagePngBase64,
+      sourceHostId: sourceHostId ?? null,
+    });
+    const rawSha = raw?.imageSha256 ?? raw?.image_sha256;
+    return {
+      written: Number(raw?.written ?? 0) || 0,
+      seq: Number(raw?.seq ?? 0) || 0,
+      imageSha256: typeof rawSha === "string" && rawSha.length > 0 ? rawSha : null,
     };
   },
 
@@ -3184,6 +3293,10 @@ export const remoteApi = {
       updatedAtMs?: number;
       age_ms?: number | null;
       ageMs?: number | null;
+      image_png_base64?: string | null;
+      imagePngBase64?: string | null;
+      image_sha256?: string | null;
+      imageSha256?: string | null;
     }>("get_remote_clipboard_bundle", {
       hostId: hostId ?? null,
       targetId: targetId ?? null,
@@ -3202,13 +3315,24 @@ export const remoteApi = {
     const rawAge = raw?.ageMs ?? raw?.age_ms;
     const ageMs =
       typeof rawAge === "number" && Number.isFinite(rawAge) && rawAge >= 0 ? rawAge : null;
+    const rawImageB64 = raw?.imagePngBase64 ?? raw?.image_png_base64;
+    const imagePngBase64 =
+      typeof rawImageB64 === "string" && rawImageB64.length > 0 ? rawImageB64 : null;
+    const rawImageSha = raw?.imageSha256 ?? raw?.image_sha256;
+    const imageSha256 =
+      typeof rawImageSha === "string" && rawImageSha.length > 0 ? rawImageSha : null;
     return {
-      kind: String(raw?.kind ?? (files.length > 0 ? "files" : raw?.text ? "text" : "empty")),
+      kind: String(
+        raw?.kind ??
+          (files.length > 0 ? "files" : raw?.text ? "text" : imagePngBase64 ? "image" : "empty")
+      ),
       text: typeof raw?.text === "string" ? raw.text : "",
       files,
       seq: Number(raw?.seq ?? 0) || 0,
       updatedAtMs,
       ageMs,
+      imagePngBase64,
+      imageSha256,
     };
   },
 
@@ -3522,6 +3646,8 @@ export const setMobileImmersiveSystemBars = remoteApi.setMobileImmersiveSystemBa
 export const expandLocalDropPaths = remoteApi.expandLocalDropPaths;
 export const readLocalClipboardBundle = remoteApi.readLocalClipboardBundle;
 export const writeLocalClipboardFiles = remoteApi.writeLocalClipboardFiles;
+export const writeLocalClipboardImage = remoteApi.writeLocalClipboardImage;
+export const setRemoteClipboardImage = remoteApi.setRemoteClipboardImage;
 export const getRemoteClipboardBundle = remoteApi.getRemoteClipboardBundle;
 export const stageRemoteClipboardFiles = remoteApi.stageRemoteClipboardFiles;
 export const syncRemoteClipboardFilesToLocal = remoteApi.syncRemoteClipboardFilesToLocal;

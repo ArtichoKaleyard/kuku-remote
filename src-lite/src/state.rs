@@ -15,6 +15,7 @@ use kuku_remote::{AppUpdateCheckView, DiscoveredPeer, SavedHostBookmark};
 use kuku_remote_backend::app_sso::AppSsoChallengeView;
 use kuku_remote_backend::autostart::MacosPreloginStatus;
 use kuku_remote_backend::desktop_host::DesktopPermissionStatus;
+use kuku_remote_backend::linux_service::LinuxPreloginStatus;
 use kuku_remote_backend::ops::{
     self, NetworkProxySettingsView, NetworkProxyTestResult, PrivateCloudStatusView,
 };
@@ -82,6 +83,7 @@ pub enum LiteMsg {
     AccountUpdated(Result<AccountSessionView, String>),
     MeshNodes(Result<Vec<MeshNodeSummary>, String>),
     QrChallenge(Result<DesktopQrLoginChallengeView, String>),
+    QrPolled(Result<DesktopQrLoginChallengeView, String>),
     AppSsoChallenge(Result<AppSsoChallengeView, String>),
     OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
     RelayRtts(Vec<(String, Option<u32>)>),
@@ -91,6 +93,7 @@ pub enum LiteMsg {
     DesktopPermissions(Result<DesktopPermissionStatus, String>),
     MacosPrelogin(Result<MacosPreloginStatus, String>),
     WindowsPrelogin(Result<WindowsPreloginStatus, String>),
+    LinuxPrelogin(Result<LinuxPreloginStatus, String>),
     UpdateCheck(Result<AppUpdateCheckView, String>),
     UpdateProgress(AppUpdateProgressEvent),
     IncomingApproval(Option<PendingControlApprovalView>),
@@ -101,6 +104,16 @@ pub enum LiteMsg {
         reason: String,
     },
     RemoteClipboardPulled(Result<String, String>),
+    RemoteDisplayModes {
+        host_id: String,
+        target_id: String,
+        result: Result<kuku_proto::DisplayModesSnapshot, String>,
+    },
+    RemoteDisplayResolutionApplied {
+        host_id: String,
+        target_id: String,
+        result: Result<String, String>,
+    },
     PivCard(PivDetectedCardView),
     PivStatusUpdated(PivRuntimeStatusView),
     PivUnlocked(Result<PivRuntimeStatusView, String>),
@@ -383,6 +396,7 @@ pub struct LiteAppState {
     pub permissions: Option<DesktopPermissionStatus>,
     pub macos_prelogin: Option<MacosPreloginStatus>,
     pub windows_prelogin: Option<WindowsPreloginStatus>,
+    pub linux_prelogin: Option<LinuxPreloginStatus>,
     pub update_check: Option<AppUpdateCheckView>,
     pub update_progress: Option<AppUpdateProgressEvent>,
     pub diag_snapshot: Option<kuku_proto::DiagnosticLogSnapshot>,
@@ -417,7 +431,8 @@ pub struct LiteAppState {
     pub temporary_trust_toggle: bool,
     pub qr_challenge: Option<DesktopQrLoginChallengeView>,
     pub app_sso_challenge: Option<AppSsoChallengeView>,
-    pub last_qr_poll_at_ms: u64,
+    pub qr_poll_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    pub qr_poll_active_id: Option<String>,
 
     // Relay & Proxy inputs
     pub new_relay_name: String,
@@ -471,6 +486,7 @@ pub struct LiteAppState {
     pub remote_fullscreen: bool,
     pub remote_hud_hidden: bool,
     pub remote_hud_hover_revealed: bool,
+    pub remote_hud_popover_open: bool,
     pub remote_hud_bottom_px: Option<f32>,
     pub remote_needs_focus: bool,
     pub piv_status: PivRuntimeStatusView,
@@ -557,7 +573,8 @@ impl LiteAppState {
             temporary_trust_toggle: account.trust_mode == "temporary",
             qr_challenge: None,
             app_sso_challenge: None,
-            last_qr_poll_at_ms: 0,
+            qr_poll_shutdown: None,
+            qr_poll_active_id: None,
 
             new_relay_name: String::new(),
             new_relay_url: String::new(),
@@ -609,6 +626,7 @@ impl LiteAppState {
             permissions: None,
             macos_prelogin: None,
             windows_prelogin: None,
+            linux_prelogin: None,
             update_check: None,
             update_progress: None,
             diag_snapshot: None,
@@ -629,6 +647,7 @@ impl LiteAppState {
             remote_fullscreen: false,
             remote_hud_hidden: false,
             remote_hud_hover_revealed: false,
+            remote_hud_popover_open: false,
             remote_hud_bottom_px: None,
             remote_needs_focus: false,
             piv_status,
@@ -710,9 +729,76 @@ impl LiteAppState {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.pending_toasts.push(PendingToast {
-            message: msg.into(),
-            is_error,
+        let raw = msg.into();
+        let message = if is_error {
+            localize_lite_error(self.lang, &raw)
+        } else {
+            raw
+        };
+        self.pending_toasts.push(PendingToast { message, is_error });
+    }
+
+    pub fn stop_qr_poller(&mut self) {
+        if let Some(tx) = self.qr_poll_shutdown.take() {
+            let _ = tx.send(true);
+        }
+        self.qr_poll_active_id = None;
+    }
+
+    pub fn ensure_qr_poller(&mut self, qr_id: &str, expires_at_ms: u64, status: &str) {
+        let should_poll = matches!(status, "pending" | "scanned");
+        if !should_poll {
+            self.stop_qr_poller();
+            return;
+        }
+        if self.qr_poll_active_id.as_deref() == Some(qr_id) && self.qr_poll_shutdown.is_some() {
+            return;
+        }
+        self.stop_qr_poller();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        self.qr_poll_shutdown = Some(shutdown_tx);
+        self.qr_poll_active_id = Some(qr_id.to_owned());
+
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let ui_port = Arc::clone(&self.ui_port);
+        let poll_qr_id = qr_id.to_owned();
+        let remain_ms = expires_at_ms
+            .saturating_sub(kuku_remote::now_epoch_ms())
+            .max(5_000);
+        self.rt.spawn(async move {
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 5_000);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let res = ops::poll_desktop_qr_login(poll_qr_id.clone(), &backend).await;
+                        let done = match &res {
+                            Ok(view) => {
+                                view.session.is_some()
+                                    || !matches!(view.status.as_str(), "pending" | "scanned")
+                            }
+                            Err(_) => false,
+                        };
+                        let _ = tx.send(LiteMsg::QrPolled(res));
+                        ui_port.wake();
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -982,6 +1068,11 @@ impl LiteAppState {
                 LiteMsg::WindowsPrelogin(ops::get_windows_prelogin_status().await)
             });
         }
+        if cfg!(target_os = "linux") {
+            self.spawn_backend(async move {
+                LiteMsg::LinuxPrelogin(ops::get_linux_prelogin_status().await)
+            });
+        }
         self.spawn_backend(async move {
             LiteMsg::LanPeers(
                 kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
@@ -1008,6 +1099,25 @@ impl LiteAppState {
             });
         }
         self.scan_lan();
+    }
+
+    pub fn refresh_active_display_modes(&mut self) {
+        let Some(ref mut session) = self.active_remote else {
+            return;
+        };
+        let host_id = session.host_id.clone();
+        let target_id = session.selected_target_id.clone();
+        let client = Arc::clone(&session.client);
+        session.display_modes_loading = true;
+        session.display_modes_target_id = target_id.clone();
+        self.spawn_backend(async move {
+            let result = client.list_display_modes(&target_id).await;
+            LiteMsg::RemoteDisplayModes {
+                host_id,
+                target_id,
+                result,
+            }
+        });
     }
 
     pub fn scan_lan(&self) {
@@ -1086,6 +1196,179 @@ pub fn format_active_relay_summary(
         .to_owned()
 }
 
+pub fn qr_status_label(lang: Lang, status: &str) -> String {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "pending" => lang.pick("等待扫码", "Waiting for scan").to_owned(),
+        "scanned" => lang
+            .pick("已扫码，请在手机端确认", "Scanned, confirm on mobile")
+            .to_owned(),
+        "confirmed" => lang.pick("已确认登录", "Confirmed").to_owned(),
+        "expired" => lang.pick("已过期，请刷新二维码", "Expired").to_owned(),
+        "cancelled" | "canceled" => lang.pick("已取消", "Cancelled").to_owned(),
+        "" => lang.pick("等待扫码", "Waiting for scan").to_owned(),
+        _ => status.trim().to_owned(),
+    }
+}
+
+pub fn localize_lite_error(lang: Lang, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let low = trimmed.to_ascii_lowercase();
+
+    if lang == Lang::En {
+        return match trimmed {
+            s if s.contains("二维码已过期") => "QR code expired; please refresh on desktop.".to_owned(),
+            s if s.contains("当前密码不正确") => "Current password is incorrect.".to_owned(),
+            s if s.contains("未登录") => "Not signed in.".to_owned(),
+            s if s.contains("权限不足") => "Permission denied.".to_owned(),
+            _ => trimmed.to_owned(),
+        };
+    }
+
+    // Credentials / Auth / Account status
+    if low.contains("invalid email or password") || low.contains("invalid credentials") {
+        return "邮箱或密码错误，请核对后重试".to_owned();
+    }
+    if low.contains("valid email is required") || low.contains("please enter a valid email") {
+        return "请输入有效的电子邮箱地址".to_owned();
+    }
+    if low.contains("password must be at least") {
+        return "密码长度至少需要 6 位".to_owned();
+    }
+    if low.contains("password is required") {
+        return "请输入登录密码".to_owned();
+    }
+    if low.contains("current password is incorrect") {
+        return "当前密码不正确".to_owned();
+    }
+    if low.contains("already exists") || low.contains("already registered") {
+        return "该邮箱已注册，请直接登录".to_owned();
+    }
+    if low.contains("not signed in") || low.contains("no cloud refresh token") {
+        return "尚未登录云端账号，请先登录".to_owned();
+    }
+    if low.contains("refresh token device mismatch") {
+        return "登录凭证与当前设备不匹配，请重新登录".to_owned();
+    }
+    if low.contains("invalid or expired user token")
+        || low.contains("refresh token expired")
+        || low.contains("token expired")
+        || low.contains("missing bearer token")
+        || low.contains("401 unauthorized")
+        || low == "unauthorized"
+    {
+        return "登录凭证已过期或失效，请重新登录".to_owned();
+    }
+    if low.contains("account_disabled")
+        || low.contains("account is disabled")
+        || low.contains("banned")
+        || low.contains("suspended")
+        || (low.contains("account status") && low.contains("cannot"))
+    {
+        return "当前账号已被禁用或受限，请联系管理员".to_owned();
+    }
+    if low.contains("account_deleted") {
+        return "当前账号已被注销或删除".to_owned();
+    }
+    if low.contains("device access has been revoked")
+        || low.contains("device certificate has been revoked")
+        || low.contains("device has been revoked")
+        || low.contains("device not registered or revoked")
+    {
+        return "当前设备授权已被撤销，请重新登录".to_owned();
+    }
+    if low.contains("permission denied") || low.contains("forbidden") || low.contains("403") {
+        return "权限不足，操作被拒绝".to_owned();
+    }
+    if low.contains("too many requests") || low.contains("rate_limited") || low.contains("429") {
+        return "请求过于频繁，请稍后再试".to_owned();
+    }
+    if low.contains("user account not found") || low.contains("user not found") {
+        return "未找到对应的用户账号".to_owned();
+    }
+    if low.contains("invalid qr secret") {
+        return "二维码校验密钥无效，请刷新二维码".to_owned();
+    }
+    if low.contains("qr lock poisoned") {
+        return "二维码状态锁异常，请重试".to_owned();
+    }
+    if low.contains("cloud qr_create timed out") {
+        return "请求云端二维码超时，已切换局域网模式".to_owned();
+    }
+    if low.contains("unable to bind local qr auth listener") {
+        return "无法绑定本地扫码监听端口，请检查网络或防火墙".to_owned();
+    }
+
+    // Security / KRP / Codec / Update
+    if low.contains("e2ee_required") || low.contains("e2ee handshake") {
+        return "端到端加密握手失败，连接已安全中止".to_owned();
+    }
+    if low.contains("krp handoff") {
+        return "远程控制通道接管失败，请重试连接".to_owned();
+    }
+    if low.contains("target device_id is required") {
+        return "请先指定目标设备 ID".to_owned();
+    }
+    if low.contains("failed to inspect local wol")
+        || low.contains("failed to apply local wol")
+        || low.contains("failed to verify local wol")
+    {
+        return "局域网唤醒 (WoL) 检测或配置失败".to_owned();
+    }
+    if low.contains("invalid cloud base url") {
+        return "云端服务器地址格式无效".to_owned();
+    }
+    if low.contains("failed to initialize tls") {
+        return "初始化 TLS 安全根证书失败".to_owned();
+    }
+    if low.contains("failed to build proxy test") {
+        return "创建代理测速客户端失败".to_owned();
+    }
+    if low.contains("unsupported codec") || low.contains("decoder") && low.contains("fail") {
+        return "视频编解码器初始化或解码失败".to_owned();
+    }
+
+    // Network / Transport / HTTP
+    if low.contains("connection refused") {
+        return "连接被拒绝，请检查目标主机或服务端口是否可达".to_owned();
+    }
+    if low.contains("timed out") || low.contains("timeout") || low.contains("remote_rpc_timed_out")
+    {
+        return "连接或请求超时，请检查网络状况后重试".to_owned();
+    }
+    if low.contains("failed to lookup address")
+        || low.contains("no such host")
+        || low.contains("name or service not known")
+        || low.contains("dns error")
+    {
+        return "域名解析失败，请检查 DNS 或网络配置".to_owned();
+    }
+    if low.contains("tls") || low.contains("certificate") || low.contains("ssl") {
+        return "TLS 安全连接或证书校验失败，请检查系统时间与代理设置".to_owned();
+    }
+    if low.contains("error sending request")
+        || low.contains("network unreachable")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+    {
+        return "网络请求失败，请检查网络连接或代理配置".to_owned();
+    }
+    if low.contains("http 502")
+        || low.contains("http 503")
+        || low.contains("http 504")
+        || low.contains("http 500")
+        || low.contains("bad gateway")
+        || low.contains("service unavailable")
+        || low.contains("internal server error")
+    {
+        return "云端服务暂时不可用，请稍后重试".to_owned();
+    }
+
+    trimmed.to_owned()
+}
+
 pub fn short_id(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
     if chars.len() <= 14 {
@@ -1099,7 +1382,10 @@ pub fn short_id(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_active_relay_summary, resolve_effective_self_hosted_relay_id, Lang};
+    use super::{
+        format_active_relay_summary, localize_lite_error, qr_status_label,
+        resolve_effective_self_hosted_relay_id, Lang,
+    };
     use kuku_proto::{OfficialRelayNodeCert, SelfHostedRelayNode};
 
     fn sample_sh(id: &str, name: &str, token: Option<&str>) -> SelfHostedRelayNode {
@@ -1176,6 +1462,59 @@ mod tests {
         assert_eq!(
             format_active_relay_summary(Lang::En, "private-cloud", "", &relays, &official, true),
             "Private Cloud"
+        );
+    }
+
+    #[test]
+    fn qr_status_label_localizes_all_known_states() {
+        assert_eq!(qr_status_label(Lang::Zh, "pending"), "等待扫码");
+        assert_eq!(qr_status_label(Lang::En, "pending"), "Waiting for scan");
+        assert_eq!(qr_status_label(Lang::Zh, "scanned"), "已扫码，请在手机端确认");
+        assert_eq!(
+            qr_status_label(Lang::En, "scanned"),
+            "Scanned, confirm on mobile"
+        );
+        assert_eq!(qr_status_label(Lang::Zh, "confirmed"), "已确认登录");
+        assert_eq!(qr_status_label(Lang::En, "confirmed"), "Confirmed");
+        assert_eq!(qr_status_label(Lang::Zh, "expired"), "已过期，请刷新二维码");
+        assert_eq!(qr_status_label(Lang::En, "expired"), "Expired");
+        assert_eq!(qr_status_label(Lang::Zh, "cancelled"), "已取消");
+        assert_eq!(qr_status_label(Lang::En, "canceled"), "Cancelled");
+    }
+
+    #[test]
+    fn localize_lite_error_translates_common_cloud_and_network_errors() {
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "invalid email or password"),
+            "邮箱或密码错误，请核对后重试"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "HTTP 401 Unauthorized: token expired"),
+            "登录凭证已过期或失效，请重新登录"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "error sending request for url (https://api.kukuvm.com)"),
+            "网络请求失败，请检查网络连接或代理配置"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "tcp connect: connection refused"),
+            "连接被拒绝，请检查目标主机或服务端口是否可达"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "REMOTE_RPC_TIMED_OUT: handshake timed out"),
+            "连接或请求超时，请检查网络状况后重试"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Zh, "account is banned by administrator"),
+            "当前账号已被禁用或受限，请联系管理员"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::En, "invalid email or password"),
+            "invalid email or password"
+        );
+        assert_eq!(
+            localize_lite_error(Lang::En, "当前密码不正确"),
+            "Current password is incorrect."
         );
     }
 }

@@ -1,3 +1,9 @@
+import {
+  type DualYuv444Planes,
+  type Yuv420PlanarFrame,
+  reconstructYuv444RgbaCpu,
+} from "./h264Decoder.ts";
+
 /**
  * HiDPI Retina + WebGL Contrast-Adaptive Sharpening framebuffer presenter for KuKu Remote.
  *
@@ -10,6 +16,7 @@
 export class CrispFrameRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
+  private isWebGL2 = false;
   private ctx2d: CanvasRenderingContext2D | null = null;
   private offscreen2dCanvas: HTMLCanvasElement | null = null;
   private offscreen2dCtx: CanvasRenderingContext2D | null = null;
@@ -33,6 +40,30 @@ export class CrispFrameRenderer {
   private uTexelSizeLoc: WebGLUniformLocation | null = null;
   private uDownscaleLoc: WebGLUniformLocation | null = null;
   private uSharpenLoc: WebGLUniformLocation | null = null;
+  private yuvProgram: WebGLProgram | null = null;
+  private yuvFailed = false;
+  private yuvMainYTex: WebGLTexture | null = null;
+  private yuvMainUvTex: WebGLTexture | null = null;
+  private yuvMainVTex: WebGLTexture | null = null;
+  private yuvAuxYTex: WebGLTexture | null = null;
+  private yuvAuxUvTex: WebGLTexture | null = null;
+  private yuvAuxVTex: WebGLTexture | null = null;
+  private yuvMainYLoc: WebGLUniformLocation | null = null;
+  private yuvMainUvLoc: WebGLUniformLocation | null = null;
+  private yuvMainVLoc: WebGLUniformLocation | null = null;
+  private yuvAuxYLoc: WebGLUniformLocation | null = null;
+  private yuvAuxUvLoc: WebGLUniformLocation | null = null;
+  private yuvAuxVLoc: WebGLUniformLocation | null = null;
+  private yuvSizeLoc: WebGLUniformLocation | null = null;
+  private yuvChromaModeLoc: WebGLUniformLocation | null = null;
+  private yuvTexW = 0;
+  private yuvTexH = 0;
+  private yuvMainAllocatedMode = -1;
+  private yuvAuxAllocatedMode = -1;
+  private lastRenderWasDualYuv444 = false;
+  private lastDualChromaMode: [number, number] = [-1, -1];
+  private yuvCpuRgbaScratch: Uint8Array | null = null;
+  private yuvWebglRowScratch: Uint8Array | null = null;
   private maxGlDim = 4096;
   private texW = 0;
   private texH = 0;
@@ -49,8 +80,6 @@ export class CrispFrameRenderer {
   private offscreen2dHasFrame = false;
   private offscreen2dDirtyFromMain = false;
   private lastOffscreen2dBlitAt = 0;
-  private fast2dFrameStreak = 0;
-  private last2dFrameArriveAt = 0;
   private glFailed = false;
   private webglTainted = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
@@ -70,7 +99,9 @@ export class CrispFrameRenderer {
           (navigator.maxTouchPoints ?? 0) > 1));
     this.onContextRestoredBound = () => {
       this.gl = null;
+      this.isWebGL2 = false;
       this.glFailed = false;
+      this.yuvFailed = false;
       this.currentFilterNearest = false;
       this.initWebGL();
     };
@@ -132,8 +163,27 @@ export class CrispFrameRenderer {
         this.uTexelSizeLoc = null;
         this.uDownscaleLoc = null;
         this.uSharpenLoc = null;
+        this.yuvProgram = null;
+        this.yuvMainYTex = null;
+        this.yuvMainUvTex = null;
+        this.yuvMainVTex = null;
+        this.yuvAuxYTex = null;
+        this.yuvAuxUvTex = null;
+        this.yuvAuxVTex = null;
+        this.yuvMainYLoc = null;
+        this.yuvMainUvLoc = null;
+        this.yuvMainVLoc = null;
+        this.yuvAuxYLoc = null;
+        this.yuvAuxUvLoc = null;
+        this.yuvAuxVLoc = null;
+        this.yuvSizeLoc = null;
+        this.yuvChromaModeLoc = null;
         this.texW = 0;
         this.texH = 0;
+        this.yuvTexW = 0;
+        this.yuvTexH = 0;
+        this.yuvMainAllocatedMode = -1;
+        this.yuvAuxAllocatedMode = -1;
         this.currentFilterNearest = false;
       };
       this.canvas.addEventListener("webglcontextlost", this.onContextLostBound, false);
@@ -473,6 +523,18 @@ export class CrispFrameRenderer {
 
   private redrawResidentFrame(forceExact2d: boolean): void {
     if (
+      this.lastRenderWasDualYuv444 &&
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      this.yuvProgram &&
+      this.yuvTexW > 0 &&
+      this.yuvTexH > 0
+    ) {
+      this.redrawResidentDualYuv444WebGL();
+      return;
+    }
+    if (
       !this.preferDirect2dVideo &&
       this.gl &&
       !this.gl.isContextLost() &&
@@ -636,18 +698,28 @@ export class CrispFrameRenderer {
     this.webglTainted = true;
     // Note: Keep `desynchronized: false` on Windows so ANGLE's DXGI flip-model swapchain stays
     // synchronized with DWM (eliminating Multiplane Overlay MPO flashes and mid-scanout tearing!).
-    const gl =
-      this.gl && !this.gl.isContextLost()
-        ? this.gl
-        : this.canvas.getContext("webgl", {
-            alpha: false,
-            antialias: false,
-            depth: false,
-            stencil: false,
-            preserveDrawingBuffer: false,
-            desynchronized: !this.isWindows,
-            powerPreference: "high-performance",
-          } as WebGLContextAttributes);
+    const attrs: WebGLContextAttributes = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      desynchronized: !this.isWindows,
+      powerPreference: "high-performance",
+    };
+    let gl: WebGLRenderingContext | null = null;
+    if (this.gl && !this.gl.isContextLost()) {
+      gl = this.gl;
+    } else {
+      const gl2 = this.canvas.getContext("webgl2", attrs) as WebGL2RenderingContext | null;
+      if (gl2) {
+        gl = gl2;
+        this.isWebGL2 = true;
+      } else {
+        gl = this.canvas.getContext("webgl", attrs);
+        this.isWebGL2 = false;
+      }
+    }
     if (!gl) {
       this.glFailed = true;
       return;
@@ -738,6 +810,7 @@ export class CrispFrameRenderer {
     }
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "aPos");
     gl.linkProgram(prog);
     gl.deleteShader(vs);
     gl.deleteShader(fs);
@@ -754,9 +827,8 @@ export class CrispFrameRenderer {
       new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
       gl.STATIC_DRAW
     );
-    const aPos = gl.getAttribLocation(prog, "aPos");
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
     const isPix = this.resolveIsPixelated();
     const initFilter = isPix ? gl.NEAREST : gl.LINEAR;
@@ -785,6 +857,7 @@ export class CrispFrameRenderer {
     h: number,
     sharpen = true
   ) {
+    this.lastRenderWasDualYuv444 = false;
     this.releaseHeldVideoFrame();
     const byteLen = w * h * 4;
     if ((!this.preferDirect2dVideo || this.minimapCanvas) && byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
@@ -962,6 +1035,7 @@ export class CrispFrameRenderer {
     visibleW?: number,
     visibleH?: number
   ) {
+    this.lastRenderWasDualYuv444 = false;
     const rawW = frame.displayWidth || frame.codedWidth;
     const rawH = frame.displayHeight || frame.codedHeight;
     if (rawW <= 0 || rawH <= 0) return;
@@ -1014,7 +1088,7 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = "high";
+          this.ctx2d.imageSmoothingQuality = "low";
         }
         if (needsMacroblockCrop) {
           this.ctx2d.drawImage(
@@ -1034,9 +1108,6 @@ export class CrispFrameRenderer {
       }
       if (!this.isAndroid && !this.isIos) {
         const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-        const dt = now - this.last2dFrameArriveAt;
-        this.last2dFrameArriveAt = now;
-        this.fast2dFrameStreak = dt < 40 ? this.fast2dFrameStreak + 1 : 0;
         const dimsChanged =
           !this.offscreen2dCanvas ||
           this.offscreen2dCanvas.width !== w ||
@@ -1046,8 +1117,7 @@ export class CrispFrameRenderer {
         } else if (
           dimsChanged ||
           !this.offscreen2dHasFrame ||
-          this.fast2dFrameStreak < 4 ||
-          now - this.lastOffscreen2dBlitAt >= 65
+          now - this.lastOffscreen2dBlitAt >= 1000
         ) {
           const offCtx = this.ensureOffscreen2dSurface(w, h);
           if (offCtx) {
@@ -1146,6 +1216,420 @@ export class CrispFrameRenderer {
     this.drawWebGLQuad(gl, w, h, isPix, sharpen);
   }
 
+  private createNearestGlTexture(gl: WebGLRenderingContext): WebGLTexture | null {
+    const tex = gl.createTexture();
+    if (!tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
+  private initDualYuv444WebGL(): boolean {
+    if (this.yuvProgram) return true;
+    if (this.yuvFailed || !this.gl || this.gl.isContextLost()) return false;
+    const gl = this.gl;
+
+    const vsSrc = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    const fsSrc = `
+      #ifdef GL_FRAGMENT_PRECISION_HIGH
+      precision highp float;
+      #else
+      precision mediump float;
+      #endif
+      uniform sampler2D uMainY;
+      uniform sampler2D uMainUV;
+      uniform sampler2D uMainV;
+      uniform sampler2D uAuxY;
+      uniform sampler2D uAuxUV;
+      uniform sampler2D uAuxV;
+      uniform vec2 uYuvSize;
+      uniform vec4 uChromaMode;
+      varying vec2 vUv;
+
+      vec2 readChroma(sampler2D texUV, sampler2D texV, float mode, vec2 uv) {
+        vec4 s = texture2D(texUV, uv);
+        if (mode < 0.5) {
+          return s.rg;
+        } else if (mode < 1.5) {
+          return vec2(s.r, s.a);
+        } else if (mode < 2.5) {
+          return uChromaMode.z > 0.5 ? vec2(s.g, s.r) : vec2(s.a, s.r);
+        }
+        return vec2(s.r, texture2D(texV, uv).r);
+      }
+
+      vec3 bt709ToRgb(float yNorm, float uNorm, float vNorm) {
+        float c = yNorm * 255.0 - 16.0;
+        float d = uNorm * 255.0 - 128.0;
+        float e = vNorm * 255.0 - 128.0;
+        vec3 rgb = vec3(
+          1.164383 * c + 1.792740 * e,
+          1.164383 * c - 0.213242 * d - 0.532913 * e,
+          1.164383 * c + 2.112396 * d
+        ) / 255.0;
+        return clamp(rgb, 0.0, 1.0);
+      }
+
+      vec3 sampleYuv444AtPixel(vec2 pxCoord) {
+        vec2 p = clamp(pxCoord, vec2(0.0), uYuvSize - vec2(1.0));
+        vec2 yUv = (p + vec2(0.5)) / uYuvSize;
+        float luma = texture2D(uMainY, yUv).r;
+
+        vec2 halfSize = max(vec2(1.0), floor(uYuvSize * 0.5));
+        vec2 blk = floor(p * 0.5);
+        vec2 cUv = (blk + vec2(0.5)) / halfSize;
+
+        vec2 uv;
+        if (uChromaMode.y < -0.5) {
+          uv = readChroma(uMainUV, uMainV, uChromaMode.x, cUv);
+        } else {
+          bool xOdd = mod(p.x, 2.0) >= 0.5;
+          bool yOdd = mod(p.y, 2.0) >= 0.5;
+          if (xOdd) {
+            float u = texture2D(uAuxY, vec2((blk.x + 0.5) / uYuvSize.x, yUv.y)).r;
+            float v = texture2D(uAuxY, vec2((halfSize.x + blk.x + 0.5) / uYuvSize.x, yUv.y)).r;
+            uv = vec2(u, v);
+          } else if (yOdd) {
+            uv = readChroma(uAuxUV, uAuxV, uChromaMode.y, cUv);
+          } else {
+            uv = readChroma(uMainUV, uMainV, uChromaMode.x, cUv);
+          }
+        }
+        return bt709ToRgb(luma, uv.x, uv.y);
+      }
+
+      void main() {
+        if (uChromaMode.w > 0.5) {
+          gl_FragColor = vec4(sampleYuv444AtPixel(floor(vUv * uYuvSize)), 1.0);
+          return;
+        }
+        vec2 pos = vUv * uYuvSize - vec2(0.5);
+        vec2 base = floor(pos);
+        vec2 f = clamp(pos - base, vec2(0.0), vec2(1.0));
+        vec3 c00 = sampleYuv444AtPixel(base);
+        vec3 c10 = sampleYuv444AtPixel(base + vec2(1.0, 0.0));
+        vec3 c01 = sampleYuv444AtPixel(base + vec2(0.0, 1.0));
+        vec3 c11 = sampleYuv444AtPixel(base + vec2(1.0, 1.0));
+        vec3 c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+        gl_FragColor = vec4(c, 1.0);
+      }
+    `;
+
+    const compile = (type: number, src: string): WebGLShader | null => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      this.yuvFailed = true;
+      return false;
+    }
+
+    const prog = gl.createProgram();
+    if (!prog) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      this.yuvFailed = true;
+      return false;
+    }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "aPos");
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      this.yuvFailed = true;
+      return false;
+    }
+
+    this.yuvMainYTex = this.createNearestGlTexture(gl);
+    this.yuvMainUvTex = this.createNearestGlTexture(gl);
+    this.yuvMainVTex = this.createNearestGlTexture(gl);
+    this.yuvAuxYTex = this.createNearestGlTexture(gl);
+    this.yuvAuxUvTex = this.createNearestGlTexture(gl);
+    this.yuvAuxVTex = this.createNearestGlTexture(gl);
+    if (
+      !this.yuvMainYTex ||
+      !this.yuvMainUvTex ||
+      !this.yuvMainVTex ||
+      !this.yuvAuxYTex ||
+      !this.yuvAuxUvTex ||
+      !this.yuvAuxVTex
+    ) {
+      gl.deleteProgram(prog);
+      this.yuvFailed = true;
+      return false;
+    }
+
+    this.yuvProgram = prog;
+    this.yuvMainYLoc = gl.getUniformLocation(prog, "uMainY");
+    this.yuvMainUvLoc = gl.getUniformLocation(prog, "uMainUV");
+    this.yuvMainVLoc = gl.getUniformLocation(prog, "uMainV");
+    this.yuvAuxYLoc = gl.getUniformLocation(prog, "uAuxY");
+    this.yuvAuxUvLoc = gl.getUniformLocation(prog, "uAuxUV");
+    this.yuvAuxVLoc = gl.getUniformLocation(prog, "uAuxV");
+    this.yuvSizeLoc = gl.getUniformLocation(prog, "uYuvSize");
+    this.yuvChromaModeLoc = gl.getUniformLocation(prog, "uChromaMode");
+    gl.activeTexture(gl.TEXTURE0);
+    return true;
+  }
+
+  private resolveGlChromaMode(frame: Yuv420PlanarFrame | null): number {
+    if (!frame) return -1;
+    if (!frame.uvInterleaved) return 3;
+    if (frame.vuOrder) return 2;
+    return this.isWebGL2 ? 0 : 1;
+  }
+
+  private compactPlaneBytes(
+    src: Uint8Array,
+    stride: number,
+    rowBytes: number,
+    rows: number
+  ): Uint8Array {
+    const needed = rowBytes * rows;
+    if (stride === rowBytes && src.byteLength >= needed) {
+      return src.byteLength === needed ? src : src.subarray(0, needed);
+    }
+    if (!this.yuvWebglRowScratch || this.yuvWebglRowScratch.byteLength < needed) {
+      this.yuvWebglRowScratch = new Uint8Array(needed);
+    }
+    const dst = this.yuvWebglRowScratch;
+    for (let r = 0; r < rows; r++) {
+      const sOff = r * stride;
+      dst.set(src.subarray(sOff, sOff + rowBytes), r * rowBytes);
+    }
+    return dst.subarray(0, needed);
+  }
+
+  private uploadPlanarGlTex(
+    gl: WebGLRenderingContext,
+    tex: WebGLTexture,
+    unit: number,
+    internalFmt: number,
+    fmt: number,
+    width: number,
+    height: number,
+    bytes: Uint8Array,
+    reallocate: boolean
+  ): void {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (reallocate) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, width, height, 0, fmt, gl.UNSIGNED_BYTE, bytes);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, fmt, gl.UNSIGNED_BYTE, bytes);
+    }
+  }
+
+  private drawDualYuv444WebGLQuad(
+    gl: WebGLRenderingContext,
+    w: number,
+    h: number,
+    isPix: boolean,
+    mainMode: number,
+    auxMode: number
+  ): void {
+    const { targetW, targetH, vx, vy, vw, vh } = this.glLayout;
+    if (vx > 0 || vy > 0) {
+      gl.viewport(0, 0, targetW, targetH);
+      gl.clearColor(0.02, 0.02, 0.025, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    const safeVw = Math.max(1, vw);
+    const safeVh = Math.max(1, vh);
+    gl.viewport(vx, vy, safeVw, safeVh);
+    gl.useProgram(this.yuvProgram);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvMainYTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvMainUvTex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvMainVTex);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvAuxYTex);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvAuxUvTex);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.yuvAuxVTex);
+    gl.activeTexture(gl.TEXTURE0);
+
+    gl.uniform1i(this.yuvMainYLoc, 0);
+    gl.uniform1i(this.yuvMainUvLoc, 1);
+    gl.uniform1i(this.yuvMainVLoc, 2);
+    gl.uniform1i(this.yuvAuxYLoc, 3);
+    gl.uniform1i(this.yuvAuxUvLoc, 4);
+    gl.uniform1i(this.yuvAuxVLoc, 5);
+    gl.uniform2f(this.yuvSizeLoc, w, h);
+
+    const isNativeOneToOne =
+      isPix || (Math.abs(vw - w) <= 2 && Math.abs(vh - h) <= 2);
+    gl.uniform4f(
+      this.yuvChromaModeLoc,
+      mainMode,
+      auxMode,
+      this.isWebGL2 ? 1.0 : 0.0,
+      isNativeOneToOne ? 1.0 : 0.0
+    );
+
+    if (this.vbo) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private redrawResidentDualYuv444WebGL(): void {
+    if (!this.gl || this.gl.isContextLost() || !this.yuvProgram) return;
+    const w = this.yuvTexW;
+    const h = this.yuvTexH;
+    if (w <= 0 || h <= 0) return;
+
+    const gl = this.gl;
+    const isPix = this.resolveIsPixelated();
+    const { targetW, targetH } = this.computeWebGLBackingViewport(w, h, isPix);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+    this.drawDualYuv444WebGLQuad(
+      gl,
+      w,
+      h,
+      isPix,
+      this.lastDualChromaMode[0],
+      this.lastDualChromaMode[1]
+    );
+  }
+
+  /**
+   * Renders paired Main + Aux planar YUV444 frames via single-pass WebGL2 (`R8`/`RG8`) or
+   * WebGL1 (`LUMINANCE`/`LUMINANCE_ALPHA`) BT.709 Video-Range shader, falling back cleanly to
+   * CPU `ImageData` `putImageData` (`reconstructYuv444RgbaCpu`) whenever WebGL is unavailable
+   * or `preferDirect2dVideo` is enabled (Windows WebView2 / Android / iOS).
+   */
+  public renderDualYuv444(planes: DualYuv444Planes, sharpen = true): void {
+    this.releaseHeldVideoFrame();
+    const w = planes.width & ~1;
+    const h = planes.height & ~1;
+    if (w < 2 || h < 2) return;
+
+    const isPix = this.resolveIsPixelated();
+    if (
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      (!this.program || !this.texture)
+    ) {
+      this.initWebGL();
+    }
+
+    if (
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      !this.yuvFailed &&
+      this.initDualYuv444WebGL()
+    ) {
+      const gl = this.gl;
+      const hw = w >>> 1;
+      const hh = h >>> 1;
+      const mainMode = this.resolveGlChromaMode(planes.main);
+      const auxMode = this.resolveGlChromaMode(planes.aux);
+      const reallocMain = this.yuvTexW !== w || this.yuvTexH !== h || this.yuvMainAllocatedMode !== mainMode;
+      const reallocAux = this.yuvTexW !== w || this.yuvTexH !== h || this.yuvAuxAllocatedMode !== auxMode;
+
+      const gl2 = this.isWebGL2 ? (gl as unknown as WebGL2RenderingContext) : null;
+      const oneChInt = gl2 ? gl2.R8 : gl.LUMINANCE;
+      const oneChFmt = gl2 ? gl2.RED : gl.LUMINANCE;
+      const twoChInt = gl2 ? gl2.RG8 : gl.LUMINANCE_ALPHA;
+      const twoChFmt = gl2 ? gl2.RG : gl.LUMINANCE_ALPHA;
+
+      const { targetW, targetH } = this.computeWebGLBackingViewport(w, h, isPix);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      const mainYBytes = this.compactPlaneBytes(planes.main.y, planes.main.yStride, w, h);
+      this.uploadPlanarGlTex(gl, this.yuvMainYTex!, 0, oneChInt, oneChFmt, w, h, mainYBytes, reallocMain);
+
+      if (planes.main.uvInterleaved) {
+        const mainUvBytes = this.compactPlaneBytes(planes.main.u, planes.main.uStride, w, hh);
+        this.uploadPlanarGlTex(gl, this.yuvMainUvTex!, 1, twoChInt, twoChFmt, hw, hh, mainUvBytes, reallocMain);
+      } else {
+        const mainUBytes = this.compactPlaneBytes(planes.main.u, planes.main.uStride, hw, hh);
+        const mainVBytes = this.compactPlaneBytes(planes.main.v, planes.main.vStride, hw, hh);
+        this.uploadPlanarGlTex(gl, this.yuvMainUvTex!, 1, oneChInt, oneChFmt, hw, hh, mainUBytes, reallocMain);
+        this.uploadPlanarGlTex(gl, this.yuvMainVTex!, 2, oneChInt, oneChFmt, hw, hh, mainVBytes, reallocMain);
+      }
+
+      if (planes.aux) {
+        const auxYBytes = this.compactPlaneBytes(planes.aux.y, planes.aux.yStride, w, h);
+        this.uploadPlanarGlTex(gl, this.yuvAuxYTex!, 3, oneChInt, oneChFmt, w, h, auxYBytes, reallocAux);
+        if (planes.aux.uvInterleaved) {
+          const auxUvBytes = this.compactPlaneBytes(planes.aux.u, planes.aux.uStride, w, hh);
+          this.uploadPlanarGlTex(gl, this.yuvAuxUvTex!, 4, twoChInt, twoChFmt, hw, hh, auxUvBytes, reallocAux);
+        } else {
+          const auxUBytes = this.compactPlaneBytes(planes.aux.u, planes.aux.uStride, hw, hh);
+          const auxVBytes = this.compactPlaneBytes(planes.aux.v, planes.aux.vStride, hw, hh);
+          this.uploadPlanarGlTex(gl, this.yuvAuxUvTex!, 4, oneChInt, oneChFmt, hw, hh, auxUBytes, reallocAux);
+          this.uploadPlanarGlTex(gl, this.yuvAuxVTex!, 5, oneChInt, oneChFmt, hw, hh, auxVBytes, reallocAux);
+        }
+      }
+
+      this.yuvTexW = w;
+      this.yuvTexH = h;
+      this.yuvMainAllocatedMode = mainMode;
+      this.yuvAuxAllocatedMode = auxMode;
+      this.lastDualChromaMode = [mainMode, auxMode];
+      this.lastRenderWasDualYuv444 = true;
+
+      this.drawDualYuv444WebGLQuad(gl, w, h, isPix, mainMode, auxMode);
+      if (this.minimapCanvas) {
+        this.blitMinimapFromSource(this.canvas, targetW, targetH);
+      }
+      return;
+    }
+
+    const needed = w * h * 4;
+    if (!this.yuvCpuRgbaScratch || this.yuvCpuRgbaScratch.byteLength < needed) {
+      this.yuvCpuRgbaScratch = new Uint8Array(needed);
+    }
+    const rgba = reconstructYuv444RgbaCpu(
+      w,
+      h,
+      planes.main,
+      planes.aux,
+      this.yuvCpuRgbaScratch
+    );
+    this.render(rgba.buffer as ArrayBuffer, rgba.byteOffset, w, h, sharpen);
+  }
+
   public dispose(preserveCanvasPixels = false) {
     if (
       preserveCanvasPixels &&
@@ -1196,12 +1680,29 @@ export class CrispFrameRenderer {
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestoredBound, false);
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.yuvMainYTex) this.gl.deleteTexture(this.yuvMainYTex);
+      if (this.yuvMainUvTex) this.gl.deleteTexture(this.yuvMainUvTex);
+      if (this.yuvMainVTex) this.gl.deleteTexture(this.yuvMainVTex);
+      if (this.yuvAuxYTex) this.gl.deleteTexture(this.yuvAuxYTex);
+      if (this.yuvAuxUvTex) this.gl.deleteTexture(this.yuvAuxUvTex);
+      if (this.yuvAuxVTex) this.gl.deleteTexture(this.yuvAuxVTex);
       if (this.vbo) this.gl.deleteBuffer(this.vbo);
       if (this.program) this.gl.deleteProgram(this.program);
+      if (this.yuvProgram) this.gl.deleteProgram(this.yuvProgram);
     }
     this.gl = null;
+    this.isWebGL2 = false;
     this.program = null;
+    this.yuvProgram = null;
     this.texture = null;
+    this.yuvMainYTex = null;
+    this.yuvMainUvTex = null;
+    this.yuvMainVTex = null;
+    this.yuvAuxYTex = null;
+    this.yuvAuxUvTex = null;
+    this.yuvAuxVTex = null;
+    this.yuvCpuRgbaScratch = null;
+    this.yuvWebglRowScratch = null;
     this.vbo = null;
     if (!preserveCanvasPixels) {
       this.canvas.width = 0;

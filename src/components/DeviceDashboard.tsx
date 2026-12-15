@@ -1,6 +1,6 @@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, Webhook, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -38,6 +38,11 @@ import {
 } from "../utils/deviceGroups";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
 import { isHostOnLan, resolveHostTransportSummary } from "../utils/lanTransport";
+import {
+  isTerminalOnlyConnected,
+  shouldShowDesktopThumbnail,
+  type HostSessionScopeMap,
+} from "../utils/hostSessionScope";
 import { DeviceGlyph } from "./DeviceGlyph";
 import {
   deviceMarker,
@@ -78,6 +83,7 @@ interface DeviceDashboardProps {
   discovered: DiscoveredPeer[];
   bookmarks: SavedHostBookmark[];
   thumbnails: Record<string, string>;
+  hostSessionScopes?: HostSessionScopeMap;
   agentHostStatus: AgentHostStatusView | null;
   deviceFilter: DeviceFilterKind;
   setDeviceFilter: (f: DeviceFilterKind) => void;
@@ -264,6 +270,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     discovered,
     bookmarks,
     thumbnails,
+    hostSessionScopes = {},
     agentHostStatus,
     deviceFilter,
     setDeviceFilter,
@@ -983,7 +990,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           .map((tg) => {
                             const isLive = tg.status === "running" || tg.status === "online";
                             const thumb =
-                              entry.kind === "connected"
+                              entry.kind === "connected" &&
+                              shouldShowDesktopThumbnail(entry.host.host_id, hostSessionScopes)
                                 ? thumbnails[`${entry.host.host_id}:${tg.id}`]
                                 : undefined;
                             const openTargetFromCard = () => {
@@ -1194,9 +1202,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 if (entry.kind === "connected") {
                   const targets = entry.host.targets;
                   const primaryTarget = targets[0];
-                  const thumb = primaryTarget
-                    ? thumbnails[`${entry.host.host_id}:${primaryTarget.id}`]
-                    : undefined;
+                  const isTerminalOnly = isTerminalOnlyConnected(
+                    entry.host.host_id,
+                    hostSessionScopes
+                  );
+                  const thumb =
+                    primaryTarget &&
+                    shouldShowDesktopThumbnail(entry.host.host_id, hostSessionScopes)
+                      ? thumbnails[`${entry.host.host_id}:${primaryTarget.id}`]
+                      : undefined;
                   const connRowKey = `conn:${entry.host.host_id}`;
                   const displayHostName = resolveDisplayName(entry.host.host_id, entry.host.host_name);
                   return (
@@ -1242,7 +1256,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         className="kr-phone-thumb kr-hide-mobile"
                         style={{ overflow: "hidden", cursor: primaryTarget ? "pointer" : "default" }}
                         onClick={() => {
-                          if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
+                          if (primaryTarget) {
+                            if (isTerminalOnly) {
+                              onSelectConnectedTarget(entry.host, primaryTarget, "terminal");
+                            } else {
+                              onEnterVmControl(entry.host.host_id, primaryTarget);
+                            }
+                          }
                         }}
                       >
                         {thumb ? (
@@ -1251,6 +1271,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             alt={displayHostName}
                             style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                           />
+                        ) : isTerminalOnly ? (
+                          <SquareTerminal size={24} />
                         ) : (
                           <DeviceGlyph marker={markerForDevice(entry)} size={26} />
                         )}
@@ -1503,7 +1525,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     const tg = entry.host.targets[0];
                     const isActive = activeHostId === entry.host.host_id && activeTargetId === tg?.id;
                     const canBlackout = supportsCaptureExcludedPrivacyBlackout(tg, entry.host);
-                    const phoneThumb = tg ? thumbnails[`${entry.host.host_id}:${tg.id}`] : undefined;
+                    const phoneThumb =
+                      tg && shouldShowDesktopThumbnail(entry.host.host_id, hostSessionScopes)
+                        ? thumbnails[`${entry.host.host_id}:${tg.id}`]
+                        : undefined;
 
                     const connPhoneRowKey = `conn:${entry.host.host_id}`;
                     const displayPhoneHost = resolveDisplayName(entry.host.host_id, entry.host.host_name);

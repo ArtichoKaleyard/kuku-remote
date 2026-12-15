@@ -2,7 +2,7 @@ import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, House, Info, LayoutGrid, LogOut, Monitor, MonitorCog,
-  MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun, UserRound,
+  MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun,
   Wrench, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -91,7 +91,6 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
           </p>}
           <DropdownMenuSeparator />
           {onOpenAvatarPicker && <DropdownMenuItem onSelect={onOpenAvatarPicker}><Pencil />{t("avatar.editEntryBtn")}</DropdownMenuItem>}
-          <DropdownMenuItem onSelect={() => onOpenSettings("account")}><UserRound />{t("proHome.footerSettings")}</DropdownMenuItem>
           <DropdownMenuItem onSelect={onOpenFeedback}><CircleHelp />{t("proHome.footerHelp")}</DropdownMenuItem>
           {account?.signed_in && onSignOut && <>
             <DropdownMenuSeparator />

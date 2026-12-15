@@ -1,4 +1,5 @@
 import type { DesktopTouchMode } from "./kukuDesktopInput.ts";
+import type { MobileLongPressAction } from "./stageViewportPreferences.ts";
 
 export interface Point { x: number; y: number }
 export type TouchSample = Point & { id: number; time: number };
@@ -21,6 +22,7 @@ export type GestureFeedback = "drag" | "scroll" | "right" | null;
 /** All contact geometry is in local, orientation-corrected CSS pixels. */
 export interface MouseSurface {
   mode: DesktopTouchMode;
+  longPressAction?: MobileLongPressAction;
   readOnly: boolean;
   mainButton: number;
   shortSide: number;
@@ -40,6 +42,7 @@ export interface MouseSurface {
 }
 
 const TAP_MS = 300;
+const LONG_PRESS_RIGHT_CLICK_MS = 380;
 const CLICK_HOLD_MS = 80;
 const distance = (a: Point, b: Point) => Math.hypot(b.x - a.x, b.y - a.y);
 const deviation = (a: Point, b: Point) => Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
@@ -109,6 +112,7 @@ export class MobileMouseGestures {
   private pendingRight: number | null = null;
   private resumeZoom = false;
   private adjustedViewport = false;
+  private doubleTapArmed = false;
 
   get active() { return this.contacts.size > 0; }
   get busy() { return this.active || this.pulse !== null; }
@@ -153,6 +157,7 @@ export class MobileMouseGestures {
     this.pendingRight = null;
     this.resumeZoom = false;
     this.adjustedViewport = false;
+    this.doubleTapArmed = false;
     this.lastClick = null;
   }
 
@@ -164,6 +169,7 @@ export class MobileMouseGestures {
     this.release();
     this.lastClick = null;
     this.pendingRight = null;
+    this.doubleTapArmed = false;
     if (this.pair) this.pair.chord = "none";
     if (this.active) this.single = this.surface?.mode === "trackpad" ? "move" : "blocked";
   }
@@ -213,20 +219,49 @@ export class MobileMouseGestures {
     this.resumeZoom = false;
     this.adjustedViewport = false;
     this.single = io.readOnly ? "move" : io.held() ? (io.mode === "trackpad" ? "move" : "blocked") : "tap";
+    const action = io.longPressAction ?? "right_click";
+    const prev = this.lastClick;
+    this.doubleTapArmed =
+      this.single === "tap" &&
+      action === "right_click" &&
+      Boolean(
+        prev &&
+          prev.button === this.button &&
+          quick(c.start.time - prev.time) &&
+          deviation(c.start, prev.screen) <= this.slop * 2
+      );
     if (this.single !== "tap") return;
-    this.holdTimer = window.setTimeout(() => {
-      this.holdTimer = undefined;
-      if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
-          this.single === "tap" && this.surface) {
-        this.beginDrag(this.surface, c, true);
-      }
-    }, TAP_MS);
+    if (action === "drag" || this.doubleTapArmed) {
+      this.holdTimer = window.setTimeout(() => {
+        this.holdTimer = undefined;
+        if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
+            this.single === "tap" && this.surface) {
+          this.doubleTapArmed = false;
+          this.beginDrag(this.surface, c, true);
+        }
+      }, TAP_MS);
+    } else {
+      this.holdTimer = window.setTimeout(() => {
+        this.holdTimer = undefined;
+        if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
+            this.single === "tap" && this.surface) {
+          const p = this.surface.mode === "trackpad"
+            ? this.surface.cursor()
+            : this.surface.project(c.start, false);
+          if (p) {
+            this.click(this.surface, p, 2);
+            this.single = "blocked";
+          }
+        }
+      }, LONG_PRESS_RIGHT_CLICK_MS);
+    }
   }
 
   private addSecond(io: MouseSurface, primary: Contact, secondary: Contact) {
     this.disarm();
     this.lastClick = null;
     this.pendingRight = null;
+    this.doubleTapArmed = false;
     // A finger left on the glass keeps the scroll target and gesture. Rebase
     // both contacts without interpreting the new span as a pinch or right-click.
     const kind = this.single === "tail" ? "wheel" : this.resumeZoom ? "zoom" : "pending";
@@ -264,7 +299,15 @@ export class MobileMouseGestures {
       this.pendingRight = null;
     }
     if (c.travel > this.halfSlop) this.disarm();
-    if (this.single === "tap" && c.travel > this.slop) this.single = "move";
+    if (this.doubleTapArmed && !this.down && this.single === "tap" && c.travel > this.slop) {
+      this.doubleTapArmed = false;
+      this.disarm();
+      this.beginDrag(io, c, false);
+    }
+    if (this.single === "tap" && c.travel > this.slop) {
+      this.single = "move";
+      this.doubleTapArmed = false;
+    }
     if (this.single !== "tap") this.lastClick = null;
 
     if (io.mode === "trackpad" && !io.readOnly) {

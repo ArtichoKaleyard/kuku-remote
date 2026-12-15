@@ -17,6 +17,9 @@ pub mod app_sso;
 pub mod autostart;
 pub mod desktop_host;
 pub mod frame_ws;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux;
+pub mod linux_service;
 pub mod ops;
 pub mod ota_rollback;
 pub mod ota_updater;
@@ -292,6 +295,8 @@ pub struct AgentHostStatusView {
     pub silent_autostart: bool,
     #[serde(default)]
     pub headless_virtual_display: bool,
+    #[serde(default)]
+    pub linux_prefer_drm_capture: bool,
     #[serde(default)]
     pub active_controllers: Vec<ActiveControllerSessionView>,
     #[serde(default)]
@@ -2781,6 +2786,15 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
                 let code = ota_rollback::run_ota_boot_guard_blocking(child_pid, Path::new(dir_s));
                 return Some(code);
             }
+            return Some(0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if raw_args.iter().any(|a| a == "--linux-prelogin-service") {
+            linux_service::run_linux_prelogin_service();
             return Some(0);
         }
     }

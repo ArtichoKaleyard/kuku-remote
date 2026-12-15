@@ -202,4 +202,58 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
     assert.ok(Math.abs(projected.nx - 0.25) < 0.002);
     assert.ok(Math.abs(projected.ny - 0.5) < 0.002);
   });
+
+  void it("computes cover mode filling the viewport with centered overflow, pan clamping, and pointer projection", () => {
+    // 16:9 remote desktop (1920x1080) inside portrait/narrow 400x800 container -> height fills 800, width overflows to ~1422.5
+    const centered = computeStageViewportMetrics({
+      displayWidth: 400,
+      displayHeight: 800,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 2,
+      state: {
+        scaleMode: "cover",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+    });
+    assert.equal(centered.scaleMode, "cover");
+    assert.equal(centered.renderedCssHeight, 800);
+    assert.ok(centered.renderedCssWidth > 1420);
+    assert.equal(centered.isOverflowing, true);
+    assert.ok(centered.maxPanX > 500);
+    assert.equal(centered.maxPanY, 0);
+    assert.deepEqual(centered.panOffset, { x: 0, y: 0 });
+    assert.ok(isNearInteger(centered.renderedCssWidth * 2));
+    assert.ok(isNearInteger(centered.renderedCssHeight * 2));
+
+    // Pan beyond maxPanX clamps cleanly to left edge (renderedLeft === 0)
+    const pannedLeft = computeStageViewportMetrics({
+      displayWidth: 400,
+      displayHeight: 800,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 2,
+      state: {
+        scaleMode: "cover",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 9999, y: 9999 },
+      },
+    });
+    assert.equal(pannedLeft.panOffset.x, pannedLeft.maxPanX);
+    assert.equal(pannedLeft.panOffset.y, 0);
+    assert.ok(Math.abs(pannedLeft.renderedLeft) <= 0.5);
+
+    const topLeft = projectClientToStageNorm({
+      clientX: 0,
+      clientY: 0,
+      viewportClientLeft: 0,
+      viewportClientTop: 0,
+      viewportClientWidth: 400,
+      viewportClientHeight: 800,
+      metrics: pannedLeft,
+    });
+    assert.ok(Math.abs(topLeft.nx) < 1e-3);
+    assert.equal(topLeft.ny, 0);
+  });
 });

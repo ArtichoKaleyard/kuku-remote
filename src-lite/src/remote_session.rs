@@ -118,6 +118,7 @@ impl CodecPref {
         match self {
             CodecPref::AutoH264 => vec![
                 VideoFrameCodec::H264AnnexB,
+                VideoFrameCodec::H264Yuv444Dual,
                 VideoFrameCodec::ZlibRgb565Delta,
                 VideoFrameCodec::ZlibRgb565,
                 VideoFrameCodec::ZlibRgba,
@@ -179,6 +180,13 @@ pub struct ActiveRemoteSession {
     pub quality_preset: StreamQualityPreset,
     pub max_fps: u32,
     pub scale_mode: ScaleMode,
+    pub yuv444_enabled: bool,
+    pub live_yuv444: bool,
+    pub display_modes: Option<kuku_proto::DisplayModesSnapshot>,
+    pub display_modes_target_id: String,
+    pub display_modes_loading: bool,
+    pub display_modes_applying: bool,
+    pub display_modes_permanent: bool,
     pub first_click_logged: bool,
     pub first_key_logged: bool,
     pub first_ack_logged: bool,
@@ -671,6 +679,13 @@ async fn setup_session_after_connect(
         quality_preset,
         max_fps,
         scale_mode: ScaleMode::Fit,
+        yuv444_enabled: false,
+        live_yuv444: false,
+        display_modes: None,
+        display_modes_target_id: String::new(),
+        display_modes_loading: false,
+        display_modes_applying: false,
+        display_modes_permanent: false,
         first_click_logged: false,
         first_key_logged: false,
         first_ack_logged: false,
@@ -724,6 +739,7 @@ enum DecodeJob {
         seq: u32,
         annex_b: Arc<Vec<u8>>,
         reset_decoder: bool,
+        is_yuv444_dual: bool,
     },
     Raw(kuku_remote::DecodedRemoteFrame),
 }
@@ -764,13 +780,19 @@ fn spawn_video_pump(
                         seq,
                         annex_b,
                         reset_decoder,
+                        is_yuv444_dual,
                     } => {
                         if reset_decoder {
                             decoder.reset();
                             consecutive_h264_errs = 0;
                             consecutive_h264_none = 0;
                         }
-                        match decoder.decode_h264_annex_b(&annex_b, 0) {
+                        let decode_res = if is_yuv444_dual {
+                            decoder.decode_h264_yuv444_dual(&annex_b, 0)
+                        } else {
+                            decoder.decode_h264_annex_b(&annex_b, 0)
+                        };
+                        match decode_res {
                             Ok(Some(frame)) => {
                                 consecutive_h264_errs = 0;
                                 consecutive_h264_none = 0;
@@ -937,6 +959,7 @@ fn spawn_video_pump(
                     };
                     let flags = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
                     let is_hevc = (flags & 0x02) != 0;
+                    let is_yuv444_dual = (flags & 0x04) != 0;
                     if is_hevc {
                         last_h264_seq = next_seq;
                         video_buf.set_error("Host sent HEVC; switch to Lossless Zlib or H.264");
@@ -947,6 +970,7 @@ fn spawn_video_pump(
                             seq: next_seq,
                             annex_b,
                             reset_decoder,
+                            is_yuv444_dual,
                         })
                         .is_err()
                     {

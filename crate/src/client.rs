@@ -64,6 +64,8 @@ pub struct ClipboardBundle {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_png_base64: Option<String>,
 }
 
 /// Active file/folder drag bundle inspected on a controlled desktop host.
@@ -74,13 +76,15 @@ pub struct ActiveFileDragBundle {
     pub seq: u64,
 }
 
-fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem]) -> String {
+fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem], has_image: bool) -> String {
     if !files.is_empty() && !text.is_empty() {
         "mixed".to_owned()
     } else if !files.is_empty() {
         "files".to_owned()
     } else if !text.is_empty() {
         "text".to_owned()
+    } else if has_image {
+        "image".to_owned()
     } else {
         "empty".to_owned()
     }
@@ -140,6 +144,24 @@ tokio::task_local! {
     static SCOPED_AUTO_RECONNECT_CONNECT: bool;
     static SCOPED_EXPLICIT_PIN_HELLO_GATE: Option<Arc<ExplicitPinHelloGate>>;
     static SCOPED_RELAY_TRANSPORT_OVERRIDE: Option<crate::p2p_config::RelayTransportMode>;
+    static SCOPED_DIRECT_IDENTITY_VERIFIED: bool;
+}
+
+/// Scopes whether a Direct P2P probe's target IP was already cryptographically/beacon-verified
+/// for the intended `host_id` (prevents an unverified colliding LAN IP from poisoning
+/// `ExplicitPinHelloGate` on legacy hosts).
+pub async fn with_direct_identity_verified<F, T>(verified: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCOPED_DIRECT_IDENTITY_VERIFIED.scope(verified, fut).await
+}
+
+/// Returns `true` when the current task is scoped inside `with_direct_identity_verified(true, ...)`.
+pub fn is_current_connect_identity_verified() -> bool {
+    SCOPED_DIRECT_IDENTITY_VERIFIED
+        .try_with(|flag| *flag)
+        .unwrap_or(false)
 }
 
 /// Scopes an optional per-connection [`RelayTransportMode`] override (`auto` vs `tcp_ws_only`).
@@ -544,6 +566,7 @@ impl PendingKrpHandshake {
         let wait_secs = u64::from(self.timeout_secs.max(30)).saturating_add(3);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
         let mut pending_submit_reply: Option<oneshot::Sender<Result<(), String>>> = None;
+        let mut last_pin_err: Option<String> = None;
 
         let welcome_msg = 'wait_welcome: loop {
             while let Some(frame) =
@@ -555,7 +578,9 @@ impl PendingKrpHandshake {
                         let _ = write_ws_frame(&mut self.writer, 0xA, &p, true).await;
                     }
                     WsFrame::Close(_) => {
-                        let err_msg = "远控连接在等待授权期间已关闭".to_owned();
+                        let err_msg = last_pin_err
+                            .take()
+                            .unwrap_or_else(|| "远控连接在等待授权期间已关闭".to_owned());
                         if let Some(tx) = pending_submit_reply.take() {
                             let _ = tx.send(Err(err_msg.clone()));
                         }
@@ -579,13 +604,14 @@ impl PendingKrpHandshake {
                                     break 'wait_welcome w;
                                 }
                                 KrpRpcMessage::Error { code, message } => {
+                                    let formatted = format_handshake_rpc_error(&code, &message);
                                     if code == "invalid_pin_or_token"
                                         && let Some(tx) = pending_submit_reply.take()
                                     {
+                                        last_pin_err = Some(formatted);
                                         let _ = tx.send(Err(message));
                                         continue;
                                     }
-                                    let formatted = format_handshake_rpc_error(&code, &message);
                                     if let Some(tx) = pending_submit_reply.take() {
                                         let _ = tx.send(Err(formatted.clone()));
                                     }
@@ -627,6 +653,7 @@ impl PendingKrpHandshake {
                             return Err(cancel_err);
                         }
                         Some(PendingAuthCmd::Submit { mut pin, trust_device, reply_tx }) => {
+                            last_pin_err = None;
                             let binding = crate::e2ee::compute_pin_channel_binding(&self.tid_val, pin.trim());
                             crate::e2ee::zeroize_string(&mut pin);
                             let submit_req = KrpRpcRequest::SubmitAuth {
@@ -666,7 +693,9 @@ impl PendingKrpHandshake {
                 read_res = reader_read_chunk(&mut self.reader, &mut self.chunk) => {
                     match read_res {
                         Ok(0) => {
-                            let err = "被控端已关闭验证连接".to_owned();
+                            let err = last_pin_err
+                                .take()
+                                .unwrap_or_else(|| "被控端已关闭验证连接".to_owned());
                             if let Some(tx) = pending_submit_reply.take() {
                                 let _ = tx.send(Err(err.clone()));
                             }
@@ -742,6 +771,7 @@ pub struct EncodedH264Frame {
     pub rotation_deg: u16,
     pub keyframe: bool,
     pub is_hevc: bool,
+    pub yuv444: bool,
     pub annex_b: Arc<Vec<u8>>,
 }
 
@@ -1115,6 +1145,24 @@ impl LatestRemoteFrameStore {
     }
 
     fn normalize_and_cache_parameter_sets(&self, frame: &mut EncodedH264Frame) -> bool {
+        if frame.yuv444 {
+            let Some((main_annex_b, aux_annex_b)) =
+                crate::h264_vt::parse_dual_yuv444_packet(&frame.annex_b)
+            else {
+                return false;
+            };
+            let main_scan =
+                scan_annex_b_parameter_sets_bounded(main_annex_b, false, true);
+            let aux_scan =
+                scan_annex_b_parameter_sets_bounded(aux_annex_b, false, true);
+            if !main_scan.has_vcl || !aux_scan.has_vcl {
+                return false;
+            }
+            if main_scan.has_key_vcl && aux_scan.has_key_vcl {
+                frame.keyframe = true;
+            }
+            return true;
+        }
         if frame.is_hevc {
             let full_prefix_scan =
                 frame.keyframe || !self.has_cached_hevc_params.load(Ordering::Relaxed);
@@ -1576,7 +1624,9 @@ impl LatestRemoteFrameStore {
 
     #[inline]
     fn build_magic_h264_header(f: &EncodedH264Frame) -> [u8; 20] {
-        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
+        let pkt_flags = u32::from(f.keyframe)
+            | (u32::from(f.is_hevc) << 1)
+            | (u32::from(f.yuv444) << 2);
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
         hdr[4..8].copy_from_slice(&f.width.to_le_bytes());
@@ -2234,6 +2284,34 @@ fn decode_ws_pong_rtt_ms(payload: &[u8], now_since_start_ms: u64) -> Option<u32>
     Some(now_since_start_ms.saturating_sub(sent_ms).clamp(1, 5000) as u32)
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UdpRttMedianFilter {
+    samples: [u64; 3],
+    len: usize,
+    idx: usize,
+}
+
+impl UdpRttMedianFilter {
+    pub(crate) fn record_rtt_us(&mut self, rtt_us: u64) -> u32 {
+        self.samples[self.idx] = rtt_us;
+        self.idx = (self.idx + 1) % self.samples.len();
+        if self.len < self.samples.len() {
+            self.len += 1;
+        }
+        let median_us = match self.len {
+            0 => rtt_us,
+            1 => self.samples[0],
+            2 => (self.samples[0] + self.samples[1]) / 2,
+            _ => {
+                let mut s = self.samples;
+                s.sort_unstable();
+                s[1]
+            }
+        };
+        ((median_us.saturating_add(500)) / 1000).clamp(1, 5000) as u32
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct UdpStallSubTrack {
     last_sub_target: Option<String>,
@@ -2362,7 +2440,7 @@ pub struct KrpRemoteClient {
     prev_rgb565: Mutex<Option<(u32, u32, Vec<u8>)>>,
     active_stream_sub: Mutex<Option<(String, u32, Vec<VideoFrameCodec>)>>,
     #[allow(clippy::type_complexity)]
-    active_quality: Mutex<Option<(String, StreamQualityPreset, Option<u32>, Option<u32>, Option<u32>, Option<bool>)>>,
+    active_quality: Mutex<Option<(String, StreamQualityPreset, Option<u32>, Option<u32>, Option<u32>, Option<bool>, Option<bool>)>>,
     active_cursor_capture: Mutex<Option<(String, bool)>>,
     active_host_cursor_hidden: Mutex<Option<(String, bool)>>,
     auto_clipboard_enabled: AtomicBool,
@@ -3143,6 +3221,11 @@ impl KrpRemoteClient {
             hello_flags,
             handoff_token: clean_handoff_token,
             preferred_direct_cipher: Some(requested_direct_cipher),
+            expected_host_id: expected_target_hid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         };
         let pin_hello_gate = if has_sent_pin_proof {
             current_explicit_pin_hello_gate()
@@ -3293,7 +3376,8 @@ impl KrpRemoteClient {
                     );
                 }
                 let formatted_err = format_handshake_rpc_error(&code, &message);
-                if let Some(ref gate) = pin_hello_gate
+                if (via_relay || is_current_connect_identity_verified())
+                    && let Some(ref gate) = pin_hello_gate
                     && (code == "invalid_pin_or_token"
                         || code == "rate_limited"
                         || message.contains("invalid_pin_or_token")
@@ -3533,7 +3617,20 @@ impl KrpRemoteClient {
                             }
                             OutboundItem::Binary(b)
                         }
-                        other => other,
+                        other => {
+                            if let OutboundItem::Binary(ref b) = other
+                                && matches!(
+                                    b.first().copied(),
+                                    Some(
+                                        kuku_proto::OP_INPUT_RELEASE_ALL
+                                            | kuku_proto::OP_INPUT_TARGET_BIND
+                                    )
+                                )
+                            {
+                                last_pointer_state = None;
+                            }
+                            other
+                        }
                     };
                     let res = match item {
                         OutboundItem::Text(s) => {
@@ -3981,11 +4078,11 @@ impl KrpRemoteClient {
                             bind_seq = bind_seq.wrapping_add(1);
                             let _ = ep_probe.send_dgram(&sock_probe, &bpkt).await;
                         }
-                        let now_ms = session_started_at.elapsed().as_millis() as u64;
+                        let now_us = session_started_at.elapsed().as_micros() as u64;
                         let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
                         if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
                             &ep_probe.cipher,
-                            now_ms,
+                            now_us,
                             rx_ok,
                         )
                             && ep_probe.send_dgram(&sock_probe, &probe).await.is_ok()
@@ -4015,7 +4112,7 @@ impl KrpRemoteClient {
                 }
                 let mut unactivated_ticks = 0u32;
                 let mut logged_lan_udp_inactive = false;
-                let mut ticker = tokio::time::interval(Duration::from_millis(1600));
+                let mut ticker = tokio::time::interval(Duration::from_millis(1000));
                 ticker.tick().await;
                 loop {
                     tokio::select! {
@@ -4041,11 +4138,11 @@ impl KrpRemoteClient {
                                         bind_seq = bind_seq.wrapping_add(1);
                                         let _ = ep_probe.send_dgram(&sock_probe, &bpkt).await;
                                     }
-                                    let now_ms = session_started_at.elapsed().as_millis() as u64;
+                                    let now_us = session_started_at.elapsed().as_micros() as u64;
                                     let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
                                     if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
                                         &ep_probe.cipher,
-                                        now_ms,
+                                        now_us,
                                         rx_ok,
                                     )
                                         && ep_probe.send_dgram(&sock_probe, &probe).await.is_ok()
@@ -4111,10 +4208,10 @@ impl KrpRemoteClient {
                                     continue;
                                 }
                             }
-                            let now_ms = session_started_at.elapsed().as_millis() as u64;
+                            let now_us = session_started_at.elapsed().as_micros() as u64;
                             if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
                                 &ep_probe.cipher,
-                                now_ms,
+                                now_us,
                                 true,
                             ) {
                                 if ep_probe.send_dgram(&sock_probe, &probe).await.is_ok() {
@@ -4132,6 +4229,7 @@ impl KrpRemoteClient {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 let mut reasm = crate::udp_fast::UdpVideoReassembler::default();
+                let mut rtt_filter = UdpRttMedianFilter::default();
                 let mut observed_reasm_epoch = cli_udp.frames.stream_epoch();
                 let mut last_udp_rx = Instant::now();
                 let mut last_pli_at = Instant::now() - Duration::from_secs(2);
@@ -4146,6 +4244,7 @@ impl KrpRemoteClient {
                 };
                 let process_one_fast_pkt = |pkt: &mut [u8],
                                                 reasm: &mut crate::udp_fast::UdpVideoReassembler,
+                                                rtt_filter: &mut UdpRttMedianFilter,
                                                 observed_reasm_epoch: &mut u64,
                                                 last_udp_rx: &mut Instant,
                                                 last_pli_at: &mut Instant,
@@ -4185,10 +4284,10 @@ impl KrpRemoteClient {
                                 Ordering::Relaxed,
                             );
                             cli_udp.set_all_stores_striped_tcp_mode(false);
-                            let confirm_ms = cur_mono_ms;
+                            let confirm_us = session_started_at.elapsed().as_micros() as u64;
                             if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
                                 &ep_rx.cipher,
-                                confirm_ms,
+                                confirm_us,
                                 true,
                             )
                                 && ep_rx.try_send_dgram(cur_sock, &confirm_pkt).is_ok()
@@ -4205,10 +4304,10 @@ impl KrpRemoteClient {
                     match kind {
                         crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
                             if let Ok(raw8) = plain[..8].try_into() {
-                                let sent_ms = u64::from_le_bytes(raw8);
-                                let cur_ms = session_started_at.elapsed().as_millis() as u64;
-                                if cur_ms >= sent_ms {
-                                    let rtt = (cur_ms - sent_ms).clamp(1, 5000) as u32;
+                                let sent_us = u64::from_le_bytes(raw8);
+                                let cur_us = session_started_at.elapsed().as_micros() as u64;
+                                if cur_us >= sent_us {
+                                    let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
                                     cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
                                 }
                             }
@@ -4328,13 +4427,13 @@ impl KrpRemoteClient {
                             let Some(mut first_pkt) = shared_pkt else {
                                 break;
                             };
-                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
                             if let Some(ref mut rx) = shared_udp_fast_rx {
                                 for _ in 0..31 {
                                     let Ok(mut next_pkt) = rx.try_recv() else {
                                         break;
                                     };
-                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
                                 }
                             }
                         }
@@ -4358,7 +4457,7 @@ impl KrpRemoteClient {
                                                 _ => break,
                                             }
                                         }
-                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
                                     }
                                 }
                                 Ok(Err(e))
@@ -4968,6 +5067,7 @@ impl KrpRemoteClient {
                                         seq,
                                         updated_at_ms,
                                         age_ms,
+                                        ref image_png_base64,
                                         ..
                                     } = msg
                                     {
@@ -4977,12 +5077,22 @@ impl KrpRemoteClient {
                                             g.0 = g.0.saturating_add(1);
                                             g.1 = text.clone();
                                         }
+                                        let valid_image_b64 = image_png_base64.as_ref().and_then(|s| {
+                                            let trimmed = s.trim();
+                                            (!trimmed.is_empty()
+                                                && trimmed.len()
+                                                    <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN)
+                                                .then(|| trimmed.to_owned())
+                                        });
+                                        let has_image = valid_image_b64.is_some();
                                         let resolved_kind = kind
                                             .as_deref()
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty())
                                             .map(str::to_owned)
-                                            .unwrap_or_else(|| infer_clipboard_kind(text, files));
+                                            .unwrap_or_else(|| {
+                                                infer_clipboard_kind(text, files, has_image)
+                                            });
                                         let bundle = ClipboardBundle {
                                             kind: resolved_kind,
                                             text: text.clone(),
@@ -4990,6 +5100,7 @@ impl KrpRemoteClient {
                                             seq,
                                             updated_at_ms,
                                             age_ms,
+                                            image_png_base64: valid_image_b64,
                                         };
                                         let bundle_changed = if let Ok(mut g) =
                                             client_reader.pushed_clipboard_bundle.write()
@@ -4997,8 +5108,11 @@ impl KrpRemoteClient {
                                             let content_differs = g.1.kind != bundle.kind
                                                 || g.1.text != bundle.text
                                                 || g.1.files != bundle.files
+                                                || g.1.image_png_base64 != bundle.image_png_base64
                                                 || (bundle.seq != 0 && g.1.seq != bundle.seq);
-                                            if (!bundle.text.is_empty() || !bundle.files.is_empty())
+                                            if (!bundle.text.is_empty()
+                                                || !bundle.files.is_empty()
+                                                || has_image)
                                                 && content_differs
                                             {
                                                 g.0 = g.0.saturating_add(1);
@@ -5259,9 +5373,14 @@ impl KrpRemoteClient {
         &self,
         target_id: &str,
         max_fps: u32,
-        accepted_codecs: Vec<VideoFrameCodec>,
+        mut accepted_codecs: Vec<VideoFrameCodec>,
         slot: Option<u16>,
     ) -> Result<(), String> {
+        if accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
+            && !accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual)
+        {
+            accepted_codecs.push(VideoFrameCodec::H264Yuv444Dual);
+        }
         match slot {
             None | Some(0) => {
                 self.subscribe_stream_with_codecs(target_id, max_fps, accepted_codecs)
@@ -5275,7 +5394,8 @@ impl KrpRemoteClient {
                     subs.insert(s, (target_id.to_owned(), max_fps, accepted_codecs.clone()));
                 }
                 let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
-                    || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
+                    || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB)
+                    || accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
                 let multi_supported = self.supports_multi_display_streams();
                 if multi_supported {
                     if let Some(store) = self.frames_for_slot(s) {
@@ -5488,7 +5608,8 @@ impl KrpRemoteClient {
         sent
     }
 
-    /// Non-blocking binary input dispatch (`< 0.05ms` hot path; prefers zero-HOL `KRP-UDP` when active).
+    /// Non-blocking reliable ordered binary input dispatch over `TCP_NODELAY` `high_tx`
+    /// (preserves click/drag/key ordering and enables `try_coalesce_pointer_mouse` coalescing).
     pub fn send_input_now(&self, packet: &KrpInputPacket) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
@@ -5496,9 +5617,6 @@ impl KrpRemoteClient {
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_input_sent_ms.store(now_ms, Ordering::Relaxed);
         let encoded = packet.encode();
-        if self.try_send_udp_ctrl_now(&encoded) {
-            return Ok(());
-        }
         self.high_tx
             .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote send channel closed".to_owned())
@@ -5585,8 +5703,13 @@ impl KrpRemoteClient {
         &self,
         target_id: &str,
         max_fps: u32,
-        accepted_codecs: Vec<VideoFrameCodec>,
+        mut accepted_codecs: Vec<VideoFrameCodec>,
     ) -> Result<(), String> {
+        if accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
+            && !accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual)
+        {
+            accepted_codecs.push(VideoFrameCodec::H264Yuv444Dual);
+        }
         let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
         if let Ok(mut lb) = self.last_bound_input_target.lock() {
@@ -5596,7 +5719,8 @@ impl KrpRemoteClient {
             *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
         }
         let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
-            || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
+            || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB)
+            || accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
         self.frames.prepare_for_resubscribe(expects_hw);
         let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
         let _ = self
@@ -6416,8 +6540,32 @@ impl KrpRemoteClient {
         bitrate_kbps: Option<u32>,
         dynamic_fps: Option<bool>,
     ) -> Result<(), String> {
+        self.set_stream_quality_full(
+            target_id,
+            preset,
+            max_fps,
+            max_height_px,
+            bitrate_kbps,
+            dynamic_fps,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_stream_quality_full(
+        &self,
+        target_id: &str,
+        preset: StreamQualityPreset,
+        max_fps: Option<u32>,
+        max_height_px: Option<u32>,
+        bitrate_kbps: Option<u32>,
+        dynamic_fps: Option<bool>,
+        yuv444: Option<bool>,
+    ) -> Result<(), String> {
         let clean_height = max_height_px.filter(|&h| h > 0).map(|h| h.clamp(720, 4320));
         if let Ok(mut q) = self.active_quality.lock() {
+            let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
             *q = Some((
                 target_id.to_owned(),
                 preset,
@@ -6425,6 +6573,7 @@ impl KrpRemoteClient {
                 clean_height,
                 bitrate_kbps,
                 dynamic_fps,
+                eff_yuv,
             ));
         }
         let clamped_fps = max_fps
@@ -6439,6 +6588,7 @@ impl KrpRemoteClient {
                     max_height_px: clean_height,
                     bitrate_kbps,
                     dynamic_fps,
+                    yuv444,
                 },
                 5,
             )
@@ -6455,6 +6605,7 @@ impl KrpRemoteClient {
                 let fallback_h = clean_height.or(Some(2160));
                 let fallback_br = bitrate_kbps.or(Some(45_000));
                 if let Ok(mut q) = self.active_quality.lock() {
+                    let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
                     *q = Some((
                         target_id.to_owned(),
                         StreamQualityPreset::Ultra,
@@ -6462,16 +6613,59 @@ impl KrpRemoteClient {
                         fallback_h,
                         fallback_br,
                         dynamic_fps,
+                        eff_yuv,
                     ));
                 }
+                let retry_res = self
+                    .call_rpc(
+                        KrpRpcRequest::SetStreamQuality {
+                            target_id: target_id.to_owned(),
+                            preset: StreamQualityPreset::Ultra,
+                            max_fps: clamped_fps,
+                            max_height_px: fallback_h,
+                            bitrate_kbps: fallback_br,
+                            dynamic_fps,
+                            yuv444,
+                        },
+                        5,
+                    )
+                    .await;
+                match retry_res {
+                    Ok(m) => m,
+                    Err(e2)
+                        if yuv444.is_some()
+                            && (e2.contains("unknown field") || e2.contains("yuv444")) =>
+                    {
+                        self.call_rpc(
+                            KrpRpcRequest::SetStreamQuality {
+                                target_id: target_id.to_owned(),
+                                preset: StreamQualityPreset::Ultra,
+                                max_fps: clamped_fps,
+                                max_height_px: fallback_h,
+                                bitrate_kbps: fallback_br,
+                                dynamic_fps,
+                                yuv444: None,
+                            },
+                            5,
+                        )
+                        .await?
+                    }
+                    Err(e2) => return Err(e2),
+                }
+            }
+            Err(err)
+                if yuv444.is_some()
+                    && (err.contains("unknown field") || err.contains("yuv444")) =>
+            {
                 self.call_rpc(
                     KrpRpcRequest::SetStreamQuality {
                         target_id: target_id.to_owned(),
-                        preset: StreamQualityPreset::Ultra,
+                        preset,
                         max_fps: clamped_fps,
-                        max_height_px: fallback_h,
-                        bitrate_kbps: fallback_br,
+                        max_height_px: clean_height,
+                        bitrate_kbps,
                         dynamic_fps,
+                        yuv444: None,
                     },
                     5,
                 )
@@ -6531,12 +6725,12 @@ impl KrpRemoteClient {
                 if want_auto_clipboard {
                     let _ = self.set_auto_clipboard(true).await;
                 }
-                if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn)) =
+                if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)) =
                     prev.active_quality.lock().ok().and_then(|g| g.clone())
                     && q_tid == tid
                 {
                     let _ = self
-                        .set_stream_quality_ex(&tid, preset, q_fps, q_h, q_br, q_dyn)
+                        .set_stream_quality_full(&tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)
                         .await;
                 }
                 if let Some((ref cc_tid, capture_cursor)) = cursor_opt {
@@ -6566,11 +6760,11 @@ impl KrpRemoteClient {
             if want_auto_clipboard {
                 let _ = self.set_auto_clipboard(true).await;
             }
-            if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn)) =
+            if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)) =
                 prev.active_quality.lock().ok().and_then(|g| g.clone())
             {
                 let _ = self
-                    .set_stream_quality_ex(&q_tid, preset, q_fps, q_h, q_br, q_dyn)
+                    .set_stream_quality_full(&q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)
                     .await;
             }
             if let Some((cc_tid, capture_cursor)) = cursor_opt {
@@ -6813,13 +7007,44 @@ impl KrpRemoteClient {
         }
     }
 
+    pub async fn set_clipboard_image(
+        &self,
+        target_id: &str,
+        image_png_base64: &str,
+    ) -> Result<(), String> {
+        let trimmed = image_png_base64.trim();
+        if trimmed.is_empty() {
+            return Err("EMPTY_CLIPBOARD_IMAGE".into());
+        }
+        if trimmed.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN {
+            return Err(format!(
+                "CLIPBOARD_IMAGE_TOO_LARGE: encoded clipboard image exceeds {} bytes",
+                kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+            ));
+        }
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetClipboardImage {
+                    target_id: target_id.to_owned(),
+                    image_png_base64: trimmed.to_owned(),
+                },
+                12,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected SetClipboardImage reply: {other:?}")),
+        }
+    }
+
     pub async fn get_clipboard_bundle(&self, target_id: &str) -> Result<ClipboardBundle, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::GetClipboardBundle {
                     target_id: target_id.to_owned(),
                 },
-                5,
+                10,
             )
             .await?
         {
@@ -6830,14 +7055,22 @@ impl KrpRemoteClient {
                 seq,
                 updated_at_ms,
                 age_ms,
+                image_png_base64,
                 ..
             } => {
+                let valid_image_b64 = image_png_base64.as_ref().and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()
+                        && trimmed.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN)
+                        .then(|| trimmed.to_owned())
+                });
+                let has_image = valid_image_b64.is_some();
                 let resolved_kind = kind
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| infer_clipboard_kind(&text, &files));
+                    .unwrap_or_else(|| infer_clipboard_kind(&text, &files, has_image));
                 Ok(ClipboardBundle {
                     kind: resolved_kind,
                     text,
@@ -6845,6 +7078,7 @@ impl KrpRemoteClient {
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: valid_image_b64,
                 })
             }
             KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
@@ -9428,9 +9662,12 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         };
         if matches!(
             hdr.codec,
-            VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB
+            VideoFrameCodec::H264AnnexB
+                | VideoFrameCodec::HevcAnnexB
+                | VideoFrameCodec::H264Yuv444Dual
         ) {
             let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+            let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
             slot_store.store_h264(EncodedH264Frame {
                 width: hdr.width,
                 height: hdr.height,
@@ -9438,6 +9675,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 rotation_deg: hdr.rotation_deg,
                 keyframe: hdr.keyframe,
                 is_hevc,
+                yuv444,
                 annex_b: Arc::new(body.to_vec()),
             });
         } else {
@@ -9465,8 +9703,14 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         }
         return;
     }
-    if matches!(hdr.codec, VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB) {
+    if matches!(
+        hdr.codec,
+        VideoFrameCodec::H264AnnexB
+            | VideoFrameCodec::HevcAnnexB
+            | VideoFrameCodec::H264Yuv444Dual
+    ) {
         let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+        let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
         client.frames.store_h264(EncodedH264Frame {
             width: hdr.width,
             height: hdr.height,
@@ -9474,6 +9718,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             rotation_deg: hdr.rotation_deg,
             keyframe: hdr.keyframe,
             is_hevc,
+            yuv444,
             annex_b: Arc::new(body.to_vec()),
         });
         // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
@@ -9710,6 +9955,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         store.store_h264(EncodedH264Frame {
@@ -9719,6 +9965,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
         store.store_h264(EncodedH264Frame {
@@ -9728,6 +9975,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0xaa]),
         });
         store.store_h264(EncodedH264Frame {
@@ -9737,6 +9985,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0xbb]),
         });
 
@@ -9759,6 +10008,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, delivered, _) = store.encode_next_h264_packet(0);
@@ -9772,6 +10022,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
         if let Ok(mut hq) = store.h264_queue.lock() {
@@ -9810,6 +10061,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, delivered, _) = store.encode_next_h264_packet(0);
@@ -9825,6 +10077,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 22]),
         });
         let (_, hold_seq, early_pli) = store.encode_next_h264_packet(20);
@@ -9839,6 +10092,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 23]),
         });
         let (empty_pkt, kept_seq, imm_pli) = store.encode_next_h264_packet(20);
@@ -9855,6 +10109,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, d24, _) = store.encode_next_h264_packet(20);
@@ -9868,6 +10123,7 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, s as u8]),
             });
         }
@@ -9922,6 +10178,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(idr_with_sps_pps),
         });
         for seq in 2..=41u32 {
@@ -9932,6 +10189,7 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
         }
@@ -9973,6 +10231,7 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
             let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(r1_seq);
@@ -9996,6 +10255,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x99, 0xaa]),
         });
         let (kf_pkt, kf_seq, kf_pli) = store.encode_next_h264_packet(0);
@@ -10023,6 +10283,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0,
                 1, 0x65, 0x11,
@@ -10035,6 +10296,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
 
@@ -10053,6 +10315,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x33]),
         });
         assert!(
@@ -10066,6 +10329,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x44]),
         });
 
@@ -10333,6 +10597,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
             ]),
@@ -10347,6 +10612,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x10]),
         });
         let (seq_idr, hdr_idr, payload_idr) =
@@ -10369,6 +10635,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::clone(&p_arc),
         });
         let (seq_p, _hdr_p, got_arc) = store
@@ -10388,6 +10655,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x32, // updated SPS
                 0, 0, 0, 1, 0x68, 0xee, 0x06, 0xf2, // updated PPS
@@ -10401,6 +10669,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x55]),
         });
         let (seq5, _hdr5, payload5) = store
@@ -10473,6 +10742,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
                 0x65, 0x88,
@@ -10486,6 +10756,7 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
         }
@@ -10508,6 +10779,7 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
         }
@@ -10525,6 +10797,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x71]),
         });
         assert_eq!(store.latest_seq(), Some(7387));
@@ -10673,6 +10946,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x11]),
         });
         // Trailing P-frame `seq = 12` skips `seq = 11` (in-flight on another lane/UDP).
@@ -10683,6 +10957,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
 
@@ -10723,6 +10998,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28]),
         });
         assert!(!store.ever_received_decodable_frame());
@@ -10735,6 +11011,7 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x84]),
         });
         assert!(store.ever_received_decodable_frame());
@@ -10850,5 +11127,60 @@ mod tests {
             est_bps >= 3_000_000,
             "10s static pause must not drag rx goodput down to ~200 kbps (got {est_bps} bps)"
         );
+    }
+
+    #[test]
+    fn dual_yuv444_frame_store_preserves_length_prefix_and_sets_magic_flag_0x04() {
+        let store = LatestRemoteFrameStore::default();
+        let main_au = [
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
+            0x65, 0x88, 0x84,
+        ];
+        let aux_au = [
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
+            0x65, 0x99, 0xaa,
+        ];
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(main_au.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&main_au);
+        payload.extend_from_slice(&aux_au);
+
+        store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            yuv444: true,
+            annex_b: Arc::new(payload.clone()),
+        });
+
+        let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(0);
+        assert!(!needs_kf);
+        assert_eq!(next_seq, 1);
+        let magic = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
+        assert_eq!(magic, LIVE_H264_PACKET_MAGIC);
+        let flags = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+        assert_eq!(flags & 0x01, 0x01, "keyframe bit must be set");
+        assert_eq!(flags & 0x02, 0x00, "is_hevc bit must be clear");
+        assert_eq!(flags & 0x04, 0x04, "yuv444 bit 0x04 must be set");
+        assert_eq!(&pkt[20..], payload.as_slice(), "dual payload prefix must stay intact");
+        let (parsed_m, parsed_a) =
+            crate::h264_vt::parse_dual_yuv444_packet(&pkt[20..]).expect("dual packet must parse");
+        assert_eq!(parsed_m, &main_au);
+        assert_eq!(parsed_a, &aux_au);
+    }
+
+    #[test]
+    fn udp_rtt_median_filter_rejects_single_spike_and_tracks_sustained_change() {
+        let mut f = UdpRttMedianFilter::default();
+        assert_eq!(f.record_rtt_us(600), 1);
+        assert_eq!(f.record_rtt_us(3200), 2);
+        assert_eq!(f.record_rtt_us(700), 1);
+        // Sustained higher RTT shifts median once >= 2 samples reflect it
+        assert_eq!(f.record_rtt_us(15_400), 3);
+        assert_eq!(f.record_rtt_us(15_600), 15);
+        assert_eq!(f.record_rtt_us(15_600), 16);
     }
 }

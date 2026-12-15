@@ -27,15 +27,26 @@ import {
   DEFAULT_STAGE_SHORTCUT_PREFS,
   isDesktopTopBarEffectivelyPinned,
   loadHostPrivacyPreferencesMap,
+  loadMobileAutoHideToolbar,
+  loadMobileAutoVddOnAspectMismatch,
+  loadMobileEdgeShortcutsVisible,
+  loadMobileShowMicInQuickBar,
+  loadPreferYuv444,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
   normalizeDesktopStageWindowMode,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
+  normalizeStageScaleMode,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
   saveHostPrivacyPreference,
+  saveMobileAutoHideToolbar,
+  saveMobileAutoVddOnAspectMismatch,
+  saveMobileEdgeShortcutsVisible,
+  saveMobileShowMicInQuickBar,
+  savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
@@ -486,5 +497,92 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(map["host-6"], undefined);
     assert.equal(map["host-7"]?.blackoutEnabled, false);
     assert.equal(map["host-134"]?.blackoutEnabled, true);
+  });
+
+  void it("persists mobile edge shortcuts, auto-hide toolbar, and quick-bar mic toggles safely", () => {
+    // Missing/SSR window falls back cleanly to defaults without throwing
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      assert.equal(loadMobileEdgeShortcutsVisible(), true);
+      assert.equal(loadMobileAutoHideToolbar(), false);
+      assert.equal(loadMobileShowMicInQuickBar(), false);
+      assert.equal(saveMobileEdgeShortcutsVisible(false), false);
+      assert.equal(saveMobileAutoHideToolbar(true), true);
+      assert.equal(saveMobileShowMicInQuickBar(true), true);
+    } finally {
+      if (prevWindowDesc) {
+        Object.defineProperty(globalThis, "window", prevWindowDesc);
+      }
+      if (prevStorageDesc) {
+        Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+      }
+    }
+
+    const store = installMockWindow();
+    assert.equal(loadMobileEdgeShortcutsVisible(), true);
+    assert.equal(loadMobileAutoHideToolbar(), false);
+    assert.equal(loadMobileShowMicInQuickBar(), false);
+
+    assert.equal(saveMobileEdgeShortcutsVisible(false), false);
+    assert.equal(saveMobileAutoHideToolbar(true), true);
+    assert.equal(saveMobileShowMicInQuickBar(true), true);
+
+    assert.equal(loadMobileEdgeShortcutsVisible(), false);
+    assert.equal(loadMobileAutoHideToolbar(), true);
+    assert.equal(loadMobileShowMicInQuickBar(), true);
+
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.mobileEdgeShortcutsVisible, false);
+    assert.equal(reloaded.mobileAutoHideToolbar, true);
+    assert.equal(reloaded.mobileShowMicInQuickBar, true);
+
+    // Corrupt non-boolean values fall back to defaults
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({
+        mobileEdgeShortcutsVisible: "invalid",
+        mobileAutoHideToolbar: 1,
+        mobileShowMicInQuickBar: null,
+      })
+    );
+    assert.equal(loadMobileEdgeShortcutsVisible(), true);
+    assert.equal(loadMobileAutoHideToolbar(), false);
+    assert.equal(loadMobileShowMicInQuickBar(), false);
+  });
+
+  void it("supports cover scaleMode, mobileAutoVddOnAspectMismatch, and preferYuv444 persistence", () => {
+    const store = installMockWindow();
+    assert.equal(normalizeStageScaleMode("cover"), "cover");
+    assert.equal(normalizeStageScaleMode("bogus_mode"), "adaptive");
+
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
+    assert.equal(saveMobileAutoVddOnAspectMismatch(true), true);
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), true);
+    assert.equal(loadStageShortcutPreferences().mobileAutoVddOnAspectMismatch, true);
+
+    assert.equal(loadPreferYuv444("host-yuv"), false);
+    assert.equal(savePreferYuv444(true, "host-yuv"), true);
+    assert.equal(loadPreferYuv444("host-yuv"), true);
+    assert.equal(resolveInitialStageDisplayPrefs("host-yuv").preferYuv444, true);
+
+    saveStageDisplayPreferences("host-cover", { scaleMode: "cover" });
+    assert.equal(resolveInitialStageDisplayPrefs("host-cover").scaleMode, "cover");
+
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({ mobileAutoVddOnAspectMismatch: "not_bool" })
+    );
+    assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
   });
 });

@@ -544,37 +544,48 @@ export function computeVirtualMouseEdgePan(
     MAX_MOBILE_VIEWPORT_ZOOM,
     Math.max(1, Number.isFinite(viewport.zoom) ? viewport.zoom : 1)
   );
-  if (zoom <= 1.005) {
-    return { zoom: 1, panX: 0, panY: 0 };
-  }
-
   const { stageLeft, stageTop, stageWidth, stageHeight } = resolveLocalStageBox(
     bounds,
     wrapRect,
     stageRect,
     cssRotated90
   );
+  const hasStageOverflow =
+    (bounds.wrapWidth > 0 && stageWidth > bounds.wrapWidth + 2) ||
+    (bounds.wrapHeight > 0 && stageHeight > bounds.wrapHeight + 2);
+  if (zoom <= 1.005 && !hasStageOverflow) {
+    return { zoom: 1, panX: 0, panY: 0 };
+  }
 
-  const zoomBoundX = (zoom - 1) / (2 * zoom);
-  const zoomBoundY = (zoom - 1) / (2 * zoom);
+  const effZoom = zoom <= 1.005 ? 1 : zoom;
+  const zoomBoundX = (effZoom - 1) / (2 * effZoom);
+  const zoomBoundY = (effZoom - 1) / (2 * effZoom);
+  const overflowBoundX =
+    bounds.wrapWidth > 0 && stageWidth * effZoom > bounds.wrapWidth + 2
+      ? Math.max(0, (stageWidth * effZoom - bounds.wrapWidth) / (2 * stageWidth * effZoom))
+      : 0;
+  const overflowBoundY =
+    bounds.wrapHeight > 0 && stageHeight * effZoom > bounds.wrapHeight + 2
+      ? Math.max(0, (stageHeight * effZoom - bounds.wrapHeight) / (2 * stageHeight * effZoom))
+      : 0;
 
-  const minPanX = -zoomBoundX;
-  const maxPanX = zoomBoundX;
-  const minPanY = -zoomBoundY;
-  const maxPanY = zoomBoundY;
+  const minPanX = -Math.max(zoomBoundX, overflowBoundX);
+  const maxPanX = Math.max(zoomBoundX, overflowBoundX);
+  const minPanY = -Math.max(zoomBoundY, overflowBoundY);
+  const maxPanY = Math.max(zoomBoundY, overflowBoundY);
 
-  let nextPanX = viewport.panX - overflowDxPx / Math.max(1, stageWidth * zoom);
-  let nextPanY = viewport.panY - overflowDyPx / Math.max(1, stageHeight * zoom);
+  let nextPanX = viewport.panX - overflowDxPx / Math.max(1, stageWidth * effZoom);
+  let nextPanY = viewport.panY - overflowDyPx / Math.max(1, stageHeight * effZoom);
 
-  // Follow the cursor tip smoothly when zoomed (> 1.005x) while keeping pan strictly
-  // inside [0, 1] remote desktop bounds so the canvas never over-pans into black void.
+  // Follow the cursor tip smoothly when zoomed (> 1.005x) or overflowing (cover mode) while keeping
+  // pan strictly inside [0, 1] remote desktop bounds so the canvas never over-pans into black void.
   const clampedBody = clampExpandedMousePos(bodyLeftPx, bodyTopPx, bounds);
   const tipX = clampedBody.leftPx + CURSOR_TIP_OFFSET_X_PX;
   const tipY = clampedBody.topPx + CURSOR_TIP_OFFSET_Y_PX;
   const sx = (tipX - stageLeft) / Math.max(1, stageWidth);
   const sy = (tipY - stageTop) / Math.max(1, stageHeight);
-  const nxUnclamped = 0.5 + (sx - 0.5) / zoom - nextPanX;
-  const nyUnclamped = 0.5 + (sy - 0.5) / zoom - nextPanY;
+  const nxUnclamped = 0.5 + (sx - 0.5) / effZoom - nextPanX;
+  const nyUnclamped = 0.5 + (sy - 0.5) / effZoom - nextPanY;
   if (nxUnclamped > 1) {
     nextPanX += nxUnclamped - 1;
   } else if (nxUnclamped < 0) {
@@ -590,7 +601,7 @@ export function computeVirtualMouseEdgePan(
   nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
 
   return {
-    zoom,
+    zoom: effZoom,
     panX: normalizeZero(nextPanX),
     panY: normalizeZero(nextPanY),
   };
@@ -598,11 +609,33 @@ export function computeVirtualMouseEdgePan(
 
 /**
  * Resets temporary 1.0x edge over-pan back to `{ zoom: 1, panX: 0, panY: 0 }` upon collapsing
- * the virtual mouse to Silent State, while leaving user pinch-zoom (`zoom > 1.005`) intact.
+ * the virtual mouse to Silent State, while preserving overflow pan bounds (e.g. Cover mode)
+ * and user pinch-zoom (`zoom > 1.005`).
  */
-export function resetZoom1EdgePan(vp: ViewportTransform): ViewportTransform {
+export function resetZoom1EdgePan(
+  vp: ViewportTransform,
+  stageWidth = 0,
+  stageHeight = 0,
+  wrapWidth = 0,
+  wrapHeight = 0
+): ViewportTransform {
   if (vp.zoom <= 1.005) {
-    return { zoom: 1, panX: 0, panY: 0 };
+    const overflowX =
+      stageWidth > 0 && wrapWidth > 0 && stageWidth > wrapWidth + 2
+        ? Math.max(0, (stageWidth - wrapWidth) / (2 * stageWidth))
+        : 0;
+    const overflowY =
+      stageHeight > 0 && wrapHeight > 0 && stageHeight > wrapHeight + 2
+        ? Math.max(0, (stageHeight - wrapHeight) / (2 * stageHeight))
+        : 0;
+    if (overflowX === 0 && overflowY === 0) {
+      return { zoom: 1, panX: 0, panY: 0 };
+    }
+    return {
+      zoom: 1,
+      panX: normalizeZero(Math.min(overflowX, Math.max(-overflowX, vp.panX))),
+      panY: normalizeZero(Math.min(overflowY, Math.max(-overflowY, vp.panY))),
+    };
   }
   return vp;
 }

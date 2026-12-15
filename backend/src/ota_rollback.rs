@@ -1216,7 +1216,6 @@ pub fn restore_core_backup_for_tx(data_dir: &Path, tx: &OtaRollbackTx) -> Result
     #[cfg(target_os = "linux")]
     {
         use std::io::Read as _;
-        use std::os::unix::fs::PermissionsExt;
         if !backup_path.is_file() {
             return Err("未找到可回退的 Linux 旧版核心文件".into());
         }
@@ -1230,21 +1229,10 @@ pub fn restore_core_backup_for_tx(data_dir: &Path, tx: &OtaRollbackTx) -> Result
         f.read_exact(&mut hdr)
             .map_err(|_| "Linux 旧版快照 ELF 文件头不完整".to_owned())?;
         crate::ota_updater::verify_elf_header(&hdr, std::env::consts::ARCH)?;
-        let bin_dir = target_path
-            .parent()
-            .ok_or_else(|| "无法解析目标可执行文件目录".to_owned())?;
-        let staging = bin_dir.join(format!(".kuku-remote-rb-{}", uuid::Uuid::new_v4()));
-        fs::copy(&backup_path, &staging)
-            .map_err(|e| format!("当前安装目录无写入权限，无法回退: {e}"))?;
-        if let Ok(meta) = fs::metadata(&staging) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&staging, perms);
-        }
-        if let Err(e) = fs::rename(&staging, &target_path) {
-            let _ = fs::remove_file(&staging);
-            return Err(format!("原子还原 Linux 二进制失败: {e}"));
-        }
+        crate::ota_updater::install_linux_staged_binary_with_pkexec_fallback(
+            &backup_path,
+            &target_path,
+        )?;
     }
 
     // Prune any hot_ui bundles strictly newer than `from_version` so restored core never mounts

@@ -2805,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#cf5a2fba29c8426487b924e9d286994d5ed7711a"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#751e22bdb0160e2a0c6482bab743146d31909d10"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -2905,6 +2905,8 @@ dependencies = [
  "kuku-core",
  "kuku-proto",
  "kuku-remote",
+ "libc",
+ "png",
  "rand 0.9.5",
  "reqwest",
  "serde",
@@ -2914,6 +2916,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows",
+ "zbus",
 ]
 
 [[package]]
@@ -5730,6 +5733,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -7078,6 +7082,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

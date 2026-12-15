@@ -74,6 +74,12 @@ import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
 } from "./WirelessSecondDisplayModal";
+import {
+  isTerminalOnlyConnected,
+  isTransferOnlyConnected,
+  shouldShowDesktopThumbnail,
+  type HostSessionScopeMap,
+} from "../utils/hostSessionScope";
 
 export type WorkbenchPlatformKind =
   | "windows"
@@ -352,6 +358,7 @@ export interface BentoDeviceHomeViewProps {
   allItems: WorkbenchDeviceItem[];
   deviceMetaMap: DeviceUserMetaMap;
   thumbnails: Record<string, string>;
+  hostSessionScopes?: HostSessionScopeMap;
   onWall: boolean;
   connecting: boolean;
   nowMs: number;
@@ -411,6 +418,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem,
     allItems,
     thumbnails,
+    hostSessionScopes = {},
     onWall,
     connecting,
     nowMs,
@@ -721,8 +729,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     return "•••.•••.•••";
   }, [maskIp, rawIpAddr]);
 
+  const isTerminalOnly =
+    selectedItem.kind === "connected" &&
+    isTerminalOnlyConnected(selectedItem.host.host_id, hostSessionScopes);
+  const isTransferOnly =
+    selectedItem.kind === "connected" &&
+    isTransferOnlyConnected(selectedItem.host.host_id, hostSessionScopes);
+  const allowDesktopPreview =
+    selectedItem.kind === "connected" &&
+    shouldShowDesktopThumbnail(selectedItem.host.host_id, hostSessionScopes);
+
   const thumbUrl =
-    selectedItem.kind === "connected"
+    selectedItem.kind === "connected" && allowDesktopPreview
       ? thumbnails[`${selectedItem.host.host_id}:${activeDisplay.id}`] ??
         thumbnails[`${selectedItem.host.host_id}:${selectedItem.target.id}`]
       : undefined;
@@ -975,7 +993,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const editRemark = () => { setRemarkDraft(selectedItem.remark || ""); setRemarkModalOpen(true); };
   const saveRemark = (value:string) => { onSetDeviceRemark(selectedItem.deviceId, value); setRemarkModalOpen(false); };
   const status = paused ? t("desk.hostPaused") : !selectedItem.online ? t("proHome.statusOffline") :
-    isDeviceConnected ? t("bento.deviceConnectedTag") : t("proHome.statusOnline");
+    isDeviceConnected ? (isTerminalOnly ? t("bento.terminalConnectedTag") : isTransferOnly ? t("bento.transferConnectedTag") : t("bento.deviceConnectedTag")) : t("proHome.statusOnline");
+  const showTerminalPreview = isHeadless || isTerminalOnly;
   const wallpaperLabel = t("desk.display", {index:effectiveMonitorIdx+1});
   const sendDisabled = !selectedItem.online || Boolean(quickBusyLabel);
 
@@ -1055,12 +1074,29 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       </Alert>}
       <Card className="ku-device-card">
         <div className="ku-screen">
-          <Button className="ku-preview-action" variant="ghost" aria-label={title} disabled={disabled}
-            onClick={() => { if (activeDisplay) onEnterDisplayTarget(selectedItem,activeDisplay,false); else handleHeroEnter(false); }}>
-            <DevicePicture image={thumbUrl} marker={marker} terminal={isHeadless}
-              label={thumbUrl ? wallpaperLabel : t("desk.preview")} />
+          <Button className="ku-preview-action" variant="ghost"
+            aria-label={showTerminalPreview ? t("terminal.enterTerminalBtn") : title} disabled={disabled}
+            onClick={() => {
+              if (isTerminalOnly) {
+                onOpenTerminal(selectedItem);
+                return;
+              }
+              if (activeDisplay) onEnterDisplayTarget(selectedItem, activeDisplay, false);
+              else handleHeroEnter(false);
+            }}>
+            <DevicePicture image={thumbUrl} marker={marker} terminal={showTerminalPreview}
+              label={thumbUrl ? wallpaperLabel : isTerminalOnly ? t("bento.terminalPreviewLabel") : t("desk.preview")} />
           </Button>
-          {displays.length > 1 && !isAndroidOrVm && !isHeadless && (
+          {isTerminalOnly && (
+            <Badge
+              variant="secondary"
+              className="pointer-events-none absolute bottom-4 left-4 gap-1.5 border bg-background/90 px-2.5 py-1 text-xs font-normal shadow-xs"
+            >
+              <SquareTerminal className="size-3.5" />
+              {t("bento.terminalOnlyPreviewBadge")}
+            </Badge>
+          )}
+          {displays.length > 1 && !isAndroidOrVm && !showTerminalPreview && (
             <Select value={String(effectiveMonitorIdx)} onValueChange={(val)=>setSelectedMonitorIdx(Number(val))}>
               <SelectTrigger className="absolute bottom-4 left-4 bg-background" size="sm" aria-label={t("desk.displayInfo")}>
                 <SelectValue />

@@ -30,8 +30,8 @@ node scripts/readme-demo/capture-full.mjs
 
 ## Outputs
 
-Writes 14 PNG screenshots and 2 animated GIFs per locale (`en`, `zh`) to `oss-overlay/assets/readme/{en,zh}/` (or `assets/readme/{en,zh}/` in the standalone OSS checkout):
+Writes 14 PNG screenshots and 2 animated GIFs per locale (`en`, `zh`) in Light theme to `oss-overlay/assets/readme/{en,zh}/` (or `assets/readme/{en,zh}/` in the standalone OSS checkout):
 
-- Desktop (`1920×1200` PNG): `home.png`, `devices.png`, `remote-connect.png`, `stage.png`, `screen-wall.png`, `terminal.png`, `files.png`, `toolbox.png`, `settings-appearance.png` (light theme), `settings-security.png`, `announcements.png`
-- Mobile (`780 px` / `1688 px` PNG): `mobile-devices.png`, `mobile-stage.png`, `mobile-profile.png`
-- Animated demos (`960 px` GIF): `demo-stage.gif`, `demo-terminal.gif`
+- Desktop (`1920×1200` PNG, Light theme): `home.png`, `devices.png`, `remote-connect.png`, `stage.png`, `screen-wall.png`, `terminal.png`, `files.png`, `toolbox.png`, `settings-appearance.png` (General & right-side outline), `settings-security.png` (Security split cards & right-side outline), `announcements.png`
+- Mobile (`780 px` / `1688 px` PNG, Light theme): `mobile-devices.png`, `mobile-profile.png`, `mobile-stage.png`
+- Animated demos (`960 px` GIF, Light theme): `demo-stage.gif`, `demo-terminal.gif`

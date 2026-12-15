@@ -1,6 +1,30 @@
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Slider } from "@/components/ui/slider";
-import { ChevronDown, Cloud, EyeOff, Network, Route, type LucideIcon } from "lucide-react";
+import {
+  Activity,
+  ArrowUp,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Cloud,
+  Cpu,
+  Database,
+  EyeOff,
+  History,
+  KeyRound,
+  Keyboard,
+  Lock,
+  Monitor,
+  Network,
+  Palette,
+  RefreshCw,
+  Route,
+  Server,
+  Shield,
+  Terminal,
+  UserRound,
+  type LucideIcon,
+} from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
@@ -28,6 +52,7 @@ import {
 } from "../api/remote";
 import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
+import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
@@ -44,6 +69,7 @@ import {
   type DirectCipherMode,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
+  type LinuxPreloginStatus,
   type MacosPreloginStatus,
   type MeshNodeSummary,
   type NetworkProxyMode,
@@ -52,6 +78,7 @@ import {
   type OfficialRelayNodeCert,
   type PrivateCloudStatusView,
   type PublicChangelogEntry,
+  type PublicOAuthProviderBrief,
   type RelayConnectionMode,
   type RelayLinkMode,
   type RelayTransportMode,
@@ -91,6 +118,13 @@ import {
   type StageShortcutPreferences,
   type StageTopBarMode,
 } from "../utils/stageViewportPreferences";
+import {
+  buildDesktopSettingsOutline,
+  getPrivateNetDisclosureIds,
+  resolveActiveOutlineSection,
+  type SettingsOutlineIcon,
+  type SettingsOutlineItem,
+} from "../utils/settingsOutline";
 import {
   HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
   HOST_GUARD_PREFS_EVENT,
@@ -297,29 +331,145 @@ function isMobileClientPlatform(flavorInfo?: BuildFlavorInfo | null): boolean {
   );
 }
 
-function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen }: {
+interface OAuthBindingEntryCompat {
+  id?: string;
+  provider_code?: string;
+  providerCode?: string;
+  provider_subject?: string;
+  providerSubject?: string;
+  provider_username?: string;
+  providerUsername?: string;
+  provider_email?: string;
+  providerEmail?: string;
+}
+
+interface OAuthProviderCompat extends Partial<PublicOAuthProviderBrief> {
+  code?: string;
+  name?: string;
+  provider_name?: string;
+}
+
+interface OAuthIdentitiesSnapshotCompat {
+  providers?: OAuthProviderCompat[];
+  bindings?: OAuthBindingEntryCompat[];
+  has_password?: boolean;
+  hasPassword?: boolean;
+}
+
+interface OAuthBindStartResponseCompat {
+  authorize_url: string;
+  state: string;
+  expires_in_secs?: number;
+}
+
+interface OAuthBindStatusResponseCompat {
+  status: "pending" | "success" | "error" | string;
+  provider?: string | null;
+  error?: string | null;
+}
+
+interface OAuthBindRemoteApiCompat {
+  listMyOAuthIdentities: () => Promise<OAuthIdentitiesSnapshotCompat>;
+  startOAuthBindFlow: (providerCode: string) => Promise<OAuthBindStartResponseCompat>;
+  pollOAuthBindStatus: (state: string) => Promise<OAuthBindStatusResponseCompat>;
+  unbindOAuthIdentity: (providerCode: string) => Promise<unknown>;
+}
+
+function maskOAuthSubject(raw?: string | null): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  if (s.length <= 6) return `${s.slice(0, 2)}***`;
+  return `${s.slice(0, 3)}***${s.slice(-3)}`;
+}
+
+const oauthBindApi = remoteApi as unknown as Partial<OAuthBindRemoteApiCompat>;
+
+function renderOutlineIcon(icon: SettingsOutlineIcon) {
+  const cls = "ku-settings-toc-icon size-3.5 shrink-0";
+  switch (icon) {
+    case "palette":
+      return <Palette className={cls} />;
+    case "sliders":
+      return <SlidersHorizontal className={cls} />;
+    case "keyboard":
+      return <Keyboard className={cls} />;
+    case "eye-off":
+      return <EyeOff className={cls} />;
+    case "activity":
+      return <Activity className={cls} />;
+    case "database":
+      return <Database className={cls} />;
+    case "cloud":
+      return <Cloud className={cls} />;
+    case "route":
+      return <Route className={cls} />;
+    case "network":
+      return <Network className={cls} />;
+    case "lock":
+      return <Lock className={cls} />;
+    case "shield":
+      return <Shield className={cls} />;
+    case "key":
+      return <KeyRound className={cls} />;
+    case "terminal":
+      return <Terminal className={cls} />;
+    case "server":
+      return <Server className={cls} />;
+    case "cpu":
+      return <Cpu className={cls} />;
+    case "refresh":
+      return <RefreshCw className={cls} />;
+    case "info":
+      return <Info className={cls} />;
+    case "history":
+      return <History className={cls} />;
+    case "user":
+      return <UserRound className={cls} />;
+    case "monitor":
+      return <Monitor className={cls} />;
+  }
+}
+
+function SettingsDisclosure({ icon: Icon, title, hint, children, defaultOpen, id, open: controlledOpen, onOpenChange, flashing }: {
   icon: LucideIcon;
   title: string;
   hint: string;
   children: ReactNode;
   defaultOpen?: boolean;
+  id?: string;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  flashing?: boolean;
 }) {
-  const [open, setOpen] = useState(Boolean(defaultOpen));
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(Boolean(defaultOpen));
   const userToggledRef = useRef(false);
   const prevDefaultOpenRef = useRef(Boolean(defaultOpen));
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : uncontrolledOpen;
 
   useEffect(() => {
     const nextDefault = Boolean(defaultOpen);
-    if (!prevDefaultOpenRef.current && nextDefault && !userToggledRef.current) {
-      setOpen(true);
+    if (!isControlled && !prevDefaultOpenRef.current && nextDefault && !userToggledRef.current) {
+      setUncontrolledOpen(true);
     }
     prevDefaultOpenRef.current = nextDefault;
-  }, [defaultOpen]);
+  }, [defaultOpen, isControlled]);
 
-  return <Collapsible open={open} onOpenChange={(next) => {
-    userToggledRef.current = true;
-    setOpen(next);
-  }} className="rounded-xl border border-border">
+  return <Collapsible
+    id={id}
+    data-settings-anchor={id}
+    data-flash={flashing ? "true" : undefined}
+    open={open}
+    onOpenChange={(next) => {
+      userToggledRef.current = true;
+      if (isControlled) {
+        onOpenChange?.(next);
+      } else {
+        setUncontrolledOpen(next);
+      }
+    }}
+    className="rounded-xl border border-border"
+  >
     <CollapsibleTrigger asChild>
       <Button type="button" variant="ghost" className="group h-auto w-full justify-start gap-4 rounded-xl px-5 py-5 text-left whitespace-normal">
         <Icon className="size-5 text-muted-foreground" />
@@ -1166,6 +1316,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [winPrelogin, setWinPrelogin] = useState<WindowsPreloginStatus | null>(null);
   const [winPreloginBusy, setWinPreloginBusy] = useState(false);
   const [winPreloginMsg, setWinPreloginMsg] = useState<string | null>(null);
+  const [linuxPrelogin, setLinuxPrelogin] = useState<LinuxPreloginStatus | null>(null);
+  const [linuxPreloginBusy, setLinuxPreloginBusy] = useState(false);
+  const [linuxPreloginMsg, setLinuxPreloginMsg] = useState<string | null>(null);
   const [vddStatus, setVddStatus] = useState<VirtualDisplayHostStatus | null>(null);
   const [vddBusy, setVddBusy] = useState(false);
   const [vddMsg, setVddMsg] = useState<string | null>(null);
@@ -1176,6 +1329,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const isWinDesktop =
     !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "windows" || flavorInfo?.os_platform === "windows");
+  const isLinuxDesktop =
+    !isNativeMobilePlatform &&
+    (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
 
   useEffect(() => {
@@ -1205,13 +1361,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setWinPrelogin(st))
         .catch(() => {});
     }
+    if (isLinuxDesktop && (activeMenu === "security" || activeMenu === "general")) {
+      void remoteApi
+        .getLinuxPreloginStatus()
+        .then((st) => setLinuxPrelogin(st))
+        .catch(() => {});
+    }
     if ((isWinDesktop || isMacDesktop) && (activeMenu === "security" || activeMenu === "general")) {
       void remoteApi
         .getVirtualDisplayHostStatus()
         .then((st) => setVddStatus(st))
         .catch(() => {});
     }
-  }, [activeMenu, isMobile, isMacDesktop, isWinDesktop]);
+  }, [activeMenu, isMobile, isMacDesktop, isWinDesktop, isLinuxDesktop]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1333,6 +1495,231 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setStagePrefs((prev) => saveStageShortcutPreferences({ ...prev, ...patch }));
   }, []);
 
+  const settingsScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollLockUntilRef = useRef<number>(0);
+  const flashTimerRef = useRef<number | null>(null);
+  const disclosureUserToggledRef = useRef<Record<string, boolean>>({});
+  const [disclosureOpenMap, setDisclosureOpenMap] = useState<Record<string, boolean>>(() => ({
+    "sec-net-private": Boolean(privateCloud?.enabled),
+    "sec-net-relay": !isMobile,
+    "sec-net-proxy": false,
+    "sec-net-qos":
+      connectionRouteMode === "force_relay" ||
+      relayTransportMode === "tcp_ws_only" ||
+      relayDisableDscp,
+    "sec-net-p2p": Boolean(
+      (agentHostStatus?.custom_p2p_port ?? 0) > 0 ||
+        agentHostStatus?.external_wan_host ||
+        agentHostStatus?.enable_local_upnp
+    ),
+  }));
+
+  useEffect(() => {
+    const nextPrivate = Boolean(privateCloud?.enabled);
+    const nextQos =
+      connectionRouteMode === "force_relay" ||
+      relayTransportMode === "tcp_ws_only" ||
+      relayDisableDscp;
+    const nextP2p = Boolean(
+      (agentHostStatus?.custom_p2p_port ?? 0) > 0 ||
+        agentHostStatus?.external_wan_host ||
+        agentHostStatus?.enable_local_upnp
+    );
+    setDisclosureOpenMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      if (!disclosureUserToggledRef.current["sec-net-private"] && nextPrivate && !prev["sec-net-private"]) {
+        next["sec-net-private"] = true;
+        changed = true;
+      }
+      if (!disclosureUserToggledRef.current["sec-net-qos"] && nextQos && !prev["sec-net-qos"]) {
+        next["sec-net-qos"] = true;
+        changed = true;
+      }
+      if (!disclosureUserToggledRef.current["sec-net-p2p"] && nextP2p && !prev["sec-net-p2p"]) {
+        next["sec-net-p2p"] = true;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [
+    privateCloud?.enabled,
+    connectionRouteMode,
+    relayTransportMode,
+    relayDisableDscp,
+    agentHostStatus?.custom_p2p_port,
+    agentHostStatus?.external_wan_host,
+    agentHostStatus?.enable_local_upnp,
+  ]);
+
+  const setDisclosureOpen = useCallback((id: string, next: boolean) => {
+    disclosureUserToggledRef.current[id] = true;
+    setDisclosureOpenMap((prev) => ({ ...prev, [id]: next }));
+  }, []);
+
+  const outlineItems = useMemo(
+    () =>
+      isMobile
+        ? []
+        : buildDesktopSettingsOutline(activeMenu, {
+            isNativeMobilePlatform,
+            isWebRuntime: isWebControllerRuntime(),
+            privateCloudEnabled: Boolean(privateCloud?.enabled),
+            agentSupported: Boolean(agentHostStatus?.supported),
+            hostListening: Boolean(agentHostStatus?.listening),
+            hasTerminalAndMcp: Boolean(
+              props.onUpdateTerminalAndMcpOptions ||
+                !isWebControllerRuntime() ||
+                props.onUpdatePortMappingOptions
+            ),
+            hasMcpGateway: Boolean(mcpGateway),
+            mcpGatewayRunning: Boolean(mcpGateway?.running),
+            signedIn: Boolean(account?.signed_in),
+          }),
+    [
+      isMobile,
+      activeMenu,
+      isNativeMobilePlatform,
+      privateCloud?.enabled,
+      agentHostStatus?.supported,
+      agentHostStatus?.listening,
+      props.onUpdateTerminalAndMcpOptions,
+      mcpGateway,
+      account?.signed_in,
+    ]
+  );
+
+  const [activeOutlineId, setActiveOutlineId] = useState<string | null>(null);
+  const [flashingAnchor, setFlashingAnchor] = useState<string | null>(null);
+  const [showBackToTop, setShowBackToTop] = useState(false);
+
+  const privateNetDisclosureIds = useMemo(
+    () =>
+      getPrivateNetDisclosureIds({
+        isWebRuntime: isWebControllerRuntime(),
+        agentSupported: Boolean(agentHostStatus?.supported),
+      }),
+    [agentHostStatus?.supported]
+  );
+
+  const allPrivateNetExpanded = useMemo(
+    () => privateNetDisclosureIds.every((id) => Boolean(disclosureOpenMap[id])),
+    [privateNetDisclosureIds, disclosureOpenMap]
+  );
+
+  const handleToggleAllPrivateNetDisclosures = useCallback(() => {
+    const nextOpen = !allPrivateNetExpanded;
+    for (const id of privateNetDisclosureIds) {
+      disclosureUserToggledRef.current[id] = true;
+    }
+    setDisclosureOpenMap((prev) => {
+      const next = { ...prev };
+      for (const id of privateNetDisclosureIds) {
+        next[id] = nextOpen;
+      }
+      return next;
+    });
+  }, [allPrivateNetExpanded, privateNetDisclosureIds]);
+
+  const handleScrollToTop = useCallback(() => {
+    scrollLockUntilRef.current = Date.now() + 450;
+    setActiveOutlineId(outlineItems[0]?.id ?? null);
+    settingsScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [outlineItems]);
+
+  useEffect(() => {
+    setShowBackToTop(false);
+  }, [activeMenu]);
+
+  useEffect(() => {
+    setActiveOutlineId((prev) =>
+      prev && outlineItems.some((item) => item.id === prev)
+        ? prev
+        : (outlineItems[0]?.id ?? null)
+    );
+  }, [activeMenu, outlineItems]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const container = settingsScrollRef.current;
+    if (!container || outlineItems.length === 0) return;
+
+    let rafId = 0;
+    const updateActive = () => {
+      rafId = 0;
+      setShowBackToTop(container.scrollTop > 220);
+      if (Date.now() < scrollLockUntilRef.current) return;
+      const cRect = container.getBoundingClientRect();
+      const positions = outlineItems
+        .map((item) => {
+          const el = document.getElementById(item.id);
+          if (!el) return null;
+          return {
+            id: item.id,
+            top: el.getBoundingClientRect().top - cRect.top + container.scrollTop,
+          };
+        })
+        .filter((x): x is { id: string; top: number } => x !== null);
+      const next = resolveActiveOutlineSection(
+        positions,
+        container.scrollTop,
+        container.clientHeight,
+        container.scrollHeight,
+        96
+      );
+      if (next) {
+        setActiveOutlineId((prev) => (prev === next ? prev : next));
+      }
+    };
+
+    const onScroll = () => {
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(updateActive);
+      }
+    };
+
+    updateActive();
+    container.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      container.removeEventListener("scroll", onScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [isMobile, activeMenu, outlineItems, disclosureOpenMap]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleJumpToOutlineItem = useCallback(
+    (item: SettingsOutlineItem) => {
+      if (item.disclosureId) {
+        setDisclosureOpen(item.disclosureId, true);
+      }
+      setActiveOutlineId(item.id);
+      scrollLockUntilRef.current = Date.now() + 520;
+      setFlashingAnchor(item.id);
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+      flashTimerRef.current = window.setTimeout(() => {
+        setFlashingAnchor((prev) => (prev === item.id ? null : prev));
+        flashTimerRef.current = null;
+      }, 1100);
+
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const el = document.getElementById(item.id);
+          el?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      });
+    },
+    [setDisclosureOpen]
+  );
+
   useEffect(() => {
     let cancelled = false;
     remoteApi
@@ -1347,6 +1734,212 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       cancelled = true;
     };
   }, [activeMenu === "about"]);
+
+  const [oauthSnapshot, setOauthSnapshot] = useState<OAuthIdentitiesSnapshotCompat | null>(null);
+  const [oauthLoading, setOauthLoading] = useState(false);
+  const [oauthBusyProvider, setOauthBusyProvider] = useState<string | null>(null);
+  const [confirmUnbindProvider, setConfirmUnbindProvider] = useState<string | null>(null);
+  const [pendingOAuthBind, setPendingOAuthBind] = useState<{
+    providerCode: string;
+    providerName: string;
+    state: string;
+    startedAt: number;
+  } | null>(null);
+  const [oauthFeedback, setOauthFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+  const oauthPollInFlightRef = useRef(false);
+  const oauthCompletedStateRef = useRef("");
+
+  const refreshOAuthIdentities = useCallback(async () => {
+    if (!account?.signed_in || typeof oauthBindApi.listMyOAuthIdentities !== "function") {
+      setOauthSnapshot(null);
+      return;
+    }
+    setOauthLoading(true);
+    try {
+      const snap = await oauthBindApi.listMyOAuthIdentities();
+      setOauthSnapshot(snap ?? null);
+    } catch {
+      // Keep existing snapshot or empty fallback when offline or unavailable.
+    } finally {
+      setOauthLoading(false);
+    }
+  }, [account?.signed_in]);
+
+  useEffect(() => {
+    if (!account?.signed_in) {
+      setOauthSnapshot(null);
+      setPendingOAuthBind(null);
+      setConfirmUnbindProvider(null);
+      setOauthFeedback(null);
+      oauthCompletedStateRef.current = "";
+      return;
+    }
+    if (activeMenu === "account" || isMobile) {
+      void refreshOAuthIdentities();
+    }
+  }, [
+    account?.signed_in,
+    account?.email,
+    account?.cloud_url,
+    activeMenu,
+    isMobile,
+    refreshOAuthIdentities,
+  ]);
+
+  const pendingBindState = pendingOAuthBind?.state ?? "";
+  const pendingBindCode = pendingOAuthBind?.providerCode ?? "";
+  const pendingBindName = pendingOAuthBind?.providerName ?? "";
+  const pendingBindStartedAt = pendingOAuthBind?.startedAt ?? 0;
+
+  useEffect(() => {
+    if (!pendingBindState || !account?.signed_in) return;
+    if (typeof oauthBindApi.pollOAuthBindStatus !== "function") return;
+    let cancelled = false;
+    oauthPollInFlightRef.current = false;
+
+    const finishBindSuccess = () => {
+      if (oauthCompletedStateRef.current === pendingBindState) return;
+      oauthCompletedStateRef.current = pendingBindState;
+      setPendingOAuthBind(null);
+      const msg = t("oauthBind.bindSuccess", { provider: pendingBindName || pendingBindCode });
+      setOauthFeedback({ kind: "success", text: msg });
+      onShowToast?.(msg);
+      void refreshOAuthIdentities();
+    };
+
+    const finishBindError = (rawMsg: string) => {
+      if (oauthCompletedStateRef.current === pendingBindState) return;
+      oauthCompletedStateRef.current = pendingBindState;
+      setPendingOAuthBind(null);
+      const msg = t("oauthBind.bindFailed", { msg: rawMsg });
+      setOauthFeedback({ kind: "error", text: msg });
+      onShowToast?.(msg);
+    };
+
+    const pollNow = () => {
+      if (
+        cancelled ||
+        oauthPollInFlightRef.current ||
+        oauthCompletedStateRef.current === pendingBindState
+      ) {
+        return;
+      }
+      if (pendingBindStartedAt > 0 && Date.now() - pendingBindStartedAt > 180_000) {
+        finishBindError("Timed out");
+        return;
+      }
+      oauthPollInFlightRef.current = true;
+      void oauthBindApi
+        .pollOAuthBindStatus?.(pendingBindState)
+        .then((res) => {
+          if (cancelled || !res) return;
+          if (res.status === "success") {
+            finishBindSuccess();
+          } else if (
+            res.status === "error" ||
+            res.status === "expired" ||
+            res.status === "cancelled"
+          ) {
+            finishBindError((res.error ?? "").trim() || res.status);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          oauthPollInFlightRef.current = false;
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        pollNow();
+      }
+    };
+
+    const timer = window.setInterval(pollNow, 1200);
+    window.addEventListener("focus", pollNow);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    let unlistenWakeup: (() => void) | undefined;
+    void listenHostEvent("app-sso-wakeup", () => {
+      pollNow();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenWakeup = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", pollNow);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unlistenWakeup?.();
+    };
+  }, [
+    account?.signed_in,
+    onShowToast,
+    pendingBindCode,
+    pendingBindName,
+    pendingBindStartedAt,
+    pendingBindState,
+    refreshOAuthIdentities,
+    t,
+  ]);
+
+  const handleStartOAuthBind = useCallback(
+    async (providerCode: string, providerName: string) => {
+      if (typeof oauthBindApi.startOAuthBindFlow !== "function") return;
+      setOauthFeedback(null);
+      setConfirmUnbindProvider(null);
+      oauthCompletedStateRef.current = "";
+      setOauthBusyProvider(providerCode);
+      try {
+        const res = await oauthBindApi.startOAuthBindFlow(providerCode);
+        await remoteApi.openExternalUrl(res.authorize_url);
+        setPendingOAuthBind({
+          providerCode,
+          providerName,
+          state: res.state,
+          startedAt: Date.now(),
+        });
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const msg = t("oauthBind.bindFailed", { msg: raw });
+        setOauthFeedback({ kind: "error", text: msg });
+        onShowToast?.(msg);
+      } finally {
+        setOauthBusyProvider(null);
+      }
+    },
+    [onShowToast, t]
+  );
+
+  const handleConfirmOAuthUnbind = useCallback(
+    async (providerCode: string, providerName: string) => {
+      if (typeof oauthBindApi.unbindOAuthIdentity !== "function") return;
+      setOauthFeedback(null);
+      setConfirmUnbindProvider(null);
+      setOauthBusyProvider(providerCode);
+      try {
+        await oauthBindApi.unbindOAuthIdentity(providerCode);
+        const msg = t("oauthBind.unbindSuccess", { provider: providerName });
+        setOauthFeedback({ kind: "success", text: msg });
+        onShowToast?.(msg);
+        await refreshOAuthIdentities();
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        setOauthFeedback({ kind: "error", text: raw });
+        onShowToast?.(raw);
+      } finally {
+        setOauthBusyProvider(null);
+      }
+    },
+    [onShowToast, refreshOAuthIdentities, t]
+  );
 
   const changelogPreview = useMemo(() => {
     if (remoteChangelogs && remoteChangelogs.length > 0) {
@@ -1595,7 +2188,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     </div>
   );
 
-  const renderDirectEncryptionCard = () => {
+  const renderDirectEncryptionCard = (anchorId?: string) => {
     const activeShort =
       isWebControllerRuntime() || directEncryptionMode === "full"
         ? t("stage.encFullShort")
@@ -1604,6 +2197,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           : t("stage.encWeakShort");
     return (
       <Card
+        id={anchorId}
+        data-settings-anchor={anchorId}
+        data-flash={anchorId && flashingAnchor === anchorId ? "true" : undefined}
         className="overflow-visible p-5 shadow-none"
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
@@ -1635,9 +2231,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {t("relayQoS.relayLockedFullBadge")}
             </span>
           </div>
-        </div>
-        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-          {t("relayQoS.directEncDesc")}
         </div>
 
         {isWebControllerRuntime() ? (
@@ -1832,15 +2425,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         </nav>
       )}
 
-      {/* Right Focused Content Panel */}
+      {/* Focused Content Panel + Desktop Right-Side Section Menu */}
+      <div className={isMobile ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "ku-settings-body"}>
       <div
+        ref={isMobile ? undefined : settingsScrollRef}
         key={activeMenu}
-        className={`kr-scroll${isMobile ? " kr-me-subpage-body" : ""}`}
-        style={{
-          flex: 1,
-          minHeight: 0,
-          padding: isMobile ? "14px 16px 28px" : "22px 28px 32px",
-        }}
+        className={`kr-scroll${isMobile ? " kr-me-subpage-body" : " ku-settings-main"}`}
+        style={
+          isMobile
+            ? {
+                flex: 1,
+                minHeight: 0,
+                padding: "14px 16px 28px",
+              }
+            : undefined
+        }
         onTouchStart={
           isMobile
             ? (e) => {
@@ -1873,18 +2472,28 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         }
       >
         <div
-          style={{
-            maxWidth: isMobile ? 680 : 880,
-            marginInline: isMobile ? undefined : "auto",
-            display: "flex",
-            flexDirection: "column",
-            gap: 14,
-          }}
+          className={isMobile ? undefined : "ku-settings-stream"}
+          style={
+            isMobile
+              ? {
+                  maxWidth: 680,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 14,
+                }
+              : undefined
+          }
         >
           {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
           {activeMenu === "account" && (
             <>
-              <Card className="ku-account-card overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <Card
+                id="sec-account-profile"
+                data-settings-anchor="sec-account-profile"
+                data-flash={flashingAnchor === "sec-account-profile" ? "true" : undefined}
+                className="ku-account-card overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meAccountSection")}</span>
                   <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
@@ -2062,6 +2671,280 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   </>
                 )}
+
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("oauthBind.cardTitle")}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 1 }}>
+                        {t("oauthBind.cardHint")}
+                      </div>
+                    </div>
+                    {account?.signed_in && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        style={{ height: 28, minHeight: 28, padding: "0 8px" }}
+                        disabled={oauthLoading || oauthBusyProvider !== null}
+                        aria-label={t("kuku.myDevicesRefreshBtn")}
+                        onClick={() => void refreshOAuthIdentities()}
+                      >
+                        <RefreshCw size={13} className={oauthLoading ? "animate-spin" : undefined} />
+                      </Button>
+                    )}
+                  </div>
+
+                  {!account?.signed_in ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      {t("oauthBind.signInRequired")}
+                    </div>
+                  ) : (() => {
+                    const bindings = oauthSnapshot?.bindings ?? [];
+                    const rawProviders = oauthSnapshot?.providers ?? [];
+                    const hasPassword = Boolean(
+                      oauthSnapshot?.has_password ?? oauthSnapshot?.hasPassword
+                    );
+                    const bindingByCode = new Map<string, OAuthBindingEntryCompat>();
+                    for (const b of bindings) {
+                      const code = (b.provider_code ?? b.providerCode ?? "").trim().toLowerCase();
+                      if (code && !bindingByCode.has(code)) {
+                        bindingByCode.set(code, b);
+                      }
+                    }
+
+                    const rows: Array<{
+                      code: string;
+                      displayName: string;
+                      iconUrl: string;
+                      binding?: OAuthBindingEntryCompat;
+                    }> = [];
+                    const seenCodes = new Set<string>();
+                    for (const p of rawProviders) {
+                      const code = (p.provider_code ?? p.code ?? "").trim().toLowerCase();
+                      if (!code || seenCodes.has(code)) continue;
+                      seenCodes.add(code);
+                      rows.push({
+                        code,
+                        displayName: (p.display_name ?? p.name ?? p.provider_name ?? code).trim() || code,
+                        iconUrl: (p.icon_url ?? "").trim(),
+                        binding: bindingByCode.get(code),
+                      });
+                    }
+                    for (const [code, b] of bindingByCode.entries()) {
+                      if (seenCodes.has(code)) continue;
+                      seenCodes.add(code);
+                      rows.push({
+                        code,
+                        displayName: code,
+                        iconUrl: "",
+                        binding: b,
+                      });
+                    }
+
+                    const soleAuthLocked = !hasPassword && bindings.length <= 1;
+
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {oauthFeedback && (
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              padding: "6px 9px",
+                              borderRadius: 8,
+                              background:
+                                oauthFeedback.kind === "success"
+                                  ? "rgba(16, 185, 129, 0.12)"
+                                  : "rgba(239, 68, 68, 0.12)",
+                              border: `1px solid ${
+                                oauthFeedback.kind === "success"
+                                  ? "rgba(16, 185, 129, 0.36)"
+                                  : "rgba(239, 68, 68, 0.36)"
+                              }`,
+                              color:
+                                oauthFeedback.kind === "success"
+                                  ? "var(--online-text)"
+                                  : "var(--danger-text, #dc2626)",
+                            }}
+                          >
+                            {oauthFeedback.text}
+                          </div>
+                        )}
+
+                        {rows.length === 0 ? (
+                          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                            {t("oauthBind.empty")}
+                          </div>
+                        ) : (
+                          rows.map((row) => {
+                            const bound = row.binding;
+                            const isPending = pendingOAuthBind?.providerCode === row.code;
+                            const isBusy = oauthBusyProvider === row.code;
+                            const isConfirmingUnbind = confirmUnbindProvider === row.code;
+                            const boundIdent = bound
+                              ? (bound.provider_username ?? bound.providerUsername ?? "").trim() ||
+                                (bound.provider_email ?? bound.providerEmail ?? "").trim() ||
+                                maskOAuthSubject(bound.provider_subject ?? bound.providerSubject)
+                              : "";
+
+                            return (
+                              <div
+                                key={row.code}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  padding: "7px 10px",
+                                  borderRadius: 9,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-subtle)",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                                  <OAuthProviderIcon
+                                    providerCode={row.code}
+                                    displayName={row.displayName}
+                                    iconUrl={row.iconUrl}
+                                    size={16}
+                                  />
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                        {row.displayName}
+                                      </span>
+                                      <span
+                                        className={`kr-status-pill ${bound ? "online" : ""}`}
+                                        style={{ padding: "0 6px", fontSize: 10.5 }}
+                                      >
+                                        {bound ? t("oauthBind.boundTag") : t("oauthBind.unboundTag")}
+                                      </span>
+                                    </div>
+                                    {boundIdent && (
+                                      <div
+                                        style={{
+                                          fontSize: 11,
+                                          color: "var(--text-muted)",
+                                          overflow: "hidden",
+                                          textOverflow: "ellipsis",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        {boundIdent}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {bound ? (
+                                  isConfirmingUnbind ? (
+                                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                      <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                                        {t("oauthBind.unbindConfirm", { provider: row.displayName })}
+                                      </span>
+                                      <Button
+                                        type="button"
+                                        variant="destructive"
+                                        size="sm"
+                                        style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleConfirmOAuthUnbind(row.code, row.displayName)
+                                        }
+                                      >
+                                        {t("oauthBind.unbindBtn")}
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                                        onClick={() => setConfirmUnbindProvider(null)}
+                                      >
+                                        {t("app.cancel")}
+                                      </Button>
+                                    </div>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5, flexShrink: 0 }}
+                                      disabled={
+                                        soleAuthLocked ||
+                                        oauthBusyProvider !== null ||
+                                        pendingOAuthBind !== null
+                                      }
+                                      title={soleAuthLocked ? t("oauthBind.unbindNeedPassword") : undefined}
+                                      onClick={() => setConfirmUnbindProvider(row.code)}
+                                    >
+                                      {t("oauthBind.unbindBtn")}
+                                    </Button>
+                                  )
+                                ) : isPending ? (
+                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                      disabled
+                                    >
+                                      {t("oauthBind.bindingBtn")}
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                                      onClick={() => setPendingOAuthBind(null)}
+                                    >
+                                      {t("app.cancel")}
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5, flexShrink: 0 }}
+                                    disabled={
+                                      isBusy ||
+                                      oauthBusyProvider !== null ||
+                                      pendingOAuthBind !== null
+                                    }
+                                    onClick={() =>
+                                      void handleStartOAuthBind(row.code, row.displayName)
+                                    }
+                                  >
+                                    {t("oauthBind.bindBtn")}
+                                  </Button>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+
+                        {soleAuthLocked && bindings.length > 0 && (
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {t("oauthBind.unbindNeedPassword")}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
               </Card>
 
               {account?.signed_in &&
@@ -2080,7 +2963,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     "KuKu Device";
 
                   return (
-                    <Card className="ku-signed-devices overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <Card
+                      id="sec-account-devices"
+                      data-settings-anchor="sec-account-devices"
+                      data-flash={flashingAnchor === "sec-account-devices" ? "true" : undefined}
+                      className="ku-signed-devices overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                    >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.myDevicesCardTitle")}</span>
                         {onRefreshMyDevices && (
@@ -2093,9 +2982,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {t("kuku.myDevicesRefreshBtn")}
                           </Button>
                         )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                        {t("kuku.myDevicesSubtitle")}
                       </div>
 
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -2247,14 +3133,31 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </Card>
                   );
                 })()}
-              <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
+              {isWebControllerRuntime() && (
+                <div
+                  id="sec-account-web-state"
+                  data-settings-anchor="sec-account-web-state"
+                  data-flash={flashingAnchor === "sec-account-web-state" ? "true" : undefined}
+                >
+                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
+                </div>
+              )}
             </>
           )}
 
           {/* ================= 2. PRIVATE CLOUD & NETWORK RELAY ================= */}
           {activeMenu === "private_net" && (
             <>
-              <SettingsDisclosure icon={Cloud} title={t("desk.privateHead")} hint={t("desk.privateIntro")} defaultOpen={Boolean(privateCloud?.enabled)}>
+              <SettingsDisclosure
+                id="sec-net-private"
+                icon={Cloud}
+                title={t("desk.privateHead")}
+                hint={t("desk.privateIntro")}
+                defaultOpen={Boolean(privateCloud?.enabled)}
+                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-private"])}
+                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-private", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-private"}
+              >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
@@ -2413,7 +3316,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
               </SettingsDisclosure>
 
-              <SettingsDisclosure icon={Route} title={t("desk.nodeHead")} hint={t("desk.nodeIntro")}>
+              <SettingsDisclosure
+                id="sec-net-relay"
+                icon={Route}
+                title={t("desk.nodeHead")}
+                hint={t("desk.nodeIntro")}
+                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-relay"])}
+                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-relay", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-relay"}
+              >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
@@ -3155,7 +4066,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </SettingsDisclosure>
 
               {/* Network Proxy Settings Card */}
-              <SettingsDisclosure icon={Network} title={t("desk.proxyHead")} hint={t("desk.proxyIntro")}>
+              <SettingsDisclosure
+                id="sec-net-proxy"
+                icon={Network}
+                title={t("desk.proxyHead")}
+                hint={t("desk.proxyIntro")}
+                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-proxy"])}
+                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-proxy", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-proxy"}
+              >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
@@ -3631,10 +4550,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </SettingsDisclosure>
 
               {/* LAN & P2P Direct Encryption Card (always expanded) */}
-              {renderDirectEncryptionCard()}
+              {renderDirectEncryptionCard("sec-net-encryption")}
 
               {/* Connection Route & Anti-Carrier QoS Card */}
               <SettingsDisclosure
+                id="sec-net-qos"
                 icon={Route}
                 title={t("relayQoS.disclosureTitle")}
                 hint={t("relayQoS.disclosureHint")}
@@ -3643,15 +4563,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   relayTransportMode === "tcp_ws_only" ||
                   relayDisableDscp
                 }
+                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-qos"])}
+                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-qos", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-qos"}
               >
                 <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("relayQoS.routeModeTitle")}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
-                      {t("relayQoS.routeModeDesc")}
-                    </div>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("relayQoS.routeModeTitle")}
                   </div>
                   <div
                     style={{
@@ -3707,9 +4625,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   <div style={{ paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
                     <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
                       {t("relayQoS.transportTitle")}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45, marginTop: 2 }}>
-                      {t("relayQoS.transportDesc")}
                     </div>
                   </div>
                   <div
@@ -3795,6 +4710,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {/* Custom Bidirectional P2P Port & Manual Forwarding Card */}
               {!isWebControllerRuntime() && agentHostStatus?.supported && (
                 <SettingsDisclosure
+                  id="sec-net-p2p"
                   icon={Network}
                   title={t("p2pPort.disclosureTitle")}
                   hint={t("p2pPort.disclosureHint")}
@@ -3803,6 +4719,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       agentHostStatus.external_wan_host ||
                       agentHostStatus.enable_local_upnp
                   )}
+                  open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-p2p"])}
+                  onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-p2p", next)}
+                  flashing={!isMobile && flashingAnchor === "sec-net-p2p"}
                 >
                   <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 11 }}>
                     <div
@@ -4018,13 +4937,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               )}
 
               {/* Controller-side privacy defaults applied to remote hosts this client controls */}
-              <Card className="overflow-visible p-5 shadow-none" style={{ gap: 15 }}>
-                <div>
-                  <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                    {t("stage.privacyDefaultsDesc")}
-                  </div>
-                </div>
+              <Card
+                id="sec-sec-privacy"
+                data-settings-anchor="sec-sec-privacy"
+                data-flash={flashingAnchor === "sec-sec-privacy" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ gap: 15 }}
+              >
+                <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
                 <label
                   style={{
                     display: "flex",
@@ -4079,7 +4999,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
 
               {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
-              {renderDirectEncryptionCard()}
+              {renderDirectEncryptionCard("sec-sec-encryption")}
 
               {agentHostStatus?.supported &&
                 (() => {
@@ -4111,7 +5031,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
 
                   return (
+                    <>
                     <Card
+                      id="sec-sec-host-shield"
+                      data-settings-anchor="sec-sec-host-shield"
+                      data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
                       className="overflow-visible p-5 shadow-none"
                       style={{
                         display: "flex",
@@ -4368,6 +5292,126 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
+                      {desktopPermissions?.platform === "linux" &&
+                        (!screenGranted ||
+                          !inputGranted ||
+                          desktopPermissions.session_type === "wayland" ||
+                          Boolean(desktopPermissions.wayland_restore_token_saved) ||
+                          Boolean(desktopPermissions.permission_hint)) && (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                              padding: "10px 12px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, color: "var(--text-strong)" }}>
+                                {t("agentShield.linuxPermGuideTitle", {
+                                  session:
+                                    desktopPermissions.session_type === "wayland"
+                                      ? "Wayland"
+                                      : desktopPermissions.session_type === "x11"
+                                      ? "X11"
+                                      : desktopPermissions.session_type || "Linux",
+                                })}
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {desktopPermissions.capture_backend && (
+                                  <span
+                                    className={`kr-status-pill ${
+                                      desktopPermissions.capture_backend !== "none" ? "online" : ""
+                                    }`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {desktopPermissions.capture_backend}
+                                  </span>
+                                )}
+                                {desktopPermissions.input_backend && (
+                                  <span
+                                    className={`kr-status-pill ${
+                                      desktopPermissions.input_backend !== "none" ? "online" : ""
+                                    }`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {desktopPermissions.input_backend}
+                                  </span>
+                                )}
+                                {desktopPermissions.session_type === "wayland" && (
+                                  <span
+                                    className={`kr-status-pill ${
+                                      desktopPermissions.wayland_restore_token_saved ? "online" : ""
+                                    }`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {desktopPermissions.wayland_restore_token_saved
+                                      ? t("agentShield.linuxWaylandTokenSaved")
+                                      : t("agentShield.linuxWaylandTokenMissing")}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {desktopPermissions.permission_hint && (
+                              <div>{desktopPermissions.permission_hint}</div>
+                            )}
+                            {!screenGranted && (
+                              <div>
+                                {desktopPermissions.session_type === "wayland"
+                                  ? t("agentShield.linuxWaylandScreenUnsupportedDesc")
+                                  : t("agentShield.linuxX11ScreenMissingDesc")}
+                              </div>
+                            )}
+                            {!inputGranted && (
+                              <div>{t("agentShield.linuxInputMissingDesc")}</div>
+                            )}
+                            {(desktopPermissions.session_type === "wayland" ||
+                              Boolean(desktopPermissions.wayland_restore_token_saved)) && (
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => {
+                                    void remoteApi
+                                      .resetLinuxWaylandPortalToken()
+                                      .then((perms) => {
+                                        onRefreshAgentStatus();
+                                        onShowToast?.(t("agentShield.linuxWaylandPortalResetToast"));
+                                        void perms;
+                                      })
+                                      .catch((err: unknown) => onShowToast?.(String(err)));
+                                  }}
+                                >
+                                  {t("agentShield.linuxWaylandPortalResetBtn")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={onRequestCapturePerm}
+                                >
+                                  {t("agentShield.linuxWaylandPortalReauthBtn")}
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                       {desktopPermissions?.platform === "windows" && (
                         <div
                           style={{
@@ -4524,6 +5568,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                         </div>
                       )}
+                    </Card>
+
+                    <Card
+                      id="sec-sec-auth-policy"
+                      data-settings-anchor="sec-sec-auth-policy"
+                      data-flash={flashingAnchor === "sec-sec-auth-policy" ? "true" : undefined}
+                      className="overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                    >
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("desk.secAuthPolicy")}
+                      </div>
 
                       {/* Unified Coexisting Auth Policy Banner + Independent Dynamic Code & Custom Password Cards */}
                       <div
@@ -4926,20 +5982,25 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                         )}
                       </div>
+                    </Card>
 
-                      {!isMobile && props.onUpdateTerminalAndMcpOptions && (
-                        <div
-                          style={{
-                            borderTop: "1px solid var(--border-subtle)",
-                            paddingTop: 9,
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 8,
-                          }}
+                      {!isMobile &&
+                        (props.onUpdateTerminalAndMcpOptions ||
+                          !isWebControllerRuntime() ||
+                          props.onUpdatePortMappingOptions) && (
+                        <Card
+                          id="sec-sec-terminal-mcp"
+                          data-settings-anchor="sec-sec-terminal-mcp"
+                          data-flash={flashingAnchor === "sec-sec-terminal-mcp" ? "true" : undefined}
+                          className="overflow-visible p-5 shadow-none"
+                          style={{ display: "flex", flexDirection: "column", gap: 12 }}
                         >
-                          <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
                             {t("mcpHost.sectionTitle")}
                           </div>
+
+                          {props.onUpdateTerminalAndMcpOptions && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
 
                           <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
                             <label style={desktopToggleTileStyle}>
@@ -5071,10 +6132,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </label>
                             </div>
                           )}
-                        </div>
-                      )}
+                          </div>
+                          )}
 
-                      {!isMobile && !isWebControllerRuntime() && agentHostStatus.supported && (
+                      {!isWebControllerRuntime() && agentHostStatus.supported && (
                         <HostWolConfigCard
                           agentHostStatus={agentHostStatus}
                           onRefreshAgentStatus={onRefreshAgentStatus}
@@ -5083,7 +6144,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       )}
 
-                      {!isMobile && props.onUpdatePortMappingOptions && (
+                      {props.onUpdatePortMappingOptions && (
                         <div
                           style={{
                             borderTop: "1px solid var(--border-subtle)",
@@ -5200,17 +6261,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                         </div>
                       )}
+                        </Card>
+                      )}
 
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: 9,
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                        }}
+                      <Card
+                        id="sec-sec-persistence"
+                        data-settings-anchor="sec-sec-persistence"
+                        data-flash={flashingAnchor === "sec-sec-persistence" ? "true" : undefined}
+                        className="overflow-visible p-5 shadow-none"
+                        style={{ display: "flex", flexDirection: "column", gap: 12 }}
                       >
-                        <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
                           {t("kuku.hostPersistenceSection")}
                         </div>
 
@@ -5701,6 +6762,214 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </div>
                             )}
 
+                            {isLinuxDesktop && linuxPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.linuxPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${
+                                      linuxPrelogin.service_installed && linuxPrelogin.service_running
+                                        ? "online"
+                                        : ""
+                                    }`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {linuxPrelogin.service_installed
+                                      ? linuxPrelogin.service_running
+                                        ? t("kuku.linuxPreLoginInstalled")
+                                        : t("kuku.linuxPreLoginStopped")
+                                      : t("kuku.linuxPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.linuxPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 11 }}>
+                                  {linuxPrelogin.active_display_manager && (
+                                    <span className="kr-status-pill" style={{ fontSize: 10.5 }}>
+                                      DM: {linuxPrelogin.active_display_manager}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.drm_capable ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    DRM CRTC: {linuxPrelogin.active_crtc_count}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.uinput_ready ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    uinput: {linuxPrelogin.uinput_ready ? "OK" : "N/A"}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.helper_connected ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    Helper: {linuxPrelogin.helper_connected ? "Connected" : "Idle"}
+                                  </span>
+                                </div>
+                                {linuxPrelogin.is_appimage && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--status-warning, #f59e0b)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.linuxPreLoginAppImageWarning")}
+                                  </div>
+                                )}
+                                {linuxPrelogin.nvidia_modeset_ok === false && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--status-warning, #f59e0b)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.linuxDrmNvidiaWarning")}
+                                  </div>
+                                )}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 10,
+                                    padding: "6px 0",
+                                  }}
+                                >
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                      {t("kuku.linuxPreferDrmTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                                      {t(
+                                        linuxPrelogin.service_installed
+                                          ? "kuku.linuxPreferDrmDesc"
+                                          : "kuku.linuxPreferDrmRequiresService"
+                                      )}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={linuxPrelogin.prefer_drm_capture}
+                                    disabled={linuxPreloginBusy || !linuxPrelogin.service_installed}
+                                    onCheckedChange={(checked) => {
+                                      setLinuxPreloginBusy(true);
+                                      setLinuxPreloginMsg(null);
+                                      void remoteApi
+                                        .setLinuxPreferDrmCapture(checked)
+                                        .then((st) => {
+                                          setLinuxPrelogin(st);
+                                          setLinuxPreloginMsg(t("kuku.linuxPreferDrmUpdatedToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setLinuxPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setLinuxPreloginBusy(false));
+                                    }}
+                                  />
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={linuxPreloginBusy || Boolean(linuxPrelogin.is_appimage)}
+                                    onClick={() => {
+                                      setLinuxPreloginBusy(true);
+                                      setLinuxPreloginMsg(null);
+                                      void remoteApi
+                                        .installLinuxPreloginService()
+                                        .then((st) => {
+                                          setLinuxPrelogin(st);
+                                          setLinuxPreloginMsg(t("kuku.linuxPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setLinuxPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setLinuxPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.linuxPreLoginInstallBtn")}
+                                  </Button>
+                                  {linuxPrelogin.service_installed && (
+                                    <Button
+                                      type="button"
+                                      variant="outline" size="sm"
+                                      disabled={linuxPreloginBusy}
+                                      onClick={() => {
+                                        setLinuxPreloginBusy(true);
+                                        setLinuxPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallLinuxPreloginService()
+                                          .then((st) => {
+                                            setLinuxPrelogin(st);
+                                            setLinuxPreloginMsg(t("kuku.linuxPreLoginRemovedToast"));
+                                            onRefreshAgentStatus();
+                                          })
+                                          .catch((err: unknown) => {
+                                            setLinuxPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setLinuxPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.linuxPreLoginRemoveBtn")}
+                                    </Button>
+                                  )}
+                                </div>
+                                {linuxPrelogin.detail && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {linuxPrelogin.detail}
+                                  </div>
+                                )}
+                                {linuxPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {linuxPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
                             {(isWinDesktop || isMacDesktop) && vddStatus?.supported && (
                               <div
                                 style={{
@@ -5992,13 +7261,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               )}
                           </>
                         )}
-                      </div>
                     </Card>
+                    </>
                   );
                 })()}
 
               {!isMobile && mcpGateway && (
-                <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <Card
+                  id="sec-sec-mcp-gateway"
+                  data-settings-anchor="sec-sec-mcp-gateway"
+                  data-flash={flashingAnchor === "sec-sec-mcp-gateway" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>
                       {t("mcpHost.gatewayCardTitle")}
@@ -6226,7 +7501,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 4. GENERAL & APPEARANCE ================= */}
           {activeMenu === "general" && (
             <>
-            <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <Card
+              id="sec-general-appearance"
+              data-settings-anchor="sec-general-appearance"
+              data-flash={flashingAnchor === "sec-general-appearance" ? "true" : undefined}
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
               <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
               {onSaveDeviceName && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -6296,53 +7577,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               )}
             </Card>
-            <Card className="overflow-visible p-5 shadow-none" style={{ gap: 15 }}>
-              <h3 className="text-sm font-semibold">{t("desk.sessions")}</h3>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap",
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700 }}>
-                    {t("kuku.dynNetTitle")}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
-                    {dynNetProfile
-                      ? t("kuku.dynNetDescActive", {
-                          rev: dynNetProfile.revision,
-                          label: dynNetProfile.profile_label,
-                          lanMbps: Math.round(dynNetProfile.lan_auto_bitrate_kbps / 1000),
-                          wanMbps: (dynNetProfile.wan_p2p_auto_bitrate_kbps / 1000).toFixed(1),
-                        })
-                      : t("kuku.dynNetDescFallback")}
-                  </div>
-                </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={syncingNetProfile}
-                    onClick={() => void handleSyncDynamicNetworkProfile()}
-                  >
-                    {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                  </Button>
-                </div>
 
-                <div
-                  style={{
-                    marginTop: 4,
-                    paddingTop: 14,
-                    borderTop: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 11,
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("stage.sessionBgPrefsTitle")}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.sessionBgPrefsDesc")}
-                    </div>
+            <Card
+              id="sec-general-session"
+              data-settings-anchor="sec-general-session"
+              data-flash={flashingAnchor === "sec-general-session" ? "true" : undefined}
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+                  <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("stage.sessionBgPrefsTitle")}
                   </div>
 
                   <label
@@ -6643,6 +7887,64 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   })()}
 
                   {(() => {
+                    const currentLongPress = stagePrefs.mobileLongPressAction ?? "right_click";
+                    const longPressOpts: Array<{ mode: "right_click" | "drag"; label: string }> = [
+                      { mode: "right_click", label: t("kuku.longPressRightClick") },
+                      { mode: "drag", label: t("kuku.longPressDrag") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.longPressActionTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.longPressActionDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("kuku.longPressActionTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {longPressOpts.map((opt) => {
+                            const active = currentLongPress === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    mobileLongPressAction: opt.mode,
+                                  });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(() => {
                     const currentImeBarStyle =
                       stagePrefs.mobileImeShortcutBarStyle ?? "standard";
                     const imeStyleOptions = [
@@ -6931,26 +8233,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
-                </div>
+                </Card>
 
                 {!isNativeMobilePlatform && (
-                <div
-                  style={{
-                    marginTop: 4,
-                    paddingTop: 14,
-                    borderTop: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 11,
-                  }}
+                <Card
+                  id="sec-general-shortcuts"
+                  data-settings-anchor="sec-general-shortcuts"
+                  data-flash={flashingAnchor === "sec-general-shortcuts" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
                 >
-                  <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("stage.shortcutPrefsTitle")}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.shortcutPrefsDesc")}
-                    </div>
+                  <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("stage.shortcutPrefsTitle")}
                   </div>
 
                   <div
@@ -6964,13 +8258,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefMacWinKeymapTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 1, lineHeight: 1.4 }}>
-                        {t("stage.prefMacWinKeymapDesc")}
-                      </div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.prefMacWinKeymapTitle")}
                     </div>
                     <div
                       style={{
@@ -7149,18 +8438,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
                     />
                   </label>
+                </Card>
+                )}
 
-                  {!isWebControllerRuntime() && (
-                    <div
-                      style={{
-                        marginTop: 4,
-                        paddingTop: 14,
-                        borderTop: "1px solid var(--border-subtle)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                      }}
-                    >
+                {!isNativeMobilePlatform && !isWebControllerRuntime() && (
+                  <Card
+                    id="sec-general-bosskey"
+                    data-settings-anchor="sec-general-bosskey"
+                    data-flash={flashingAnchor === "sec-general-bosskey" ? "true" : undefined}
+                    className="overflow-visible p-5 shadow-none"
+                    style={{ display: "flex", flexDirection: "column", gap: 11 }}
+                  >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                           <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
@@ -7316,26 +8604,77 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           />
                         </label>
                       </div>
-                    </div>
+                    </Card>
                   )}
+
+              <Card
+                id="sec-general-network-profile"
+                data-settings-anchor="sec-general-network-profile"
+                data-flash={flashingAnchor === "sec-general-network-profile" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("kuku.dynNetTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.45 }}>
+                      {dynNetProfile
+                        ? t("kuku.dynNetDescActive", {
+                            rev: dynNetProfile.revision,
+                            label: dynNetProfile.profile_label,
+                            lanMbps: Math.round(dynNetProfile.lan_auto_bitrate_kbps / 1000),
+                            wanMbps: (dynNetProfile.wan_p2p_auto_bitrate_kbps / 1000).toFixed(1),
+                          })
+                        : t("kuku.dynNetDescFallback")}
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={syncingNetProfile}
+                    onClick={() => void handleSyncDynamicNetworkProfile()}
+                  >
+                    {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
+                  </Button>
+                </div>
+              </Card>
+
+              {isWebControllerRuntime() && (
+                <div
+                  id="sec-general-web-state"
+                  data-settings-anchor="sec-general-web-state"
+                  data-flash={flashingAnchor === "sec-general-web-state" ? "true" : undefined}
+                >
+                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
               )}
-              <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
-            </Card>
             </>
           )}
 
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
-              <AppUpdateCard
-                currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
-                language={language}
-                t={t}
-                hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
-              />
+              <div
+                id="sec-about-update"
+                data-settings-anchor="sec-about-update"
+                data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
+              >
+                <AppUpdateCard
+                  currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                  language={language}
+                  t={t}
+                  hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
+                />
+              </div>
 
-              <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <Card
+                id="sec-about-app"
+                data-settings-anchor="sec-about-app"
+                data-flash={flashingAnchor === "sec-about-app" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
                 <div
                   style={{
                     display: "flex",
@@ -7391,7 +8730,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
 
-              <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <Card
+                id="sec-about-changelog"
+                data-settings-anchor="sec-about-changelog"
+                data-flash={flashingAnchor === "sec-about-changelog" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
                 <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
                 {changelogPreview.map((cl) => (
                   <div
@@ -7428,6 +8773,70 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
         </div>
+      </div>
+
+      {!isMobile && outlineItems.length > 0 && (
+        <aside className="ku-settings-toc" aria-label={t("desk.settingsOutline")}>
+          <div className="ku-settings-toc-head">
+            <span>{t("desk.settingsOutline")}</span>
+            <span className="truncate font-normal text-muted-foreground/80">
+              {navLabels[activeMenu]}
+            </span>
+          </div>
+          <nav className="ku-settings-toc-list" aria-label={t("desk.settingsOutline")}>
+            {outlineItems.map((item) => {
+              const active = activeOutlineId === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="ku-settings-toc-item"
+                  aria-current={active ? "location" : undefined}
+                  onClick={() => handleJumpToOutlineItem(item)}
+                >
+                  {renderOutlineIcon(item.icon)}
+                  <span className="min-w-0 flex-1 truncate">{t(item.labelKey)}</span>
+                  {item.badgeTone === "online" && (
+                    <span className="ku-settings-toc-dot" aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+          {(activeMenu === "private_net" || showBackToTop) && (
+            <div className="ku-settings-toc-foot">
+              {activeMenu === "private_net" && (
+                <button
+                  type="button"
+                  className="ku-settings-toc-action"
+                  onClick={handleToggleAllPrivateNetDisclosures}
+                >
+                  {allPrivateNetExpanded ? (
+                    <ChevronsDownUp className="size-3.5 shrink-0" />
+                  ) : (
+                    <ChevronsUpDown className="size-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {allPrivateNetExpanded
+                      ? t("desk.settingsCollapseAll")
+                      : t("desk.settingsExpandAll")}
+                  </span>
+                </button>
+              )}
+              {showBackToTop && (
+                <button
+                  type="button"
+                  className="ku-settings-toc-action"
+                  onClick={handleScrollToTop}
+                >
+                  <ArrowUp className="size-3.5 shrink-0" />
+                  <span>{t("desk.settingsBackToTop")}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </aside>
+      )}
       </div>
 
       <AddSelfHostedRelayModal

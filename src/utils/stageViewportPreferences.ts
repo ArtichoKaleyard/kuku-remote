@@ -20,6 +20,8 @@ export type MobileImeShortcutBarStyle = "standard" | "termux";
 
 export type MobilePcKeyboardLayout = "classic_2page" | "full_pc";
 
+export type MobileLongPressAction = "right_click" | "drag";
+
 export type MobileStageOrientationMode = "auto_landscape" | "always_landscape" | "keep_portrait";
 
 export type StageTopBarMode = "auto" | "pinned" | "auto_hide" | "locked_hidden";
@@ -71,6 +73,8 @@ export interface StageShortcutPreferences {
   mobileImeShortcutBarStyle: MobileImeShortcutBarStyle;
   /** Virtual PC keyboard layout in the mobile keyboard dock (`"classic_2page"` vs single-screen `"full_pc"` ANSI layout). */
   mobilePcKeyboardLayout: MobilePcKeyboardLayout;
+  /** Single-finger long-press action on mobile remote desktop (`"right_click"` default with double-tap-and-drag, or `"drag"` to hold left button). */
+  mobileLongPressAction: MobileLongPressAction;
   /** Default screen orientation behavior when entering a remote control session on a mobile device. */
   mobileDefaultOrientation: MobileStageOrientationMode;
   /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
@@ -103,6 +107,14 @@ export interface StageShortcutPreferences {
   defaultPrivacyBlackoutOnConnect: boolean;
   /** Default to locking the remote host screen when disconnecting a remote session (`false` default). */
   defaultLockHostOnDisconnect: boolean;
+  /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
+  mobileEdgeShortcutsVisible: boolean;
+  /** Auto-hide the floating mobile quick-action bar after 4s of inactivity (`false` default). */
+  mobileAutoHideToolbar: boolean;
+  /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
+  mobileShowMicInQuickBar: boolean;
+  /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
+  mobileAutoVddOnAspectMismatch: boolean;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -124,6 +136,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileImeShortcutBarMode: "landscape_auto",
   mobileImeShortcutBarStyle: "standard",
   mobilePcKeyboardLayout: "classic_2page",
+  mobileLongPressAction: "right_click",
   mobileDefaultOrientation: "keep_portrait",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
@@ -137,6 +150,10 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   clipboardFilePromptEnabled: true,
   defaultPrivacyBlackoutOnConnect: false,
   defaultLockHostOnDisconnect: false,
+  mobileEdgeShortcutsVisible: true,
+  mobileAutoHideToolbar: false,
+  mobileShowMicInQuickBar: false,
+  mobileAutoVddOnAspectMismatch: false,
 };
 
 function getStorageSafe(): Storage | null {
@@ -187,6 +204,16 @@ export function normalizeMobilePcKeyboardLayout(
   fallback: MobilePcKeyboardLayout = DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
 ): MobilePcKeyboardLayout {
   if (val === "classic_2page" || val === "full_pc") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeMobileLongPressAction(
+  val: unknown,
+  fallback: MobileLongPressAction = DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
+): MobileLongPressAction {
+  if (val === "right_click" || val === "drag") {
     return val;
   }
   return fallback;
@@ -475,6 +502,10 @@ function normalizeStageShortcutPreferences(
       parsed.mobilePcKeyboardLayout,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobilePcKeyboardLayout
     ),
+    mobileLongPressAction: normalizeMobileLongPressAction(
+      parsed.mobileLongPressAction,
+      DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
+    ),
     mobileDefaultOrientation: normalizeMobileStageOrientationMode(
       parsed.mobileDefaultOrientation,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
@@ -533,6 +564,22 @@ function normalizeStageShortcutPreferences(
       typeof parsed.defaultLockHostOnDisconnect === "boolean"
         ? parsed.defaultLockHostOnDisconnect
         : DEFAULT_STAGE_SHORTCUT_PREFS.defaultLockHostOnDisconnect,
+    mobileEdgeShortcutsVisible:
+      typeof parsed.mobileEdgeShortcutsVisible === "boolean"
+        ? parsed.mobileEdgeShortcutsVisible
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeShortcutsVisible,
+    mobileAutoHideToolbar:
+      typeof parsed.mobileAutoHideToolbar === "boolean"
+        ? parsed.mobileAutoHideToolbar
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoHideToolbar,
+    mobileShowMicInQuickBar:
+      typeof parsed.mobileShowMicInQuickBar === "boolean"
+        ? parsed.mobileShowMicInQuickBar
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileShowMicInQuickBar,
+    mobileAutoVddOnAspectMismatch:
+      typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
+        ? parsed.mobileAutoVddOnAspectMismatch
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
   };
 }
 
@@ -603,6 +650,13 @@ export function saveStageShortcutPreferences(
             current.mobilePcKeyboardLayout
           )
         : current.mobilePcKeyboardLayout,
+    mobileLongPressAction:
+      patch.mobileLongPressAction !== undefined
+        ? normalizeMobileLongPressAction(
+            patch.mobileLongPressAction,
+            current.mobileLongPressAction
+          )
+        : current.mobileLongPressAction,
     mobileDefaultOrientation:
       patch.mobileDefaultOrientation !== undefined
         ? normalizeMobileStageOrientationMode(
@@ -674,6 +728,22 @@ export function saveStageShortcutPreferences(
       patch.defaultLockHostOnDisconnect !== undefined
         ? Boolean(patch.defaultLockHostOnDisconnect)
         : current.defaultLockHostOnDisconnect,
+    mobileEdgeShortcutsVisible:
+      patch.mobileEdgeShortcutsVisible !== undefined
+        ? Boolean(patch.mobileEdgeShortcutsVisible)
+        : current.mobileEdgeShortcutsVisible,
+    mobileAutoHideToolbar:
+      patch.mobileAutoHideToolbar !== undefined
+        ? Boolean(patch.mobileAutoHideToolbar)
+        : current.mobileAutoHideToolbar,
+    mobileShowMicInQuickBar:
+      patch.mobileShowMicInQuickBar !== undefined
+        ? Boolean(patch.mobileShowMicInQuickBar)
+        : current.mobileShowMicInQuickBar,
+    mobileAutoVddOnAspectMismatch:
+      patch.mobileAutoVddOnAspectMismatch !== undefined
+        ? Boolean(patch.mobileAutoVddOnAspectMismatch)
+        : current.mobileAutoVddOnAspectMismatch,
   };
   const storage = getStorageSafe();
   if (storage) {
@@ -693,6 +763,46 @@ export function resolveEffectiveEscDoubleTapMs(prefs: StageShortcutPreferences):
   return prefs.customIntervalAdjusted ? prefs.doubleTapIntervalMs : 250;
 }
 
+export function loadMobileEdgeShortcutsVisible(): boolean {
+  return loadStageShortcutPreferences().mobileEdgeShortcutsVisible;
+}
+
+export function saveMobileEdgeShortcutsVisible(visible: boolean): boolean {
+  const next = Boolean(visible);
+  saveStageShortcutPreferences({ mobileEdgeShortcutsVisible: next });
+  return next;
+}
+
+export function loadMobileAutoHideToolbar(): boolean {
+  return loadStageShortcutPreferences().mobileAutoHideToolbar;
+}
+
+export function saveMobileAutoHideToolbar(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileAutoHideToolbar: next });
+  return next;
+}
+
+export function loadMobileShowMicInQuickBar(): boolean {
+  return loadStageShortcutPreferences().mobileShowMicInQuickBar;
+}
+
+export function saveMobileShowMicInQuickBar(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileShowMicInQuickBar: next });
+  return next;
+}
+
+export function loadMobileAutoVddOnAspectMismatch(): boolean {
+  return loadStageShortcutPreferences().mobileAutoVddOnAspectMismatch;
+}
+
+export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  saveStageShortcutPreferences({ mobileAutoVddOnAspectMismatch: next });
+  return next;
+}
+
 // ---- Persisted Stage Scale Mode & Stream Quality Preferences (`globalDefault` + `byHost` LRU) ----
 
 export interface StageDisplayPreferences {
@@ -701,6 +811,7 @@ export interface StageDisplayPreferences {
   qualityPreset: StreamQualityPreset;
   userStreamFps: number | null;
   customBitrateMbps: number | null;
+  preferYuv444: boolean;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -722,6 +833,7 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   qualityPreset: "auto",
   userStreamFps: null,
   customBitrateMbps: null,
+  preferYuv444: false,
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
@@ -742,7 +854,13 @@ export function normalizeStageScaleMode(
   val: unknown,
   fallback: StageScaleMode = DEFAULT_STAGE_DISPLAY_PREFS.scaleMode
 ): StageScaleMode {
-  if (val === "adaptive" || val === "actual_1_1" || val === "stretch" || val === "custom") {
+  if (
+    val === "adaptive" ||
+    val === "cover" ||
+    val === "actual_1_1" ||
+    val === "stretch" ||
+    val === "custom"
+  ) {
     return val;
   }
   return fallback;
@@ -796,6 +914,8 @@ function normalizeStageDisplayPrefsRecord(
       "customBitrateMbps" in raw
         ? normalizeCustomBitrateMbps(raw.customBitrateMbps, fallback.customBitrateMbps)
         : fallback.customBitrateMbps,
+    preferYuv444:
+      typeof raw.preferYuv444 === "boolean" ? raw.preferYuv444 : fallback.preferYuv444,
   };
 }
 
@@ -861,6 +981,7 @@ export function resolveInitialStageDisplayPrefs(
       qualityPreset: entry.qualityPreset,
       userStreamFps: entry.userStreamFps,
       customBitrateMbps: entry.customBitrateMbps,
+      preferYuv444: entry.preferYuv444,
     };
   }
   return { ...store.globalDefault };
@@ -870,6 +991,16 @@ export function loadStageDisplayPreferences(
   hostId?: string | null
 ): StageDisplayPreferences {
   return resolveInitialStageDisplayPrefs(hostId);
+}
+
+export function loadPreferYuv444(hostId?: string | null): boolean {
+  return resolveInitialStageDisplayPrefs(hostId).preferYuv444;
+}
+
+export function savePreferYuv444(enabled: boolean, hostId?: string | null): boolean {
+  const next = Boolean(enabled);
+  saveStageDisplayPreferences(hostId, { preferYuv444: next });
+  return next;
 }
 
 export function saveStageDisplayPreferences(

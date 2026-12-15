@@ -154,6 +154,9 @@ export interface DesktopStageBarProps {
   targetFps: number;
   fpsAuto?: boolean;
   customBitrateMbps: number | null;
+  preferYuv444?: boolean;
+  liveYuv444?: boolean;
+  onTogglePreferYuv444?: () => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -422,6 +425,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     targetFps,
     fpsAuto = true,
     customBitrateMbps,
+    preferYuv444 = false,
+    liveYuv444 = false,
+    onTogglePreferYuv444,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
@@ -925,11 +931,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           saveDisplaySystemScale(
             activeHost.host_id,
             activeTarget.id,
-            appliedPct,
+            pct,
             true,
             isVirtualTarget
           );
-          onShowToast?.(t("stage.systemScaleAppliedPersistToast", { pct: appliedPct }));
+          onShowToast?.(t("stage.systemScaleAppliedPersistToast", { pct }));
         } else {
           onShowToast?.(t("stage.systemScaleAppliedToast", { pct: appliedPct }));
         }
@@ -1080,9 +1086,24 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     if (fitWindowResolution) {
       onChangeFitWindowResolution?.(false);
     }
+    const reqWinScale =
+      !isMacTarget && savedSystemScale?.applyOnConnect
+        ? savedSystemScale.scalePercent
+        : !isMacTarget && currentSystemScale != null
+        ? currentSystemScale
+        : null;
+    const reqEffHiDpi = reqWinScale != null ? reqWinScale > 100 : reqHiDpi;
     setSwitchingDisplayRes(true);
     void remoteApi
-      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH, reqHiDpi)
+      .setRemoteDisplayResolution(
+        activeHost.host_id,
+        activeTarget.id,
+        reqW,
+        reqH,
+        reqEffHiDpi,
+        false,
+        reqWinScale
+      )
       .then((detail) =>
         remoteApi
           .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
@@ -1122,17 +1143,27 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         // Fallback for older hosts: lock stream spatial ceiling to match requested resolution
         onDisplayResolutionApplied?.();
         const shortEdge = reqW > 0 && reqH > 0 ? Math.min(reqW, reqH) : null;
-        void remoteApi
-          .setRemoteStreamQuality(
-            activeHost.host_id,
-            activeTarget.id,
-            shortEdge ? "ultra" : "auto",
-            targetFps,
-            shortEdge,
-            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
-            fpsAuto
-          )
-          .catch(() => {});
+        void (
+          remoteApi.setRemoteStreamQuality as (
+            hostId: string,
+            targetId: string,
+            preset: StreamQualityPreset,
+            maxFps?: number | null,
+            maxHeightPx?: number | null,
+            bitrateKbps?: number | null,
+            dynamicFps?: boolean | null,
+            yuv444?: boolean | null
+          ) => Promise<void>
+        )(
+          activeHost.host_id,
+          activeTarget.id,
+          shortEdge ? "ultra" : "auto",
+          targetFps,
+          shortEdge,
+          customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+          fpsAuto,
+          preferYuv444
+        ).catch(() => {});
       })
       .finally(() => setSwitchingDisplayRes(false));
   };
@@ -1423,6 +1454,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       onChangeQualityPreset?.(preset);
     }
   };
+
+  const yuv444StatusBadge = preferYuv444
+    ? liveYuv444
+      ? t("stage.yuv444ActiveBadge")
+      : t("stage.yuv444FallbackBadge")
+    : null;
 
   const qualityBadgeLabel =
     qualityPreset === "original"
@@ -2699,7 +2736,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemCodec")}</span>
-                        <strong>{activeCodecLabel}</strong>
+                        <strong>
+                          {activeCodecLabel}
+                          {yuv444StatusBadge ? ` · ${yuv444StatusBadge}` : ""}
+                        </strong>
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemEncryption")}</span>
@@ -2804,7 +2844,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                               ? `${targetResW}×${targetResH} → ${streamResW}×${streamResH}`
                               : `${liveResW}×${liveResH}`
                           } (${qualityBadgeLabel})`,
-                          `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
+                          `${t("proHome.telemCodec")}: ${activeCodecLabel}${
+                            yuv444StatusBadge ? ` (${yuv444StatusBadge})` : ""
+                          }`,
                           `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
                           `${t("proHome.telemConnType")}: ${connModeText}`,
                           ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
@@ -2898,6 +2940,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         ? t("stage.oneToOneFullscreenBtn")
                         : stageScaleMode === "actual_1_1"
                         ? "1:1"
+                        : stageScaleMode === "cover"
+                        ? t("stage.scaleCoverShort")
                         : stageScaleMode === "stretch"
                         ? t("stage.scaleStretchBadge")
                         : stageScaleMode === "custom"
@@ -2942,10 +2986,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </Button>
                         <Button variant="ghost" size="xs"
                           type="button"
-                          className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
-                          onClick={() => onChangeStageScaleMode("actual_1_1")}
+                          className={`kr-pro-seg-btn${stageScaleMode === "cover" ? " active" : ""}`}
+                          onClick={() => onChangeStageScaleMode("cover")}
                         >
-                          {t("stage.scaleActual1To1Btn")}
+                          {t("stage.scaleCover")}
                         </Button>
                         <Button variant="ghost" size="xs"
                           type="button"
@@ -2956,12 +3000,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </Button>
                         <Button variant="ghost" size="xs"
                           type="button"
+                          className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
+                          onClick={() => onChangeStageScaleMode("actual_1_1")}
+                        >
+                          {t("stage.scaleActual1To1Btn")}
+                        </Button>
+                        <Button variant="ghost" size="xs"
+                          type="button"
                           className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
+                          style={{ gridColumn: "1 / -1" }}
                           onClick={() => onChangeStageScaleMode("custom")}
                         >
                           {t("stage.scaleCustomBtn")}
                         </Button>
                       </div>
+                      {stageScaleMode === "cover" && (
+                        <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.35 }}>
+                          {t("stage.scaleCoverHint")}
+                        </div>
+                      )}
 
                       {onToggleOneToOneFullscreen && (
                         <Button variant="ghost" size="xs"
@@ -3882,6 +3939,68 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         />
                       </div>
                     )}
+
+                    {onTogglePreferYuv444 && (() => {
+                      const supportsYuv444 = Boolean(activeTarget?.capabilities.media?.supports_yuv444);
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                          <div className="kr-pro-inline-row">
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <span>{t("stage.yuv444Toggle")}</span>
+                              {yuv444StatusBadge && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    background: liveYuv444
+                                      ? "rgba(34, 197, 94, 0.16)"
+                                      : "rgba(245, 158, 11, 0.16)",
+                                    color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {yuv444StatusBadge}
+                                </span>
+                              )}
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              aria-label="toggle-yuv444"
+                              disabled={!isTargetRunning || !supportsYuv444}
+                              className={`kr-pro-mini-toggle${
+                                preferYuv444 && supportsYuv444 ? " active" : ""
+                              }`}
+                              style={!supportsYuv444 ? { opacity: 0.58 } : undefined}
+                              onClick={onTogglePreferYuv444}
+                            >
+                              {preferYuv444 && supportsYuv444 ? "ON" : "OFF"}
+                            </Button>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--text-muted)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {supportsYuv444
+                              ? t("stage.yuv444Hint")
+                              : t("stage.yuv444UnsupportedHint")}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </TabsContent>
 
                   {/* 2. Pointer & Input Mode */}
@@ -3968,10 +4087,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </Button>
                           <Button variant="ghost" size="xs"
                             type="button"
-                            className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
-                            onClick={() => onChangeStageScaleMode("actual_1_1")}
+                            className={`kr-pro-seg-btn${stageScaleMode === "cover" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("cover")}
                           >
-                            {t("stage.scaleActual1To1Btn")}
+                            {t("stage.scaleCover")}
                           </Button>
                           <Button variant="ghost" size="xs"
                             type="button"
@@ -3982,12 +4101,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </Button>
                           <Button variant="ghost" size="xs"
                             type="button"
+                            className={`kr-pro-seg-btn${stageScaleMode === "actual_1_1" ? " active" : ""}`}
+                            onClick={() => onChangeStageScaleMode("actual_1_1")}
+                          >
+                            {t("stage.scaleActual1To1Btn")}
+                          </Button>
+                          <Button variant="ghost" size="xs"
+                            type="button"
                             className={`kr-pro-seg-btn${stageScaleMode === "custom" ? " active" : ""}`}
+                            style={{ gridColumn: "1 / -1" }}
                             onClick={() => onChangeStageScaleMode("custom")}
                           >
                             {t("stage.scaleCustomBtn")}
                           </Button>
                         </div>
+                        {stageScaleMode === "cover" && (
+                          <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.35 }}>
+                            {t("stage.scaleCoverHint")}
+                          </div>
+                        )}
                         {stageScaleMode === "custom" && onChangeCustomPhysicalScale && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             <div className="kr-pro-tile-grid-3">

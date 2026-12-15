@@ -45,7 +45,7 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (!raw) return t("errors.genericOperationFailed");
 
   // 1. Authentication, Cooldown & Manual Approval
-  if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked/i.test(raw)) {
+  if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
     const secs = extractCooldownSeconds(raw);
     return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
   }
@@ -67,8 +67,35 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/PIN_OR_TOKEN_REQUIRED|pin_or_token_required/i.test(raw)) {
     return t("errors.pinOrTokenRequired");
   }
-  if (/INVALID_PIN_OR_TOKEN|invalid_pin_or_token|\bunauthorized\b/i.test(raw)) {
+  if (/INVALID_PIN_OR_TOKEN|invalid_pin_or_token|unauthorized or invalid security pin/i.test(raw)) {
     return t("errors.invalidPinOrToken");
+  }
+  if (/invalid credentials|invalid_credentials|invalid email or password|wrong password|incorrect password/i.test(raw)) {
+    return t("errors.invalidCredentials");
+  }
+  if (/account_banned|account banned|user banned|account suspended|\bbanned\b/i.test(raw)) {
+    return t("errors.accountBanned");
+  }
+  if (/email_already_exists|email already exists|account already exists|already registered/i.test(raw)) {
+    return t("errors.emailAlreadyExists");
+  }
+  if (/invalid reset code|reset code expired|invalid or expired verification code|invalid verification code|invalid_reset_code/i.test(raw)) {
+    return t("errors.invalidOrExpiredCode");
+  }
+  if (/password too short|password_too_short|weak password/i.test(raw)) {
+    return t("errors.weakPassword");
+  }
+  if (/qr expired|qr_expired|qrcode expired/i.test(raw)) {
+    return t("errors.qrExpired");
+  }
+  if (/invalid or expired token|token expired|session expired|login expired|auth expired|refresh token expired/i.test(raw)) {
+    return t("errors.sessionExpired");
+  }
+  if (/\bunauthorized\b|\bhttp 401\b/i.test(raw)) {
+    return t("errors.unauthorized");
+  }
+  if (/desktop_signout_forbidden/i.test(raw)) {
+    return t("errors.desktopSignoutForbidden");
   }
   const keyChanged = parseHostKeyChangedError(raw);
   if (keyChanged) {
@@ -244,6 +271,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/exceeds 16 GiB safety limit|FILE_TOO_LARGE/i.test(raw)) {
     return t("errors.fileTooLarge");
   }
+  if (/pkexec.*unavailable|Polkit.*unavailable/i.test(raw)) {
+    return t("errors.pkexecUnavailable");
+  }
+  if (/pkexec|polkit authentication|authentication.*dismissed/i.test(raw)) {
+    return t("errors.pkexecFailed");
+  }
   if (isPermissionDeniedError(raw)) {
     return t("errors.permissionDenied");
   }
@@ -271,7 +304,32 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     return t("errors.peerDisconnected");
   }
 
-  // 6. Never leak bare snake_case / UPPER_SNAKE_CASE error codes to end users
+  // 6. General Cloud API, Update, Network & Timeout Errors
+  if (/\bforbidden\b|\bhttp 403\b/i.test(raw)) {
+    return t("errors.forbidden");
+  }
+  if (
+    /update check failed|failed to check.*update|ota.*failed|manifest.*fetch|checksum mismatch|sha256 mismatch|signature verification failed/i.test(
+      raw
+    )
+  ) {
+    return t("errors.updateCheckFailed");
+  }
+  if (
+    /network error|failed to fetch|error sending request for url|dns error|name or service not known|connection refused|connection reset|broken pipe|connection aborted|unreachable|eof while parsing|\btls\b|\bssl\b|certificate/i.test(
+      raw
+    )
+  ) {
+    return t("errors.networkError");
+  }
+  if (/timed out|\btimeout\b/i.test(raw)) {
+    return t("errors.operationTimedOut");
+  }
+  if (/\bexpired\b/i.test(raw)) {
+    return t("errors.expired");
+  }
+
+  // 7. Never leak bare snake_case / UPPER_SNAKE_CASE error codes to end users
   const stripped = raw.replace(/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+:\s*/, "").trim();
   if (/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$/.test(stripped)) {
     return t("errors.genericOperationFailed");

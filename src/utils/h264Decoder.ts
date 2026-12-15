@@ -14,6 +14,319 @@ const MAX_IN_FLIGHT_HW_DECODES = 4;
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 
+const EMPTY_U8 = new Uint8Array(0);
+
+export interface DualYuv444PacketParts {
+  mainAnnexB: Uint8Array;
+  auxAnnexB: Uint8Array;
+}
+
+/**
+ * Parses a `VideoFrameCodec::H264Yuv444Dual` wire payload
+ * `[main_len: u32 LE][main_annex_b][aux_annex_b]`.
+ */
+export function parseDualYuv444Packet(pkt: Uint8Array): DualYuv444PacketParts | null {
+  if (pkt.byteLength < 6) {
+    return null;
+  }
+  const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  const mainLen = dv.getUint32(0, true);
+  const end = 4 + mainLen;
+  if (mainLen === 0 || end >= pkt.byteLength) {
+    return null;
+  }
+  return {
+    mainAnnexB: pkt.subarray(4, end),
+    auxAnnexB: pkt.subarray(end),
+  };
+}
+
+export interface Yuv420PlanarFrame {
+  y: Uint8Array;
+  yStride: number;
+  u: Uint8Array;
+  uStride: number;
+  v: Uint8Array;
+  vStride: number;
+  /** `true` for NV12/NV21 (`u` holds interleaved UV or VU); `false` for I420 planar `u` + `v`. */
+  uvInterleaved: boolean;
+  /** `true` when `uvInterleaved` is NV21 (`[V, U]` byte order). */
+  vuOrder?: boolean;
+}
+
+export interface DualYuv444Planes {
+  width: number;
+  height: number;
+  main: Yuv420PlanarFrame;
+  /** `null` when Aux is temporarily missing so callers can fall back smoothly to 4:2:0. */
+  aux: Yuv420PlanarFrame | null;
+}
+
+/**
+ * Reconstructs full-resolution BT.709 Video-Range RGBA8888 from a decoded Main + Aux 4:2:0
+ * frame pair (exact inverse matching `h264_vt::reconstruct_yuv444_from_dual_nv12`).
+ * When `aux` is `null`, falls back cleanly to 4:2:0 chroma upsampling from `main`.
+ */
+export function reconstructYuv444RgbaCpu(
+  width: number,
+  height: number,
+  main: Yuv420PlanarFrame,
+  aux: Yuv420PlanarFrame | null,
+  outRgba?: Uint8Array | Uint8ClampedArray
+): Uint8Array | Uint8ClampedArray {
+  const ew = width | 0;
+  const eh = height | 0;
+  if (ew < 2 || eh < 2 || (ew & 1) !== 0 || (eh & 1) !== 0) {
+    throw new Error("invalid even dimensions for YUV 4:4:4 reconstruction");
+  }
+  const needed = ew * eh * 4;
+  const out = outRgba ?? new Uint8Array(needed);
+  if (out.length < needed) {
+    throw new Error("short RGBA output buffer for YUV 4:4:4 reconstruction");
+  }
+
+  const hw = ew >>> 1;
+  const hh = eh >>> 1;
+  const dstStride = ew * 4;
+  const mainVu = main.vuOrder === true;
+  const auxVu = aux?.vuOrder === true;
+
+  for (let j = 0; j < hh; j++) {
+    const y0 = 2 * j;
+    const y1 = y0 + 1;
+    const ymOff0 = y0 * main.yStride;
+    const ymOff1 = y1 * main.yStride;
+    const yaOff0 = aux ? y0 * aux.yStride : 0;
+    const yaOff1 = aux ? y1 * aux.yStride : 0;
+    const dstOff0 = y0 * dstStride;
+    const dstOff1 = y1 * dstStride;
+
+    for (let i = 0; i < hw; i++) {
+      const x0 = 2 * i;
+      const x1 = x0 + 1;
+      const o0 = x0 * 4;
+      const o1 = x1 * 4;
+
+      let um0: number;
+      let vm0: number;
+      if (main.uvInterleaved) {
+        const uvOff = j * main.uStride + i * 2;
+        if (mainVu) {
+          vm0 = main.u[uvOff];
+          um0 = main.u[uvOff + 1];
+        } else {
+          um0 = main.u[uvOff];
+          vm0 = main.u[uvOff + 1];
+        }
+      } else {
+        um0 = main.u[j * main.uStride + i];
+        vm0 = main.v[j * main.vStride + i];
+      }
+
+      let u01: number;
+      let v01: number;
+      let u10: number;
+      let v10: number;
+      let u11: number;
+      let v11: number;
+      if (aux) {
+        if (aux.uvInterleaved) {
+          const uvOff = j * aux.uStride + i * 2;
+          if (auxVu) {
+            v10 = aux.u[uvOff];
+            u10 = aux.u[uvOff + 1];
+          } else {
+            u10 = aux.u[uvOff];
+            v10 = aux.u[uvOff + 1];
+          }
+        } else {
+          u10 = aux.u[j * aux.uStride + i];
+          v10 = aux.v[j * aux.vStride + i];
+        }
+        u01 = aux.y[yaOff0 + i];
+        v01 = aux.y[yaOff0 + hw + i];
+        u11 = aux.y[yaOff1 + i];
+        v11 = aux.y[yaOff1 + hw + i];
+      } else {
+        u01 = um0;
+        v01 = vm0;
+        u10 = um0;
+        v10 = vm0;
+        u11 = um0;
+        v11 = vm0;
+      }
+
+      // Pixel (x0, y0)
+      {
+        const c = main.y[ymOff0 + x0] - 16;
+        const d = um0 - 128;
+        const e = vm0 - 128;
+        const yTerm = 76309 * c + 32768;
+        const r = (yTerm + 117489 * e) >> 16;
+        const g = (yTerm - 13975 * d - 34925 * e) >> 16;
+        const b = (yTerm + 138438 * d) >> 16;
+        const p = dstOff0 + o0;
+        out[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+        out[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        out[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        out[p + 3] = 255;
+      }
+
+      // Pixel (x1, y0)
+      {
+        const c = main.y[ymOff0 + x1] - 16;
+        const d = u01 - 128;
+        const e = v01 - 128;
+        const yTerm = 76309 * c + 32768;
+        const r = (yTerm + 117489 * e) >> 16;
+        const g = (yTerm - 13975 * d - 34925 * e) >> 16;
+        const b = (yTerm + 138438 * d) >> 16;
+        const p = dstOff0 + o1;
+        out[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+        out[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        out[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        out[p + 3] = 255;
+      }
+
+      // Pixel (x0, y1)
+      {
+        const c = main.y[ymOff1 + x0] - 16;
+        const d = u10 - 128;
+        const e = v10 - 128;
+        const yTerm = 76309 * c + 32768;
+        const r = (yTerm + 117489 * e) >> 16;
+        const g = (yTerm - 13975 * d - 34925 * e) >> 16;
+        const b = (yTerm + 138438 * d) >> 16;
+        const p = dstOff1 + o0;
+        out[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+        out[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        out[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        out[p + 3] = 255;
+      }
+
+      // Pixel (x1, y1)
+      {
+        const c = main.y[ymOff1 + x1] - 16;
+        const d = u11 - 128;
+        const e = v11 - 128;
+        const yTerm = 76309 * c + 32768;
+        const r = (yTerm + 117489 * e) >> 16;
+        const g = (yTerm - 13975 * d - 34925 * e) >> 16;
+        const b = (yTerm + 138438 * d) >> 16;
+        const p = dstOff1 + o1;
+        out[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+        out[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        out[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        out[p + 3] = 255;
+      }
+    }
+  }
+
+  return out;
+}
+
+function canCopyYuvPlanarFromVideoFrame(frame: VideoFrame): boolean {
+  const fmt = frame.format as string | null;
+  return (
+    (fmt === "NV12" || fmt === "NV21" || fmt === "I420" || fmt === "I420A") &&
+    typeof frame.allocationSize === "function" &&
+    typeof frame.copyTo === "function"
+  );
+}
+
+/**
+ * Copies planar Y/U/V/UV bytes from a WebCodecs `VideoFrame` and IMMEDIATELY calls
+ * `frame.close()` in `finally` so Windows WebView2 D3D11 keyed-mutex handles & Android
+ * `AImageReader` surfaces never leak.
+ */
+async function extractYuv420PlanarAndClose(
+  frame: VideoFrame,
+  reusableBacking?: Uint8Array
+): Promise<{ planar: Yuv420PlanarFrame; backing: Uint8Array } | null> {
+  try {
+    const fmt = frame.format as string | null;
+    if (fmt !== "NV12" && fmt !== "NV21" && fmt !== "I420" && fmt !== "I420A") {
+      return null;
+    }
+    const allocSize = frame.allocationSize();
+    if (!Number.isFinite(allocSize) || allocSize <= 0) {
+      return null;
+    }
+    const backing =
+      reusableBacking && reusableBacking.byteLength >= allocSize
+        ? reusableBacking
+        : new Uint8Array(allocSize);
+    const layout = await frame.copyTo(backing);
+    const vr = frame.visibleRect;
+    const vx = vr ? Math.max(0, vr.x & ~1) : 0;
+    const vy = vr ? Math.max(0, vr.y & ~1) : 0;
+    const visW = vr?.width || frame.displayWidth || frame.codedWidth;
+    const visH = vr?.height || frame.displayHeight || frame.codedHeight;
+    const ew = visW & ~1;
+    const eh = visH & ~1;
+    if (ew < 2 || eh < 2 || !layout || layout.length < 2) {
+      return null;
+    }
+
+    const yLayout = layout[0];
+    const yStart = yLayout.offset + vy * yLayout.stride + vx;
+    const yEnd = Math.min(backing.byteLength, yStart + (eh - 1) * yLayout.stride + ew);
+    if (yEnd <= yStart) return null;
+    const ySlice = backing.subarray(yStart, yEnd);
+
+    const hh = eh >>> 1;
+    const hw = ew >>> 1;
+    if (fmt === "NV12" || fmt === "NV21") {
+      const uvLayout = layout[1];
+      const uvStart = uvLayout.offset + (vy >>> 1) * uvLayout.stride + vx;
+      const uvEnd = Math.min(backing.byteLength, uvStart + (hh - 1) * uvLayout.stride + ew);
+      if (uvEnd <= uvStart) return null;
+      return {
+        planar: {
+          y: ySlice,
+          yStride: yLayout.stride,
+          u: backing.subarray(uvStart, uvEnd),
+          uStride: uvLayout.stride,
+          v: EMPTY_U8,
+          vStride: 0,
+          uvInterleaved: true,
+          vuOrder: fmt === "NV21",
+        },
+        backing,
+      };
+    }
+
+    if (layout.length < 3) return null;
+    const uLayout = layout[1];
+    const vLayout = layout[2];
+    const uStart = uLayout.offset + (vy >>> 1) * uLayout.stride + (vx >>> 1);
+    const vStart = vLayout.offset + (vy >>> 1) * vLayout.stride + (vx >>> 1);
+    const uEnd = Math.min(backing.byteLength, uStart + (hh - 1) * uLayout.stride + hw);
+    const vEnd = Math.min(backing.byteLength, vStart + (hh - 1) * vLayout.stride + hw);
+    if (uEnd <= uStart || vEnd <= vStart) return null;
+    return {
+      planar: {
+        y: ySlice,
+        yStride: yLayout.stride,
+        u: backing.subarray(uStart, uEnd),
+        uStride: uLayout.stride,
+        v: backing.subarray(vStart, vEnd),
+        vStride: vLayout.stride,
+        uvInterleaved: false,
+      },
+      backing,
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      frame.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export interface H264CodecSupport {
   codec: string;
   hardwareAcceleration: HardwareAcceleration;
@@ -22,6 +335,7 @@ export interface H264CodecSupport {
 
 let cachedCodecProbe: Promise<H264CodecSupport | null> | null = null;
 let earlyNonHwProbeRetried = false;
+let loggedPreferHwFallback = false;
 
 export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
   if (cachedCodecProbe) return cachedCodecProbe;
@@ -90,6 +404,14 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
             optimizeForLatency: true,
           });
           if (res?.supported) {
+            if (hardwareAcceleration !== "prefer-hardware" && !loggedPreferHwFallback) {
+              loggedPreferHwFallback = true;
+              logDiag(
+                "warn",
+                "video.decoder",
+                `WebCodecs prefer-hardware unsupported; fell back to ${hardwareAcceleration} (${codec})`
+              );
+            }
             return { codec, hardwareAcceleration, hevcCodec };
           }
         } catch {
@@ -843,7 +1165,10 @@ export class HardwareH264StreamDecoder {
     seq: number;
     isKey: boolean;
     isHevc: boolean;
+    isDualYuv444: boolean;
     chunkBytes: Uint8Array;
+    auxIsKey?: boolean;
+    auxChunkBytes?: Uint8Array | null;
   }> = [];
   private metaByTs = new Map<
     number,
@@ -855,8 +1180,39 @@ export class HardwareH264StreamDecoder {
       queueAtFeed: number;
       interFeedGapMs: number;
       isHevc: boolean;
+      isDualYuv444: boolean;
     }
   >();
+  private auxDecoder: VideoDecoder | null = null;
+  private auxConfiguredW = 0;
+  private auxConfiguredH = 0;
+  private auxActiveAvcC: Uint8Array | null = null;
+  private auxCachedAvcC: Uint8Array | null = null;
+  private auxCachedCodec = "";
+  private auxLastSps: Uint8Array | null = null;
+  private auxLastStructuralSps: Uint8Array | null = null;
+  private auxLastPps: Uint8Array | null = null;
+  private auxWaitingForKey = true;
+  private auxLastFedSeq = 0;
+  private dualModeActive = false;
+  private liveYuv444Active = false;
+  private mainCopyRing: Uint8Array[] = [];
+  private mainCopyRingIdx = 0;
+  private auxCopyRing: Uint8Array[] = [];
+  private auxCopyRingIdx = 0;
+  private mainOutputByTs = new Map<
+    number,
+    {
+      main: Yuv420PlanarFrame;
+      w: number;
+      h: number;
+      seq: number;
+      decodeMs: number;
+      remainingBacklog: number;
+      timer: ReturnType<typeof setTimeout> | null;
+    }
+  >();
+  private auxOutputByTs = new Map<number, Yuv420PlanarFrame>();
   private onFrame: (
     frame: VideoFrame,
     w: number,
@@ -866,6 +1222,15 @@ export class HardwareH264StreamDecoder {
     isHevc: boolean,
     remainingBacklog: number
   ) => void;
+  public onYuv444Frame?: (
+    planes: DualYuv444Planes,
+    w: number,
+    h: number,
+    seq: number,
+    decodeMs: number,
+    remainingBacklog: number
+  ) => void;
+  public onYuv444StateChange?: (active: boolean) => void;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
   private onHevcFallback?: () => void;
@@ -903,18 +1268,76 @@ export class HardwareH264StreamDecoder {
     return this.decodedFrameCount;
   }
 
+  public isLiveYuv444(): boolean {
+    return this.liveYuv444Active;
+  }
+
+  private setLiveYuv444(active: boolean): void {
+    if (this.liveYuv444Active === active) return;
+    this.liveYuv444Active = active;
+    try {
+      this.onYuv444StateChange?.(active);
+    } catch {
+      // ignore listener errors
+    }
+  }
+
+  private nextRingSlot(ring: Uint8Array[], idx: number, minBytes: number): { buf: Uint8Array | undefined; nextIdx: number } {
+    const slotCount = 4;
+    const slot = ring[idx];
+    const nextIdx = (idx + 1) % slotCount;
+    if (slot && slot.byteLength >= minBytes) {
+      return { buf: slot, nextIdx };
+    }
+    return { buf: undefined, nextIdx };
+  }
+
+  private storeRingSlot(ring: Uint8Array[], prevIdx: number, backing: Uint8Array): void {
+    const slotIdx = (prevIdx + 3) % 4;
+    ring[slotIdx] = backing;
+  }
+
+  private clearPendingDualPairings(flushBeforeTs?: number): void {
+    for (const [ts, entry] of Array.from(this.mainOutputByTs.entries())) {
+      if (flushBeforeTs !== undefined && ts >= flushBeforeTs) continue;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
+      this.mainOutputByTs.delete(ts);
+      if (flushBeforeTs !== undefined && !this.disposed && this.onYuv444Frame) {
+        this.onYuv444Frame(
+          { width: entry.w, height: entry.h, main: entry.main, aux: null },
+          entry.w,
+          entry.h,
+          entry.seq,
+          entry.decodeMs,
+          entry.remainingBacklog
+        );
+      }
+    }
+    for (const ts of Array.from(this.auxOutputByTs.keys())) {
+      if (flushBeforeTs === undefined || ts < flushBeforeTs) {
+        this.auxOutputByTs.delete(ts);
+      }
+    }
+  }
+
   /**
    * Resets frame-sequence tracking and enforces IDR keyframe re-anchoring whenever the controller
    * re-subscribes after background pause or mid-session stall recovery.
    */
   public resetForResubscribe(): void {
     this.waitingForKey = true;
+    this.auxWaitingForKey = true;
     this.lastFedSeq = 0;
+    this.auxLastFedSeq = 0;
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.lastFeedAtMs = 0;
     this.queueHighSince = 0;
     this.metaByTs.clear();
+    this.clearPendingDualPairings();
+    this.setLiveYuv444(false);
   }
 
   private requestKeyframeThrottled() {
@@ -1032,6 +1455,7 @@ export class HardwareH264StreamDecoder {
             decodeMs = Math.min(decodeMs, 32);
           }
           const pktIsHevc = meta?.isHevc ?? isHevc;
+          const pktIsDual = meta?.isDualYuv444 ?? false;
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
           this.lastOutputAt = nowOut;
@@ -1045,7 +1469,63 @@ export class HardwareH264StreamDecoder {
           const remainingBacklog =
             (dec.state === "configured" ? dec.decodeQueueSize : 0) +
             this.pendingChunks.length;
-          this.onFrame(vf, fw, fh, fseq, decodeMs, pktIsHevc, remainingBacklog);
+          if (pktIsDual && this.onYuv444Frame && canCopyYuvPlanarFromVideoFrame(vf)) {
+            const vfTs = vf.timestamp;
+            const allocSz = vf.allocationSize();
+            const slot = this.nextRingSlot(this.mainCopyRing, this.mainCopyRingIdx, allocSz);
+            this.mainCopyRingIdx = slot.nextIdx;
+            void extractYuv420PlanarAndClose(vf, slot.buf).then((extracted) => {
+              if (this.disposed || !extracted || !this.onYuv444Frame) return;
+              this.storeRingSlot(this.mainCopyRing, this.mainCopyRingIdx, extracted.backing);
+              const matchedAux = this.auxOutputByTs.get(vfTs);
+              if (matchedAux) {
+                this.auxOutputByTs.delete(vfTs);
+                this.clearPendingDualPairings(vfTs);
+                this.setLiveYuv444(true);
+                this.onYuv444Frame(
+                  { width: fw, height: fh, main: extracted.planar, aux: matchedAux },
+                  fw,
+                  fh,
+                  fseq,
+                  decodeMs,
+                  remainingBacklog
+                );
+                return;
+              }
+              const timer = setTimeout(() => {
+                const pending = this.mainOutputByTs.get(vfTs);
+                if (!pending) return;
+                this.mainOutputByTs.delete(vfTs);
+                if (this.disposed || !this.onYuv444Frame) return;
+                this.setLiveYuv444(false);
+                this.onYuv444Frame(
+                  { width: pending.w, height: pending.h, main: pending.main, aux: null },
+                  pending.w,
+                  pending.h,
+                  pending.seq,
+                  pending.decodeMs,
+                  pending.remainingBacklog
+                );
+              }, 14);
+              this.mainOutputByTs.set(vfTs, {
+                main: extracted.planar,
+                w: fw,
+                h: fh,
+                seq: fseq,
+                decodeMs,
+                remainingBacklog,
+                timer,
+              });
+              if (this.mainOutputByTs.size > 12) {
+                this.clearPendingDualPairings(vfTs - 16667 * 4);
+              }
+            });
+          } else {
+            if (!pktIsDual) {
+              this.setLiveYuv444(false);
+            }
+            this.onFrame(vf, fw, fh, fseq, decodeMs, pktIsHevc, remainingBacklog);
+          }
           this.drainPendingChunks();
         },
         error: (err) => {
@@ -1171,6 +1651,266 @@ export class HardwareH264StreamDecoder {
     }
   }
 
+  private ensureAuxDecoder(
+    w: number,
+    h: number,
+    codec: string,
+    description: Uint8Array | null
+  ): boolean {
+    if (this.disposed) return false;
+    const sameDesc =
+      description === null
+        ? this.auxActiveAvcC === null
+        : arraysEqual(this.auxActiveAvcC, description);
+    if (
+      this.auxDecoder &&
+      this.auxDecoder.state === "configured" &&
+      this.auxConfiguredW === w &&
+      this.auxConfiguredH === h &&
+      sameDesc
+    ) {
+      return true;
+    }
+    this.closeAuxDecoder();
+    try {
+      const dec = new VideoDecoder({
+        output: (auxVf: VideoFrame) => {
+          if (this.disposed || !this.onYuv444Frame || !canCopyYuvPlanarFromVideoFrame(auxVf)) {
+            try {
+              auxVf.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          const vfTs = auxVf.timestamp;
+          const allocSz = auxVf.allocationSize();
+          const slot = this.nextRingSlot(this.auxCopyRing, this.auxCopyRingIdx, allocSz);
+          this.auxCopyRingIdx = slot.nextIdx;
+          void extractYuv420PlanarAndClose(auxVf, slot.buf).then((extracted) => {
+            if (this.disposed || !extracted || !this.onYuv444Frame) return;
+            this.storeRingSlot(this.auxCopyRing, this.auxCopyRingIdx, extracted.backing);
+            const matchedMain = this.mainOutputByTs.get(vfTs);
+            if (matchedMain) {
+              if (matchedMain.timer !== null) {
+                clearTimeout(matchedMain.timer);
+              }
+              this.mainOutputByTs.delete(vfTs);
+              this.clearPendingDualPairings(vfTs);
+              this.setLiveYuv444(true);
+              this.onYuv444Frame(
+                {
+                  width: matchedMain.w,
+                  height: matchedMain.h,
+                  main: matchedMain.main,
+                  aux: extracted.planar,
+                },
+                matchedMain.w,
+                matchedMain.h,
+                matchedMain.seq,
+                matchedMain.decodeMs,
+                matchedMain.remainingBacklog
+              );
+              return;
+            }
+            this.auxOutputByTs.set(vfTs, extracted.planar);
+            if (this.auxOutputByTs.size > 12) {
+              const oldest = this.auxOutputByTs.keys().next().value;
+              if (oldest !== undefined) {
+                this.auxOutputByTs.delete(oldest);
+              }
+            }
+          });
+        },
+        error: (err) => {
+          if (this.disposed) return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          logDiag(
+            "warn",
+            "video.decoder",
+            `YUV444 Aux VideoDecoder error (${w}x${h}): ${errMsg}`
+          );
+          this.closeAuxDecoder();
+          this.setLiveYuv444(false);
+          this.requestKeyframeThrottled();
+        },
+      });
+      const codecAttempts = Array.from(
+        new Set([
+          codec,
+          codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
+          codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
+          this.fallbackCodec,
+          "avc1.64002a",
+          "avc1.42e02a",
+          "avc1.42e028",
+        ])
+      );
+      const accelAttempts: HardwareAcceleration[] =
+        this.hardwareAcceleration === "prefer-hardware"
+          ? ["prefer-hardware", "no-preference"]
+          : this.hardwareAcceleration === "prefer-software"
+          ? ["prefer-software", "no-preference"]
+          : [this.hardwareAcceleration];
+      let configured = false;
+      for (const accel of accelAttempts) {
+        for (const candidateCodec of codecAttempts) {
+          try {
+            const cfg: VideoDecoderConfig = {
+              codec: candidateCodec,
+              codedWidth: w,
+              codedHeight: h,
+              hardwareAcceleration: accel,
+              optimizeForLatency: true,
+            };
+            if (description) {
+              cfg.description = description;
+            }
+            dec.configure(cfg);
+            configured = true;
+            break;
+          } catch {
+            // Try next candidate
+          }
+        }
+        if (configured) break;
+      }
+      if (!configured) {
+        try {
+          dec.close();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      this.auxDecoder = dec;
+      this.auxConfiguredW = w;
+      this.auxConfiguredH = h;
+      this.auxActiveAvcC = description ? new Uint8Array(description) : null;
+      this.auxWaitingForKey = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private closeAuxDecoder(): void {
+    if (this.auxDecoder) {
+      try {
+        if (this.auxDecoder.state !== "closed") {
+          this.auxDecoder.close();
+        }
+      } catch {
+        // ignore
+      }
+      this.auxDecoder = null;
+    }
+    this.auxConfiguredW = 0;
+    this.auxConfiguredH = 0;
+    this.auxActiveAvcC = null;
+    this.auxWaitingForKey = true;
+    this.auxLastFedSeq = 0;
+    this.clearPendingDualPairings();
+  }
+
+  private prepareAuxChunk(
+    w: number,
+    h: number,
+    seq: number,
+    headerKey: boolean,
+    auxAnnexB: Uint8Array
+  ): { isKey: boolean; chunkBytes: Uint8Array } | null {
+    if (this.useAnnexBFallback) {
+      return null;
+    }
+    const parsed = parseAnnexBToAvc(auxAnnexB);
+    let paramsChanged = false;
+    if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.auxLastSps, parsed.sps)) {
+      const nextStructuralSps = rewriteH264SpsForZeroLatency(parsed.sps, true);
+      const structuralChanged = !arraysEqual(this.auxLastStructuralSps, nextStructuralSps);
+      this.auxLastSps = new Uint8Array(parsed.sps);
+      if (structuralChanged) {
+        this.auxLastStructuralSps = nextStructuralSps;
+        paramsChanged = true;
+      }
+    }
+    if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.auxLastPps, parsed.pps)) {
+      this.auxLastPps = new Uint8Array(parsed.pps);
+      paramsChanged = true;
+    }
+    const isKey = headerKey || parsed.hasIdr;
+    if (!parsed.avccPayload || !this.auxLastSps || !this.auxLastPps) {
+      if (!this.auxLastSps || !this.auxLastPps) {
+        this.auxWaitingForKey = true;
+        this.requestKeyframeThrottled();
+      }
+      return null;
+    }
+    if (paramsChanged || !this.auxCachedAvcC) {
+      const built = buildAvcCDecoderConfig(this.auxLastSps, this.auxLastPps);
+      this.auxCachedAvcC = built.avcC;
+      this.auxCachedCodec = built.codec;
+    }
+    if (!this.auxDecoder || this.auxDecoder.state !== "configured") {
+      this.auxWaitingForKey = true;
+    }
+    if (this.auxWaitingForKey) {
+      if (!isKey) {
+        this.requestKeyframeThrottled();
+        return null;
+      }
+      this.auxWaitingForKey = false;
+    } else if (!isKey && this.auxLastFedSeq > 0) {
+      const expectedSeq = (this.auxLastFedSeq + 1) >>> 0;
+      if (seq !== expectedSeq) {
+        this.auxWaitingForKey = true;
+        this.requestKeyframeThrottled();
+        return null;
+      }
+    }
+    if (!this.ensureAuxDecoder(w, h, this.auxCachedCodec, this.auxCachedAvcC) || !this.auxDecoder) {
+      return null;
+    }
+    if (this.auxWaitingForKey) {
+      if (!isKey) {
+        this.requestKeyframeThrottled();
+        return null;
+      }
+      this.auxWaitingForKey = false;
+    }
+    if (this.auxDecoder.decodeQueueSize > 14 && !isKey) {
+      this.auxWaitingForKey = true;
+      this.requestKeyframeThrottled();
+      return null;
+    }
+    return { isKey, chunkBytes: new Uint8Array(parsed.avccPayload) };
+  }
+
+  private submitAuxChunkAtTs(
+    seq: number,
+    isKey: boolean,
+    chunkBytes: Uint8Array,
+    ts: number
+  ): void {
+    if (!this.auxDecoder || this.auxDecoder.state !== "configured") {
+      this.auxWaitingForKey = true;
+      return;
+    }
+    try {
+      this.auxLastFedSeq = seq;
+      const chunk = new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp: ts,
+        data: chunkBytes,
+      });
+      this.auxDecoder.decode(chunk);
+    } catch {
+      this.closeAuxDecoder();
+      this.setLiveYuv444(false);
+      this.requestKeyframeThrottled();
+    }
+  }
+
   public decodePacket(buf: ArrayBuffer): boolean {
     if (this.disposed || buf.byteLength <= 20) return false;
     const dv = new DataView(buf);
@@ -1182,6 +1922,7 @@ export class HardwareH264StreamDecoder {
     const flags = dv.getUint32(16, true);
     const headerKey = (flags & 1) !== 0;
     const pktIsHevc = (flags & 2) !== 0;
+    const pktIsYuv444Dual = (flags & 4) !== 0;
     if (w <= 0 || h <= 0) return false;
     if (pktIsHevc && this.hevcDisabled) {
       this.onHevcFallback?.();
@@ -1189,7 +1930,24 @@ export class HardwareH264StreamDecoder {
     }
     if (seq === this.lastFedSeq && !headerKey) return true;
 
-    const rawAnnexB = new Uint8Array(buf, 20);
+    const rawBody = new Uint8Array(buf, 20);
+    let rawAnnexB: Uint8Array = rawBody;
+    let auxAnnexB: Uint8Array | null = null;
+    if (pktIsYuv444Dual) {
+      if (pktIsHevc) return false;
+      const parts = parseDualYuv444Packet(rawBody);
+      if (!parts) {
+        this.requestKeyframeThrottled();
+        return true;
+      }
+      rawAnnexB = parts.mainAnnexB;
+      auxAnnexB = parts.auxAnnexB;
+      this.dualModeActive = true;
+    } else if (this.dualModeActive || this.auxDecoder || this.liveYuv444Active) {
+      this.dualModeActive = false;
+      this.closeAuxDecoder();
+      this.setLiveYuv444(false);
+    }
     let chunkBytes: Uint8Array = rawAnnexB;
     let isKey = headerKey;
     let targetCodec = pktIsHevc
@@ -1366,6 +2124,13 @@ export class HardwareH264StreamDecoder {
       return true;
     }
 
+    let preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null;
+    if (pktIsYuv444Dual && auxAnnexB && this.onYuv444Frame) {
+      // Clone main AVCC slice before `parseAnnexBToAvc(auxAnnexB)` reuses `sharedAvccScratch`!
+      chunkBytes = new Uint8Array(chunkBytes);
+      preparedAux = this.prepareAuxChunk(w, h, seq, headerKey, auxAnnexB);
+    }
+
     if (isKey && this.pendingChunks.length > 0) {
       // Keyframe fast-forward: drop any undecoded stale P-frames queued in JS before touching GPU!
       this.pendingChunks.length = 0;
@@ -1405,12 +2170,25 @@ export class HardwareH264StreamDecoder {
         seq,
         isKey: false,
         isHevc: pktIsHevc,
+        isDualYuv444: pktIsYuv444Dual,
         chunkBytes: new Uint8Array(chunkBytes),
+        auxIsKey: preparedAux?.isKey,
+        auxChunkBytes: preparedAux?.chunkBytes ?? null,
       });
       return true;
     }
 
-    return this.submitChunkNow(w, h, seq, isKey, pktIsHevc, chunkBytes, nowFeed);
+    return this.submitChunkNow(
+      w,
+      h,
+      seq,
+      isKey,
+      pktIsHevc,
+      pktIsYuv444Dual,
+      chunkBytes,
+      nowFeed,
+      preparedAux
+    );
   }
 
   private drainPendingChunks() {
@@ -1433,6 +2211,9 @@ export class HardwareH264StreamDecoder {
         this.requestKeyframeThrottled();
         break;
       }
+      const nextAux = next.auxChunkBytes
+        ? { isKey: Boolean(next.auxIsKey), chunkBytes: next.auxChunkBytes }
+        : null;
       if (
         !this.submitChunkNow(
           next.w,
@@ -1440,8 +2221,10 @@ export class HardwareH264StreamDecoder {
           next.seq,
           next.isKey,
           next.isHevc,
+          next.isDualYuv444,
           next.chunkBytes,
-          performance.now()
+          performance.now(),
+          nextAux
         )
       ) {
         break;
@@ -1455,8 +2238,10 @@ export class HardwareH264StreamDecoder {
     seq: number,
     isKey: boolean,
     pktIsHevc: boolean,
+    pktIsDualYuv444: boolean,
     chunkBytes: Uint8Array,
-    nowFeed: number
+    nowFeed: number,
+    preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null
   ): boolean {
     if (!this.decoder || this.decoder.state !== "configured") {
       this.waitingForKey = true;
@@ -1477,6 +2262,7 @@ export class HardwareH264StreamDecoder {
       queueAtFeed,
       interFeedGapMs,
       isHevc: pktIsHevc,
+      isDualYuv444: pktIsDualYuv444,
     });
     try {
       const chunk = new EncodedVideoChunk({
@@ -1485,6 +2271,9 @@ export class HardwareH264StreamDecoder {
         data: chunkBytes,
       });
       this.decoder.decode(chunk);
+      if (preparedAux && pktIsDualYuv444) {
+        this.submitAuxChunkAtTs(seq, preparedAux.isKey, preparedAux.chunkBytes, ts);
+      }
       if (this.chunksSinceLastOutput === 0) {
         this.unansweredChunkSince = nowFeed;
       }
@@ -1536,6 +2325,8 @@ export class HardwareH264StreamDecoder {
 
   public dispose() {
     this.disposed = true;
+    this.closeAuxDecoder();
     this.closeDecoder();
+    this.setLiveYuv444(false);
   }
 }

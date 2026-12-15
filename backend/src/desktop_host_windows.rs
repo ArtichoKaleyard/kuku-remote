@@ -268,8 +268,10 @@ const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const SRCCOPY: u32 = 0x00CC_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const GMEM_ZEROINIT: u32 = 0x0040;
 const IMAGE_CURSOR: u32 = 2;
@@ -2463,7 +2465,8 @@ fn dxgi_transient_fail_backoff(loss_streak: u8) -> std::time::Duration {
 // ========================================================================
 enum WgcCaptureResult {
     Outcome(DxgiCaptureOutcome),
-    Stalled,
+    InitWedged,
+    SuspectedStall,
 }
 
 struct WinWgcCapturer {
@@ -2693,13 +2696,16 @@ impl WinWgcCapturer {
                 self.first_unanswered_input_ms = now_ms;
             }
             let init_wedge =
-                self.emitted_frames <= 1 && now_ms.saturating_sub(self.created_ms) >= 800;
+                self.emitted_frames == 0 && now_ms.saturating_sub(self.created_ms) >= 800;
             let active_stall = input_active
                 && self.first_unanswered_input_ms > 0
                 && now_ms.saturating_sub(self.first_unanswered_input_ms) >= stall_ms
                 && now_ms.saturating_sub(self.last_frame_ms) >= stall_ms;
-            if init_wedge || active_stall {
-                return WgcCaptureResult::Stalled;
+            if init_wedge {
+                return WgcCaptureResult::InitWedged;
+            }
+            if active_stall {
+                return WgcCaptureResult::SuspectedStall;
             }
             if self.has_hash {
                 LAST_CAPTURE_EMBEDDED_CURSOR
@@ -5440,8 +5446,45 @@ struct WinCcdMonitorDpiInfo {
 }
 
 static WIN_SAVED_DPI_SCALES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, i32>>,
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
 > = std::sync::OnceLock::new();
+
+fn save_windows_dpi_scale_if_absent(dev_key: &str, cur_percent: u32) -> bool {
+    let lk = WIN_SAVED_DPI_SCALES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = lk.lock()
+        && !g.contains_key(dev_key)
+    {
+        g.insert(dev_key.to_owned(), cur_percent);
+        return true;
+    }
+    false
+}
+
+fn has_saved_windows_dpi_scale(dev_key: &str) -> bool {
+    WIN_SAVED_DPI_SCALES
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .is_some_and(|g| g.contains_key(dev_key))
+}
+
+fn has_any_saved_windows_dpi_scales() -> bool {
+    WIN_SAVED_DPI_SCALES
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .is_some_and(|g| !g.is_empty())
+}
+
+fn compute_target_ccd_rel_and_expected_percent(
+    min_rel: i32,
+    max_rel: i32,
+    target_percent: u32,
+) -> (i32, u32) {
+    let desired_rel = super::resolve_win_ccd_target_rel(min_rel, max_rel, target_percent);
+    let expected_percent =
+        super::compute_win_ccd_scale_summary(min_rel, desired_rel, max_rel).current_percent;
+    (desired_rel, expected_percent)
+}
 
 fn is_windows_remote_rdp_session() -> bool {
     const SM_REMOTESESSION: i32 = 0x1000;
@@ -5641,11 +5684,7 @@ fn apply_windows_monitor_hidpi_scale(
         );
     }
     if save_for_restore {
-        let lk = WIN_SAVED_DPI_SCALES
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut g) = lk.lock() {
-            g.entry(dev_key.to_owned()).or_insert(info.cur_rel);
-        }
+        let _ = save_windows_dpi_scale_if_absent(dev_key, info.cur_percent);
     }
     let hi_now = query_windows_monitor_dpi_scale(dev_key)
         .map(|fresh| fresh.cur_percent > 100)
@@ -5679,18 +5718,15 @@ fn apply_windows_monitor_scale_percent(
             "DISPLAY_SCALE_UNAVAILABLE: 当前显示器分辨率或驱动无可用系统缩放档位".into(),
         );
     }
-    let desired_rel = super::resolve_win_ccd_target_rel(info.min_rel, info.max_rel, target_percent);
+    let (desired_rel, _) =
+        compute_target_ccd_rel_and_expected_percent(info.min_rel, info.max_rel, target_percent);
     if desired_rel != info.cur_rel && !set_windows_monitor_dpi_rel(&info, desired_rel) {
         return Err(
             "DISPLAY_SCALE_UNAVAILABLE: Windows 系统拒绝修改当前显示器的系统缩放倍率".into(),
         );
     }
     if save_for_restore {
-        let lk = WIN_SAVED_DPI_SCALES
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut g) = lk.lock() {
-            g.entry(dev_key.to_owned()).or_insert(info.cur_rel);
-        }
+        let _ = save_windows_dpi_scale_if_absent(dev_key, info.cur_percent);
     }
     let applied_pct = query_windows_monitor_dpi_scale(dev_key)
         .map(|fresh| fresh.cur_percent)
@@ -5698,27 +5734,133 @@ fn apply_windows_monitor_scale_percent(
     Ok(applied_pct)
 }
 
+fn apply_scale_after_resolution_change(
+    dev_key: &str,
+    target_percent: u32,
+    save_for_restore: bool,
+    resolution_changed: bool,
+) -> Result<u32, String> {
+    if is_windows_remote_rdp_session() {
+        return Err(
+            "HIDPI_UNSUPPORTED_RDP: Windows 远程桌面 (RDP) 会话中系统禁止动态修改 DPI 缩放".into(),
+        );
+    }
+    if resolution_changed {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let info = match query_windows_monitor_dpi_scale(dev_key) {
+        Some(info) => info,
+        None => {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            query_windows_monitor_dpi_scale(dev_key).ok_or_else(|| {
+                "DISPLAY_SCALE_UNSUPPORTED: 当前显示器驱动不支持动态调节 Windows 系统缩放倍率"
+                    .to_owned()
+            })?
+        }
+    };
+    if info.max_rel <= info.min_rel {
+        if info.cur_percent == target_percent {
+            return Ok(info.cur_percent);
+        }
+        return Err(
+            "DISPLAY_SCALE_UNAVAILABLE: 当前显示器分辨率或驱动无可用系统缩放档位".into(),
+        );
+    }
+    if save_for_restore {
+        let _ = save_windows_dpi_scale_if_absent(dev_key, info.cur_percent);
+    }
+    let (desired_rel, expected_percent) =
+        compute_target_ccd_rel_and_expected_percent(info.min_rel, info.max_rel, target_percent);
+    // Always force-write SET_DPI_SCALE after a mode switch even if pre-settle `desired_rel == info.cur_rel`,
+    // because Windows CCD may asynchronously reset DPI to the new resolution's recommended default.
+    let mut last_write_ok = set_windows_monitor_dpi_rel(&info, desired_rel);
+    let mut latest_pct = info.cur_percent;
+    for attempt in 0..=2u8 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(fresh) = query_windows_monitor_dpi_scale(dev_key) {
+            latest_pct = fresh.cur_percent;
+            if fresh.cur_percent == expected_percent && last_write_ok {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.display",
+                    &format!(
+                        "verified monitor scale after mode switch target={target_percent}% expected={expected_percent}% actual={}% attempt={attempt} dev={dev_key}",
+                        fresh.cur_percent
+                    ),
+                );
+                return Ok(fresh.cur_percent);
+            }
+            if attempt < 2 {
+                let (retry_rel, _) = compute_target_ccd_rel_and_expected_percent(
+                    fresh.min_rel,
+                    fresh.max_rel,
+                    target_percent,
+                );
+                last_write_ok = set_windows_monitor_dpi_rel(&fresh, retry_rel);
+            }
+        }
+    }
+    if !last_write_ok {
+        return Err(
+            "DISPLAY_SCALE_UNAVAILABLE: Windows 系统拒绝修改当前显示器的系统缩放倍率".into(),
+        );
+    }
+    kuku_proto::record_diag(
+        if latest_pct == expected_percent {
+            kuku_proto::DiagLevel::Info
+        } else {
+            kuku_proto::DiagLevel::Warn
+        },
+        "video.display",
+        &format!(
+            "monitor scale after mode switch settled at {latest_pct}% (target={target_percent}%, expected={expected_percent}%, dev={dev_key})"
+        ),
+    );
+    Ok(latest_pct)
+}
+
 fn restore_windows_monitor_dpi_scale(dev_key: &str) {
-    let saved_rel = WIN_SAVED_DPI_SCALES
+    let saved_percent = WIN_SAVED_DPI_SCALES
         .get()
         .and_then(|lk| lk.lock().ok())
         .and_then(|mut g| g.remove(dev_key));
-    if let Some(rel) = saved_rel
+    if let Some(target_percent) = saved_percent
         && let Some(info) = query_windows_monitor_dpi_scale(dev_key)
     {
-        let _ = set_windows_monitor_dpi_rel(&info, rel);
+        let (desired_rel, expected_percent) =
+            compute_target_ccd_rel_and_expected_percent(info.min_rel, info.max_rel, target_percent);
+        let _ = set_windows_monitor_dpi_rel(&info, desired_rel);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.display",
+            &format!(
+                "restored monitor DPI scale target={target_percent}% expected={expected_percent}% (rel={desired_rel}, dev={dev_key})"
+            ),
+        );
     }
 }
 
 fn restore_all_windows_dpi_scales() {
-    let drained: Vec<(String, i32)> = WIN_SAVED_DPI_SCALES
+    let drained: Vec<(String, u32)> = WIN_SAVED_DPI_SCALES
         .get()
         .and_then(|lk| lk.lock().ok())
         .map(|mut g| g.drain().collect())
         .unwrap_or_default();
-    for (dev_key, rel) in drained {
+    for (dev_key, target_percent) in drained {
         if let Some(info) = query_windows_monitor_dpi_scale(&dev_key) {
-            let _ = set_windows_monitor_dpi_rel(&info, rel);
+            let (desired_rel, expected_percent) = compute_target_ccd_rel_and_expected_percent(
+                info.min_rel,
+                info.max_rel,
+                target_percent,
+            );
+            let _ = set_windows_monitor_dpi_rel(&info, desired_rel);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.display",
+                &format!(
+                    "restored monitor DPI scale on cleanup target={target_percent}% expected={expected_percent}% (rel={desired_rel}, dev={dev_key})"
+                ),
+            );
         }
     }
 }
@@ -6138,7 +6280,6 @@ pub fn set_monitor_display_resolution(
     if (width == 0 || height == 0) && hi_dpi.is_none() && scale_percent.is_none() {
         let pre_restore_pels =
             query_win_current_display_pels(&sz_dev).unwrap_or((monitor.width, monitor.height));
-        restore_windows_monitor_dpi_scale(&dev_key);
         let saved_opt = saved_lock.lock().ok().and_then(|mut g| {
             let removed = g.remove(&dev_key);
             sync_display_override_crash_marker(&g);
@@ -6184,6 +6325,12 @@ pub fn set_monitor_display_resolution(
                 }
                 let actual_pels = query_win_current_display_pels(&sz_dev)
                     .unwrap_or((saved.width, saved.height));
+                if has_saved_windows_dpi_scale(&dev_key) {
+                    if actual_pels != pre_restore_pels {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    restore_windows_monitor_dpi_scale(&dev_key);
+                }
                 let rapid_revert = record_win_display_switch_and_check_rapid_revert(
                     &dev_key,
                     pre_restore_pels,
@@ -6231,6 +6378,12 @@ pub fn set_monitor_display_resolution(
         }
         let actual_pels =
             query_win_current_display_pels(&sz_dev).unwrap_or((monitor.width, monitor.height));
+        if has_saved_windows_dpi_scale(&dev_key) {
+            if actual_pels != pre_restore_pels {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            restore_windows_monitor_dpi_scale(&dev_key);
+        }
         let rapid_revert = record_win_display_switch_and_check_rapid_revert(
             &dev_key,
             pre_restore_pels,
@@ -6347,13 +6500,20 @@ pub fn set_monitor_display_resolution(
         }
     }
 
-    // Save current native/registry baseline mode before first temporary resolution change (`!persist_os`)
+    // Save current native/registry baseline mode and pre-switch DPI scale before first
+    // temporary resolution change (`!persist_os`)
     let mut newly_saved = false;
-    if !persist_os
-        && !monitor.is_virtual
-        && let Ok(mut guard) = saved_lock.lock()
-        && !guard.contains_key(&dev_key)
-    {
+    let mut newly_saved_dpi = false;
+    if !persist_os && !monitor.is_virtual {
+        if (scale_percent.is_some() || hi_dpi.is_some())
+            && !has_saved_windows_dpi_scale(&dev_key)
+            && let Some(pre_dpi) = query_windows_monitor_dpi_scale(&dev_key)
+        {
+            newly_saved_dpi = save_windows_dpi_scale_if_absent(&dev_key, pre_dpi.cur_percent);
+        }
+        if let Ok(mut guard) = saved_lock.lock()
+            && !guard.contains_key(&dev_key)
+        {
         unsafe {
             let mut cur_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
                 dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -6399,6 +6559,7 @@ pub fn set_monitor_display_resolution(
                 sync_display_override_crash_marker(&guard);
                 newly_saved = true;
             }
+        }
         }
     }
 
@@ -6546,6 +6707,12 @@ pub fn set_monitor_display_resolution(
                 guard.remove(&dev_key);
                 sync_display_override_crash_marker(&guard);
             }
+            if newly_saved_dpi
+                && let Some(lk) = WIN_SAVED_DPI_SCALES.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                g.remove(&dev_key);
+            }
             return Err(format!(
                 "Windows 显示器不支持切换至 {chosen_w}×{chosen_h} (代码 {rc})"
             ));
@@ -6577,23 +6744,14 @@ pub fn set_monitor_display_resolution(
     let resolution_changed = (actual_w, actual_h) != cur_pels;
     let dpi_requested = scale_percent.is_some() || hi_dpi.is_some();
     let (hi_now, scale_now) = if let Some(req_pct) = scale_percent {
-        let applied_pct = match apply_windows_monitor_scale_percent(
+        let applied_pct = apply_scale_after_resolution_change(
             &dev_key,
             req_pct,
             !monitor.is_virtual && !persist_os,
-        ) {
-            Ok(pct) => Some(pct),
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                apply_windows_monitor_scale_percent(
-                    &dev_key,
-                    req_pct,
-                    !monitor.is_virtual && !persist_os,
-                )
-                .ok()
-                .or_else(|| query_windows_monitor_dpi_scale(&dev_key).map(|d| d.cur_percent))
-            }
-        };
+            resolution_changed,
+        )
+        .ok()
+        .or_else(|| query_windows_monitor_dpi_scale(&dev_key).map(|d| d.cur_percent));
         let hi = applied_pct
             .map(|p| p > 100)
             .or_else(|| {
@@ -6602,6 +6760,9 @@ pub fn set_monitor_display_resolution(
             .unwrap_or(false);
         (hi, applied_pct)
     } else if let Some(explicit_hi) = hi_dpi {
+        if resolution_changed {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
         match apply_windows_monitor_hidpi_scale(
             &dev_key,
             actual_w,
@@ -6674,32 +6835,41 @@ pub fn set_monitor_display_resolution(
 
 pub fn restore_all_display_resolutions() {
     let _ = set_host_cursor_hidden("all", false);
-    restore_all_windows_dpi_scales();
     restore_auto_virtual_display_if_active();
     let _ = remove_virtual_display("all");
-    let Some(lock) = WIN_SAVED_MODES.get() else {
-        if let Some(dir) = WIN_USER_DATA_DIR.get() {
-            let _ = std::fs::remove_file(dir.join(ACTIVE_DISPLAY_OVERRIDE_MARKER));
+    let drained: Vec<(String, WinSavedDisplayMode)> = match WIN_SAVED_MODES.get() {
+        Some(lock) => match lock.lock() {
+            Ok(mut g) => {
+                let items: Vec<_> = g.drain().collect();
+                sync_display_override_crash_marker(&g);
+                items
+            }
+            Err(_) => Vec::new(),
+        },
+        None => {
+            if let Some(dir) = WIN_USER_DATA_DIR.get() {
+                let _ = std::fs::remove_file(dir.join(ACTIVE_DISPLAY_OVERRIDE_MARKER));
+            }
+            Vec::new()
         }
-        return;
     };
-    let drained: Vec<(String, WinSavedDisplayMode)> = match lock.lock() {
-        Ok(mut g) => {
-            let items: Vec<_> = g.drain().collect();
-            sync_display_override_crash_marker(&g);
-            items
-        }
-        Err(_) => return,
-    };
-    if drained.is_empty() {
-        return;
-    }
-    unsafe {
-        for (_, saved) in drained {
-            restore_single_saved_display_mode(&saved);
+    let restored_any_mode = !drained.is_empty();
+    if restored_any_mode {
+        unsafe {
+            for (_, saved) in drained {
+                restore_single_saved_display_mode(&saved);
+            }
         }
     }
-    reset_win_capture_caches();
+    if has_any_saved_windows_dpi_scales() {
+        if restored_any_mode {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        restore_all_windows_dpi_scales();
+    }
+    if restored_any_mode {
+        reset_win_capture_caches();
+    }
 }
 
 fn enter_per_monitor_dpi_v2_thread() {
@@ -7404,7 +7574,8 @@ fn map_win32_std_cursor_res_id(res_id: u16) -> Option<CursorShapeKind> {
     match res_id {
         32512 => Some(CursorShapeKind::Default),
         32513 => Some(CursorShapeKind::Text),
-        32514 | 32650 => Some(CursorShapeKind::Wait),
+        32514 => Some(CursorShapeKind::Wait),
+        32650 => Some(CursorShapeKind::Progress),
         32515 => Some(CursorShapeKind::Crosshair),
         32516 | 32645 | 32652 | 32655 | 32656 => Some(CursorShapeKind::NsResize),
         32640 | 32646 | 32654 => Some(CursorShapeKind::Grab),
@@ -8542,6 +8713,12 @@ pub fn permission_status() -> DesktopPermissionStatus {
         is_elevated: elevated,
         firewall_ready: fw_ready,
         virtual_display_ready: has_windows_virtual_display_driver(),
+        session_type: None,
+        permission_hint: None,
+        capture_backend: None,
+        input_backend: None,
+        wayland_restore_token_saved: None,
+        portal_session_active: None,
     }
 }
 
@@ -8591,7 +8768,15 @@ pub fn request_permission(kind: &str) -> bool {
             let Some(exe) = current_windows_exe_clean() else {
                 return false;
             };
-            shell_execute_w(Some("runas"), &exe, Some("--relaunch-elevated"), 1) > 32
+            let cur_data_dir = WIN_USER_DATA_DIR
+                .get()
+                .cloned()
+                .unwrap_or_else(kuku_remote::portable::resolve_remote_data_dir);
+            let args = crate::desktop_host::build_windows_relaunch_elevated_args(
+                Some(&cur_data_dir),
+                kuku_remote::portable::is_portable_mode(),
+            );
+            shell_execute_w(Some("runas"), &exe, Some(&args), 1) > 32
         }
         "vdd" | "virtual_display" => {
             invalidate_windows_vdd_cache();
@@ -8971,13 +9156,40 @@ impl WinThreadLocalCaptureEngine {
             }
             self.wgc.last_init_fail = None;
         }
-        let Some(ref mut cap) = self.wgc.capturer else {
-            return DxgiCaptureOutcome::FallbackGdi;
+        let wgc_res = {
+            let Some(ref mut cap) = self.wgc.capturer else {
+                return DxgiCaptureOutcome::FallbackGdi;
+            };
+            sync_host_guard_for_hw_capture();
+            cap.capture_rgba(want_cursor, &mut self.last_logged_tier)
         };
-        sync_host_guard_for_hw_capture();
-        match cap.capture_rgba(want_cursor, &mut self.last_logged_tier) {
+        match wgc_res {
             WgcCaptureResult::Outcome(out) => out,
-            WgcCaptureResult::Stalled => {
+            WgcCaptureResult::SuspectedStall => {
+                if let Some((width, height, rgba, _dirty_tile_mask)) =
+                    self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
+                {
+                    self.wgc.capturer = None;
+                    self.wgc.stalled_monitor =
+                        Some((monitor.id.clone(), std::time::Instant::now()));
+                    if self.dxgi.prefer_wgc_monitor_id.as_deref() == Some(monitor.id.as_str()) {
+                        self.dxgi.prefer_wgc_monitor_id = None;
+                        self.dxgi.loss_streak = 0;
+                    }
+                    WIN_CAPTURE_REBIND_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.capture",
+                        &format!("windows WGC stalled on {} (GDI diff confirmed); switching to DXGI", monitor.id),
+                    );
+                    return DxgiCaptureOutcome::Frame(width, height, rgba);
+                }
+                if let Some(ref mut cap) = self.wgc.capturer {
+                    cap.first_unanswered_input_ms = 0;
+                }
+                DxgiCaptureOutcome::Unchanged
+            }
+            WgcCaptureResult::InitWedged => {
                 self.wgc.capturer = None;
                 self.wgc.stalled_monitor =
                     Some((monitor.id.clone(), std::time::Instant::now()));
@@ -8989,7 +9201,7 @@ impl WinThreadLocalCaptureEngine {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "video.capture",
-                    &format!("windows WGC stalled on {}; switching to DXGI", monitor.id),
+                    &format!("windows WGC init wedged on {}; switching to DXGI", monitor.id),
                 );
                 DxgiCaptureOutcome::FallbackGdi
             }
@@ -10898,6 +11110,7 @@ fn try_restore_dodged_host_guard_home(
         const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
         let hwnd_topmost = (-1isize) as *mut c_void;
         let hmon = MonitorFromWindow(ghwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFOEXW = zeroed();
@@ -10925,7 +11138,7 @@ fn try_restore_dodged_host_guard_home(
             clamped_y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
         HOST_GUARD_DODGE_ACTIVE.store(false, Ordering::Release);
         false
@@ -10967,6 +11180,7 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
         const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
         let hwnd_topmost = (-1isize) as *mut c_void;
         let win_w = (rect.right - rect.left).max(80);
         let win_h = (rect.bottom - rect.top).max(24);
@@ -11006,7 +11220,7 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
             new_y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
         if !HOST_GUARD_DODGE_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
             std::thread::spawn(|| {
@@ -12292,11 +12506,17 @@ struct WinStdCursorsState {
 
 static WIN_STD_CURSORS_STATE: std::sync::OnceLock<std::sync::Mutex<WinStdCursorsState>> =
     std::sync::OnceLock::new();
-type WinCursorLru = std::collections::VecDeque<(usize, CursorShapeSync)>;
+type WinCursorLru = std::collections::VecDeque<(usize, CursorShapeSync, bool, u64)>;
 static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinCursorLru>> =
     std::sync::OnceLock::new();
 static WIN_CURSOR_CLOAKED_FLAG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WIN_BUSY_CURSOR_STATE: std::sync::OnceLock<std::sync::Mutex<(u64, CursorShapeKind)>> =
+    std::sync::OnceLock::new();
+type WinCursorPointInferCache = (i32, i32, u64, Option<CursorShapeKind>);
+static WIN_CURSOR_POINT_INFER_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<WinCursorPointInferCache>,
+> = std::sync::OnceLock::new();
 
 fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 26] {
     unsafe {
@@ -12313,7 +12533,7 @@ fn load_win_std_cursors_table() -> [(usize, CursorShapeKind); 26] {
             (LoadCursorW(ptr::null_mut(), 32643) as usize, CursorShapeKind::NeswResize), // IDC_SIZENESW
             (LoadCursorW(ptr::null_mut(), 32648) as usize, CursorShapeKind::NotAllowed), // IDC_NO
             (LoadCursorW(ptr::null_mut(), 32514) as usize, CursorShapeKind::Wait),       // IDC_WAIT
-            (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Wait),       // IDC_APPSTARTING
+            (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Progress),   // IDC_APPSTARTING
             (LoadCursorW(ptr::null_mut(), 32651) as usize, CursorShapeKind::Pointer),    // IDC_HELP
             (LoadCursorW(ptr::null_mut(), 32516) as usize, CursorShapeKind::NsResize),   // IDC_UPARROW
             (LoadCursorW(ptr::null_mut(), 32631) as usize, CursorShapeKind::Default),    // OCR_PEN / HandWriting
@@ -13071,18 +13291,23 @@ fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> Cur
     if hc_key == 0 {
         return CursorShapeSync::default();
     }
+    let now_ms = win_monotonic_ms();
     let cache = WIN_LAST_CURSOR_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
     if let Ok(mut q) = cache.lock()
-        && let Some(pos) = q.iter().position(|(k, _)| *k == hc_key)
+        && let Some(pos) = q.iter().position(|(k, _, _, _)| *k == hc_key)
     {
-        let pair = q.remove(pos).unwrap_or((hc_key, CursorShapeSync::default()));
-        let base = pair.1;
-        q.push_front(pair);
-        return base;
+        let entry = q
+            .remove(pos)
+            .unwrap_or((hc_key, CursorShapeSync::default(), false, 0));
+        if entry.2 || now_ms.saturating_sub(entry.3) < 2500 {
+            let base = entry.1;
+            q.push_front(entry);
+            return base;
+        }
     }
 
-    let (base_sync, cacheable) =
+    let (base_sync, cacheable, is_std) =
         if let Some(std_shape) = lookup_win_std_cursor(hc_key, !host_cloaked) {
             let (hx, hy) = cursor_hotspot_win32(hc);
             (
@@ -13092,6 +13317,7 @@ fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> Cur
                     hot_x: hx.clamp(0, 255) as u16,
                     hot_y: hy.clamp(0, 255) as u16,
                 },
+                true,
                 true,
             )
         } else if let Some((custom_shape, hx, hy)) = inspect_custom_cursor_win32(hc) {
@@ -13103,6 +13329,7 @@ fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> Cur
                     hot_y: hy.clamp(0, 255) as u16,
                 },
                 true,
+                false,
             )
         } else {
             let (hx, hy) = cursor_hotspot_win32(hc);
@@ -13114,6 +13341,7 @@ fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> Cur
                     hot_y: hy.clamp(0, 255) as u16,
                 },
                 false,
+                false,
             )
         };
 
@@ -13121,7 +13349,7 @@ fn classify_win_cursor_handle_cached(hc: *mut c_void, host_cloaked: bool) -> Cur
         while q.len() >= 64 {
             q.pop_back();
         }
-        q.push_front((hc_key, base_sync));
+        q.push_front((hc_key, base_sync, is_std, now_ms));
     }
     base_sync
 }
@@ -13143,6 +13371,27 @@ unsafe fn infer_cursor_shape_from_point_win32(pt: POINT) -> Option<CursorShapeKi
         }
     }
 
+    let qx = pt.x >> 2;
+    let qy = pt.y >> 2;
+    let now_ms = win_monotonic_ms();
+    let cache = WIN_CURSOR_POINT_INFER_CACHE
+        .get_or_init(|| std::sync::Mutex::new((i32::MIN, i32::MIN, 0, None)));
+    if let Ok(g) = cache.lock()
+        && g.0 == qx
+        && g.1 == qy
+        && now_ms.saturating_sub(g.2) < 45
+    {
+        return g.3;
+    }
+
+    let resolved = unsafe { infer_cursor_shape_from_point_uncached_win32(pt) };
+    if let Ok(mut g) = cache.lock() {
+        *g = (qx, qy, now_ms, resolved);
+    }
+    resolved
+}
+
+unsafe fn infer_cursor_shape_from_point_uncached_win32(pt: POINT) -> Option<CursorShapeKind> {
     let mut hwnd = unsafe { WindowFromPoint(pt) };
     if hwnd.is_null() {
         return None;
@@ -13154,7 +13403,7 @@ unsafe fn infer_cursor_shape_from_point_win32(pt: POINT) -> Option<CursorShapeKi
     let mut cur_hwnd = hwnd;
     let mut hit_raw: usize = 0;
     let mut smto_ok = false;
-    for _ in 0..8 {
+    for _ in 0..4 {
         hit_raw = 0;
         let ok = unsafe {
             SendMessageTimeoutW(
@@ -13163,7 +13412,7 @@ unsafe fn infer_cursor_shape_from_point_win32(pt: POINT) -> Option<CursorShapeKi
                 0,
                 lparam,
                 SMTO_ABORTIFHUNG,
-                12,
+                4,
                 &mut hit_raw,
             )
         };
@@ -13220,7 +13469,12 @@ unsafe fn infer_cursor_shape_from_point_win32(pt: POINT) -> Option<CursorShapeKi
         if !h_cls_cur.is_null() {
             let host_cloaked = WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire);
             let sync = classify_win_cursor_handle_cached(h_cls_cur, host_cloaked);
-            if sync.visible && sync.shape != CursorShapeKind::Hidden {
+            if sync.visible
+                && !matches!(
+                    sync.shape,
+                    CursorShapeKind::Hidden | CursorShapeKind::Wait | CursorShapeKind::Progress
+                )
+            {
                 return Some(sync.shape);
             }
         }
@@ -13272,6 +13526,22 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 LAST_NON_DEFAULT_RESIZE_SHAPE.store(code, Ordering::Relaxed);
             } else if !lmb_down {
                 LAST_NON_DEFAULT_RESIZE_SHAPE.store(0, Ordering::Relaxed);
+            }
+            let now_ms = win_monotonic_ms();
+            let busy_store = WIN_BUSY_CURSOR_STATE
+                .get_or_init(|| std::sync::Mutex::new((0, CursorShapeKind::Default)));
+            if let Ok(mut guard) = busy_store.lock() {
+                let (ref mut busy_since_ms, ref mut last_non_busy) = *guard;
+                sync.shape = super::stabilize_win_busy_cursor_shape(
+                    sync.shape,
+                    now_ms,
+                    busy_since_ms,
+                    last_non_busy,
+                    150,
+                );
+                if !matches!(sync.shape, CursorShapeKind::Hidden | CursorShapeKind::EmbeddedInVideo) {
+                    sync.visible = true;
+                }
             }
             sync
         };
@@ -13953,6 +14223,52 @@ static WIN_CLIPBOARD_BUNDLE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(u64, super::LocalClipboardBundle)>>,
 > = std::sync::OnceLock::new();
 
+unsafe fn read_win_clipboard_global_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return None;
+    }
+    let h = unsafe { GetClipboardData(format) };
+    if h.is_null() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(h) };
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let ptr_bytes = unsafe { GlobalLock(h) } as *const u8;
+    if ptr_bytes.is_null() {
+        return None;
+    }
+    let mut out = vec![0u8; size];
+    unsafe {
+        ptr::copy_nonoverlapping(ptr_bytes, out.as_mut_ptr(), size);
+        GlobalUnlock(h);
+    }
+    Some(out)
+}
+
+unsafe fn alloc_win_clipboard_hglobal(bytes: &[u8]) -> Result<*mut c_void, String> {
+    let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+    if h.is_null() {
+        return Err(format!(
+            "GlobalAlloc({}) failed (win32 err={})",
+            bytes.len(),
+            unsafe { GetLastError() }
+        ));
+    }
+    let p = unsafe { GlobalLock(h) } as *mut u8;
+    if p.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe { GlobalFree(h) };
+        return Err(format!("GlobalLock failed (win32 err={err})"));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(h);
+    }
+    Ok(h)
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
@@ -14034,6 +14350,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 }
             } else {
                 super::LocalClipboardBundle {
@@ -14043,6 +14361,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 }
             }
         } else {
@@ -14065,6 +14385,23 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     }
                 }
             }
+            let mut raw_png: Option<Vec<u8>> = None;
+            let mut raw_dib_v5: Option<Vec<u8>> = None;
+            let mut raw_dib_legacy: Option<Vec<u8>> = None;
+            if text.is_empty() {
+                let png_fmt_name = wide_z("PNG");
+                let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
+                if let Some(bytes) =
+                    read_win_clipboard_global_bytes(cf_png, kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES)
+                    && super::is_valid_png_bytes(&bytes)
+                {
+                    raw_png = Some(bytes);
+                }
+                if raw_png.is_none() {
+                    raw_dib_v5 = read_win_clipboard_global_bytes(CF_DIBV5, 64 * 1024 * 1024);
+                    raw_dib_legacy = read_win_clipboard_global_bytes(CF_DIB, 64 * 1024 * 1024);
+                }
+            }
             CloseClipboard();
 
             if !text.is_empty() {
@@ -14075,6 +14412,22 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
+                }
+            } else if let Some(png_bytes) = raw_png
+                .or_else(|| raw_dib_v5.as_deref().and_then(super::dib_to_png_bytes))
+                .or_else(|| raw_dib_legacy.as_deref().and_then(super::dib_to_png_bytes))
+            {
+                super::LocalClipboardBundle {
+                    kind: "image".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                    updated_at_ms,
+                    age_ms,
+                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                    image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
                 }
             } else {
                 super::LocalClipboardBundle {
@@ -14084,6 +14437,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 }
             }
         };
@@ -14195,6 +14550,74 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
         CloseClipboard();
         let next_seq = u64::from(GetClipboardSequenceNumber());
         super::stamp_clipboard_write_seq(next_seq, super::now_clipboard_epoch_ms());
+        if let Some(cache) = WIN_CLIPBOARD_BUNDLE_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = None;
+        }
+        Ok(next_seq)
+    }
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_image(png_bytes);
+    }
+    let dib_bytes = super::png_to_dib_bytes(png_bytes)?;
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                GetLastError()
+            ));
+        }
+        let h_dib = match alloc_win_clipboard_hglobal(&dib_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                CloseClipboard();
+                return Err(e);
+            }
+        };
+        let png_fmt_name = wide_z("PNG");
+        let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
+        let h_png = if cf_png != 0 {
+            alloc_win_clipboard_hglobal(png_bytes).ok()
+        } else {
+            None
+        };
+        if EmptyClipboard() == 0 {
+            let err = GetLastError();
+            GlobalFree(h_dib);
+            if let Some(hp) = h_png {
+                GlobalFree(hp);
+            }
+            CloseClipboard();
+            return Err(format!("EmptyClipboard failed (win32 err={err})"));
+        }
+        if SetClipboardData(CF_DIB, h_dib).is_null() {
+            let err = GetLastError();
+            GlobalFree(h_dib);
+            if let Some(hp) = h_png {
+                GlobalFree(hp);
+            }
+            CloseClipboard();
+            return Err(format!("SetClipboardData(CF_DIB) failed (win32 err={err})"));
+        }
+        if let Some(hp) = h_png
+            && SetClipboardData(cf_png, hp).is_null()
+        {
+            GlobalFree(hp);
+        }
+        CloseClipboard();
+        let next_seq = u64::from(GetClipboardSequenceNumber());
+        super::stamp_clipboard_write_seq(next_seq, super::now_clipboard_epoch_ms());
+        if let Some(cache) = WIN_CLIPBOARD_BUNDLE_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = None;
+        }
         Ok(next_seq)
     }
 }
@@ -15749,6 +16172,8 @@ mod win_unit_tests {
         // 2. `GetIconInfoExW` standard cursor resource ID & `user32.dll` module matcher
         assert_eq!(map_win32_std_cursor_res_id(32512), Some(CursorShapeKind::Default));
         assert_eq!(map_win32_std_cursor_res_id(32513), Some(CursorShapeKind::Text));
+        assert_eq!(map_win32_std_cursor_res_id(32514), Some(CursorShapeKind::Wait));
+        assert_eq!(map_win32_std_cursor_res_id(32650), Some(CursorShapeKind::Progress));
         assert_eq!(map_win32_std_cursor_res_id(32642), Some(CursorShapeKind::NwseResize));
         assert_eq!(map_win32_std_cursor_res_id(32643), Some(CursorShapeKind::NeswResize));
         assert_eq!(map_win32_std_cursor_res_id(32644), Some(CursorShapeKind::EwResize));
@@ -15886,5 +16311,21 @@ mod win_unit_tests {
         assert!(!should_inject_mtt_vdd_custom_mode(60, true, true));
         assert!(!should_inject_mtt_vdd_custom_mode(0, false, true));
         assert!(!should_inject_mtt_vdd_custom_mode(0, true, false));
+    }
+
+    #[test]
+    fn absolute_dpi_percent_survives_resolution_change_without_175_to_225_drift() {
+        // 4K native (`min_rel = -2`, recommended 150%, max 250%) at 175% (`cur_rel = 1`)
+        let (rel_4k, pct_4k) = compute_target_ccd_rel_and_expected_percent(-2, 5, 175);
+        assert_eq!((rel_4k, pct_4k), (1, 175));
+
+        // After switching to 1080p (`min_rel = 0`, recommended 100%, max 175%), 175% maps to `rel = 3`
+        let (rel_1080p, pct_1080p) = compute_target_ccd_rel_and_expected_percent(0, 3, 175);
+        assert_eq!((rel_1080p, pct_1080p), (3, 175));
+
+        // Previously storing `rel_1080p = 3` and applying it back on 4K yielded step idx 2+3 = 225%!
+        // Storing absolute `175u32` and resolving AFTER restoring 4K yields `rel = 1` (175%).
+        let (restored_rel, restored_pct) = compute_target_ccd_rel_and_expected_percent(-2, 5, 175);
+        assert_eq!((restored_rel, restored_pct), (1, 175));
     }
 }

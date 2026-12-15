@@ -77,7 +77,6 @@ pub fn calc_h264_q_values(width: u32, height: u32, bitrate_bps: u32) -> (u32, u3
     (qp_min, qp_max, quality_pct)
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[inline]
 fn bilinear_center_sample_coord(dst_idx: usize, src_len: usize, dst_len: usize) -> (usize, usize, u32) {
     if src_len <= 1 || dst_len == 0 {
@@ -99,7 +98,6 @@ fn bilinear_center_sample_coord(dst_idx: usize, src_len: usize, dst_len: usize) 
     (s0, s1, w)
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[inline]
 fn blend_adjacent_rgba_groups<const SRC: usize, const DST: usize>(
     row0: &[[u8; 4]],
@@ -128,7 +126,6 @@ fn blend_adjacent_rgba_groups<const SRC: usize, const DST: usize>(
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[inline]
 fn blend_rgba_bilinear_scanline(
     sx0: &[usize],
@@ -205,7 +202,6 @@ fn blend_rgba_bilinear_scanline(
 /// Reusable L1-cached 2-row RGBA8 center-aligned bilinear / 2x2 area-box downscaler.
 /// Guarantees each distinct source scanline is fetched/converted at most ONCE per frame while
 /// preserving 1px ClearType & CJK UI strokes across `2x` (`4K -> 1080p`) and `1.5x` (`4K -> 2K`) scaling.
-#[cfg(any(target_os = "windows", test))]
 pub struct RgbaBilinearRowScaler {
     x_map_key: (u32, u32),
     sx0: Vec<usize>,
@@ -215,14 +211,12 @@ pub struct RgbaBilinearRowScaler {
     rgba_row_b: Vec<u8>,
 }
 
-#[cfg(any(target_os = "windows", test))]
 impl Default for RgbaBilinearRowScaler {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 impl RgbaBilinearRowScaler {
     pub const fn new() -> Self {
         Self {
@@ -372,6 +366,369 @@ impl RgbaBilinearRowScaler {
             }
         }
     }
+}
+
+/// Center-aligned bilinear RGBA8888 resizer preserving 1px UI strokes across scaling ratios.
+pub fn rgba_bilinear_scaled(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if sw < 2 || sh < 2 || dw < 2 || dh < 2 || sw > 32_768 || sh > 32_768 || dw > 32_768 || dh > 32_768 {
+        return Err("invalid dimensions for rgba_bilinear_scaled".into());
+    }
+    let src_stride = sw
+        .checked_mul(4)
+        .ok_or_else(|| "source stride overflow".to_owned())?;
+    let src_needed = src_stride
+        .checked_mul(sh)
+        .ok_or_else(|| "source buffer size overflow".to_owned())?;
+    let dst_needed = dw
+        .checked_mul(4)
+        .and_then(|r| r.checked_mul(dh))
+        .ok_or_else(|| "destination buffer size overflow".to_owned())?;
+    if rgba.len() < src_needed {
+        return Err("short RGBA buffer for rgba_bilinear_scaled".into());
+    }
+    let mut dst = vec![0u8; dst_needed];
+    let mut scaler = RgbaBilinearRowScaler::new();
+    scaler.scale_rows_into((src_w, src_h), (dst_w, dst_h), &mut dst, |sy, row| {
+        let off = sy * src_stride;
+        row.copy_from_slice(&rgba[off..off + src_stride]);
+    });
+    Ok(dst)
+}
+
+#[inline(always)]
+fn rgb_to_bt709_video_range(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
+    let y = (((11_966 * r + 40_254 * g + 4_064 * b + 32_768) >> 16) + 16).clamp(16, 235) as u8;
+    let u = (((-6_595 * r - 22_189 * g + 28_784 * b + 32_768) >> 16) + 128).clamp(16, 240) as u8;
+    let v = (((28_784 * r - 26_145 * g - 2_639 * b + 32_768) >> 16) + 128).clamp(16, 240) as u8;
+    (y, u, v)
+}
+
+#[inline(always)]
+fn bt709_video_range_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = i32::from(y) - 16;
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    let y_term = 76_309 * c + 32_768;
+    let r = ((y_term + 117_489 * e) >> 16).clamp(0, 255) as u8;
+    let g = ((y_term - 13_975 * d - 34_925 * e) >> 16).clamp(0, 255) as u8;
+    let b = ((y_term + 138_438 * d) >> 16).clamp(0, 255) as u8;
+    (r, g, b)
+}
+
+/// Converts RGBA8888 (`src_w x src_h`) into paired BT.709 Video-Range NV12 surfaces `(main_nv12, aux_nv12)`
+/// representing lossless-chroma YUV 4:4:4 without requiring Hardware 4:4:4 profiles:
+/// - `main_nv12`: full `ew x eh` luma `Y(x, y)` + point-sampled `(2i, 2j)` `UV(2i, 2j)` (usable standalone).
+/// - `aux_nv12`: `Y` plane stores odd-column `[U(2i+1, y) | V(2i+1, y)]`; `UV` plane stores `(2i, 2j+1)`.
+pub fn rgba_to_dual_nv12(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_height: u32,
+    main_nv12: &mut Vec<u8>,
+    aux_nv12: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if !(2..=32_768).contains(&sw) || !(2..=32_768).contains(&sh) {
+        return Err("RGBA source dimensions out of supported 2..=32768 range".into());
+    }
+    let raw_stride = sw
+        .checked_mul(4)
+        .ok_or_else(|| "RGBA source stride overflow".to_owned())?;
+    let raw_needed = raw_stride
+        .checked_mul(sh)
+        .ok_or_else(|| "RGBA source size overflow".to_owned())?;
+    if rgba.len() < raw_needed {
+        return Err("RGBA frame shorter than expected dimensions".into());
+    }
+
+    let (ew, eh) = compute_scaled_even_dims(src_w, src_h, max_height);
+    let ew_usize = ew as usize;
+    let eh_usize = eh as usize;
+    let scaled_storage: Vec<u8>;
+    let (src_rgba, src_stride): (&[u8], usize) =
+        if src_w >= ew && src_h >= eh && (src_w & !1) == ew && (src_h & !1) == eh {
+            (rgba, raw_stride)
+        } else {
+            scaled_storage = rgba_bilinear_scaled(rgba, src_w, src_h, ew, eh)?;
+            (&scaled_storage, ew_usize * 4)
+        };
+
+    let y_size = ew_usize
+        .checked_mul(eh_usize)
+        .ok_or_else(|| "dual NV12 luma size overflow".to_owned())?;
+    let total_nv12 = y_size
+        .checked_add(y_size / 2)
+        .ok_or_else(|| "dual NV12 total size overflow".to_owned())?;
+    main_nv12.resize(total_nv12, 0);
+    aux_nv12.resize(total_nv12, 0);
+
+    let (y_main, uv_main) = main_nv12[..total_nv12].split_at_mut(y_size);
+    let (y_aux, uv_aux) = aux_nv12[..total_nv12].split_at_mut(y_size);
+    let hw = ew_usize / 2;
+    let hh = eh_usize / 2;
+
+    for j in 0..hh {
+        let y0 = 2 * j;
+        let y1 = y0 + 1;
+        let row0 = &src_rgba[y0 * src_stride..y0 * src_stride + ew_usize * 4];
+        let row1 = &src_rgba[y1 * src_stride..y1 * src_stride + ew_usize * 4];
+
+        let ym_pair = &mut y_main[y0 * ew_usize..(y1 + 1) * ew_usize];
+        let (ym0, ym1) = ym_pair.split_at_mut(ew_usize);
+        let uvm = &mut uv_main[j * ew_usize..(j + 1) * ew_usize];
+
+        let ya_pair = &mut y_aux[y0 * ew_usize..(y1 + 1) * ew_usize];
+        let (ya0, ya1) = ya_pair.split_at_mut(ew_usize);
+        let uva = &mut uv_aux[j * ew_usize..(j + 1) * ew_usize];
+
+        for i in 0..hw {
+            let x0 = 2 * i;
+            let x1 = x0 + 1;
+            let o0 = x0 * 4;
+            let o1 = x1 * 4;
+
+            let (y00, u00, v00) = rgb_to_bt709_video_range(
+                i32::from(row0[o0]),
+                i32::from(row0[o0 + 1]),
+                i32::from(row0[o0 + 2]),
+            );
+            let (y01, u01, v01) = rgb_to_bt709_video_range(
+                i32::from(row0[o1]),
+                i32::from(row0[o1 + 1]),
+                i32::from(row0[o1 + 2]),
+            );
+            let (y10, u10, v10) = rgb_to_bt709_video_range(
+                i32::from(row1[o0]),
+                i32::from(row1[o0 + 1]),
+                i32::from(row1[o0 + 2]),
+            );
+            let (y11, u11, v11) = rgb_to_bt709_video_range(
+                i32::from(row1[o1]),
+                i32::from(row1[o1 + 1]),
+                i32::from(row1[o1 + 2]),
+            );
+
+            ym0[x0] = y00;
+            ym0[x1] = y01;
+            ym1[x0] = y10;
+            ym1[x1] = y11;
+
+            uvm[x0] = u00;
+            uvm[x1] = v00;
+
+            ya0[i] = u01;
+            ya0[hw + i] = v01;
+            ya1[i] = u11;
+            ya1[hw + i] = v11;
+
+            uva[x0] = u10;
+            uva[x1] = v10;
+        }
+    }
+
+    Ok((ew, eh))
+}
+
+/// Zero-copy view over a decoded 4:2:0 frame (either packed/strided `NV12` with `uv_interleaved = true`
+/// or planar `I420` such as OpenH264's `YUVSource` with `uv_interleaved = false`).
+#[derive(Clone, Copy)]
+pub struct Yuv420PlaneView<'a> {
+    pub y: &'a [u8],
+    pub y_stride: usize,
+    pub u: &'a [u8],
+    pub u_stride: usize,
+    pub v: &'a [u8],
+    pub v_stride: usize,
+    pub uv_interleaved: bool,
+}
+
+impl<'a> Yuv420PlaneView<'a> {
+    pub fn from_nv12(nv12: &'a [u8], width: u32, height: u32) -> Result<Self, String> {
+        let ew = width as usize;
+        let eh = height as usize;
+        let y_size = ew
+            .checked_mul(eh)
+            .ok_or_else(|| "NV12 size overflow".to_owned())?;
+        let total = y_size
+            .checked_add(y_size / 2)
+            .ok_or_else(|| "NV12 total overflow".to_owned())?;
+        if nv12.len() < total {
+            return Err("short NV12 buffer".into());
+        }
+        Ok(Self {
+            y: &nv12[..y_size],
+            y_stride: ew,
+            u: &nv12[y_size..total],
+            u_stride: ew,
+            v: &[],
+            v_stride: 0,
+            uv_interleaved: true,
+        })
+    }
+
+    pub fn from_i420(
+        y: &'a [u8],
+        y_stride: usize,
+        u: &'a [u8],
+        u_stride: usize,
+        v: &'a [u8],
+        v_stride: usize,
+    ) -> Self {
+        Self {
+            y,
+            y_stride,
+            u,
+            u_stride,
+            v,
+            v_stride,
+            uv_interleaved: false,
+        }
+    }
+
+    fn validate(&self, ew: usize, eh: usize) -> Result<(), String> {
+        let hw = ew / 2;
+        let hh = eh / 2;
+        let y_need = (eh - 1)
+            .checked_mul(self.y_stride)
+            .and_then(|o| o.checked_add(ew))
+            .ok_or_else(|| "Y plane stride overflow".to_owned())?;
+        if self.y_stride < ew || self.y.len() < y_need {
+            return Err("invalid Y plane stride or length".into());
+        }
+        if self.uv_interleaved {
+            let uv_need = (hh - 1)
+                .checked_mul(self.u_stride)
+                .and_then(|o| o.checked_add(ew))
+                .ok_or_else(|| "interleaved UV plane stride overflow".to_owned())?;
+            if self.u_stride < ew || self.u.len() < uv_need {
+                return Err("invalid interleaved UV plane stride or length".into());
+            }
+        } else {
+            let u_need = (hh - 1)
+                .checked_mul(self.u_stride)
+                .and_then(|o| o.checked_add(hw))
+                .ok_or_else(|| "U plane stride overflow".to_owned())?;
+            let v_need = (hh - 1)
+                .checked_mul(self.v_stride)
+                .and_then(|o| o.checked_add(hw))
+                .ok_or_else(|| "V plane stride overflow".to_owned())?;
+            if self.u_stride < hw || self.u.len() < u_need || self.v_stride < hw || self.v.len() < v_need
+            {
+                return Err("invalid planar U/V stride or length".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn chroma_at(&self, i: usize, j: usize) -> (u8, u8) {
+        if self.uv_interleaved {
+            let off = j * self.u_stride + i * 2;
+            (self.u[off], self.u[off + 1])
+        } else {
+            (self.u[j * self.u_stride + i], self.v[j * self.v_stride + i])
+        }
+    }
+}
+
+/// Reconstructs full-resolution BT.709 Video-Range RGBA8888 from a decoded Main + Aux 4:2:0 frame pair.
+pub fn reconstruct_yuv444_from_dual_nv12(
+    width: u32,
+    height: u32,
+    main: Yuv420PlaneView<'_>,
+    aux: Yuv420PlaneView<'_>,
+    out_rgba: &mut [u8],
+) -> Result<(), String> {
+    let ew = width as usize;
+    let eh = height as usize;
+    if ew < 2 || eh < 2 || (ew & 1) != 0 || (eh & 1) != 0 {
+        return Err("invalid even dimensions for YUV 4:4:4 reconstruction".into());
+    }
+    let needed = ew
+        .checked_mul(eh)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "RGBA output size overflow".to_owned())?;
+    if out_rgba.len() < needed {
+        return Err("short RGBA output buffer for YUV 4:4:4 reconstruction".into());
+    }
+    main.validate(ew, eh)?;
+    aux.validate(ew, eh)?;
+
+    let hw = ew / 2;
+    let hh = eh / 2;
+    let dst_stride = ew * 4;
+
+    for j in 0..hh {
+        let y0 = 2 * j;
+        let y1 = y0 + 1;
+        let ym0 = &main.y[y0 * main.y_stride..y0 * main.y_stride + ew];
+        let ym1 = &main.y[y1 * main.y_stride..y1 * main.y_stride + ew];
+        let ya0 = &aux.y[y0 * aux.y_stride..y0 * aux.y_stride + ew];
+        let ya1 = &aux.y[y1 * aux.y_stride..y1 * aux.y_stride + ew];
+
+        let (dst_row0, dst_rest) = out_rgba[y0 * dst_stride..(y1 + 1) * dst_stride].split_at_mut(dst_stride);
+        let dst_row1 = &mut dst_rest[..dst_stride];
+
+        for i in 0..hw {
+            let x0 = 2 * i;
+            let x1 = x0 + 1;
+            let o0 = x0 * 4;
+            let o1 = x1 * 4;
+
+            let (um0, vm0) = main.chroma_at(i, j);
+            let (ua0, va0) = aux.chroma_at(i, j);
+
+            let (r00, g00, b00) = bt709_video_range_to_rgb(ym0[x0], um0, vm0);
+            let (r01, g01, b01) = bt709_video_range_to_rgb(ym0[x1], ya0[i], ya0[hw + i]);
+            let (r10, g10, b10) = bt709_video_range_to_rgb(ym1[x0], ua0, va0);
+            let (r11, g11, b11) = bt709_video_range_to_rgb(ym1[x1], ya1[i], ya1[hw + i]);
+
+            dst_row0[o0] = r00;
+            dst_row0[o0 + 1] = g00;
+            dst_row0[o0 + 2] = b00;
+            dst_row0[o0 + 3] = 255;
+
+            dst_row0[o1] = r01;
+            dst_row0[o1 + 1] = g01;
+            dst_row0[o1 + 2] = b01;
+            dst_row0[o1 + 3] = 255;
+
+            dst_row1[o0] = r10;
+            dst_row1[o0 + 1] = g10;
+            dst_row1[o0 + 2] = b10;
+            dst_row1[o0 + 3] = 255;
+
+            dst_row1[o1] = r11;
+            dst_row1[o1 + 1] = g11;
+            dst_row1[o1 + 2] = b11;
+            dst_row1[o1 + 3] = 255;
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `VideoFrameCodec::H264Yuv444Dual` wire payload `[main_len: u32 LE][main_annex_b][aux_annex_b]`.
+pub fn parse_dual_yuv444_packet(pkt: &[u8]) -> Option<(&[u8], &[u8])> {
+    if pkt.len() < 6 {
+        return None;
+    }
+    let main_len = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) as usize;
+    let end = 4usize.checked_add(main_len)?;
+    if main_len == 0 || end >= pkt.len() {
+        return None;
+    }
+    Some((&pkt[4..end], &pkt[end..]))
 }
 
 #[cfg(any(
@@ -1642,6 +1999,7 @@ mod macos_vt {
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
     const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
     const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = 0x4247_5241; // 'BGRA'
+    const K_CV_PIXEL_FORMAT_TYPE_420_YP_CB_CR8_BI_PLANAR_VIDEO_RANGE: u32 = 0x3432_3076; // '420v'
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
@@ -1731,6 +2089,14 @@ mod macos_vt {
         ) -> OSStatus;
         fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut u8;
         fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
+        fn CVPixelBufferGetBaseAddressOfPlane(
+            pixel_buffer: CVPixelBufferRef,
+            plane_index: usize,
+        ) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRowOfPlane(
+            pixel_buffer: CVPixelBufferRef,
+            plane_index: usize,
+        ) -> usize;
     }
 
     #[link(name = "CoreMedia", kind = "framework")]
@@ -2004,6 +2370,7 @@ mod macos_vt {
     pub struct VideoToolboxH264Encoder {
         session: VTCompressionSessionRef,
         pixel_buf: CVPixelBufferRef,
+        nv12_pixel_buf: CVPixelBufferRef,
         slot: Box<CallbackSlot>,
         is_hevc: bool,
         width: u32,
@@ -2030,6 +2397,10 @@ mod macos_vt {
                 if !self.pixel_buf.is_null() {
                     CVPixelBufferRelease(self.pixel_buf);
                     self.pixel_buf = ptr::null_mut();
+                }
+                if !self.nv12_pixel_buf.is_null() {
+                    CVPixelBufferRelease(self.nv12_pixel_buf);
+                    self.nv12_pixel_buf = ptr::null_mut();
                 }
             }
         }
@@ -2162,6 +2533,7 @@ mod macos_vt {
             let mut enc = Self {
                 session,
                 pixel_buf,
+                nv12_pixel_buf: ptr::null_mut(),
                 slot,
                 is_hevc: active_hevc,
                 width: even_w,
@@ -2518,6 +2890,94 @@ mod macos_vt {
             &mut self,
         ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
             Ok(self.take_pending_output())
+        }
+
+        /// Hardware-encodes a packed BT.709 Video-Range NV12 buffer (`w * h * 3 / 2`) into Annex-B
+        /// H.264/HEVC bytes without an intermediate RGBA conversion.
+        pub fn encode_nv12(
+            &mut self,
+            nv12: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let wu = w as usize;
+            let hu = h as usize;
+            if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 || w > 4096 || h > 4096 {
+                return Err(format!("invalid even NV12 dimensions {w}x{h}"));
+            }
+            let y_size = wu
+                .checked_mul(hu)
+                .ok_or_else(|| "NV12 luma size overflow".to_owned())?;
+            let total_nv12 = y_size
+                .checked_add(y_size / 2)
+                .ok_or_else(|| "NV12 total size overflow".to_owned())?;
+            if nv12.len() < total_nv12 {
+                return Err("NV12 frame shorter than expected dimensions".into());
+            }
+            if w != self.width || h != self.height {
+                *self = Self::new_with_codec(w, h, self.fps, self.bitrate_bps, self.is_hevc)?;
+            }
+            if self.nv12_pixel_buf.is_null() {
+                let mut pb: CVPixelBufferRef = ptr::null_mut();
+                let pb_st = unsafe {
+                    CVPixelBufferCreate(
+                        ptr::null(),
+                        wu,
+                        hu,
+                        K_CV_PIXEL_FORMAT_TYPE_420_YP_CB_CR8_BI_PLANAR_VIDEO_RANGE,
+                        ptr::null(),
+                        &mut pb,
+                    )
+                };
+                if pb_st != 0 || pb.is_null() {
+                    return Err(format!("CVPixelBufferCreate('420v') failed: {pb_st}"));
+                }
+                self.nv12_pixel_buf = pb;
+            }
+
+            unsafe {
+                let lock_st = CVPixelBufferLockBaseAddress(self.nv12_pixel_buf, 0);
+                if lock_st != 0 {
+                    return Err(format!("CVPixelBufferLockBaseAddress failed: {lock_st}"));
+                }
+                let y_dst = CVPixelBufferGetBaseAddressOfPlane(self.nv12_pixel_buf, 0);
+                let y_stride = CVPixelBufferGetBytesPerRowOfPlane(self.nv12_pixel_buf, 0);
+                let uv_dst = CVPixelBufferGetBaseAddressOfPlane(self.nv12_pixel_buf, 1);
+                let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(self.nv12_pixel_buf, 1);
+                if y_dst.is_null() || uv_dst.is_null() || y_stride < wu || uv_stride < wu {
+                    let _ = CVPixelBufferUnlockBaseAddress(self.nv12_pixel_buf, 0);
+                    return Err("invalid VideoToolbox NV12 plane address or stride".into());
+                }
+                let y_src = &nv12[..y_size];
+                if y_stride == wu {
+                    ptr::copy_nonoverlapping(y_src.as_ptr(), y_dst, y_size);
+                } else {
+                    for row in 0..hu {
+                        ptr::copy_nonoverlapping(
+                            y_src[row * wu..].as_ptr(),
+                            y_dst.add(row * y_stride),
+                            wu,
+                        );
+                    }
+                }
+                let uv_rows = hu / 2;
+                let uv_src = &nv12[y_size..total_nv12];
+                if uv_stride == wu {
+                    ptr::copy_nonoverlapping(uv_src.as_ptr(), uv_dst, uv_rows * wu);
+                } else {
+                    for row in 0..uv_rows {
+                        ptr::copy_nonoverlapping(
+                            uv_src[row * wu..].as_ptr(),
+                            uv_dst.add(row * uv_stride),
+                            wu,
+                        );
+                    }
+                }
+                let _ = CVPixelBufferUnlockBaseAddress(self.nv12_pixel_buf, 0);
+            }
+
+            self.submit_image_buffer(self.nv12_pixel_buf as CVImageBufferRef, force_keyframe)
         }
 
         /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
@@ -2970,6 +3430,12 @@ mod win_mf {
                 self.shutdown_mft_resources();
             }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MftInputSource<'a> {
+        Rgba { rgba: &'a [u8], src_w: u32, src_h: u32 },
+        Nv12 { nv12: &'a [u8], src_w: u32, src_h: u32 },
     }
 
     impl VideoToolboxH264Encoder {
@@ -4576,6 +5042,183 @@ mod win_mf {
         }
 
         #[allow(clippy::too_many_arguments)]
+        unsafe fn write_input_source_into_mft_buffer(
+            in_buf: &IMFMediaBuffer,
+            input: MftInputSource<'_>,
+            even_w: u32,
+            even_h: u32,
+            input_alloc_bytes: u32,
+            strided_scratch: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            unsafe {
+                match input {
+                    MftInputSource::Rgba { rgba, src_w, src_h } => {
+                        Self::write_rgba_into_mft_input_buffer(
+                            in_buf,
+                            rgba,
+                            src_w,
+                            src_h,
+                            even_w,
+                            even_h,
+                            input_alloc_bytes,
+                            strided_scratch,
+                        )
+                    }
+                    MftInputSource::Nv12 { nv12, src_w, src_h } => {
+                        Self::write_nv12_into_mft_input_buffer(
+                            in_buf,
+                            nv12,
+                            src_w,
+                            src_h,
+                            even_w,
+                            even_h,
+                            input_alloc_bytes,
+                            strided_scratch,
+                        )
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn write_nv12_into_mft_input_buffer(
+            in_buf: &IMFMediaBuffer,
+            nv12: &[u8],
+            src_w: u32,
+            src_h: u32,
+            even_w: u32,
+            even_h: u32,
+            input_alloc_bytes: u32,
+            strided_scratch: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            let sw = src_w as usize;
+            let sh = src_h as usize;
+            let ew = even_w as usize;
+            let eh = even_h as usize;
+            let src_y_len = sw
+                .checked_mul(sh)
+                .ok_or_else(|| "source NV12 size overflow".to_owned())?;
+            let src_total_len = src_y_len
+                .checked_add(src_y_len / 2)
+                .ok_or_else(|| "source NV12 total overflow".to_owned())?;
+            if nv12.len() < src_total_len {
+                return Err("NV12 input shorter than expected dimensions".into());
+            }
+            let nv12_len = ew * eh * 3 / 2;
+            let packed_nv12: &[u8] = if src_w == even_w && src_h == even_h {
+                &nv12[..nv12_len]
+            } else {
+                if strided_scratch.len() < nv12_len {
+                    strided_scratch.resize(nv12_len, 0x80);
+                }
+                let y_bytes = ew * eh;
+                let (dst_y, dst_uv) = strided_scratch[..nv12_len].split_at_mut(y_bytes);
+                let (src_y, src_uv) = nv12[..src_total_len].split_at(src_y_len);
+                for dy in 0..eh {
+                    let sy = ((dy * sh) / eh).min(sh - 1);
+                    let srow = &src_y[sy * sw..(sy + 1) * sw];
+                    let drow = &mut dst_y[dy * ew..(dy + 1) * ew];
+                    for (dx, dst_px) in drow.iter_mut().enumerate().take(ew) {
+                        let sx = ((dx * sw) / ew).min(sw - 1);
+                        *dst_px = srow[sx];
+                    }
+                }
+                let src_uv_h = sh / 2;
+                let dst_uv_h = eh / 2;
+                let src_uv_w = sw / 2;
+                let dst_uv_w = ew / 2;
+                for dy in 0..dst_uv_h {
+                    let sy = ((dy * src_uv_h) / dst_uv_h).min(src_uv_h - 1);
+                    let srow = &src_uv[sy * sw..(sy + 1) * sw];
+                    let drow = &mut dst_uv[dy * ew..(dy + 1) * ew];
+                    for dx in 0..dst_uv_w {
+                        let sx = (((dx * src_uv_w) / dst_uv_w).min(src_uv_w - 1)) * 2;
+                        drow[dx * 2] = srow[sx];
+                        drow[dx * 2 + 1] = srow[sx + 1];
+                    }
+                }
+                &strided_scratch[..nv12_len]
+            };
+
+            unsafe {
+                if let Ok(buf_2d) = in_buf.cast::<IMF2DBuffer>() {
+                    let mut scan0: *mut u8 = ptr::null_mut();
+                    let mut pitch: i32 = 0;
+                    if buf_2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                        if !scan0.is_null() && pitch >= even_w as i32 {
+                            let stride = pitch as usize;
+                            let total_rows = eh + eh / 2;
+                            let span_len = total_rows.saturating_sub(1) * stride + ew;
+                            let dst_slice = std::slice::from_raw_parts_mut(scan0, span_len);
+                            if stride == ew {
+                                dst_slice[..nv12_len].copy_from_slice(packed_nv12);
+                            } else {
+                                let (src_y, src_uv) = packed_nv12.split_at(ew * eh);
+                                for row in 0..eh {
+                                    let dst_off = row * stride;
+                                    let src_off = row * ew;
+                                    dst_slice[dst_off..dst_off + ew]
+                                        .copy_from_slice(&src_y[src_off..src_off + ew]);
+                                    let pad_end = (dst_off + stride).min(dst_slice.len());
+                                    if dst_off + ew < pad_end {
+                                        dst_slice[dst_off + ew..pad_end].fill(0x10);
+                                    }
+                                }
+                                for uv_row in 0..(eh / 2) {
+                                    let dst_off = (eh + uv_row) * stride;
+                                    let src_off = uv_row * ew;
+                                    dst_slice[dst_off..dst_off + ew]
+                                        .copy_from_slice(&src_uv[src_off..src_off + ew]);
+                                    let pad_end = (dst_off + stride).min(dst_slice.len());
+                                    if dst_off + ew < pad_end {
+                                        dst_slice[dst_off + ew..pad_end].fill(0x80);
+                                    }
+                                }
+                            }
+                            let _ = buf_2d.Unlock2D();
+                            let contig_len =
+                                buf_2d.GetContiguousLength().unwrap_or(nv12_len as u32);
+                            let max_len = in_buf.GetMaxLength().unwrap_or(contig_len);
+                            in_buf
+                                .SetCurrentLength(contig_len.min(max_len))
+                                .map_err(|e| e.to_string())?;
+                            return Ok(());
+                        }
+                        let _ = buf_2d.Unlock2D();
+                    }
+                }
+
+                let mut dst_ptr: *mut u8 = ptr::null_mut();
+                let mut max_len: u32 = 0;
+                in_buf
+                    .Lock(&mut dst_ptr, Some(&mut max_len), None)
+                    .map_err(|e| format!("IMFMediaBuffer::Lock in: {e}"))?;
+                if dst_ptr.is_null() {
+                    let _ = in_buf.Unlock();
+                    return Err("IMFMediaBuffer::Lock returned null".into());
+                }
+                let avail = max_len as usize;
+                if avail < nv12_len {
+                    let _ = in_buf.Unlock();
+                    return Err(format!(
+                        "IMFMediaBuffer::Lock capacity {avail} < required NV12 {nv12_len} bytes"
+                    ));
+                }
+                let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, avail);
+                dst_slice[..nv12_len].copy_from_slice(packed_nv12);
+                if avail > nv12_len {
+                    dst_slice[nv12_len..avail].fill(0x80);
+                }
+                let _ = in_buf.Unlock();
+                let target_len = input_alloc_bytes.max(nv12_len as u32).min(max_len);
+                in_buf
+                    .SetCurrentLength(target_len)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
         unsafe fn write_rgba_into_mft_input_buffer(
             in_buf: &IMFMediaBuffer,
             rgba: &[u8],
@@ -4968,6 +5611,32 @@ mod win_mf {
             }
         }
 
+        pub fn encode_nv12(
+            &mut self,
+            nv12: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 || w > 4096 || h > 4096 {
+                return Err(format!("invalid even NV12 dimensions {w}x{h}"));
+            }
+            let needed = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|y| y.checked_add(y / 2))
+                .ok_or_else(|| "NV12 size overflow".to_owned())?;
+            if nv12.len() < needed {
+                return Err("NV12 frame shorter than expected dimensions".into());
+            }
+            self.encode_mft_input(
+                MftInputSource::Nv12 { nv12, src_w: w, src_h: h },
+                w,
+                h,
+                force_keyframe,
+                None,
+            )
+        }
+
         pub fn encode_rgba(
             &mut self,
             rgba: &[u8],
@@ -4986,10 +5655,27 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let prefer_hw_now = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !is_win_async_mft_in_cooldown();
             let (scaled_even_w, scaled_even_h) =
                 super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            self.encode_mft_input(
+                MftInputSource::Rgba { rgba, src_w, src_h },
+                scaled_even_w,
+                scaled_even_h,
+                force_keyframe,
+                Some(max_short_edge_px),
+            )
+        }
+
+        fn encode_mft_input(
+            &mut self,
+            input: MftInputSource<'_>,
+            scaled_even_w: u32,
+            scaled_even_h: u32,
+            force_keyframe: bool,
+            rgba_max_short_edge_px: Option<u32>,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let prefer_hw_now = crate::net_profile::active_network_profile().win_prefer_hw_mft
+                && !is_win_async_mft_in_cooldown();
             let allow_native_2k = self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (mut even_w, mut even_h, _sw_ready_for_hw_retry, need_reinit) =
                 super::plan_win_mft_frame_encode(
@@ -5139,11 +5825,9 @@ mod win_mf {
 
                         let ring_slot = self.next_input_ring_slot();
                         let (in_sample, in_buf) = self.input_ring[ring_slot].clone();
-                        Self::write_rgba_into_mft_input_buffer(
+                        Self::write_input_source_into_mft_buffer(
                             &in_buf,
-                            rgba,
-                            src_w,
-                            src_h,
+                            input,
                             even_w,
                             even_h,
                             self.input_alloc_bytes,
@@ -5230,11 +5914,9 @@ mod win_mf {
                             fed_cold_primer = true;
                             let next_slot = self.next_input_ring_slot();
                             let (p_sample, p_buf) = self.input_ring[next_slot].clone();
-                            if Self::write_rgba_into_mft_input_buffer(
+                            if Self::write_input_source_into_mft_buffer(
                                 &p_buf,
-                                rgba,
-                                src_w,
-                                src_h,
+                                input,
                                 even_w,
                                 even_h,
                                 self.input_alloc_bytes,
@@ -5324,13 +6006,21 @@ mod win_mf {
                             false,
                             saved_qp,
                         )?;
-                        return self.encode_rgba_scaled(
-                            rgba,
-                            src_w,
-                            src_h,
-                            max_short_edge_px,
-                            true,
-                        );
+                        return match (input, rgba_max_short_edge_px) {
+                            (MftInputSource::Rgba { rgba, src_w, src_h }, Some(max_short)) => {
+                                self.encode_rgba_scaled(rgba, src_w, src_h, max_short, true)
+                            }
+                            (MftInputSource::Nv12 { nv12, src_w, src_h }, _) => {
+                                self.encode_nv12(nv12, src_w, src_h, true)
+                            }
+                            _ => self.encode_mft_input(
+                                input,
+                                scaled_even_w,
+                                scaled_even_h,
+                                true,
+                                rgba_max_short_edge_px,
+                            ),
+                        };
                     }
                     return Ok((Vec::new(), false, self.width, self.height));
                 }
@@ -5355,11 +6045,9 @@ mod win_mf {
 
                 let ring_slot = self.next_input_ring_slot();
                 let (in_sample, in_buf) = self.input_ring[ring_slot].clone();
-                Self::write_rgba_into_mft_input_buffer(
+                Self::write_input_source_into_mft_buffer(
                     &in_buf,
-                    rgba,
-                    src_w,
-                    src_h,
+                    input,
                     even_w,
                     even_h,
                     self.input_alloc_bytes,
@@ -5413,12 +6101,20 @@ mod win_mf {
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxNvencProfile {
+    ModernUll,
+    LegacyLlhp,
+    Minimal,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxFfmpegCodec {
-    H264Nvenc,
+    H264Nvenc(LinuxNvencProfile),
     H264Vaapi,
     H264Qsv,
     Libx264,
-    HevcNvenc,
+    HevcNvenc(LinuxNvencProfile),
     HevcVaapi,
     HevcQsv,
 }
@@ -5427,18 +6123,18 @@ enum LinuxFfmpegCodec {
 impl LinuxFfmpegCodec {
     const fn ffmpeg_name(self) -> &'static str {
         match self {
-            Self::H264Nvenc => "h264_nvenc",
+            Self::H264Nvenc(_) => "h264_nvenc",
             Self::H264Vaapi => "h264_vaapi",
             Self::H264Qsv => "h264_qsv",
             Self::Libx264 => "libx264",
-            Self::HevcNvenc => "hevc_nvenc",
+            Self::HevcNvenc(_) => "hevc_nvenc",
             Self::HevcVaapi => "hevc_vaapi",
             Self::HevcQsv => "hevc_qsv",
         }
     }
 
     const fn is_hevc(self) -> bool {
-        matches!(self, Self::HevcNvenc | Self::HevcVaapi | Self::HevcQsv)
+        matches!(self, Self::HevcNvenc(_) | Self::HevcVaapi | Self::HevcQsv)
     }
 
     #[cfg(target_os = "linux")]
@@ -5452,12 +6148,214 @@ impl LinuxFfmpegCodec {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn build_linux_ffmpeg_args(
+fn extract_drm_uevent_driver(uevent: &str) -> Option<&str> {
+    for line in uevent.lines() {
+        if let Some(rest) = line.trim().strip_prefix("DRIVER=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn vaapi_driver_priority(driver: Option<&str>) -> Option<u8> {
+    match driver.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some(
+            "vgem" | "nvidia" | "nvidia-drm" | "simpledrm" | "bochs-drm" | "bochs" | "cirrus"
+            | "mgag200" | "ast",
+        ) => None,
+        Some("amdgpu" | "i915" | "xe" | "radeon") => Some(0),
+        _ => Some(1),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rank_vaapi_render_candidates(candidates: &[(u32, String, Option<String>)]) -> Vec<String> {
+    let mut ranked: Vec<(u8, u32, String)> = candidates
+        .iter()
+        .filter_map(|(idx, path, driver)| {
+            vaapi_driver_priority(driver.as_deref()).map(|prio| (prio, *idx, path.clone()))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, p)| p).collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn list_ranked_linux_vaapi_render_nodes_with(
+    can_open_rw: impl Fn(&str) -> bool,
+    read_uevent: impl Fn(u32) -> Option<String>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for idx in 128u32..=135 {
+        let cand = format!("/dev/dri/renderD{idx}");
+        if !can_open_rw(&cand) {
+            continue;
+        }
+        let uevent = read_uevent(idx);
+        let driver = uevent
+            .as_deref()
+            .and_then(extract_drm_uevent_driver)
+            .map(str::to_owned);
+        candidates.push((idx, cand, driver));
+    }
+    rank_vaapi_render_candidates(&candidates)
+}
+
+#[cfg(test)]
+fn select_linux_vaapi_render_node_with(exists: impl Fn(&str) -> bool) -> Option<String> {
+    list_ranked_linux_vaapi_render_nodes_with(exists, |_| None)
+        .into_iter()
+        .next()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn list_ranked_linux_vaapi_render_nodes() -> Vec<String> {
+    list_ranked_linux_vaapi_render_nodes_with(
+        |p| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(p)
+                .is_ok()
+        },
+        |idx| std::fs::read_to_string(format!("/sys/class/drm/renderD{idx}/device/uevent")).ok(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_vaapi_render_node() -> Option<String> {
+    list_ranked_linux_vaapi_render_nodes().into_iter().next()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_ffmpeg_binary_with(
+    path_env: Option<&std::ffi::OsStr>,
+    is_executable_file: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join("ffmpeg");
+            if is_executable_file(&cand) {
+                return cand;
+            }
+        }
+    }
+    for fixed in ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        let cand = std::path::Path::new(fixed);
+        if is_executable_file(cand) {
+            return cand.to_path_buf();
+        }
+    }
+    std::path::PathBuf::from("ffmpeg")
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_ffmpeg_binary() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    resolve_linux_ffmpeg_binary_with(std::env::var_os("PATH").as_deref(), |p| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_linux_ffmpeg_ld_library_path(
+    ld_library_path: Option<&str>,
+    appdir: Option<&str>,
+) -> Option<String> {
+    let raw = ld_library_path?;
+    let appdir_clean = appdir
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let kept: Vec<&str> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|entry| {
+            if entry.is_empty() {
+                return false;
+            }
+            let norm = entry.trim_end_matches('/');
+            if let Some(app_prefix) = appdir_clean
+                && (norm == app_prefix
+                    || norm
+                        .strip_prefix(app_prefix)
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                return false;
+            }
+            !norm.contains("/.mount_")
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(":"))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_stderr_tail_bounded(mut stderr: impl std::io::Read, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut tail = Vec::with_capacity(max_bytes);
+    let mut chunk = [0u8; 512];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n >= max_bytes {
+                    tail.clear();
+                    tail.extend_from_slice(&chunk[n - max_bytes..n]);
+                } else {
+                    let overflow = (tail.len() + n).saturating_sub(max_bytes);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&tail).trim().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_ffmpeg_command(args: &[String]) -> std::process::Command {
+    let bin = resolve_linux_ffmpeg_binary();
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    let ld_raw = std::env::var("LD_LIBRARY_PATH").ok();
+    let appdir_raw = std::env::var("APPDIR").ok();
+    match sanitize_linux_ffmpeg_ld_library_path(ld_raw.as_deref(), appdir_raw.as_deref()) {
+        Some(clean_ld) => {
+            cmd.env("LD_LIBRARY_PATH", clean_ld);
+        }
+        None => {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        }
+    }
+    cmd
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_ffmpeg_args_with_node(
     codec: LinuxFfmpegCodec,
     width: u32,
     height: u32,
     fps: u32,
     bitrate_bps: u32,
+    vaapi_render_node: Option<&str>,
 ) -> Vec<String> {
     let fps = fps.clamp(5, 144);
     let bps = bitrate_bps.clamp(150_000, 60_000_000);
@@ -5468,18 +6366,22 @@ fn build_linux_ffmpeg_args(
         LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
     );
 
+    // Do NOT pass `-fflags nobuffer` before rawvideo stdin: `avformat_find_stream_info`
+    // discards frame #1, breaking 1-2 frame hardware probes (`rc=0, out=0B`).
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
-        "-fflags".into(),
-        "nobuffer".into(),
         "-flags".into(),
         "low_delay".into(),
     ];
     if is_vaapi {
+        let render_dev = vaapi_render_node
+            .map(str::to_owned)
+            .or_else(resolve_linux_vaapi_render_node)
+            .unwrap_or_else(|| "/dev/dri/renderD128".to_owned());
         args.push("-vaapi_device".into());
-        args.push("/dev/dri/renderD128".into());
+        args.push(render_dev);
     }
     args.extend([
         "-f".into(),
@@ -5501,31 +6403,75 @@ fn build_linux_ffmpeg_args(
     args.push(codec.ffmpeg_name().into());
 
     match codec {
-        LinuxFfmpegCodec::H264Nvenc | LinuxFfmpegCodec::HevcNvenc => {
-            args.extend([
-                "-preset".into(),
-                "p1".into(),
-                "-tune".into(),
-                "ull".into(),
-                "-rc".into(),
-                "cbr".into(),
-                "-zerolatency".into(),
-                "1".into(),
-                "-bf".into(),
-                "0".into(),
-                "-forced-idr".into(),
-                "1".into(),
-                "-g".into(),
-                gop.to_string(),
-                "-b:v".into(),
-                bps.to_string(),
-                "-maxrate".into(),
-                bps.to_string(),
-                "-bufsize".into(),
-                nvenc_bufsize.to_string(),
-                "-aud".into(),
-                "1".into(),
-            ]);
+        LinuxFfmpegCodec::H264Nvenc(profile) | LinuxFfmpegCodec::HevcNvenc(profile) => {
+            match profile {
+                LinuxNvencProfile::ModernUll => {
+                    args.extend([
+                        "-preset".into(),
+                        "p1".into(),
+                        "-tune".into(),
+                        "ull".into(),
+                        "-rc".into(),
+                        "cbr".into(),
+                        "-zerolatency".into(),
+                        "1".into(),
+                        "-bf".into(),
+                        "0".into(),
+                        "-forced-idr".into(),
+                        "1".into(),
+                        "-g".into(),
+                        gop.to_string(),
+                        "-b:v".into(),
+                        bps.to_string(),
+                        "-maxrate".into(),
+                        bps.to_string(),
+                        "-bufsize".into(),
+                        nvenc_bufsize.to_string(),
+                        "-aud".into(),
+                        "1".into(),
+                    ]);
+                }
+                LinuxNvencProfile::LegacyLlhp => {
+                    args.extend([
+                        "-preset".into(),
+                        "llhp".into(),
+                        "-rc".into(),
+                        "cbr".into(),
+                        "-zerolatency".into(),
+                        "1".into(),
+                        "-bf".into(),
+                        "0".into(),
+                        "-forced-idr".into(),
+                        "1".into(),
+                        "-g".into(),
+                        gop.to_string(),
+                        "-b:v".into(),
+                        bps.to_string(),
+                        "-maxrate".into(),
+                        bps.to_string(),
+                        "-bufsize".into(),
+                        nvenc_bufsize.to_string(),
+                        "-aud".into(),
+                        "1".into(),
+                    ]);
+                }
+                LinuxNvencProfile::Minimal => {
+                    args.extend([
+                        "-preset".into(),
+                        "fast".into(),
+                        "-bf".into(),
+                        "0".into(),
+                        "-g".into(),
+                        gop.to_string(),
+                        "-b:v".into(),
+                        bps.to_string(),
+                        "-maxrate".into(),
+                        bps.to_string(),
+                        "-bufsize".into(),
+                        nvenc_bufsize.to_string(),
+                    ]);
+                }
+            }
         }
         LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi => {
             args.extend([
@@ -5546,11 +6492,11 @@ fn build_linux_ffmpeg_args(
             ]);
         }
         LinuxFfmpegCodec::H264Qsv | LinuxFfmpegCodec::HevcQsv => {
+            args.extend(["-preset".into(), "veryfast".into()]);
+            if matches!(codec, LinuxFfmpegCodec::H264Qsv) {
+                args.extend(["-look_ahead".into(), "0".into()]);
+            }
             args.extend([
-                "-preset".into(),
-                "veryfast".into(),
-                "-look_ahead".into(),
-                "0".into(),
                 "-async_depth".into(),
                 "1".into(),
                 "-bf".into(),
@@ -5598,6 +6544,17 @@ fn build_linux_ffmpeg_args(
         "pipe:1".into(),
     ]);
     args
+}
+
+#[cfg(test)]
+fn build_linux_ffmpeg_args(
+    codec: LinuxFfmpegCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+) -> Vec<String> {
+    build_linux_ffmpeg_args_with_node(codec, width, height, fps, bitrate_bps, None)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5766,37 +6723,50 @@ fn parse_annex_b_aus(raw: &[u8], is_hevc: bool) -> Vec<(Vec<u8>, bool)> {
 
 #[cfg(target_os = "linux")]
 mod linux_hw {
-    use super::LinuxFfmpegCodec;
+    use super::{LinuxFfmpegCodec, LinuxNvencProfile};
     use std::collections::VecDeque;
     use std::io::{Read, Write};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     const OUTPUT_QUEUE_CAP: usize = 4;
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(4000);
+    const PROBE_WIDTH: u32 = 256;
+    const PROBE_HEIGHT: u32 = 144;
+    const PROBE_STDERR_CAP: usize = 512;
     const BITRATE_REINIT_DEBOUNCE: Duration = Duration::from_secs(1);
 
     struct LinuxEncoderProbeResult {
         h264_codec: Option<LinuxFfmpegCodec>,
         hevc_codec: Option<LinuxFfmpegCodec>,
+        vaapi_render_node: Option<String>,
     }
 
-    fn probe_single_codec(codec: LinuxFfmpegCodec) -> Result<bool, std::io::Error> {
-        if matches!(
+    fn probe_single_codec(
+        codec: LinuxFfmpegCodec,
+        vaapi_node: Option<&str>,
+    ) -> Result<bool, std::io::Error> {
+        let is_vaapi = matches!(
             codec,
             LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
-        ) && !std::path::Path::new("/dev/dri/renderD128").exists()
-        {
+        );
+        if is_vaapi && vaapi_node.is_none() {
             return Ok(false);
         }
-        let args = super::build_linux_ffmpeg_args(codec, 64, 64, 30, 500_000);
-        let mut child = Command::new("ffmpeg")
-            .args(&args)
+        let args = super::build_linux_ffmpeg_args_with_node(
+            codec,
+            PROBE_WIDTH,
+            PROBE_HEIGHT,
+            30,
+            500_000,
+            vaapi_node,
+        );
+        let mut child = super::build_linux_ffmpeg_command(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
 
         let stdout_handle = child.stdout.take().map(|mut stdout| {
@@ -5806,19 +6776,35 @@ mod linux_hw {
                 buf
             })
         });
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || super::read_stderr_tail_bounded(stderr, PROBE_STDERR_CAP))
+        });
 
         if let Some(mut stdin) = child.stdin.take() {
-            let mut nv12 = vec![0x80u8; 64 * 64 * 3 / 2];
-            nv12[..64 * 64].fill(0x10);
-            let _ = stdin.write_all(&nv12);
+            let y_len = (PROBE_WIDTH as usize) * (PROBE_HEIGHT as usize);
+            let mut nv12 = vec![0x80u8; y_len * 3 / 2];
+            nv12[..y_len].fill(0x10);
+            // Send 2 frames before closing stdin so NVENC / VAAPI / QSV pipelines emit an AU.
+            for _ in 0..2 {
+                if stdin.write_all(&nv12).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
         }
 
         let deadline = Instant::now() + PROBE_TIMEOUT;
+        let mut timed_out = false;
+        let mut exit_code: Option<i32> = None;
         let exited_ok = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break status.success();
+                }
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        timed_out = true;
                         let _ = child.kill();
                         let _ = child.wait();
                         break false;
@@ -5836,29 +6822,90 @@ mod linux_hw {
         let out_bytes = stdout_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
+        let stderr_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         if !exited_ok || out_bytes.is_empty() {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.encoder",
+                &format!(
+                    "Linux ffmpeg probe failed for {codec:?}: timed_out={timed_out} rc={exit_code:?} out={}B stderr={stderr_tail:?}",
+                    out_bytes.len()
+                ),
+            );
             return Ok(false);
         }
-        Ok(!super::parse_annex_b_aus(&out_bytes, codec.is_hevc()).is_empty())
+        let aus = super::parse_annex_b_aus(&out_bytes, codec.is_hevc());
+        if aus.is_empty() {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.encoder",
+                &format!(
+                    "Linux ffmpeg probe yielded no valid Annex-B AUs for {codec:?}: out={}B stderr={stderr_tail:?}",
+                    out_bytes.len()
+                ),
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn probe_codec_with_ranked_vaapi_nodes(
+        codec: LinuxFfmpegCodec,
+        ranked_nodes: &[String],
+        preferred_node: &Option<String>,
+    ) -> Result<(bool, Option<String>), std::io::Error> {
+        if !matches!(
+            codec,
+            LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+        ) {
+            return probe_single_codec(codec, None).map(|ok| (ok, None));
+        }
+        if let Some(node) = preferred_node
+            && probe_single_codec(codec, Some(node.as_str()))?
+        {
+            return Ok((true, Some(node.clone())));
+        }
+        for node in ranked_nodes {
+            if preferred_node.as_deref() == Some(node.as_str()) {
+                continue;
+            }
+            if probe_single_codec(codec, Some(node.as_str()))? {
+                return Ok((true, Some(node.clone())));
+            }
+        }
+        Ok((false, None))
     }
 
     fn probe_linux_ffmpeg_encoders() -> &'static LinuxEncoderProbeResult {
         static PROBE: OnceLock<LinuxEncoderProbeResult> = OnceLock::new();
         PROBE.get_or_init(|| {
+            let ranked_vaapi_nodes = super::list_ranked_linux_vaapi_render_nodes();
+            let mut vaapi_render_node: Option<String> = None;
             let mut h264_codec = None;
             let mut ffmpeg_missing = false;
             for cand in [
-                LinuxFfmpegCodec::H264Nvenc,
+                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::LegacyLlhp),
+                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::Minimal),
                 LinuxFfmpegCodec::H264Vaapi,
                 LinuxFfmpegCodec::H264Qsv,
                 LinuxFfmpegCodec::Libx264,
             ] {
-                match probe_single_codec(cand) {
-                    Ok(true) => {
+                match probe_codec_with_ranked_vaapi_nodes(
+                    cand,
+                    &ranked_vaapi_nodes,
+                    &vaapi_render_node,
+                ) {
+                    Ok((true, chosen_node)) => {
                         h264_codec = Some(cand);
+                        if chosen_node.is_some() {
+                            vaapi_render_node = chosen_node;
+                        }
                         break;
                     }
-                    Ok(false) => {}
+                    Ok((false, _)) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         ffmpeg_missing = true;
                         break;
@@ -5870,16 +6917,25 @@ mod linux_hw {
             let mut hevc_codec = None;
             if !ffmpeg_missing {
                 for cand in [
-                    LinuxFfmpegCodec::HevcNvenc,
+                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::ModernUll),
+                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::LegacyLlhp),
+                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::Minimal),
                     LinuxFfmpegCodec::HevcVaapi,
                     LinuxFfmpegCodec::HevcQsv,
                 ] {
-                    match probe_single_codec(cand) {
-                        Ok(true) => {
+                    match probe_codec_with_ranked_vaapi_nodes(
+                        cand,
+                        &ranked_vaapi_nodes,
+                        &vaapi_render_node,
+                    ) {
+                        Ok((true, chosen_node)) => {
                             hevc_codec = Some(cand);
+                            if vaapi_render_node.is_none() && chosen_node.is_some() {
+                                vaapi_render_node = chosen_node;
+                            }
                             break;
                         }
-                        Ok(false) => {}
+                        Ok((false, _)) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                         Err(_) => {}
                     }
@@ -5894,15 +6950,14 @@ mod linux_hw {
                 },
                 "video.encoder",
                 &format!(
-                    "Linux ffmpeg probe finished: h264={:?} hevc={:?} (ffmpeg_missing={ffmpeg_missing})",
-                    h264_codec.map(LinuxFfmpegCodec::ffmpeg_name),
-                    hevc_codec.map(LinuxFfmpegCodec::ffmpeg_name),
+                    "Linux ffmpeg probe finished: h264={h264_codec:?} hevc={hevc_codec:?} vaapi_node={vaapi_render_node:?} (ffmpeg_missing={ffmpeg_missing})"
                 ),
             );
 
             LinuxEncoderProbeResult {
                 h264_codec,
                 hevc_codec,
+                vaapi_render_node,
             }
         })
     }
@@ -5951,20 +7006,29 @@ mod linux_hw {
         rc > 0 && (pfd.revents & libc::POLLIN) != 0
     }
 
+    type SpawnedFfmpegChild = (Child, ChildStdin, JoinHandle<()>, Option<JoinHandle<()>>);
+
     fn spawn_ffmpeg_child(
         codec: LinuxFfmpegCodec,
         width: u32,
         height: u32,
         fps: u32,
         bitrate_bps: u32,
+        vaapi_render_node: Option<&str>,
         shared: &Arc<(Mutex<OutputQueueState>, Condvar)>,
-    ) -> Result<(Child, ChildStdin, JoinHandle<()>), String> {
-        let args = super::build_linux_ffmpeg_args(codec, width, height, fps, bitrate_bps);
-        let mut child = Command::new("ffmpeg")
-            .args(&args)
+    ) -> Result<SpawnedFfmpegChild, String> {
+        let args = super::build_linux_ffmpeg_args_with_node(
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            vaapi_render_node,
+        );
+        let mut child = super::build_linux_ffmpeg_command(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", codec.ffmpeg_name()))?;
         let stdin = child
@@ -5975,6 +7039,21 @@ mod linux_hw {
             .stdout
             .take()
             .ok_or_else(|| "ffmpeg stdout pipe unavailable".to_owned())?;
+        let stderr_thread = child.stderr.take().and_then(|stderr| {
+            std::thread::Builder::new()
+                .name("kuku-ffmpeg-err".into())
+                .spawn(move || {
+                    let tail = super::read_stderr_tail_bounded(stderr, PROBE_STDERR_CAP);
+                    if !tail.is_empty() {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "video.encoder",
+                            &format!("Linux ffmpeg runtime stderr ({codec:?}): {tail}"),
+                        );
+                    }
+                })
+                .ok()
+        });
 
         if let Ok(mut st) = shared.0.lock() {
             st.eof = false;
@@ -6029,11 +7108,12 @@ mod linux_hw {
             })
             .map_err(|e| format!("failed to spawn ffmpeg reader thread: {e}"))?;
 
-        Ok((child, stdin, reader_thread))
+        Ok((child, stdin, reader_thread, stderr_thread))
     }
 
     pub struct VideoToolboxH264Encoder {
         codec: LinuxFfmpegCodec,
+        vaapi_render_node: Option<String>,
         width: u32,
         height: u32,
         fps: u32,
@@ -6042,6 +7122,7 @@ mod linux_hw {
         child: Option<Child>,
         stdin: Option<ChildStdin>,
         reader_thread: Option<JoinHandle<()>>,
+        stderr_thread: Option<JoinHandle<()>>,
         shared: Arc<(Mutex<OutputQueueState>, Condvar)>,
         nv12_scratch: Vec<u8>,
         frames_sent: u64,
@@ -6097,12 +7178,21 @@ mod linux_hw {
                 }),
                 Condvar::new(),
             ));
-            let (child, stdin, reader_thread) =
-                spawn_ffmpeg_child(codec, even_w, even_h, eff_fps, eff_bps, &shared)?;
+            let vaapi_render_node = probe.vaapi_render_node.clone();
+            let (child, stdin, reader_thread, stderr_thread) = spawn_ffmpeg_child(
+                codec,
+                even_w,
+                even_h,
+                eff_fps,
+                eff_bps,
+                vaapi_render_node.as_deref(),
+                &shared,
+            )?;
             let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
 
             Ok(Self {
                 codec,
+                vaapi_render_node,
                 width: even_w,
                 height: even_h,
                 fps: eff_fps,
@@ -6111,6 +7201,7 @@ mod linux_hw {
                 child: Some(child),
                 stdin: Some(stdin),
                 reader_thread: Some(reader_thread),
+                stderr_thread,
                 shared,
                 nv12_scratch: vec![0u8; nv12_len],
                 frames_sent: 0,
@@ -6194,6 +7285,26 @@ mod linux_hw {
             Ok(None)
         }
 
+        pub fn encode_nv12(
+            &mut self,
+            nv12: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 || w > 4096 || h > 4096 {
+                return Err(format!("invalid even NV12 dimensions {w}x{h}"));
+            }
+            let nv12_len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|y| y.checked_add(y / 2))
+                .ok_or_else(|| "NV12 size overflow".to_owned())?;
+            if nv12.len() < nv12_len {
+                return Err("NV12 frame shorter than expected dimensions".into());
+            }
+            self.submit_nv12_frame(Some(&nv12[..nv12_len]), w, h, force_keyframe)
+        }
+
         pub fn encode_rgba(
             &mut self,
             rgba: &[u8],
@@ -6226,6 +7337,28 @@ mod linux_hw {
             }
 
             let (dst_w, dst_h) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let nv12_len = (dst_w as usize) * (dst_h as usize) * 3 / 2;
+            if self.nv12_scratch.len() != nv12_len {
+                self.nv12_scratch.resize(nv12_len, 0);
+            }
+            super::rgba_to_nv12_scaled_into_slice(
+                rgba,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                &mut self.nv12_scratch,
+            )?;
+            self.submit_nv12_frame(None, dst_w, dst_h, force_keyframe)
+        }
+
+        fn submit_nv12_frame(
+            &mut self,
+            nv12_override: Option<&[u8]>,
+            dst_w: u32,
+            dst_h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             let bitrate_changed_significantly = (u64::from(
                 self.bitrate_bps.abs_diff(self.applied_bitrate_bps),
             ) * 100)
@@ -6248,34 +7381,25 @@ mod linux_hw {
                 self.restart_child(dst_w, dst_h, force_keyframe || dst_w != self.width || dst_h != self.height)?;
             }
 
-            let nv12_len = (dst_w as usize) * (dst_h as usize) * 3 / 2;
-            if self.nv12_scratch.len() != nv12_len {
-                self.nv12_scratch.resize(nv12_len, 0);
-            }
-            super::rgba_to_nv12_scaled_into_slice(
-                rgba,
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                &mut self.nv12_scratch,
-            )?;
-
-            let write_res = match self.stdin.as_mut() {
-                Some(stdin) => stdin.write_all(&self.nv12_scratch),
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "ffmpeg stdin closed",
-                )),
+            let write_res = {
+                let payload = nv12_override.unwrap_or(&self.nv12_scratch);
+                match self.stdin.as_mut() {
+                    Some(stdin) => stdin.write_all(payload),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "ffmpeg stdin closed",
+                    )),
+                }
             };
             if write_res.is_err() {
                 self.restart_child(dst_w, dst_h, true)?;
+                let payload = nv12_override.unwrap_or(&self.nv12_scratch);
                 let stdin = self
                     .stdin
                     .as_mut()
                     .ok_or_else(|| "ffmpeg stdin closed after restart".to_owned())?;
                 stdin
-                    .write_all(&self.nv12_scratch)
+                    .write_all(payload)
                     .map_err(|e| format!("ffmpeg stdin write failed after restart: {e}"))?;
             }
 
@@ -6339,6 +7463,9 @@ mod linux_hw {
             if let Some(h) = self.reader_thread.take() {
                 let _ = h.join();
             }
+            if let Some(h) = self.stderr_thread.take() {
+                let _ = h.join();
+            }
             if clear_queue && let Ok(mut st) = self.shared.0.lock() {
                 st.queue.clear();
             }
@@ -6351,12 +7478,13 @@ mod linux_hw {
             clear_queue: bool,
         ) -> Result<(), String> {
             self.shutdown_child(clear_queue);
-            let (child, stdin, reader_thread) = spawn_ffmpeg_child(
+            let (child, stdin, reader_thread, stderr_thread) = spawn_ffmpeg_child(
                 self.codec,
                 width,
                 height,
                 self.fps,
                 self.bitrate_bps,
+                self.vaapi_render_node.as_deref(),
                 &self.shared,
             )?;
             self.width = width;
@@ -6365,6 +7493,7 @@ mod linux_hw {
             self.child = Some(child);
             self.stdin = Some(stdin);
             self.reader_thread = Some(reader_thread);
+            self.stderr_thread = stderr_thread;
             self.frames_sent = 0;
             self.empty_streak = 0;
             self.last_restarted_at = Instant::now();
@@ -6462,6 +7591,16 @@ mod stub_vt {
             Ok(self.take_pending_output())
         }
 
+        pub fn encode_nv12(
+            &mut self,
+            _nv12: &[u8],
+            _w: u32,
+            _h: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("unsupported".into())
+        }
+
         pub fn encode_rgba(
             &mut self,
             _rgba: &[u8],
@@ -6498,6 +7637,142 @@ pub use linux_hw::VideoToolboxH264Encoder;
     target_os = "linux"
 )))]
 pub use stub_vt::VideoToolboxH264Encoder;
+
+#[inline]
+fn split_dual_yuv444_bitrate(total_bps: u32) -> (u32, u32) {
+    let main_bps = ((u64::from(total_bps) * 65) / 100).max(100_000) as u32;
+    let aux_bps = total_bps.saturating_sub(main_bps).max(100_000);
+    (main_bps, aux_bps)
+}
+
+/// Lossless-chroma dual-H.264 encoder pairing a standalone-decodable 4:2:0 `main_enc` (~65% bitrate)
+/// and an auxiliary chroma-recovery `aux_enc` (~35% bitrate) packed as
+/// `[main_len: u32 LE][main_annex_b][aux_annex_b]`.
+pub struct DualYuv444H264Encoder {
+    main_enc: VideoToolboxH264Encoder,
+    aux_enc: VideoToolboxH264Encoder,
+    main_nv12: Vec<u8>,
+    aux_nv12: Vec<u8>,
+    need_sync_idr: bool,
+}
+
+impl DualYuv444H264Encoder {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+        Self::new_with_qp(width, height, fps, bitrate_bps, None)
+    }
+
+    pub fn new_with_qp(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        explicit_qp: Option<(u8, u8)>,
+    ) -> Result<Self, String> {
+        let (main_bps, aux_bps) = split_dual_yuv444_bitrate(bitrate_bps);
+        let main_enc = VideoToolboxH264Encoder::new_with_codec_and_qp(
+            width,
+            height,
+            fps,
+            main_bps,
+            false,
+            explicit_qp,
+        )?;
+        let aux_enc = VideoToolboxH264Encoder::new_with_codec_and_qp(
+            width,
+            height,
+            fps,
+            aux_bps,
+            false,
+            explicit_qp,
+        )?;
+        Ok(Self {
+            main_enc,
+            aux_enc,
+            main_nv12: Vec::new(),
+            aux_nv12: Vec::new(),
+            need_sync_idr: true,
+        })
+    }
+
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.main_enc.is_hardware_accelerated() && self.aux_enc.is_hardware_accelerated()
+    }
+
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+        let (main_bps, aux_bps) = split_dual_yuv444_bitrate(bitrate_bps);
+        self.main_enc.set_bitrate(main_bps);
+        self.aux_enc.set_bitrate(aux_bps);
+    }
+
+    pub fn set_fps(&mut self, fps: u32) {
+        self.main_enc.set_fps(fps);
+        self.aux_enc.set_fps(fps);
+    }
+
+    pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+        self.main_enc.set_quality_bounds(qp_min, qp_max);
+        self.aux_enc.set_quality_bounds(qp_min, qp_max);
+    }
+
+    pub fn encode_rgba_scaled(
+        &mut self,
+        rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        max_height: u32,
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+        let (ew, eh) = rgba_to_dual_nv12(
+            rgba,
+            src_w,
+            src_h,
+            max_height,
+            &mut self.main_nv12,
+            &mut self.aux_nv12,
+        )?;
+        let req_kf = force_keyframe || self.need_sync_idr;
+        let (mut main_au, mut main_is_key, out_w, out_h) =
+            self.main_enc.encode_nv12(&self.main_nv12, ew, eh, req_kf)?;
+        let (mut aux_au, mut aux_is_key, aux_w, aux_h) =
+            self.aux_enc
+                .encode_nv12(&self.aux_nv12, out_w, out_h, req_kf || main_is_key)?;
+
+        if main_au.is_empty() || aux_au.is_empty() || (out_w, out_h) != (aux_w, aux_h) {
+            self.need_sync_idr = true;
+            return Ok((Vec::new(), false, out_w, out_h));
+        }
+
+        if aux_is_key && !main_is_key {
+            let (m2, mk2, mw2, mh2) =
+                self.main_enc.encode_nv12(&self.main_nv12, out_w, out_h, true)?;
+            if mk2 && !m2.is_empty() && (mw2, mh2) == (out_w, out_h) {
+                main_au = m2;
+                main_is_key = true;
+            } else {
+                self.need_sync_idr = true;
+                return Ok((Vec::new(), false, out_w, out_h));
+            }
+        } else if main_is_key && !aux_is_key {
+            let (a2, ak2, aw2, ah2) =
+                self.aux_enc.encode_nv12(&self.aux_nv12, out_w, out_h, true)?;
+            if ak2 && !a2.is_empty() && (aw2, ah2) == (out_w, out_h) {
+                aux_au = a2;
+                aux_is_key = true;
+            } else {
+                self.need_sync_idr = true;
+                return Ok((Vec::new(), false, out_w, out_h));
+            }
+        }
+
+        self.need_sync_idr = false;
+        let is_key = main_is_key && aux_is_key;
+        let mut payload = Vec::with_capacity(4 + main_au.len() + aux_au.len());
+        payload.extend_from_slice(&(main_au.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&main_au);
+        payload.extend_from_slice(&aux_au);
+        Ok((payload, is_key, out_w, out_h))
+    }
+}
 
 #[cfg(test)]
 mod cross_platform_h264_tests {
@@ -7109,7 +8384,13 @@ mod cross_platform_h264_tests {
 
     #[test]
     fn linux_ffmpeg_cli_args_enforce_low_latency_and_aud() {
-        let nvenc = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Nvenc, 1920, 1080, 60, 8_000_000);
+        let nvenc_modern = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+            1920,
+            1080,
+            60,
+            8_000_000,
+        );
         for req in [
             "h264_nvenc",
             "-preset",
@@ -7128,18 +8409,125 @@ mod cross_platform_h264_tests {
             "1",
             "h264",
         ] {
-            assert!(nvenc.iter().any(|a| a == req), "missing {req} in {nvenc:?}");
+            assert!(
+                nvenc_modern.iter().any(|a| a == req),
+                "missing {req} in {nvenc_modern:?}"
+            );
         }
+        assert!(
+            !nvenc_modern.iter().any(|a| a == "-fflags" || a == "nobuffer"),
+            "rawvideo stdin args must not include -fflags nobuffer: {nvenc_modern:?}"
+        );
 
-        let hevc_nvenc =
-            build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcNvenc, 2560, 1440, 120, 12_000_000);
+        let nvenc_legacy = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::LegacyLlhp),
+            1920,
+            1080,
+            60,
+            8_000_000,
+        );
+        assert!(nvenc_legacy.windows(2).any(|w| w == ["-preset", "llhp"]));
+        assert!(!nvenc_legacy.iter().any(|a| a == "-tune" || a == "ull"));
+
+        let nvenc_minimal = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::Minimal),
+            1920,
+            1080,
+            60,
+            8_000_000,
+        );
+        assert!(nvenc_minimal.windows(2).any(|w| w == ["-preset", "fast"]));
+        assert!(nvenc_minimal.windows(2).any(|w| w == ["-bf", "0"]));
+        assert!(!nvenc_minimal.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-tune" | "-rc" | "-zerolatency" | "-forced-idr" | "-aud"
+            )
+        }));
+
+        let hevc_nvenc = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::ModernUll),
+            2560,
+            1440,
+            120,
+            12_000_000,
+        );
         assert!(hevc_nvenc.iter().any(|a| a == "hevc_nvenc"));
         assert!(hevc_nvenc.iter().any(|a| a == "hevc"));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-preset", "p1"]));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-tune", "ull"]));
+
+        let hevc_nvenc_legacy = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::LegacyLlhp),
+            1920,
+            1080,
+            60,
+            8_000_000,
+        );
+        assert!(hevc_nvenc_legacy.windows(2).any(|w| w == ["-preset", "llhp"]));
+
+        let hevc_nvenc_min = build_linux_ffmpeg_args(
+            LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::Minimal),
+            1920,
+            1080,
+            60,
+            8_000_000,
+        );
+        assert!(hevc_nvenc_min.windows(2).any(|w| w == ["-preset", "fast"]));
+        assert!(!hevc_nvenc_min.iter().any(|a| a == "-tune" || a == "-aud"));
 
         let vaapi = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Vaapi, 1920, 1080, 60, 6_000_000);
-        assert!(vaapi.iter().any(|a| a == "/dev/dri/renderD128"));
+        assert!(vaapi.iter().any(|a| a.starts_with("/dev/dri/renderD")));
+        let vaapi_explicit = build_linux_ffmpeg_args_with_node(
+            LinuxFfmpegCodec::H264Vaapi,
+            1920,
+            1080,
+            60,
+            6_000_000,
+            Some("/dev/dri/renderD130"),
+        );
+        assert!(
+            vaapi_explicit
+                .windows(2)
+                .any(|w| w == ["-vaapi_device", "/dev/dri/renderD130"])
+        );
         assert!(vaapi.iter().any(|a| a == "format=nv12,hwupload"));
         assert!(vaapi.iter().any(|a| a == "h264_vaapi"));
+        assert!(!vaapi.iter().any(|a| a == "-fflags" || a == "nobuffer"));
+        assert_eq!(
+            select_linux_vaapi_render_node_with(|p| p == "/dev/dri/renderD129").as_deref(),
+            Some("/dev/dri/renderD129")
+        );
+        assert_eq!(select_linux_vaapi_render_node_with(|_| false), None);
+        assert_eq!(
+            list_ranked_linux_vaapi_render_nodes_with(
+                |p| matches!(
+                    p,
+                    "/dev/dri/renderD128" | "/dev/dri/renderD129" | "/dev/dri/renderD130"
+                ),
+                |idx| match idx {
+                    128 => Some("DRIVER=nvidia-drm\nPCI_CLASS=30000\n".to_owned()),
+                    129 => Some("DRIVER=vgem\n".to_owned()),
+                    130 => Some("DRIVER=amdgpu\nPCI_CLASS=30000\n".to_owned()),
+                    _ => None,
+                },
+            ),
+            vec!["/dev/dri/renderD130".to_owned()]
+        );
+        assert_eq!(
+            list_ranked_linux_vaapi_render_nodes_with(
+                |p| matches!(p, "/dev/dri/renderD128" | "/dev/dri/renderD129"),
+                |idx| match idx {
+                    128 => Some("DRIVER=nouveau\n".to_owned()),
+                    129 => Some("DRIVER=i915\n".to_owned()),
+                    _ => None,
+                },
+            ),
+            vec![
+                "/dev/dri/renderD129".to_owned(),
+                "/dev/dri/renderD128".to_owned(),
+            ]
+        );
 
         let hevc_vaapi =
             build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcVaapi, 1920, 1080, 60, 6_000_000);
@@ -7148,18 +8536,145 @@ mod cross_platform_h264_tests {
 
         let qsv = build_linux_ffmpeg_args(LinuxFfmpegCodec::H264Qsv, 1280, 720, 60, 4_000_000);
         assert!(qsv.iter().any(|a| a == "h264_qsv"));
-        assert!(qsv.iter().any(|a| a == "-look_ahead"));
+        assert!(qsv.windows(2).any(|w| w == ["-look_ahead", "0"]));
+        assert!(!qsv.iter().any(|a| a == "-fflags" || a == "nobuffer"));
 
         let hevc_qsv =
             build_linux_ffmpeg_args(LinuxFfmpegCodec::HevcQsv, 1280, 720, 60, 4_000_000);
         assert!(hevc_qsv.iter().any(|a| a == "hevc_qsv"));
         assert!(hevc_qsv.iter().any(|a| a == "hevc"));
+        assert!(
+            !hevc_qsv.iter().any(|a| a == "-look_ahead"),
+            "hevc_qsv must NOT receive -look_ahead: {hevc_qsv:?}"
+        );
 
         let x264 = build_linux_ffmpeg_args(LinuxFfmpegCodec::Libx264, 1280, 720, 30, 3_000_000);
         assert!(x264.iter().any(|a| a == "libx264"));
         assert!(x264.iter().any(|a| a == "ultrafast"));
         assert!(x264.iter().any(|a| a == "zerolatency"));
         assert!(x264.iter().any(|a| a.contains("aud=1")));
+        assert!(!x264.iter().any(|a| a == "-fflags" || a == "nobuffer"));
+    }
+
+    #[test]
+    fn linux_ffmpeg_env_sanitization_and_binary_resolution() {
+        assert_eq!(
+            sanitize_linux_ffmpeg_ld_library_path(
+                Some("/tmp/.mount_KuKuAbCd/usr/lib:/usr/lib/x86_64-linux-gnu:/opt/app/lib/:/opt/other/lib"),
+                Some("/opt/app")
+            ),
+            Some("/usr/lib/x86_64-linux-gnu:/opt/other/lib".to_owned())
+        );
+        assert_eq!(
+            sanitize_linux_ffmpeg_ld_library_path(
+                Some("/tmp/.mount_KuKu123/usr/lib:/tmp/.mount_KuKu123/lib:/usr/local/cuda/lib64"),
+                Some("/tmp/.mount_KuKu123")
+            ),
+            Some("/usr/local/cuda/lib64".to_owned())
+        );
+        assert_eq!(
+            sanitize_linux_ffmpeg_ld_library_path(
+                Some("/tmp/.mount_KuKu123/usr/lib"),
+                Some("/tmp/.mount_KuKu123")
+            ),
+            None
+        );
+        assert_eq!(sanitize_linux_ffmpeg_ld_library_path(None, None), None);
+
+        assert_eq!(
+            resolve_linux_ffmpeg_binary_with(
+                Some(std::ffi::OsStr::new("/custom/bin:/usr/bin")),
+                |p| p == std::path::Path::new("/custom/bin/ffmpeg")
+            ),
+            std::path::PathBuf::from("/custom/bin/ffmpeg")
+        );
+        assert_eq!(
+            resolve_linux_ffmpeg_binary_with(None, |p| {
+                p == std::path::Path::new("/usr/bin/ffmpeg")
+            }),
+            std::path::PathBuf::from("/usr/bin/ffmpeg")
+        );
+        assert_eq!(
+            resolve_linux_ffmpeg_binary_with(None, |p| {
+                p == std::path::Path::new("/usr/local/bin/ffmpeg")
+            }),
+            std::path::PathBuf::from("/usr/local/bin/ffmpeg")
+        );
+        assert_eq!(
+            resolve_linux_ffmpeg_binary_with(None, |_| false),
+            std::path::PathBuf::from("ffmpeg")
+        );
+
+        let long_err = format!("{}tail-marker-512", "x".repeat(700));
+        let bounded = read_stderr_tail_bounded(std::io::Cursor::new(long_err.as_bytes()), 512);
+        assert!(bounded.len() <= 512);
+        assert!(bounded.ends_with("tail-marker-512"));
+    }
+
+    #[test]
+    fn dual_nv12_roundtrip_preserves_1px_colored_strokes_losslessly() {
+        let (w, h) = (32u32, 32u32);
+        let red = [255u8, 60, 60, 255];
+        let dark_green = [18u8, 36, 28, 255];
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let is_red = ((x + y) & 1) == 0 || x == 7 || y == 13;
+                rgba.extend_from_slice(if is_red { &red } else { &dark_green });
+            }
+        }
+
+        let mut main_nv12 = Vec::new();
+        let mut aux_nv12 = Vec::new();
+        let (ew, eh) = rgba_to_dual_nv12(&rgba, w, h, 0, &mut main_nv12, &mut aux_nv12).unwrap();
+        assert_eq!((ew, eh), (w, h));
+        assert_eq!(main_nv12.len(), (w * h * 3 / 2) as usize);
+        assert_eq!(aux_nv12.len(), (w * h * 3 / 2) as usize);
+
+        let main_view = Yuv420PlaneView::from_nv12(&main_nv12, ew, eh).unwrap();
+        let aux_view = Yuv420PlaneView::from_nv12(&aux_nv12, ew, eh).unwrap();
+        let mut out_rgba = vec![0u8; (ew * eh * 4) as usize];
+        reconstruct_yuv444_from_dual_nv12(ew, eh, main_view, aux_view, &mut out_rgba).unwrap();
+
+        for (idx, (src_px, dst_px)) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out_rgba.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            for c in 0..3 {
+                let diff = (i32::from(src_px[c]) - i32::from(dst_px[c])).abs();
+                assert!(
+                    diff <= 2,
+                    "pixel {idx} channel {c} mismatch: src={src_px:?} dst={dst_px:?}"
+                );
+            }
+            assert_eq!(dst_px[3], 255);
+        }
+    }
+
+    #[test]
+    fn parse_dual_yuv444_packet_accepts_valid_and_rejects_malformed() {
+        let mut valid = Vec::new();
+        let main_bytes = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88];
+        let aux_bytes = [0x00, 0x00, 0x00, 0x01, 0x65, 0x99, 0xAA];
+        valid.extend_from_slice(&(main_bytes.len() as u32).to_le_bytes());
+        valid.extend_from_slice(&main_bytes);
+        valid.extend_from_slice(&aux_bytes);
+
+        let (m, a) = parse_dual_yuv444_packet(&valid).expect("valid dual packet must parse");
+        assert_eq!(m, &main_bytes);
+        assert_eq!(a, &aux_bytes);
+
+        assert!(parse_dual_yuv444_packet(&[]).is_none());
+        assert!(parse_dual_yuv444_packet(&[1, 0, 0]).is_none());
+        assert!(parse_dual_yuv444_packet(&[0, 0, 0, 0, 1, 2]).is_none());
+        assert!(parse_dual_yuv444_packet(&[10, 0, 0, 0, 1, 2]).is_none());
+        let mut empty_aux = Vec::new();
+        empty_aux.extend_from_slice(&3u32.to_le_bytes());
+        empty_aux.extend_from_slice(&[1, 2, 3]);
+        assert!(parse_dual_yuv444_packet(&empty_aux).is_none());
     }
 }
 
@@ -7235,5 +8750,44 @@ mod tests {
         assert_eq!((ow, oh), (640, 360));
         assert!(enc.encode_rgba(&[0u8; 4], 1, 1, true).is_err());
         assert!(enc.encode_rgba(&[0u8; 64], 8, 8, true).is_err());
+    }
+
+    #[test]
+    fn dual_yuv444_encoder_produces_valid_annex_b_substreams_and_sync_keyframes() {
+        let (w, h) = (320u32, 180u32);
+        let mut enc = DualYuv444H264Encoder::new(w, h, 60, 2_400_000)
+            .expect("DualYuv444H264Encoder should initialize on macOS");
+
+        let mut frame = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y) % 2 == 0 {
+                    frame.extend_from_slice(&[255, 60, 60, 255]);
+                } else {
+                    frame.extend_from_slice(&[18, 36, 28, 255]);
+                }
+            }
+        }
+
+        let (pkt0, key0, ew0, eh0) = enc.encode_rgba_scaled(&frame, w, h, 0, true).unwrap();
+        assert_eq!((ew0, eh0), (w, h));
+        assert!(key0, "first dual YUV 4:4:4 frame must be a synchronized IDR keyframe");
+        let (main0, aux0) = parse_dual_yuv444_packet(&pkt0).expect("valid dual packet");
+        let main0_nals = find_nal_types(main0);
+        let aux0_nals = find_nal_types(aux0);
+        assert!(main0_nals.contains(&7) && main0_nals.contains(&5), "main IDR nals={main0_nals:?}");
+        assert!(aux0_nals.contains(&7) && aux0_nals.contains(&5), "aux IDR nals={aux0_nals:?}");
+
+        for x in 40..90 {
+            let idx = ((60 * w + x) * 4) as usize;
+            frame[idx] = 40;
+            frame[idx + 1] = 220;
+            frame[idx + 2] = 255;
+        }
+        let (pkt1, key1, _, _) = enc.encode_rgba_scaled(&frame, w, h, 0, false).unwrap();
+        assert!(!key1, "second dual frame should be a P-frame");
+        let (main1, aux1) = parse_dual_yuv444_packet(&pkt1).expect("valid dual P-frame");
+        assert!(find_nal_types(main1).contains(&1));
+        assert!(find_nal_types(aux1).contains(&1));
     }
 }

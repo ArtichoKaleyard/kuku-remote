@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -49,6 +50,66 @@ object KukuWindowInsetsBridge {
         val widthDp: Int,
         val heightDp: Int,
     )
+
+    private data class PhysicalDisplayMetrics(
+        val width: Int,
+        val height: Int,
+        val webViewWidth: Int,
+        val webViewHeight: Int,
+        val density: Float,
+    )
+
+    private fun resolveWindowManager(webView: WebView): WindowManager? {
+        return attachedActivityRef?.get()?.windowManager
+            ?: (webView.context as? Activity)?.windowManager
+            ?: (webView.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+    }
+
+    private fun readPhysicalDisplayMetrics(webView: WebView): PhysicalDisplayMetrics {
+        val resDm = webView.resources.displayMetrics
+        val density = if (resDm.density > 0f) resDm.density else 1f
+        var screenW = 0
+        var screenH = 0
+        runCatching {
+            val wm = resolveWindowManager(webView)
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bounds = wm.maximumWindowMetrics.bounds
+                    screenW = bounds.width()
+                    screenH = bounds.height()
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm.defaultDisplay?.getRealMetrics(dm)
+                    screenW = dm.widthPixels
+                    screenH = dm.heightPixels
+                }
+            }
+        }
+        if (screenW <= 0 || screenH <= 0) {
+            screenW = resDm.widthPixels.coerceAtLeast(0)
+            screenH = resDm.heightPixels.coerceAtLeast(0)
+        }
+        return PhysicalDisplayMetrics(
+            width = screenW.coerceAtLeast(0),
+            height = screenH.coerceAtLeast(0),
+            webViewWidth = webView.width.coerceAtLeast(0),
+            webViewHeight = webView.height.coerceAtLeast(0),
+            density = density,
+        )
+    }
+
+    private fun buildPhysicalScreenJsAssign(m: PhysicalDisplayMetrics): String {
+        return "window.__KUKU_PHYSICAL_SCREEN__={width:${m.width},height:${m.height},webViewWidth:${m.webViewWidth},webViewHeight:${m.webViewHeight},density:${m.density}};"
+    }
+
+    private fun pushPhysicalScreenToJs(webView: WebView) {
+        webView.post {
+            if (!webView.isAttachedToWindow) return@post
+            val phys = readPhysicalDisplayMetrics(webView)
+            webView.evaluateJavascript(buildPhysicalScreenJsAssign(phys), null)
+        }
+    }
 
     @Volatile
     private var attachedWebViewRef: WeakReference<WebView>? = null
@@ -311,8 +372,9 @@ object KukuWindowInsetsBridge {
         }
         webView.post {
             if (!webView.isAttachedToWindow) return@post
+            val physAssign = buildPhysicalScreenJsAssign(readPhysicalDisplayMetrics(webView))
             webView.evaluateJavascript(
-                "window.__KUKU_DISPLAY_ROTATION_DEG__=$deg;window.dispatchEvent(new Event('orientationchange'));",
+                "${physAssign}window.__KUKU_DISPLAY_ROTATION_DEG__=$deg;window.dispatchEvent(new Event('orientationchange'));",
                 null,
             )
         }
@@ -501,6 +563,16 @@ object KukuWindowInsetsBridge {
         fun setRemoteStageCaptureActive(active: Boolean) {
             KukuHardwareInputBridge.setStageCaptureRequested(active)
         }
+
+        @JavascriptInterface
+        fun getPhysicalDisplaySize(): String {
+            val wv = webViewRef.get()
+                ?: return "{\"width\":0,\"height\":0,\"webViewWidth\":0,\"webViewHeight\":0,\"density\":1.0}"
+            val m = runCatching { readPhysicalDisplayMetrics(wv) }.getOrElse {
+                PhysicalDisplayMetrics(0, 0, 0, 0, 1f)
+            }
+            return "{\"width\":${m.width},\"height\":${m.height},\"webViewWidth\":${m.webViewWidth},\"webViewHeight\":${m.webViewHeight},\"density\":${m.density}}"
+        }
     }
 
     private fun updateGestureExclusionOnUiThread(
@@ -596,7 +668,10 @@ object KukuWindowInsetsBridge {
                 0
             }
 
+            val phys = readPhysicalDisplayMetrics(webView)
+
             val js = buildString {
+                append(buildPhysicalScreenJsAssign(phys))
                 append("window.__KUKU_SAFE_INSETS__={top:")
                 append(topDp)
                 append(",bottom:")
@@ -686,6 +761,8 @@ object KukuWindowInsetsBridge {
                         if (curInsets != null) {
                             val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
                             pushInsetsToJs(webView, density, curInsets)
+                        } else {
+                            pushPhysicalScreenToJs(webView)
                         }
                         runCatching {
                             applyStoredGestureExclusionOnUiThread(webView, latestExclusionRectDp)
@@ -714,6 +791,7 @@ object KukuWindowInsetsBridge {
             }
             startOrientationMonitorsOnUiThread(activity)
             ViewCompat.requestApplyInsets(webView)
+            pushPhysicalScreenToJs(webView)
         }
     }
 
@@ -721,9 +799,14 @@ object KukuWindowInsetsBridge {
         webView.post {
             if (!webView.isAttachedToWindow) return@post
             ViewCompat.requestApplyInsets(webView)
-            val cur = ViewCompat.getRootWindowInsets(webView) ?: return@post
-            val density = webView.resources.displayMetrics.density.coerceAtLeast(1f)
-            pushInsetsToJs(webView, density, cur)
+            val cur = ViewCompat.getRootWindowInsets(webView)
+            if (cur != null) {
+                val density = webView.resources.displayMetrics.density.coerceAtLeast(1f)
+                pushInsetsToJs(webView, density, cur)
+            } else {
+                val phys = readPhysicalDisplayMetrics(webView)
+                webView.evaluateJavascript(buildPhysicalScreenJsAssign(phys), null)
+            }
         }
     }
 

@@ -1071,10 +1071,21 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     });
 }
 
+struct ApplyDisplayRequest {
+    width: u32,
+    height: u32,
+    hi_dpi: Option<bool>,
+    scale_percent: Option<u32>,
+}
+
 struct HudBarActions {
     target_changed: bool,
     codec_or_fps_changed: bool,
     quality_changed: bool,
+    yuv444_changed: bool,
+    refresh_display_modes: bool,
+    apply_display: Option<ApplyDisplayRequest>,
+    display_popover_open: bool,
     disconnect_now: bool,
     toggle_fullscreen: bool,
 }
@@ -1168,6 +1179,275 @@ fn render_hud_bar(
                 }
             }
 
+            let cur_res = session
+                .display_modes
+                .as_ref()
+                .filter(|s| s.current.0 > 0 && s.current.1 > 0)
+                .map(|s| s.current)
+                .or_else(|| {
+                    session
+                        .targets
+                        .iter()
+                        .find(|t| t.id == session.selected_target_id)
+                        .map(|t| t.resolution)
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                })
+                .or_else(|| latest_frame.as_ref().map(|f| (f.width, f.height)));
+            let scale_pct = session
+                .display_modes
+                .as_ref()
+                .and_then(|s| s.current_scale_percent);
+            let disp_label = match (cur_res, scale_pct) {
+                (Some((w, h)), Some(pct)) => format!("{w}×{h} · {pct}%"),
+                (Some((w, h)), None) => format!("{w}×{h}"),
+                (None, _) => lang.pick("分辨率", "Display").to_owned(),
+            };
+            let disp_btn = ui
+                .button(&disp_label)
+                .icon(IconName::Monitor)
+                .outline()
+                .small()
+                .tooltip(lang.pick(
+                    "调整远程显示器分辨率、HiDPI 与系统缩放",
+                    "Adjust remote display resolution, HiDPI & OS DPI scale",
+                ))
+                .response();
+            if disp_btn.clicked()
+                && session.display_modes.is_none()
+                && !session.display_modes_loading
+            {
+                out.refresh_display_modes = true;
+            }
+            if ui
+                .popover(&disp_btn)
+                .w(330)
+                .children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(lang.pick("分辨率与缩放", "Display & Scale"))
+                                .font_semibold();
+                            ui.spacer();
+                            if session.display_modes_applying {
+                                ui.badge(lang.pick("应用中...", "Applying...")).primary();
+                            }
+                            if ui
+                                .button(lang.pick("刷新", "Refresh"))
+                                .icon(IconName::Refresh)
+                                .icon_only()
+                                .tooltip(lang.pick(
+                                    "刷新可用分辨率与缩放",
+                                    "Refresh display modes",
+                                ))
+                                .outline()
+                                .small()
+                                .loading(session.display_modes_loading)
+                                .clicked()
+                            {
+                                out.refresh_display_modes = true;
+                            }
+                        });
+
+                        if let Some(snap) = session.display_modes.clone() {
+                            let mut summary = format!(
+                                "{} {}×{}  ·  {} {}×{}",
+                                lang.pick("当前:", "Current:"),
+                                snap.current.0,
+                                snap.current.1,
+                                lang.pick("原始:", "Original:"),
+                                snap.original.0,
+                                snap.original.1,
+                            );
+                            if snap.current_hi_dpi {
+                                summary.push_str(" · HiDPI");
+                            }
+                            if let Some(pct) = snap.current_scale_percent {
+                                summary.push_str(&format!(" · {pct}%"));
+                            }
+                            ui.text(summary).text_sm().muted();
+
+                            if snap.current != snap.original
+                                && ui
+                                    .button(format!(
+                                        "{} ({}×{})",
+                                        lang.pick("恢复原始", "Restore Original"),
+                                        snap.original.0,
+                                        snap.original.1
+                                    ))
+                                    .icon(IconName::Refresh)
+                                    .outline()
+                                    .small()
+                                    .w_fill()
+                                    .disabled(session.display_modes_applying)
+                                    .clicked()
+                            {
+                                out.apply_display = Some(ApplyDisplayRequest {
+                                    width: 0,
+                                    height: 0,
+                                    hi_dpi: None,
+                                    scale_percent: None,
+                                });
+                            }
+
+                            if !snap.modes.is_empty() {
+                                ui.text(lang.pick("分辨率模式", "Resolution Modes"))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.scroll().w_fill().max_h(190).children(|ui| {
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        for mode in &snap.modes {
+                                            let is_current = mode.width == snap.current.0
+                                                && mode.height == snap.current.1;
+                                            let mut label =
+                                                format!("{}×{}", mode.width, mode.height);
+                                            if mode.is_native {
+                                                label.push_str(lang.pick(" · 原生", " · Native"));
+                                            }
+                                            if is_current {
+                                                label.push_str(lang.pick(" · 当前", " · Current"));
+                                            }
+                                            if mode.has_hi_dpi && !mode.has_lo_dpi {
+                                                label.push_str(" · HiDPI");
+                                            }
+                                            let btn = ui
+                                                .button(label)
+                                                .small()
+                                                .w_fill()
+                                                .disabled(session.display_modes_applying);
+                                            let resp = if is_current {
+                                                btn.primary()
+                                            } else {
+                                                btn.outline()
+                                            };
+                                            if resp.clicked() {
+                                                let hi_dpi = if mode.has_hi_dpi && !mode.has_lo_dpi
+                                                {
+                                                    Some(true)
+                                                } else if !mode.has_hi_dpi && mode.has_lo_dpi {
+                                                    Some(false)
+                                                } else if snap.supports_hi_dpi {
+                                                    Some(snap.current_hi_dpi)
+                                                } else {
+                                                    None
+                                                };
+                                                out.apply_display = Some(ApplyDisplayRequest {
+                                                    width: mode.width,
+                                                    height: mode.height,
+                                                    hi_dpi,
+                                                    scale_percent: None,
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+
+                            if snap.supports_hi_dpi {
+                                ui.separator();
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(lang.pick("HiDPI / Retina 缩放", "HiDPI / Retina"))
+                                        .text_sm()
+                                        .font_medium();
+                                    ui.spacer();
+                                    let label = if snap.current_hi_dpi {
+                                        lang.pick("已开启 HiDPI", "HiDPI On")
+                                    } else {
+                                        lang.pick("未开启 (1x)", "HiDPI Off (1x)")
+                                    };
+                                    let btn = ui
+                                        .button(label)
+                                        .small()
+                                        .disabled(session.display_modes_applying);
+                                    let resp = if snap.current_hi_dpi {
+                                        btn.primary()
+                                    } else {
+                                        btn.outline()
+                                    };
+                                    if resp.clicked() {
+                                        out.apply_display = Some(ApplyDisplayRequest {
+                                            width: snap.current.0,
+                                            height: snap.current.1,
+                                            hi_dpi: Some(!snap.current_hi_dpi),
+                                            scale_percent: None,
+                                        });
+                                    }
+                                });
+                            }
+
+                            if !snap.scale_options.is_empty() {
+                                ui.separator();
+                                ui.text(lang.pick("系统 DPI 缩放", "OS DPI Scale"))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                                    for &pct in &snap.scale_options {
+                                        let is_cur = snap.current_scale_percent == Some(pct);
+                                        let is_rec = snap.recommended_scale_percent == Some(pct);
+                                        let label = if is_rec {
+                                            format!("{pct}% ({})", lang.pick("推荐", "Rec"))
+                                        } else {
+                                            format!("{pct}%")
+                                        };
+                                        let btn = ui
+                                            .button(label)
+                                            .small()
+                                            .disabled(session.display_modes_applying);
+                                        let resp = if is_cur {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        if resp.clicked() {
+                                            let hi_dpi = if snap.supports_hi_dpi {
+                                                Some(pct > 100)
+                                            } else {
+                                                None
+                                            };
+                                            out.apply_display = Some(ApplyDisplayRequest {
+                                                width: snap.current.0,
+                                                height: snap.current.1,
+                                                hi_dpi,
+                                                scale_percent: Some(pct),
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.separator();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(lang.pick("生效范围", "Scope"))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.spacer();
+                                ui.segmented(&mut session.display_modes_permanent)
+                                    .small()
+                                    .children(|g| {
+                                        g.item(false, lang.pick("仅本次", "Session"));
+                                        g.item(true, lang.pick("永久", "Permanent"));
+                                    });
+                            });
+                        } else if session.display_modes_loading {
+                            ui.text(lang.pick(
+                                "正在读取被控端显示器模式...",
+                                "Loading remote display modes...",
+                            ))
+                            .text_sm()
+                            .muted();
+                        } else {
+                            ui.text(lang.pick(
+                                "暂未获取到显示模式，请点击右上角刷新。",
+                                "No display modes loaded yet; click refresh.",
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                    });
+                })
+                .is_some()
+            {
+                out.display_popover_open = true;
+            }
+
             let quality_opts = [
                 (StreamQualityPreset::Original, lang.pick("原画", "Original")),
                 (StreamQualityPreset::Ultra, lang.pick("超清", "Ultra")),
@@ -1185,6 +1465,35 @@ fn render_hud_bar(
             ];
             if ui.select(&mut session.codec_pref, &codec_opts).changed() {
                 out.codec_or_fps_changed = true;
+            }
+
+            if session.codec_pref == CodecPref::AutoH264 {
+                let yuv_label = if session.yuv444_enabled && session.live_yuv444 {
+                    "4:4:4 ✓"
+                } else {
+                    "4:4:4"
+                };
+                let yuv_tip = if session.yuv444_enabled {
+                    lang.pick(
+                        "已开启 YUV 4:4:4 无损色度（点击切回 4:2:0）",
+                        "YUV 4:4:4 full chroma enabled (click to switch to 4:2:0)",
+                    )
+                } else {
+                    lang.pick(
+                        "开启 YUV 4:4:4 锐利文字色度（双路 H.264）",
+                        "Enable YUV 4:4:4 crisp text chroma (dual H.264)",
+                    )
+                };
+                let btn = ui.button(yuv_label).small().tooltip(yuv_tip);
+                let resp = if session.yuv444_enabled {
+                    btn.primary()
+                } else {
+                    btn.outline()
+                };
+                if resp.clicked() {
+                    session.yuv444_enabled = !session.yuv444_enabled;
+                    out.yuv444_changed = true;
+                }
             }
 
             let fps_opts = [(30u32, "30 FPS"), (60u32, "60 FPS")];
@@ -1264,6 +1573,7 @@ fn render_hud_bar(
                 {
                     state.remote_hud_hidden = false;
                     state.remote_hud_hover_revealed = false;
+                    state.remote_hud_popover_open = false;
                     state.remote_hud_bottom_px = None;
                 }
             } else if ui
@@ -1275,6 +1585,7 @@ fn render_hud_bar(
             {
                 state.remote_hud_hidden = true;
                 state.remote_hud_hover_revealed = false;
+                state.remote_hud_popover_open = false;
                 state.remote_hud_bottom_px = None;
                 state.toast(
                     lang.pick(
@@ -1323,6 +1634,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     };
 
     let latest_frame = session.video_buf.latest();
+    session.live_yuv444 = latest_frame.as_ref().is_some_and(|f| f.last_frame_yuv444);
     let video_rev = session.video_buf.revision();
     let fps_measured = session.video_buf.fps();
     let rtt = session.client.live_rtt_ms();
@@ -1332,6 +1644,10 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         target_changed: false,
         codec_or_fps_changed: false,
         quality_changed: false,
+        yuv444_changed: false,
+        refresh_display_modes: false,
+        apply_display: None,
+        display_popover_open: false,
         disconnect_now: false,
         toggle_fullscreen: false,
     };
@@ -1394,6 +1710,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 {
                     state.remote_hud_hover_revealed = true;
                 } else if state.remote_hud_hover_revealed
+                    && !state.remote_hud_popover_open
                     && should_hide_revealed_hud(
                         area.hovered(),
                         pointer,
@@ -1433,12 +1750,15 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
         });
 
+    state.remote_hud_popover_open = hud_out.display_popover_open;
+
     if hud_out.toggle_fullscreen {
         state.remote_fullscreen = !state.remote_fullscreen;
         ui.set_fullscreen(state.remote_fullscreen);
         if state.remote_fullscreen {
             state.remote_hud_hidden = true;
             state.remote_hud_hover_revealed = false;
+            state.remote_hud_popover_open = false;
             state.remote_hud_bottom_px = None;
             state.toast(
                 lang.pick(
@@ -1450,6 +1770,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         } else {
             state.remote_hud_hidden = false;
             state.remote_hud_hover_revealed = false;
+            state.remote_hud_popover_open = false;
             state.remote_hud_bottom_px = None;
         }
     }
@@ -1458,23 +1779,79 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         session
             .client
             .ensure_input_target_bound(Some(&session.selected_target_id));
+        session.display_modes = None;
+        session.display_modes_target_id.clear();
     }
-    if hud_out.target_changed || hud_out.codec_or_fps_changed || hud_out.quality_changed {
+    if hud_out.target_changed || hud_out.refresh_display_modes {
+        session.display_modes_loading = true;
+        session.display_modes_target_id = session.selected_target_id.clone();
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        let tid = session.selected_target_id.clone();
+        state.spawn_backend(async move {
+            let result = cli.list_display_modes(&tid).await;
+            LiteMsg::RemoteDisplayModes {
+                host_id,
+                target_id: tid,
+                result,
+            }
+        });
+    }
+    if let Some(req) = hud_out.apply_display {
+        session.display_modes_applying = true;
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        let tid = session.selected_target_id.clone();
+        let permanent = session.display_modes_permanent;
+        state.spawn_backend(async move {
+            let result = cli
+                .set_display_resolution_with_options(
+                    &tid,
+                    req.width,
+                    req.height,
+                    req.hi_dpi,
+                    permanent,
+                    req.scale_percent,
+                )
+                .await;
+            LiteMsg::RemoteDisplayResolutionApplied {
+                host_id,
+                target_id: tid,
+                result,
+            }
+        });
+    }
+    if hud_out.target_changed
+        || hud_out.codec_or_fps_changed
+        || hud_out.quality_changed
+        || hud_out.yuv444_changed
+    {
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
         let fps = session.max_fps;
         let codecs = session.codec_pref.codecs();
         let quality = session.quality_preset;
+        let yuv444 = session.yuv444_enabled;
         let resubscribe = hud_out.target_changed || hud_out.codec_or_fps_changed;
         state.rt.spawn(async move {
             if resubscribe {
                 let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
             }
             let _ = cli
-                .set_stream_quality(&tid, quality, Some(fps), None, None)
+                .set_stream_quality_full(&tid, quality, Some(fps), None, None, None, Some(yuv444))
                 .await;
             let _ = cli.request_keyframe();
         });
+        if hud_out.yuv444_changed {
+            state.toast(
+                if session.yuv444_enabled {
+                    lang.pick("已开启 YUV 4:4:4 高清色度模式", "YUV 4:4:4 chroma mode enabled")
+                } else {
+                    lang.pick("已切回 YUV 4:2:0 标准色度模式", "Switched to YUV 4:2:0 mode")
+                },
+                false,
+            );
+        }
     }
 
     if hud_out.disconnect_now {
@@ -1485,6 +1862,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         }
         state.remote_hud_hidden = false;
         state.remote_hud_hover_revealed = false;
+        state.remote_hud_popover_open = false;
         state.remote_hud_bottom_px = None;
         state.prev_mouse_buttons = 0;
         state.prev_mouse_norm = None;

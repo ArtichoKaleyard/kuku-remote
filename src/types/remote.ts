@@ -15,6 +15,7 @@ export type StreamQualityPreset =
 export interface ResolveStreamQualityOptions {
   forceNative1To1?: boolean;
   isRelay?: boolean;
+  yuv444?: boolean | null;
   viewerPhysicalShortPx?: number;
   viewerPhysicalLongPx?: number;
   targetWidthPx?: number;
@@ -47,7 +48,7 @@ export function resolveStreamQualityWire(
       return { wirePreset: "original", maxHeightPx: null };
     case "auto":
     default: {
-      if (options?.isRelay) {
+      if (options?.isRelay && options?.yuv444 !== true) {
         return { wirePreset: "auto", maxHeightPx: null };
       }
       if (options?.forceNative1To1) {
@@ -287,6 +288,34 @@ export interface PublicOAuthProviderBrief {
   shared?: boolean;
 }
 
+export interface OAuthIdentityBinding {
+  provider_code: string;
+  provider_name?: string;
+  provider_subject: string;
+  provider_email?: string | null;
+  provider_username?: string | null;
+  provider_avatar_url?: string | null;
+  bound_at_ms: number;
+}
+
+export interface OAuthIdentitiesSnapshot {
+  providers: PublicOAuthProviderBrief[];
+  bindings: OAuthIdentityBinding[];
+  has_password: boolean;
+}
+
+export interface OAuthBindStartResult {
+  authorize_url: string;
+  state: string;
+  expires_in_secs: number;
+}
+
+export interface OAuthBindStatusResult {
+  status: "pending" | "success" | "error";
+  provider?: string | null;
+  error?: string | null;
+}
+
 export interface AppSsoChallengeView {
   ticket_id: string;
   verification_code: string;
@@ -423,12 +452,14 @@ export interface LocalClipboardFileItem {
 }
 
 export interface LocalClipboardBundle {
-  kind: "files" | "text" | "empty";
+  kind: "files" | "text" | "image" | "empty";
   text: string;
   files: LocalClipboardFileItem[];
   seq: number;
   updatedAtMs?: number;
   ageMs?: number | null;
+  imagePngBase64?: string | null;
+  imageSha256?: string | null;
 }
 
 export interface RemoteClipboardFileItem {
@@ -445,6 +476,8 @@ export interface RemoteClipboardBundle {
   seq: number;
   updatedAtMs?: number;
   ageMs?: number | null;
+  imagePngBase64?: string | null;
+  imageSha256?: string | null;
 }
 
 export interface RemoteClipboardSyncedFiles {
@@ -586,6 +619,13 @@ export interface DesktopPermissionStatus {
   input_control_granted: boolean;
   is_elevated?: boolean;
   firewall_ready?: boolean;
+  virtual_display_ready?: boolean;
+  session_type?: string | null;
+  permission_hint?: string | null;
+  capture_backend?: string | null;
+  input_backend?: string | null;
+  wayland_restore_token_saved?: boolean | null;
+  portal_session_active?: boolean | null;
 }
 
 export interface PortMappingTargetCapabilities {
@@ -998,6 +1038,7 @@ export interface AgentHostStatusView {
   close_to_tray?: boolean;
   silent_autostart?: boolean;
   headless_virtual_display?: boolean;
+  linux_prefer_drm_capture?: boolean;
   active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
@@ -1379,6 +1420,21 @@ export interface WindowsPreloginStatus {
   service_installed: boolean;
   service_running: boolean;
   sas_enabled: boolean;
+}
+
+export interface LinuxPreloginStatus {
+  supported: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  helper_connected: boolean;
+  drm_capable: boolean;
+  active_crtc_count: number;
+  uinput_ready: boolean;
+  active_display_manager?: string | null;
+  nvidia_modeset_ok?: boolean | null;
+  prefer_drm_capture: boolean;
+  is_appimage?: boolean;
+  detail?: string | null;
 }
 
 export interface VirtualDisplayHostStatus {

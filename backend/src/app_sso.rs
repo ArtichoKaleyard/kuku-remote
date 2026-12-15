@@ -5,6 +5,7 @@
 //! explicitly clicks "Open Auth Page"), allowing 1-click session reuse or OAuth sign-in (GitHub /
 //! Linux.do / Google / OIDC) with zero tokens ever exposed in URLs.
 
+use std::path::Path;
 #[cfg(not(mobile))]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
@@ -13,8 +14,8 @@ use std::time::Duration;
 
 use kuku_proto::{
     CloudAppSsoPollRequest, CloudAppSsoStartRequest, DEFAULT_OFFICIAL_CLOUD_URL, DeviceTrustMode,
-    PublicOAuthProviderBrief, hex_encode, resolve_control_center_origin_for_product,
-    sha256_hex_str,
+    PublicOAuthProviderBrief, hex_encode, percent_encode,
+    resolve_control_center_origin_for_product, sha256_hex_str,
 };
 use kuku_remote::{CloudClient, now_epoch_ms};
 use rand::RngCore;
@@ -25,7 +26,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-#[cfg(not(mobile))]
 use crate::ui_port::UiPort;
 use crate::{AccountSessionView, RemoteAppState, active_apk_flavor, current_os_label};
 
@@ -420,4 +420,389 @@ pub fn cancel_app_sso_flow() {
     {
         let _ = guard.take();
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthIdentityBinding {
+    #[serde(alias = "providerCode")]
+    pub provider_code: String,
+    #[serde(default, alias = "providerName", skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    #[serde(alias = "providerSubject")]
+    pub provider_subject: String,
+    #[serde(default, alias = "providerEmail")]
+    pub provider_email: Option<String>,
+    #[serde(default, alias = "providerUsername")]
+    pub provider_username: Option<String>,
+    #[serde(
+        default,
+        alias = "providerAvatarUrl",
+        alias = "providerAvatar",
+        alias = "provider_avatar"
+    )]
+    pub provider_avatar_url: Option<String>,
+    #[serde(alias = "boundAtMs")]
+    pub bound_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthIdentitiesSnapshot {
+    pub providers: Vec<PublicOAuthProviderBrief>,
+    pub bindings: Vec<OAuthIdentityBinding>,
+    #[serde(alias = "hasPassword")]
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthBindStartResult {
+    #[serde(alias = "authorizeUrl")]
+    pub authorize_url: String,
+    pub state: String,
+    #[serde(alias = "expiresInSecs")]
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthBindStatusResult {
+    pub status: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn bind_wakeup_slot() -> &'static Mutex<Option<watch::Sender<bool>>> {
+    static SLOT: OnceLock<Mutex<Option<watch::Sender<bool>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_bind_wakeup_listener() {
+    if let Ok(mut guard) = bind_wakeup_slot().lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(true);
+    }
+}
+
+fn build_oauth_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
+    let tls = kuku_remote::rustls_http_client_config()
+        .map_err(|e| format!("failed to initialize TLS root certs: {e}"))?;
+    let mut b = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(std::time::Duration::from_millis(4500))
+        .timeout(std::time::Duration::from_secs(12))
+        .tcp_nodelay(true)
+        .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
+    if no_proxy {
+        b = b.no_proxy();
+    } else {
+        b = b.proxy(reqwest::Proxy::custom(
+            kuku_remote::system_proxy::resolve_http_proxy_for_url,
+        ));
+    }
+    b.build()
+        .map_err(|e| format!("failed to build OAuth HTTP client: {e}"))
+}
+
+fn extract_oauth_http_error(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(msg) = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return msg.trim().to_owned();
+        }
+        if let Some(msg) = v
+            .get("message")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return msg.trim().to_owned();
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {}", status.as_u16())
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+async fn send_oauth_control_request<F>(
+    control_origin: &str,
+    build_req: F,
+) -> Result<reqwest::Response, String>
+where
+    F: Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+{
+    let (eff_base, fallback_bases) =
+        kuku_remote::cloud::resolve_effective_cloud_base_url(control_origin);
+    let proxy_mode = kuku_remote::system_proxy::current_user_proxy_settings().mode;
+    let direct_only = proxy_mode == kuku_remote::system_proxy::NetworkProxyMode::Direct;
+    let is_custom_proxy = proxy_mode == kuku_remote::system_proxy::NetworkProxyMode::Custom;
+
+    let mut bases = Vec::with_capacity(1 + fallback_bases.len());
+    bases.push(eff_base);
+    for fb in fallback_bases {
+        if !bases.iter().any(|b| b == &fb) {
+            bases.push(fb);
+        }
+    }
+
+    let primary_client = build_oauth_http_client(direct_only)?;
+    let mut last_err: Option<String> = None;
+
+    for base in &bases {
+        let res = build_req(&primary_client, base).send().await;
+        match res {
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                ) && bases.len() > 1 =>
+            {
+                last_err = Some(format!("HTTP {}", resp.status().as_u16()));
+                continue;
+            }
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if !direct_only
+                    && !is_custom_proxy
+                    && (err.is_connect() || err.is_timeout())
+                    && let Ok(direct_client) = build_oauth_http_client(true)
+                    && let Ok(resp) = build_req(&direct_client, base).send().await
+                {
+                    return Ok(resp);
+                }
+                last_err = Some(kuku_remote::cloud::format_reqwest_error(&err));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "OAuth control request failed".into()))
+}
+
+fn resolve_oauth_control_and_token(
+    data_dir: Option<&Path>,
+    cloud_base_url: Option<&str>,
+    access_token: Option<&str>,
+) -> Result<(String, String), String> {
+    let mut resolved_url = cloud_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut resolved_tok = access_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if (resolved_url.is_none() || resolved_tok.is_none())
+        && let Some(dir) = data_dir
+        && !kuku_remote::portable::is_portable_mode()
+        && let Some(persisted) = kuku_remote::load_cloud_session(dir)
+    {
+        if resolved_url.is_none() && !persisted.cloud_base_url.trim().is_empty() {
+            resolved_url = Some(persisted.cloud_base_url.trim().to_owned());
+        }
+        if resolved_tok.is_none() && !persisted.access_token.trim().is_empty() {
+            resolved_tok = Some(persisted.access_token.trim().to_owned());
+        }
+    }
+
+    let token = resolved_tok.ok_or_else(|| "unauthorized: please sign in first".to_owned())?;
+    let control_origin =
+        resolve_control_center_origin_for_product("kuku-remote", resolved_url.as_deref());
+    Ok((control_origin, token))
+}
+
+pub async fn list_my_oauth_identities(
+    data_dir: &Path,
+    cloud_base_url: Option<&str>,
+    access_token: Option<&str>,
+) -> Result<OAuthIdentitiesSnapshot, String> {
+    let (control_origin, token) =
+        resolve_oauth_control_and_token(Some(data_dir), cloud_base_url, access_token)?;
+    let resp = send_oauth_control_request(&control_origin, |client, base| {
+        client
+            .get(format!("{base}/v1/auth/oauth/identities?product=kuku-remote"))
+            .bearer_auth(&token)
+    })
+    .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_oauth_http_error(status, &text));
+    }
+
+    let mut snap = resp
+        .json::<OAuthIdentitiesSnapshot>()
+        .await
+        .map_err(|e| format!("invalid OAuth identities JSON: {e}"))?;
+
+    for binding in &mut snap.bindings {
+        if binding
+            .provider_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            && let Some(p) = snap
+                .providers
+                .iter()
+                .find(|p| p.provider_code == binding.provider_code)
+        {
+            binding.provider_name = Some(p.display_name.clone());
+        }
+        binding.provider_email = binding
+            .provider_email
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        binding.provider_username = binding
+            .provider_username
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        binding.provider_avatar_url = binding
+            .provider_avatar_url
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
+    Ok(snap)
+}
+
+pub async fn start_oauth_bind_flow(
+    ui: std::sync::Arc<dyn UiPort>,
+    data_dir: &Path,
+    cloud_base_url: Option<&str>,
+    access_token: Option<&str>,
+    provider_code: &str,
+) -> Result<OAuthBindStartResult, String> {
+    let clean_provider = provider_code.trim().to_ascii_lowercase();
+    if clean_provider.is_empty() {
+        return Err("provider_code is required".into());
+    }
+    let (control_origin, token) =
+        resolve_oauth_control_and_token(Some(data_dir), cloud_base_url, access_token)?;
+
+    clear_bind_wakeup_listener();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let est_expiry = now_epoch_ms() + 300_000;
+
+    #[cfg(not(mobile))]
+    let loopback_port = spawn_desktop_wakeup_listener(ui, shutdown_rx, est_expiry).await;
+    #[cfg(mobile)]
+    let loopback_port: Option<u16> = {
+        let _ = (ui, shutdown_rx, est_expiry);
+        None
+    };
+
+    if let Ok(mut guard) = bind_wakeup_slot().lock() {
+        *guard = Some(shutdown_tx);
+    }
+
+    let encoded_provider = percent_encode(&clean_provider);
+    let body = serde_json::json!({
+        "loopback_port": loopback_port,
+        "product": "kuku-remote",
+    });
+
+    let resp = send_oauth_control_request(&control_origin, |client, base| {
+        client
+            .post(format!("{base}/v1/auth/oauth/{encoded_provider}/bind/start"))
+            .bearer_auth(&token)
+            .json(&body)
+    })
+    .await;
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(err) => {
+            clear_bind_wakeup_listener();
+            return Err(err);
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        clear_bind_wakeup_listener();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_oauth_http_error(status, &text));
+    }
+
+    match resp.json::<OAuthBindStartResult>().await {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            clear_bind_wakeup_listener();
+            Err(format!("invalid OAuth bind start JSON: {err}"))
+        }
+    }
+}
+
+pub async fn poll_oauth_bind_status(
+    cloud_base_url: Option<&str>,
+    access_token: Option<&str>,
+    state_id: &str,
+) -> Result<OAuthBindStatusResult, String> {
+    let clean_state = state_id.trim();
+    if clean_state.is_empty() {
+        return Err("OAuth bind state is required".into());
+    }
+    let (control_origin, token) =
+        resolve_oauth_control_and_token(None, cloud_base_url, access_token)?;
+    let encoded_state = percent_encode(clean_state);
+    let resp = send_oauth_control_request(&control_origin, |client, base| {
+        client
+            .get(format!("{base}/v1/auth/oauth/bind/{encoded_state}/status"))
+            .bearer_auth(&token)
+    })
+    .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_oauth_http_error(status, &text));
+    }
+
+    let res = resp
+        .json::<OAuthBindStatusResult>()
+        .await
+        .map_err(|e| format!("invalid OAuth bind status JSON: {e}"))?;
+    if res.status == "success" || res.status == "error" {
+        clear_bind_wakeup_listener();
+    }
+    Ok(res)
+}
+
+pub async fn unbind_oauth_provider(
+    cloud_base_url: Option<&str>,
+    access_token: Option<&str>,
+    provider_code: &str,
+) -> Result<(), String> {
+    let clean_provider = provider_code.trim().to_ascii_lowercase();
+    if clean_provider.is_empty() {
+        return Err("provider_code is required".into());
+    }
+    let (control_origin, token) =
+        resolve_oauth_control_and_token(None, cloud_base_url, access_token)?;
+    let encoded_provider = percent_encode(&clean_provider);
+    let resp = send_oauth_control_request(&control_origin, |client, base| {
+        client
+            .delete(format!("{base}/v1/auth/oauth/{encoded_provider}"))
+            .bearer_auth(&token)
+    })
+    .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_oauth_http_error(status, &text));
+    }
+    Ok(())
 }

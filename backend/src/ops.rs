@@ -626,6 +626,8 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
     state.clear_all_handoff_grace();
     #[cfg(target_os = "windows")]
     crate::win_service::clear_system_host_cloud_session(&state.data_dir);
+    #[cfg(target_os = "linux")]
+    crate::linux_service::clear_linux_system_host_cloud_session(&state.data_dir);
     let _ = std::fs::remove_file(state.data_dir.join("mesh_peers_cache.json"));
     clear_cloud_session(&state.data_dir);
     let fresh = AccountSessionView::default();
@@ -746,6 +748,128 @@ pub async fn poll_control_app_sso_login(
 
 pub fn cancel_control_app_sso_login() {
     crate::app_sso::cancel_app_sso_flow();
+}
+
+fn snapshot_oauth_cloud_credentials(state: &RemoteAppState) -> (Option<String>, Option<String>) {
+    let (mut url, mut tok) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+        .unwrap_or((None, None));
+    if (url.is_none() || tok.is_none())
+        && !kuku_remote::portable::is_portable_mode()
+        && let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir)
+    {
+        if url.is_none() && !persisted.cloud_base_url.trim().is_empty() {
+            url = Some(persisted.cloud_base_url);
+        }
+        if tok.is_none() && !persisted.access_token.trim().is_empty() {
+            tok = Some(persisted.access_token);
+        }
+    }
+    (url, tok)
+}
+
+pub async fn list_my_oauth_identities(
+    state: &RemoteAppState,
+) -> Result<crate::app_sso::OAuthIdentitiesSnapshot, String> {
+    let (cloud_url, access_token) = snapshot_oauth_cloud_credentials(state);
+    Box::pin(crate::app_sso::list_my_oauth_identities(
+        &state.data_dir,
+        cloud_url.as_deref(),
+        access_token.as_deref(),
+    ))
+    .await
+}
+
+pub async fn start_oauth_bind_flow(
+    provider_code: String,
+    state: &RemoteAppState,
+) -> Result<crate::app_sso::OAuthBindStartResult, String> {
+    let (cloud_url, access_token) = snapshot_oauth_cloud_credentials(state);
+    Box::pin(crate::app_sso::start_oauth_bind_flow(
+        state.ui_port(),
+        &state.data_dir,
+        cloud_url.as_deref(),
+        access_token.as_deref(),
+        &provider_code,
+    ))
+    .await
+}
+
+pub async fn poll_oauth_bind_status(
+    bind_state: String,
+    state: &RemoteAppState,
+) -> Result<crate::app_sso::OAuthBindStatusResult, String> {
+    let (cloud_url, access_token) = snapshot_oauth_cloud_credentials(state);
+    Box::pin(crate::app_sso::poll_oauth_bind_status(
+        cloud_url.as_deref(),
+        access_token.as_deref(),
+        &bind_state,
+    ))
+    .await
+}
+
+pub async fn unbind_oauth_provider(
+    provider_code: String,
+    state: &RemoteAppState,
+) -> Result<(), String> {
+    let (cloud_url, access_token) = snapshot_oauth_cloud_credentials(state);
+    Box::pin(crate::app_sso::unbind_oauth_provider(
+        cloud_url.as_deref(),
+        access_token.as_deref(),
+        &provider_code,
+    ))
+    .await
+}
+
+pub fn parse_stream_quality_preset_arg(
+    preset: &str,
+    max_height_px: Option<u32>,
+) -> (kuku_proto::StreamQualityPreset, Option<u32>) {
+    let (parsed, implied_height) = match preset.trim().to_ascii_lowercase().as_str() {
+        "original" | "lossless" | "native" => (kuku_proto::StreamQualityPreset::Original, None),
+        "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
+        "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
+        "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
+        "p1080" | "balanced" => (kuku_proto::StreamQualityPreset::Balanced, Some(1080)),
+        "p720" | "smooth" | "low" | "ultra_low" => {
+            (kuku_proto::StreamQualityPreset::Smooth, Some(720))
+        }
+        _ => (kuku_proto::StreamQualityPreset::Auto, None),
+    };
+    let eff_height = max_height_px
+        .filter(|&h| h > 0)
+        .or(implied_height)
+        .map(|h| h.clamp(720, 4320));
+    (parsed, eff_height)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_stream_quality(
+    host_id: &str,
+    target_id: &str,
+    preset: &str,
+    max_fps: Option<u32>,
+    max_height_px: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    dynamic_fps: Option<bool>,
+    yuv444: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<(), String> {
+    let client = crate::get_client(state, host_id)?;
+    let (parsed, eff_height) = parse_stream_quality_preset_arg(preset, max_height_px);
+    client
+        .set_stream_quality_full(
+            target_id,
+            parsed,
+            max_fps,
+            eff_height,
+            bitrate_kbps,
+            dynamic_fps,
+            yuv444,
+        )
+        .await
 }
 
 pub async fn poll_desktop_qr_login(
@@ -1856,6 +1980,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             close_to_tray: true,
             silent_autostart: true,
             headless_virtual_display: true,
+            linux_prefer_drm_capture: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -2294,7 +2419,7 @@ pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
 /// when launched as the macOS `LoginWindow` or Windows `Winlogon` pre-login daemon (`--loginwindow-agent`),
 /// before any user logs into the desktop session.
 pub fn force_start_loginwindow_hosting(state: &RemoteAppState) {
-    #[cfg(all(feature = "role-agent", any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(feature = "role-agent", any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let has_account_uid = state
             .account
@@ -2311,7 +2436,7 @@ pub fn force_start_loginwindow_hosting(state: &RemoteAppState) {
         reconfigure_private_cloud_standby(state);
         sync_cloud_mesh_registration_inner(state);
     }
-    #[cfg(not(all(feature = "role-agent", any(target_os = "macos", target_os = "windows"))))]
+    #[cfg(not(all(feature = "role-agent", any(target_os = "macos", target_os = "windows", target_os = "linux"))))]
     let _ = state;
 }
 
@@ -2347,6 +2472,7 @@ pub fn stop_all_agent_sessions_inner(
             close_to_tray: true,
             silent_autostart: true,
             headless_virtual_display: true,
+            linux_prefer_drm_capture: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -2688,6 +2814,65 @@ pub async fn uninstall_windows_prelogin_service() -> Result<crate::win_service::
         .map_err(|e| e.to_string())?
 }
 
+pub async fn get_linux_prelogin_status() -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::linux_service::get_linux_prelogin_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn install_linux_prelogin_service(
+    state: &RemoteAppState,
+) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::linux_service::install_linux_prelogin_service(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub async fn uninstall_linux_prelogin_service() -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::linux_service::uninstall_linux_prelogin_service)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub async fn set_linux_prefer_drm_capture(
+    enabled: bool,
+    state: &RemoteAppState,
+) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_linux_prefer_drm_capture(enabled);
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        crate::desktop_host::set_linux_prefer_drm_capture(enabled);
+    }
+    tokio::task::spawn_blocking(crate::linux_service::get_linux_prelogin_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn reset_linux_wayland_portal_token(
+    state: &RemoteAppState,
+) -> Result<crate::desktop_host::DesktopPermissionStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        {
+            crate::desktop_host::shutdown_linux_portal_session();
+            let _ = crate::linux::portal_token_store::clear_all_restore_tokens(&data_dir);
+            crate::linux::portal_dbus::invalidate_portal_probe_cache();
+            crate::desktop_host::platform::invalidate_monitor_cache();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = data_dir;
+        crate::desktop_host::permission_status()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 pub async fn get_virtual_display_host_status() -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
     tokio::task::spawn_blocking(crate::desktop_host::virtual_display_host_status)
         .await
@@ -2797,11 +2982,75 @@ pub const fn macos_update_platform_slot_for_arch(arch: &str) -> &'static str {
     "darwin-arm64"
 }
 
-pub fn linux_update_platform_slot_for_arch(arch: &str) -> &'static str {
-    match arch {
-        "aarch64" => "linux-arm64",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxInstallKind {
+    AppImage,
+    DebPackage,
+    StandaloneBinary,
+}
+
+pub fn detect_linux_install_kind_with(
+    appimage_env: Option<&str>,
+    canonical_exe: Option<&std::path::Path>,
+    dpkg_owns_exe: impl FnOnce(&std::path::Path) -> bool,
+) -> LinuxInstallKind {
+    if appimage_env.is_some_and(|v| !v.trim().is_empty()) {
+        return LinuxInstallKind::AppImage;
+    }
+    if let Some(exe) = canonical_exe
+        && (exe.starts_with("/usr/") || dpkg_owns_exe(exe))
+    {
+        return LinuxInstallKind::DebPackage;
+    }
+    LinuxInstallKind::StandaloneBinary
+}
+
+pub fn detect_linux_install_kind() -> LinuxInstallKind {
+    #[cfg(target_os = "linux")]
+    {
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let canonical_exe = std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        detect_linux_install_kind_with(
+            appimage_env.as_deref(),
+            canonical_exe.as_deref(),
+            |exe| {
+                std::process::Command::new("dpkg")
+                    .arg("-S")
+                    .arg(exe)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LinuxInstallKind::StandaloneBinary
+    }
+}
+
+pub fn is_linux_core_patch_eligible(kind: LinuxInstallKind) -> bool {
+    !matches!(kind, LinuxInstallKind::DebPackage)
+}
+
+pub fn linux_update_platform_slot_for_arch_and_kind(
+    arch: &str,
+    kind: LinuxInstallKind,
+) -> &'static str {
+    match (arch, kind) {
+        ("aarch64", LinuxInstallKind::DebPackage) => "linux-arm64-deb",
+        (_, LinuxInstallKind::DebPackage) => "linux-deb",
+        ("aarch64", _) => "linux-arm64",
         _ => "linux-x64",
     }
+}
+
+pub fn linux_update_platform_slot_for_arch(arch: &str) -> &'static str {
+    linux_update_platform_slot_for_arch_and_kind(arch, LinuxInstallKind::StandaloneBinary)
 }
 
 pub fn lite_platform_slot_for_base(base_slot: &str) -> &'static str {
@@ -2820,22 +3069,44 @@ pub fn lite_platform_slot_for_base(base_slot: &str) -> &'static str {
 }
 
 pub fn update_platform_slot_for(os: &str, arch: &str, is_lite: bool) -> &'static str {
-    let base = match os {
-        "windows" => "win-x64",
-        "linux" => linux_update_platform_slot_for_arch(arch),
-        _ => macos_update_platform_slot_for_arch(arch),
-    };
+    update_platform_slot_for_linux_kind(os, arch, is_lite, LinuxInstallKind::StandaloneBinary)
+}
+
+pub fn update_platform_slot_for_linux_kind(
+    os: &str,
+    arch: &str,
+    is_lite: bool,
+    linux_kind: LinuxInstallKind,
+) -> &'static str {
     if is_lite {
-        lite_platform_slot_for_base(base)
-    } else {
-        base
+        let base = match os {
+            "windows" => "win-x64",
+            "linux" => linux_update_platform_slot_for_arch(arch),
+            _ => macos_update_platform_slot_for_arch(arch),
+        };
+        return lite_platform_slot_for_base(base);
+    }
+    match os {
+        "windows" => "win-x64",
+        "linux" => linux_update_platform_slot_for_arch_and_kind(arch, linux_kind),
+        _ => macos_update_platform_slot_for_arch(arch),
     }
 }
 
 pub fn current_update_platform_slot() -> &'static str {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
-        update_platform_slot_for(std::env::consts::OS, std::env::consts::ARCH, is_lite_edition())
+        let linux_kind = if cfg!(target_os = "linux") {
+            detect_linux_install_kind()
+        } else {
+            LinuxInstallKind::StandaloneBinary
+        };
+        update_platform_slot_for_linux_kind(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            is_lite_edition(),
+            linux_kind,
+        )
     }
     #[cfg(target_os = "ios")]
     {
@@ -3568,31 +3839,51 @@ async fn download_and_install_app_update_inner(
     let info = if info.update_mode == "core_silent"
         && let Some(ref patch) = info.ota_core_patch
     {
-        match crate::ota_updater::download_and_apply_desktop_core_patch(
-            &ui,
-            &data_dir,
-            &base,
-            patch,
-            &info.authority_pubkey_hex,
-        )
-        .await
-        {
-            Ok(applied) => return (Ok(applied), None),
-            Err(core_err) => {
-                // Never bypass cryptographic/signature/downgrade/checksum rejections via Tier 3 fallback.
-                if is_non_recoverable_ota_security_error(&core_err) {
-                    return (Err(core_err), updated_cache);
-                }
-                // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
-                if let Ok(full_fallback) = CloudClient::new(&base)
-                    .check_latest_release("kuku-remote", slot, &native_ver)
-                    .await
-                    && full_fallback.has_update
-                    && !full_fallback.download_url.trim().is_empty()
-                {
-                    full_fallback
-                } else {
-                    return (Err(core_err), updated_cache);
+        let core_patch_allowed = !cfg!(target_os = "linux")
+            || is_linux_core_patch_eligible(detect_linux_install_kind());
+        if !core_patch_allowed {
+            if !info.download_url.trim().is_empty() {
+                info
+            } else if let Ok(full_fallback) = CloudClient::new(&base)
+                .check_latest_release("kuku-remote", slot, &native_ver)
+                .await
+                && full_fallback.has_update
+                && !full_fallback.download_url.trim().is_empty()
+            {
+                full_fallback
+            } else {
+                return (
+                    Err("Linux .deb 安装包版本不支持核心热补丁，且未获取到完整 .deb 下载地址".into()),
+                    updated_cache,
+                );
+            }
+        } else {
+            match crate::ota_updater::download_and_apply_desktop_core_patch(
+                &ui,
+                &data_dir,
+                &base,
+                patch,
+                &info.authority_pubkey_hex,
+            )
+            .await
+            {
+                Ok(applied) => return (Ok(applied), None),
+                Err(core_err) => {
+                    // Never bypass cryptographic/signature/downgrade/checksum rejections via Tier 3 fallback.
+                    if is_non_recoverable_ota_security_error(&core_err) {
+                        return (Err(core_err), updated_cache);
+                    }
+                    // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
+                    if let Ok(full_fallback) = CloudClient::new(&base)
+                        .check_latest_release("kuku-remote", slot, &native_ver)
+                        .await
+                        && full_fallback.has_update
+                        && !full_fallback.download_url.trim().is_empty()
+                    {
+                        full_fallback
+                    } else {
+                        return (Err(core_err), updated_cache);
+                    }
                 }
             }
         }
@@ -3804,18 +4095,15 @@ async fn download_and_install_app_update_inner(
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = &ui;
-            #[cfg(unix)]
-            if safe_name.to_ascii_lowercase().ends_with(".appimage") {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&saved) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(&saved, perms);
-                }
-            }
-            let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
-            (Ok(saved.to_string_lossy().into_owned()), updated_cache)
+            let res = crate::ota_updater::install_linux_tier3_package(
+                ui.as_ref(),
+                &data_dir,
+                &saved,
+                &info.latest_version,
+            )
+            .await;
+            let next_cache = if res.is_ok() { None } else { updated_cache };
+            (res, next_cache)
         }
         #[cfg(all(target_os = "android", feature = "role-agent"))]
         {
@@ -4691,8 +4979,9 @@ pub async fn set_agent_wol_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_lite_inplace_update_supported, lite_platform_slot_for_base,
-        update_platform_slot_for,
+        LinuxInstallKind, check_lite_inplace_update_supported, detect_linux_install_kind_with,
+        is_linux_core_patch_eligible, linux_update_platform_slot_for_arch_and_kind,
+        lite_platform_slot_for_base, update_platform_slot_for, update_platform_slot_for_linux_kind,
     };
 
     #[test]
@@ -4715,6 +5004,91 @@ mod tests {
 
         assert!(check_lite_inplace_update_supported(false).is_ok());
         assert!(check_lite_inplace_update_supported(true).is_err());
+    }
+
+    #[test]
+    fn linux_install_kind_maps_slots_and_core_patch_eligibility() {
+        use std::path::Path;
+        assert_eq!(
+            detect_linux_install_kind_with(
+                Some("/home/u/KuKu.AppImage"),
+                Some(Path::new("/usr/bin/kuku-remote-app")),
+                |_| true
+            ),
+            LinuxInstallKind::AppImage
+        );
+        assert_eq!(
+            detect_linux_install_kind_with(
+                Some("  "),
+                Some(Path::new("/usr/bin/kuku-remote-app")),
+                |_| false
+            ),
+            LinuxInstallKind::DebPackage
+        );
+        assert_eq!(
+            detect_linux_install_kind_with(
+                None,
+                Some(Path::new("/opt/kuku/kuku-remote-app")),
+                |_| true
+            ),
+            LinuxInstallKind::DebPackage
+        );
+        assert_eq!(
+            detect_linux_install_kind_with(
+                None,
+                Some(Path::new("/home/u/bin/kuku-remote-app")),
+                |_| false
+            ),
+            LinuxInstallKind::StandaloneBinary
+        );
+
+        assert_eq!(
+            linux_update_platform_slot_for_arch_and_kind("x86_64", LinuxInstallKind::DebPackage),
+            "linux-deb"
+        );
+        assert_eq!(
+            linux_update_platform_slot_for_arch_and_kind("aarch64", LinuxInstallKind::DebPackage),
+            "linux-arm64-deb"
+        );
+        assert_eq!(
+            linux_update_platform_slot_for_arch_and_kind("x86_64", LinuxInstallKind::AppImage),
+            "linux-x64"
+        );
+        assert_eq!(
+            linux_update_platform_slot_for_arch_and_kind("aarch64", LinuxInstallKind::StandaloneBinary),
+            "linux-arm64"
+        );
+        assert_eq!(
+            update_platform_slot_for_linux_kind(
+                "linux",
+                "x86_64",
+                false,
+                LinuxInstallKind::DebPackage
+            ),
+            "linux-deb"
+        );
+        assert_eq!(
+            update_platform_slot_for_linux_kind(
+                "linux",
+                "aarch64",
+                false,
+                LinuxInstallKind::DebPackage
+            ),
+            "linux-arm64-deb"
+        );
+        assert_eq!(
+            update_platform_slot_for_linux_kind(
+                "linux",
+                "x86_64",
+                true,
+                LinuxInstallKind::DebPackage
+            ),
+            "linux-x64-lite"
+        );
+
+        assert!(is_linux_core_patch_eligible(LinuxInstallKind::AppImage));
+        assert!(is_linux_core_patch_eligible(LinuxInstallKind::StandaloneBinary));
+        assert!(!is_linux_core_patch_eligible(LinuxInstallKind::DebPackage));
     }
 
     #[tokio::test]

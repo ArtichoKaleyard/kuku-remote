@@ -17,9 +17,9 @@
 //!   - Mouse / Wheel / Lock-Synced HID Keyboard / Unicode UTF-16 Text injection via `SendInput`.
 //!   - Native Win32 Clipboard (`CF_UNICODETEXT`) + `LockWorkStation()`.
 
-use kuku_proto::{CursorShapeSync, KrpInputPacket};
+use kuku_proto::{CursorShapeKind, CursorShapeSync, KrpInputPacket};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use kuku_proto::{CursorShapeKind, NavActionCode};
+use kuku_proto::NavActionCode;
 
 /// Virtual target ID representing all connected displays composited into a single combined desktop
 /// (`"全部显示器合并同屏"`, `Issue #3-3 Mode B`).
@@ -637,6 +637,34 @@ pub fn resolve_win_cursor_poll_action(
     WinCursorPollAction::ClassifyHandle
 }
 
+/// Debounces transient Windows `Wait` (`IDC_WAIT`) / `Progress` (`IDC_APPSTARTING`) cursor
+/// spikes shorter than `threshold_ms` (e.g., 150ms) back to the last non-busy shape so brief
+/// background thread wakeups or explorer micro-stalls never flash a loading spinner on the
+/// controller cursor.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn stabilize_win_busy_cursor_shape(
+    shape: CursorShapeKind,
+    now_ms: u64,
+    busy_since_ms: &mut u64,
+    last_non_busy_shape: &mut CursorShapeKind,
+    threshold_ms: u64,
+) -> CursorShapeKind {
+    if matches!(shape, CursorShapeKind::Wait | CursorShapeKind::Progress) {
+        if *busy_since_ms == 0 {
+            *busy_since_ms = now_ms.max(1);
+        }
+        if now_ms.saturating_sub(*busy_since_ms) < threshold_ms {
+            return *last_non_busy_shape;
+        }
+        return shape;
+    }
+    *busy_since_ms = 0;
+    if !matches!(shape, CursorShapeKind::Hidden | CursorShapeKind::EmbeddedInVideo) {
+        *last_non_busy_shape = shape;
+    }
+    shape
+}
+
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
 /// `(hx, hy)` into a `CursorShapeKind` (`Hidden` for 0-alpha blank cursors, `Text` for I-beams,
 /// `EwResize`/`NsResize`/`NwseResize`/`NeswResize` for splitters/handles, `Crosshair`, `Pointer`,
@@ -1036,6 +1064,18 @@ pub struct DesktopPermissionStatus {
     pub firewall_ready: bool,
     #[serde(default)]
     pub virtual_display_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_restore_token_saved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_session_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1077,6 +1117,19 @@ pub fn init_headless_virtual_display_enabled(enabled: bool) {
     HEADLESS_VIRTUAL_DISPLAY_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
     #[cfg(target_os = "windows")]
     crate::win_vdd::write_headless_vdd_flag(enabled);
+}
+
+static LINUX_PREFER_DRM_CAPTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_linux_prefer_drm_capture() -> bool {
+    LINUX_PREFER_DRM_CAPTURE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_linux_prefer_drm_capture(enabled: bool) {
+    LINUX_PREFER_DRM_CAPTURE.store(enabled, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "linux")]
+    platform::invalidate_monitor_cache();
 }
 
 /// Fast 4-lane ILP 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
@@ -1444,7 +1497,7 @@ pub struct LocalClipboardFileEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalClipboardBundle {
-    pub kind: String, // "files" | "text" | "empty"
+    pub kind: String, // "files" | "text" | "image" | "empty"
     pub text: String,
     pub files: Vec<LocalClipboardFileEntry>,
     pub seq: u64,
@@ -1452,6 +1505,312 @@ pub struct LocalClipboardBundle {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_sha256: Option<String>,
+}
+
+const CLIPBOARD_PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux", test)), allow(dead_code))]
+pub fn sha256_hex_bytes(data: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn is_valid_png_bytes(data: &[u8]) -> bool {
+    data.len() >= CLIPBOARD_PNG_MAGIC.len()
+        && data.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+        && data[..8] == CLIPBOARD_PNG_MAGIC
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn extract_bitfield_u8(px: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = (mask >> shift).count_ones();
+    if bits == 0 || bits > 16 {
+        return 0;
+    }
+    let max_val = (1u32 << bits) - 1;
+    let val = (px & mask) >> shift;
+    if bits == 8 {
+        val as u8
+    } else {
+        ((val.saturating_mul(255) + (max_val / 2)) / max_val).min(255) as u8
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "PNG exceeds clipboard image cap",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (`BITMAPINFOHEADER` / `V4` / `V5`)
+/// into a compact lossless PNG (`<= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let raw_w = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let raw_h = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    if raw_w <= 0 || raw_w > 8192 || raw_h == 0 || raw_h.unsigned_abs() > 8192 {
+        return None;
+    }
+    let width = raw_w as u32;
+    let height = raw_h.unsigned_abs();
+    let top_down = raw_h < 0;
+    if u64::from(width) * u64::from(height) > 16_777_216 {
+        return None;
+    }
+    let planes = u16::from_le_bytes(dib[12..14].try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    if planes != 1 || !(bpp == 24 || bpp == 32) || clr_used > 256 {
+        return None;
+    }
+    // BI_RGB = 0, BI_BITFIELDS = 3
+    if compression != 0 && !(bpp == 32 && compression == 3) {
+        return None;
+    }
+    let palette_bytes = (clr_used as usize) * 4;
+    let bitfields_after_hdr = if bi_size == 40 && compression == 3 { 12 } else { 0 };
+    let mut pixel_offset = bi_size
+        .checked_add(bitfields_after_hdr)?
+        .checked_add(palette_bytes)?;
+    let row_stride = if bpp == 32 {
+        (width as usize).checked_mul(4)?
+    } else {
+        ((width as usize).checked_mul(3)?.checked_add(3)?) & !3
+    };
+    let pixel_bytes = row_stride.checked_mul(height as usize)?;
+    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV5 (`bi_size == 124`)
+    // with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
+    if bi_size == 124
+        && compression == 3
+        && clr_used == 0
+        && dib.len() >= pixel_offset.checked_add(12)?.checked_add(pixel_bytes)?
+        && dib[pixel_offset..pixel_offset + 12] == dib[40..52]
+    {
+        pixel_offset += 12;
+    }
+    let needed = pixel_offset.checked_add(pixel_bytes)?;
+    if needed > dib.len() {
+        return None;
+    }
+
+    let (r_mask, g_mask, b_mask, a_mask) = if compression == 3 && dib.len() >= 52 {
+        let rm = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+        let gm = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+        let bm = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+        let am = if bi_size >= 56 && dib.len() >= 56 {
+            u32::from_le_bytes(dib[52..56].try_into().ok()?)
+        } else {
+            0
+        };
+        (rm, gm, bm, am)
+    } else {
+        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000)
+    };
+
+    let wu = width as usize;
+    let hu = height as usize;
+    let mut rgba = vec![0u8; wu * hu * 4];
+    let mut any_nonzero_alpha = bpp == 24 || (compression == 3 && a_mask == 0);
+    for y in 0..hu {
+        let src_y = if top_down { y } else { hu - 1 - y };
+        let src_row = &dib[pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
+        let dst_row = &mut rgba[y * wu * 4..(y + 1) * wu * 4];
+        if bpp == 24 {
+            for x in 0..wu {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+                dst_row[d + 3] = 255;
+            }
+        } else if compression == 0 {
+            for x in 0..wu {
+                let s = x * 4;
+                let a = src_row[s + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[s] = src_row[s + 2];
+                dst_row[s + 1] = src_row[s + 1];
+                dst_row[s + 2] = src_row[s];
+                dst_row[s + 3] = a;
+            }
+        } else {
+            for x in 0..wu {
+                let s = x * 4;
+                let px = u32::from_le_bytes([
+                    src_row[s],
+                    src_row[s + 1],
+                    src_row[s + 2],
+                    src_row[s + 3],
+                ]);
+                let a = if a_mask == 0 {
+                    255
+                } else {
+                    let av = extract_bitfield_u8(px, a_mask);
+                    if av != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    av
+                };
+                dst_row[s] = extract_bitfield_u8(px, r_mask);
+                dst_row[s + 1] = extract_bitfield_u8(px, g_mask);
+                dst_row[s + 2] = extract_bitfield_u8(px, b_mask);
+                dst_row[s + 3] = a;
+            }
+        }
+    }
+    if !any_nonzero_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    let mut bounded = BoundedVecWriter {
+        buf: Vec::new(),
+        max: kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+    };
+    {
+        let mut enc = png::Encoder::new(&mut bounded, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    Some(bounded.buf)
+}
+
+/// Decodes a validated PNG payload (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into a bottom-up 32bpp
+/// `BI_RGB` Windows `CF_DIB` (`BITMAPINFOHEADER` + BGRA pixel array).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn png_to_dib_bytes(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_valid_png_bytes(png_bytes) {
+        return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG_DECODE_FAILED: {e}"))?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err(format!("CLIPBOARD_IMAGE_DIMS_INVALID: {width}x{height}"));
+    }
+    if u64::from(width) * u64::from(height) > 16_777_216 {
+        return Err(format!("CLIPBOARD_IMAGE_TOO_MANY_PIXELS: {width}x{height}"));
+    }
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG_DECODE_FAILED: unknown output buffer size".to_owned())?;
+    if buf_len > 64 * 1024 * 1024 {
+        return Err(format!("CLIPBOARD_IMAGE_DECODED_TOO_LARGE: {buf_len} bytes"));
+    }
+    let mut raw = vec![0u8; buf_len];
+    let out_info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("PNG_DECODE_FAILED: {e}"))?;
+    let src = &raw[..out_info.buffer_size()];
+    let wu = width as usize;
+    let hu = height as usize;
+    let image_bytes = wu
+        .checked_mul(hu)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "CLIPBOARD_IMAGE_OVERFLOW".to_owned())?;
+    let mut dib = Vec::with_capacity(40 + image_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&(image_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_bytes = wu * 4;
+    for dst_y in 0..hu {
+        let src_y = hu - 1 - dst_y;
+        match out_info.color_type {
+            png::ColorType::Rgba => {
+                let row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+                for px in row.as_chunks::<4>().0 {
+                    dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            }
+            png::ColorType::Rgb => {
+                let r3 = wu * 3;
+                let row = &src[src_y * r3..(src_y + 1) * r3];
+                for px in row.as_chunks::<3>().0 {
+                    dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let r2 = wu * 2;
+                let row = &src[src_y * r2..(src_y + 1) * r2];
+                for px in row.as_chunks::<2>().0 {
+                    dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                let row = &src[src_y * wu..(src_y + 1) * wu];
+                for &g in row {
+                    dib.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            other => {
+                return Err(format!("PNG_UNSUPPORTED_COLOR_TYPE: {other:?}"));
+            }
+        }
+    }
+    Ok(dib)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1522,6 +1881,11 @@ pub fn tick_clipboard_timestamp_watcher() {
     if seq != 0 {
         let _ = observe_clipboard_seq(seq);
     }
+}
+
+/// Fast non-allocating probe of the host OS clipboard sequence number (`0` when unsupported).
+pub fn poll_clipboard_seq_probe() -> u64 {
+    platform::poll_clipboard_seq_probe()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1596,6 +1960,7 @@ pub fn percent_decode_uri_path(raw: &str) -> String {
 struct TestClipboardSlot {
     text: String,
     files: Vec<LocalClipboardFileEntry>,
+    image_png: Option<Vec<u8>>,
     seq: u64,
     updated_at_ms: u64,
     forced_err: Option<String>,
@@ -1609,6 +1974,7 @@ fn test_clipboard_store() -> &'static std::sync::Mutex<TestClipboardSlot> {
         std::sync::Mutex::new(TestClipboardSlot {
             text: String::new(),
             files: Vec::new(),
+            image_png: None,
             seq: 0,
             updated_at_ms: 0,
             forced_err: None,
@@ -1637,6 +2003,7 @@ pub fn test_clipboard_set(text: &str) -> Result<(), String> {
     }
     g.text = text.to_owned();
     g.files.clear();
+    g.image_png = None;
     g.seq = g.seq.saturating_add(1).max(1);
     g.updated_at_ms = now_clipboard_epoch_ms();
     stamp_clipboard_write_seq(g.seq, g.updated_at_ms);
@@ -1661,6 +2028,8 @@ pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
             seq: g.seq,
             updated_at_ms,
             age_ms,
+            image_png_base64: None,
+            image_sha256: None,
         })
     } else if !g.text.is_empty() {
         Ok(LocalClipboardBundle {
@@ -1670,6 +2039,19 @@ pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
             seq: g.seq,
             updated_at_ms,
             age_ms,
+            image_png_base64: None,
+            image_sha256: None,
+        })
+    } else if let Some(ref png) = g.image_png {
+        Ok(LocalClipboardBundle {
+            kind: "image".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: g.seq,
+            updated_at_ms,
+            age_ms,
+            image_png_base64: Some(kuku_remote::base64_encode(png)),
+            image_sha256: Some(sha256_hex_bytes(png)),
         })
     } else {
         Ok(LocalClipboardBundle {
@@ -1679,6 +2061,8 @@ pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
             seq: g.seq,
             updated_at_ms,
             age_ms,
+            image_png_base64: None,
+            image_sha256: None,
         })
     }
 }
@@ -1697,6 +2081,27 @@ pub fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> {
     }
     g.files = entries;
     g.text.clear();
+    g.image_png = None;
+    g.seq = g.seq.saturating_add(1).max(1);
+    g.updated_at_ms = now_clipboard_epoch_ms();
+    stamp_clipboard_write_seq(g.seq, g.updated_at_ms);
+    Ok(g.seq)
+}
+
+#[cfg(test)]
+pub fn test_clipboard_set_image(png_bytes: &[u8]) -> Result<u64, String> {
+    if !is_valid_png_bytes(png_bytes) {
+        return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
+    }
+    let mut g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref err) = g.forced_err {
+        return Err(err.clone());
+    }
+    g.image_png = Some(png_bytes.to_vec());
+    g.text.clear();
+    g.files.clear();
     g.seq = g.seq.saturating_add(1).max(1);
     g.updated_at_ms = now_clipboard_epoch_ms();
     stamp_clipboard_write_seq(g.seq, g.updated_at_ms);
@@ -1722,7 +2127,7 @@ pub mod platform;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[path = "desktop_host_linux.rs"]
-mod platform;
+pub mod platform;
 
 pub use platform::{
     core_capture_input_permissions, create_virtual_display, current_cursor_shape, dispatch_input,
@@ -1739,6 +2144,7 @@ pub use platform::{
     supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio, take_captured_h264,
     take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
     virtual_display_host_status, wake_capture, write_local_clipboard_files,
+    write_local_clipboard_image,
 };
 
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
@@ -1747,6 +2153,13 @@ pub fn request_screen_capture_tcc_once() {
     #[cfg(target_os = "macos")]
     {
         platform::request_screen_capture_tcc_once();
+    }
+}
+
+pub fn shutdown_linux_portal_session() {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::pipewire_capture::shutdown_portal_session();
     }
 }
 
@@ -2070,6 +2483,31 @@ pub(crate) fn compute_host_guard_dodge_pos(
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_relaunch_elevated_args(
+    data_dir: Option<&std::path::Path>,
+    is_portable: bool,
+) -> String {
+    let mut parts = vec!["--relaunch-elevated".to_owned()];
+    if is_portable {
+        parts.push("--portable".to_owned());
+    }
+    if let Some(dir) = data_dir {
+        let raw = dir.to_string_lossy();
+        let trimmed = raw.trim();
+        let clean = if trimmed.len() > 3 {
+            trimmed.trim_end_matches('\\')
+        } else {
+            trimmed
+        };
+        if !clean.is_empty() && !clean.contains(['"', '\r', '\n']) {
+            parts.push("--data-dir".to_owned());
+            parts.push(format!("\"{clean}\""));
+        }
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2322,6 +2760,77 @@ mod tests {
         assert_eq!(
             resolve_win_cursor_poll_action(0x1, false, false, false, false),
             WinCursorPollAction::Hidden
+        );
+    }
+
+    #[test]
+    fn windows_busy_cursor_stabilizer_suppresses_transient_spinner_spikes() {
+        let mut busy_since = 0u64;
+        let mut last_non_busy = kuku_proto::CursorShapeKind::Default;
+
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Text,
+                1000,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Text
+        );
+        // Transient < 150ms Progress / Wait spike keeps Text
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Progress,
+                1020,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Text
+        );
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Wait,
+                1140,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Text
+        );
+        // Sustained >= 150ms passes through
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Progress,
+                1175,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Progress
+        );
+        // Returning to non-busy resets timer immediately
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Default,
+                1200,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Default
+        );
+        assert_eq!(busy_since, 0);
+        assert_eq!(
+            stabilize_win_busy_cursor_shape(
+                kuku_proto::CursorShapeKind::Wait,
+                1210,
+                &mut busy_since,
+                &mut last_non_busy,
+                150,
+            ),
+            kuku_proto::CursorShapeKind::Default
         );
     }
 
@@ -2747,6 +3256,74 @@ mod tests {
     }
 
     #[test]
+    fn windows_dib_and_png_roundtrip_handles_24bpp_padding_32bpp_zero_alpha_and_bitfields() {
+        // 1. 24-bit BGR bottom-up 3x2 DIB (row stride = 12 bytes with 3-byte padding)
+        let mut dib24 = Vec::new();
+        dib24.extend_from_slice(&40u32.to_le_bytes());
+        dib24.extend_from_slice(&3i32.to_le_bytes());
+        dib24.extend_from_slice(&2i32.to_le_bytes()); // bottom-up
+        dib24.extend_from_slice(&1u16.to_le_bytes());
+        dib24.extend_from_slice(&24u16.to_le_bytes());
+        dib24.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib24.extend_from_slice(&24u32.to_le_bytes());
+        dib24.extend_from_slice(&[0u8; 16]);
+        // Bottom row (y=1): (10,20,30), (40,50,60), (70,80,90) in BGR + 3 padding bytes
+        dib24.extend_from_slice(&[30, 20, 10, 60, 50, 40, 90, 80, 70, 0, 0, 0]);
+        // Top row (y=0): (200,100,50), (210,110,60), (220,120,70) in BGR + 3 padding bytes
+        dib24.extend_from_slice(&[50, 100, 200, 60, 110, 210, 70, 120, 220, 0, 0, 0]);
+
+        let png24 = dib_to_png_bytes(&dib24).expect("24bpp padded DIB must encode to PNG");
+        assert!(is_valid_png_bytes(&png24));
+        let round_dib = png_to_dib_bytes(&png24).expect("PNG must decode back to 32bpp DIB");
+        assert_eq!(i32::from_le_bytes(round_dib[4..8].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(round_dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(round_dib[14..16].try_into().unwrap()), 32);
+        // Bottom-left pixel (y=1, x=0) in BGRA
+        assert_eq!(&round_dib[40..44], &[30, 20, 10, 255]);
+        // Top-right pixel (y=0, x=2) in BGRA
+        assert_eq!(&round_dib[40 + (3 + 2) * 4..40 + (3 + 3) * 4], &[70, 120, 220, 255]);
+
+        // 2. 32-bit BI_RGB with all-zero alpha (standard GDI/PrintScreen behavior) -> alpha promoted to 255
+        let mut dib32_zero_a = Vec::new();
+        dib32_zero_a.extend_from_slice(&40u32.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&1i32.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dib32_zero_a.extend_from_slice(&1u16.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&32u16.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&0u32.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&4u32.to_le_bytes());
+        dib32_zero_a.extend_from_slice(&[0u8; 16]);
+        dib32_zero_a.extend_from_slice(&[11, 22, 33, 0]);
+        let png32 = dib_to_png_bytes(&dib32_zero_a).expect("32bpp zero-alpha DIB must encode");
+        let rt32 = png_to_dib_bytes(&png32).unwrap();
+        assert_eq!(&rt32[40..44], &[11, 22, 33, 255]);
+
+        // 3. 32-bit top-down BITMAPV5HEADER with BI_BITFIELDS preserving partial alpha
+        let mut dib_v5 = vec![0u8; 124 + 4];
+        dib_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_v5[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_v5[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib_v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_v5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_v5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        dib_v5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dib_v5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dib_v5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        dib_v5[124..128].copy_from_slice(&0x80_12_34_56u32.to_le_bytes()); // ARGB
+        let png_v5 = dib_to_png_bytes(&dib_v5).expect("BITFIELDS V5 DIB must encode");
+        let rt_v5 = png_to_dib_bytes(&png_v5).unwrap();
+        assert_eq!(&rt_v5[40..44], &[0x56, 0x34, 0x12, 0x80]);
+
+        // 4. Reject invalid / oversized PNG
+        assert!(png_to_dib_bytes(b"not-a-png").is_err());
+        let mut huge = Vec::from(CLIPBOARD_PNG_MAGIC);
+        huge.resize(kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES + 1, 0);
+        assert!(!is_valid_png_bytes(&huge));
+        assert!(png_to_dib_bytes(&huge).is_err());
+    }
+
+    #[test]
     fn cursor_cloak_dual_reason_state_machine_covers_blackout_explicit_override_and_force_clear() {
         let mut state = CursorCloakReasons::default();
         let calls = std::cell::RefCell::new(Vec::<(String, bool)>::new());
@@ -2891,5 +3468,83 @@ mod tests {
         } else {
             assert!(dy3 < 300);
         }
+    }
+
+    #[test]
+    fn windows_relaunch_elevated_args_forwards_sanitized_data_dir_and_portable_flag() {
+        assert_eq!(
+            build_windows_relaunch_elevated_args(None, false),
+            "--relaunch-elevated"
+        );
+        assert_eq!(
+            build_windows_relaunch_elevated_args(
+                Some(std::path::Path::new(r"C:\Users\fraic\AppData\Roaming\KuKuRemote\")),
+                false
+            ),
+            r#"--relaunch-elevated --data-dir "C:\Users\fraic\AppData\Roaming\KuKuRemote""#
+        );
+        assert_eq!(
+            build_windows_relaunch_elevated_args(
+                Some(std::path::Path::new(r"E:\My Tools\KuKu Remote\kuku-data")),
+                true
+            ),
+            r#"--relaunch-elevated --portable --data-dir "E:\My Tools\KuKu Remote\kuku-data""#
+        );
+    }
+
+    #[test]
+    fn dibv5_bitfields_duplicate_masks_clr_used_and_pixel_cap_enforced() {
+        // 1) Windows GDI CF_DIBV5 (bi_size = 124) + BI_BITFIELDS (compression = 3) with
+        //    12-byte duplicate masks appended between header and pixel data:
+        let mut dibv5 = vec![0u8; 124 + 12 + 4];
+        dibv5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dibv5[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dibv5[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dibv5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        dibv5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dibv5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dibv5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        // Duplicate 12-byte masks right after 124-byte header:
+        let dup_masks = dibv5[40..52].to_vec();
+        dibv5[124..136].copy_from_slice(&dup_masks);
+        // Pixel: ARGB green = 0xFF00FF00 -> LE [0x00, 0xFF, 0x00, 0xFF]
+        dibv5[136..140].copy_from_slice(&[0x00, 0xFF, 0x00, 0xFF]);
+        let png = dib_to_png_bytes(&dibv5).expect("CF_DIBV5 with duplicate masks must decode");
+        let dec = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..info.buffer_size()], &[0, 255, 0, 255]);
+
+        // 2) Excessive biClrUsed (> 256) must be rejected cleanly instead of shifting offsets:
+        let mut bad_clr = vec![0u8; 40 + 4];
+        bad_clr[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bad_clr[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bad_clr[8..12].copy_from_slice(&1i32.to_le_bytes());
+        bad_clr[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bad_clr[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bad_clr[32..36].copy_from_slice(&300u32.to_le_bytes());
+        assert!(dib_to_png_bytes(&bad_clr).is_none());
+
+        // 3) >16 MP PNG bomb header must be rejected before allocating pixel buffers:
+        let mut bomb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bomb_png, 8192, 4096);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::One);
+            let mut writer = enc.write_header().unwrap();
+            let row = vec![0u8; 8192 / 8];
+            let mut stream = writer.stream_writer().unwrap();
+            for _ in 0..4096 {
+                std::io::Write::write_all(&mut stream, &row).unwrap();
+            }
+            stream.finish().unwrap();
+        }
+        assert!(is_valid_png_bytes(&bomb_png));
+        let err = png_to_dib_bytes(&bomb_png).unwrap_err();
+        assert!(err.contains("CLIPBOARD_IMAGE_TOO_MANY_PIXELS"), "unexpected err: {err}");
     }
 }

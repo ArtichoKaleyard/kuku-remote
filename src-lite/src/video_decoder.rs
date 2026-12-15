@@ -6,6 +6,10 @@ use std::time::Instant;
 
 use kuku_remote::DecodedRemoteFrame;
 #[cfg(feature = "h264-decode")]
+use kuku_remote::h264_vt::{
+    Yuv420PlaneView, parse_dual_yuv444_packet, reconstruct_yuv444_from_dual_nv12,
+};
+#[cfg(feature = "h264-decode")]
 use openh264::{OpenH264API, nal_units};
 #[cfg(feature = "h264-decode")]
 use openh264::decoder::{DecodeOptions, Decoder, DecoderConfig, Flush};
@@ -18,6 +22,7 @@ pub struct SharedVideoFrame {
     pub width: u32,
     pub height: u32,
     pub codec_label: &'static str,
+    pub last_frame_yuv444: bool,
     pub rgba: Arc<Vec<u8>>,
 }
 
@@ -91,10 +96,75 @@ impl RemoteVideoBuffer {
     }
 }
 
-/// Stateful software decoder supporting H.264 Annex-B (`openh264`) and raw/zlib RGBA frames.
+#[cfg(feature = "h264-decode")]
+#[derive(Default)]
+struct I420Scratch {
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+#[cfg(feature = "h264-decode")]
+impl I420Scratch {
+    fn clear(&mut self) {
+        self.width = 0;
+        self.height = 0;
+    }
+
+    fn capture_from(&mut self, yuv: &impl YUVSource) {
+        let (w, h) = yuv.dimensions();
+        let (ys, us, vs) = yuv.strides();
+        self.width = w;
+        self.height = h;
+        self.y_stride = ys;
+        self.u_stride = us;
+        self.v_stride = vs;
+        self.y.clear();
+        self.y.extend_from_slice(yuv.y());
+        self.u.clear();
+        self.u.extend_from_slice(yuv.u());
+        self.v.clear();
+        self.v.extend_from_slice(yuv.v());
+    }
+
+    fn as_view(&self) -> Yuv420PlaneView<'_> {
+        Yuv420PlaneView::from_i420(
+            &self.y,
+            self.y_stride,
+            &self.u,
+            self.u_stride,
+            &self.v,
+            self.v_stride,
+        )
+    }
+}
+
+#[cfg(feature = "h264-decode")]
+fn ensure_openh264_decoder(slot: &mut Option<Decoder>) -> Result<&mut Decoder, String> {
+    if slot.is_none() {
+        let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+        *slot = Some(
+            Decoder::with_api_config(OpenH264API::from_source(), cfg)
+                .map_err(|e| format!("openh264 init failed: {e}"))?,
+        );
+    }
+    Ok(slot.as_mut().expect("openh264 decoder initialized"))
+}
+
+/// Stateful software decoder supporting H.264 Annex-B (`openh264`), dual-stream YUV 4:4:4 H.264,
+/// and raw/zlib RGBA frames.
 pub struct SoftwareVideoDecoder {
     #[cfg(feature = "h264-decode")]
     h264: Option<Decoder>,
+    #[cfg(feature = "h264-decode")]
+    aux_h264: Option<Decoder>,
+    #[cfg(feature = "h264-decode")]
+    aux_scratch: I420Scratch,
 }
 
 impl SoftwareVideoDecoder {
@@ -102,6 +172,10 @@ impl SoftwareVideoDecoder {
         Self {
             #[cfg(feature = "h264-decode")]
             h264: None,
+            #[cfg(feature = "h264-decode")]
+            aux_h264: None,
+            #[cfg(feature = "h264-decode")]
+            aux_scratch: I420Scratch::default(),
         }
     }
 
@@ -110,6 +184,8 @@ impl SoftwareVideoDecoder {
         #[cfg(feature = "h264-decode")]
         {
             self.h264 = None;
+            self.aux_h264 = None;
+            self.aux_scratch.clear();
         }
     }
 
@@ -119,25 +195,81 @@ impl SoftwareVideoDecoder {
         annex_b: &[u8],
         rotation_deg: u16,
     ) -> Result<Option<SharedVideoFrame>, String> {
+        self.decode_h264_packet(annex_b, rotation_deg, false)
+    }
+
+    /// Decodes a `VideoFrameCodec::H264Yuv444Dual` wire payload (`[main_len: u32 LE][main][aux]`)
+    /// using paired OpenH264 decoders, falling back gracefully to Main 4:2:0 if Aux has no IDR yet.
+    pub fn decode_h264_yuv444_dual(
+        &mut self,
+        dual_pkt: &[u8],
+        rotation_deg: u16,
+    ) -> Result<Option<SharedVideoFrame>, String> {
+        self.decode_h264_packet(dual_pkt, rotation_deg, true)
+    }
+
+    fn decode_h264_packet(
+        &mut self,
+        payload: &[u8],
+        rotation_deg: u16,
+        is_yuv444_dual: bool,
+    ) -> Result<Option<SharedVideoFrame>, String> {
         #[cfg(feature = "h264-decode")]
         {
-            if annex_b.is_empty() {
+            if payload.is_empty() {
                 return Ok(None);
             }
-            if self.h264.is_none() {
-                let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-                self.h264 = Some(
-                    Decoder::with_api_config(OpenH264API::from_source(), cfg)
-                        .map_err(|e| format!("openh264 init failed: {e}"))?,
-                );
-            }
-            let dec = self.h264.as_mut().expect("openh264 decoder initialized");
+            let (main_bytes, aux_bytes_opt) = if is_yuv444_dual {
+                let (m, a) = parse_dual_yuv444_packet(payload)
+                    .ok_or_else(|| "invalid dual YUV 4:4:4 H.264 packet".to_owned())?;
+                (m, Some(a))
+            } else {
+                (payload, None)
+            };
+
             let opts = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
-            let mut units = nal_units(annex_b).peekable();
+            let mut aux_ready = false;
+            if let Some(aux_bytes) = aux_bytes_opt
+                && !aux_bytes.is_empty()
+                && let Ok(aux_dec) = ensure_openh264_decoder(&mut self.aux_h264)
+            {
+                let mut aux_units = nal_units(aux_bytes).peekable();
+                let aux_iter: Box<dyn Iterator<Item = &[u8]>> = if aux_units.peek().is_some() {
+                    Box::new(aux_units)
+                } else {
+                    Box::new(std::iter::once(aux_bytes))
+                };
+                let mut aux_had_err = false;
+                for nalu in aux_iter {
+                    if nalu.is_empty() {
+                        continue;
+                    }
+                    match aux_dec.decode_with_options(nalu, opts.clone()) {
+                        Ok(Some(yuv)) => {
+                            let (aw, ah) = yuv.dimensions();
+                            if aw > 0 && ah > 0 {
+                                self.aux_scratch.capture_from(&yuv);
+                                aux_ready = true;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            aux_had_err = true;
+                        }
+                    }
+                }
+                if !aux_ready && aux_had_err {
+                    self.aux_h264 = None;
+                    self.aux_scratch.clear();
+                }
+            }
+
+            let dec = ensure_openh264_decoder(&mut self.h264)?;
+            let mut units = nal_units(main_bytes).peekable();
             let iter: Box<dyn Iterator<Item = &[u8]>> = if units.peek().is_some() {
                 Box::new(units)
             } else {
-                Box::new(std::iter::once(annex_b))
+                Box::new(std::iter::once(main_bytes))
             };
 
             let mut latest: Option<SharedVideoFrame> = None;
@@ -154,7 +286,40 @@ impl SoftwareVideoDecoder {
                         }
                         let needed = w.saturating_mul(h).saturating_mul(4);
                         let mut raw_rgba = vec![0u8; needed];
-                        yuv.write_rgba8(&mut raw_rgba);
+                        let mut reconstructed_444 = false;
+                        if aux_ready
+                            && self.aux_scratch.width == w
+                            && self.aux_scratch.height == h
+                            && w >= 2
+                            && h >= 2
+                            && w.is_multiple_of(2)
+                            && h.is_multiple_of(2)
+                        {
+                            let (mys, mus, mvs) = yuv.strides();
+                            let main_view = Yuv420PlaneView::from_i420(
+                                yuv.y(),
+                                mys,
+                                yuv.u(),
+                                mus,
+                                yuv.v(),
+                                mvs,
+                            );
+                            let aux_view = self.aux_scratch.as_view();
+                            if reconstruct_yuv444_from_dual_nv12(
+                                w as u32,
+                                h as u32,
+                                main_view,
+                                aux_view,
+                                &mut raw_rgba,
+                            )
+                            .is_ok()
+                            {
+                                reconstructed_444 = true;
+                            }
+                        }
+                        if !reconstructed_444 {
+                            yuv.write_rgba8(&mut raw_rgba);
+                        }
 
                         let (out_w, out_h, rgba) = if rotation_deg.is_multiple_of(360) {
                             (w as u32, h as u32, raw_rgba)
@@ -165,7 +330,12 @@ impl SoftwareVideoDecoder {
                         latest = Some(SharedVideoFrame {
                             width: out_w,
                             height: out_h,
-                            codec_label: "H.264 (OpenH264)",
+                            codec_label: if reconstructed_444 {
+                                "H.264 4:4:4 (OpenH264)"
+                            } else {
+                                "H.264 (OpenH264)"
+                            },
+                            last_frame_yuv444: reconstructed_444,
                             rgba: Arc::new(rgba),
                         });
                     }
@@ -185,7 +355,7 @@ impl SoftwareVideoDecoder {
         }
         #[cfg(not(feature = "h264-decode"))]
         {
-            let _ = (annex_b, rotation_deg);
+            let _ = (payload, rotation_deg, is_yuv444_dual);
             Err("H.264 software decoder feature is disabled".to_owned())
         }
     }
@@ -201,6 +371,7 @@ impl SoftwareVideoDecoder {
                 width: frame.width,
                 height: frame.height,
                 codec_label: "Lossless RGBA",
+                last_frame_yuv444: false,
                 rgba: frame.rgba,
             })
         } else {
@@ -210,6 +381,7 @@ impl SoftwareVideoDecoder {
                 width: rw,
                 height: rh,
                 codec_label: "Lossless RGBA",
+                last_frame_yuv444: false,
                 rgba: Arc::new(rotated),
             })
         }
@@ -517,6 +689,146 @@ mod tests {
             .expect("decode P2 access unit")
             .expect("expected decoded frame from P2");
         assert_eq!((f2.width, f2.height), (width as u32, height as u32));
+        assert!(!f2.last_frame_yuv444);
         assert_ne!(f1.rgba, f2.rgba, "P2 must visibly update frame contents");
+    }
+
+    #[cfg(feature = "h264-decode")]
+    #[test]
+    fn dual_yuv444_packet_parsing_reconstruction_and_aux_fallback() {
+        use kuku_remote::h264_vt::rgba_to_dual_nv12;
+        use openh264::encoder::{Encoder, EncoderConfig};
+        use openh264::formats::YUVSlices;
+
+        let width = 128usize;
+        let height = 96usize;
+        let mut rgba = vec![0u8; width * height * 4];
+        // 1px-wide alternating bright red / bright cyan stripes: a strict 4:4:4 chroma test.
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) * 4;
+                if x % 2 == 0 {
+                    rgba[idx] = 240;
+                    rgba[idx + 1] = 20;
+                    rgba[idx + 2] = 20;
+                } else {
+                    rgba[idx] = 20;
+                    rgba[idx + 1] = 240;
+                    rgba[idx + 2] = 240;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+
+        let mut main_nv12 = Vec::new();
+        let mut aux_nv12 = Vec::new();
+        let (ew, eh) = rgba_to_dual_nv12(
+            &rgba,
+            width as u32,
+            height as u32,
+            0,
+            &mut main_nv12,
+            &mut aux_nv12,
+        )
+        .expect("rgba_to_dual_nv12");
+        assert_eq!((ew, eh), (width as u32, height as u32));
+
+        let nv12_to_i420 = |nv12: &[u8]| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let y_len = width * height;
+            let y = nv12[..y_len].to_vec();
+            let uv = &nv12[y_len..];
+            let mut u = Vec::with_capacity(y_len / 4);
+            let mut v = Vec::with_capacity(y_len / 4);
+            for pair in uv.as_chunks::<2>().0 {
+                u.push(pair[0]);
+                v.push(pair[1]);
+            }
+            (y, u, v)
+        };
+
+        let (my, mu, mv) = nv12_to_i420(&main_nv12);
+        let (ay, au, av) = nv12_to_i420(&aux_nv12);
+
+        let mut enc_main =
+            Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new())
+                .expect("main encoder");
+        let mut enc_aux =
+            Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new())
+                .expect("aux encoder");
+
+        let main_au = enc_main
+            .encode(&YUVSlices::new(
+                (&my, &mu, &mv),
+                (width, height),
+                (width, width / 2, width / 2),
+            ))
+            .expect("encode main")
+            .to_vec();
+        let aux_au = enc_aux
+            .encode(&YUVSlices::new(
+                (&ay, &au, &av),
+                (width, height),
+                (width, width / 2, width / 2),
+            ))
+            .expect("encode aux")
+            .to_vec();
+
+        // Pack wire payload `[main_len: u32 LE][main_annex_b][aux_annex_b]`
+        let mut dual_pkt = Vec::with_capacity(4 + main_au.len() + aux_au.len());
+        dual_pkt.extend_from_slice(&(main_au.len() as u32).to_le_bytes());
+        dual_pkt.extend_from_slice(&main_au);
+        dual_pkt.extend_from_slice(&aux_au);
+
+        let (parsed_main, parsed_aux) =
+            parse_dual_yuv444_packet(&dual_pkt).expect("parse dual packet");
+        assert_eq!(parsed_main, main_au.as_slice());
+        assert_eq!(parsed_aux, aux_au.as_slice());
+
+        // 1) Fallback when Aux has not produced an IDR yet (non-IDR/unparseable aux slice).
+        let mut fallback_pkt = Vec::with_capacity(4 + main_au.len() + 8);
+        fallback_pkt.extend_from_slice(&(main_au.len() as u32).to_le_bytes());
+        fallback_pkt.extend_from_slice(&main_au);
+        fallback_pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x01, 0x9A]);
+
+        let mut dec = SoftwareVideoDecoder::new();
+        let fallback_frame = dec
+            .decode_h264_yuv444_dual(&fallback_pkt, 0)
+            .expect("fallback decode succeeds without panic")
+            .expect("expected main 4:2:0 fallback frame");
+        assert!(!fallback_frame.last_frame_yuv444);
+        assert_eq!(fallback_frame.codec_label, "H.264 (OpenH264)");
+        assert_eq!(
+            (fallback_frame.width, fallback_frame.height),
+            (width as u32, height as u32)
+        );
+
+        // 2) Full dual-stream YUV 4:4:4 reconstruction on synchronized Main + Aux IDRs.
+        dec.reset();
+        let frame_444 = dec
+            .decode_h264_yuv444_dual(&dual_pkt, 0)
+            .expect("dual 4:4:4 decode")
+            .expect("expected reconstructed 4:4:4 frame");
+        assert!(frame_444.last_frame_yuv444);
+        assert_eq!(frame_444.codec_label, "H.264 4:4:4 (OpenH264)");
+        assert_eq!(
+            (frame_444.width, frame_444.height),
+            (width as u32, height as u32)
+        );
+
+        let px_even = (10 * width + 10) * 4;
+        let px_odd = (10 * width + 11) * 4;
+        assert!(
+            frame_444.rgba[px_even] > 160 && frame_444.rgba[px_even + 2] < 95,
+            "even column must retain red chroma: {:?}",
+            &frame_444.rgba[px_even..px_even + 4]
+        );
+        assert!(
+            frame_444.rgba[px_odd] < 95 && frame_444.rgba[px_odd + 2] > 160,
+            "odd column must retain cyan chroma: {:?}",
+            &frame_444.rgba[px_odd..px_odd + 4]
+        );
+
+        // 3) Malformed packet (truncated / zero aux) returns Err cleanly.
+        assert!(dec.decode_h264_yuv444_dual(&[1, 0, 0, 0], 0).is_err());
     }
 }

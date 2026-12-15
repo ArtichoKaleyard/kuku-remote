@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::h264_vt::VideoToolboxH264Encoder;
 use crate::ws::{
-    WsFrame, WsStream, base64_decode, client_ws_connect, client_ws_connect_with_caps,
+    WsFrame, WsStream, base64_decode, base64_encode, client_ws_connect, client_ws_connect_with_caps,
     try_pop_ws_frame_stateful, write_ws_frame,
 };
 
@@ -434,6 +434,9 @@ impl AuthBruteForceGuard {
         let bkey = Self::bucket_key(ip, ctrl_pubkey_hex);
         if let Ok(mut guard) = self.state.lock() {
             guard.buckets.remove(&bkey);
+            guard.global_failures = 0;
+            guard.global_last_failure_at = None;
+            guard.global_locked_until = None;
         }
     }
 
@@ -774,6 +777,26 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Option<(Option<String>, Vec<ClipboardFileItem>, u64, u64)> {
         self.get_clipboard_bundle(target_id)
             .map(|(text, files, seq)| (text, files, seq, 0))
+    }
+    /// Fast non-allocating probe of the host OS clipboard sequence number (when available),
+    /// allowing auto-clipboard polling to skip full image/file reads while `seq` is unchanged.
+    fn clipboard_change_seq(&self, _target_id: &str) -> Option<u64> {
+        None
+    }
+    /// Queries full unified clipboard snapshot (including optional lossless PNG bitmap) from the host OS.
+    fn get_clipboard_bundle_full(&self, target_id: &str) -> Option<HostClipboardSnapshot> {
+        self.get_clipboard_bundle_with_meta(target_id)
+            .map(|(text, files, seq, updated_at_ms)| HostClipboardSnapshot {
+                text,
+                files,
+                image_png: None,
+                seq,
+                updated_at_ms,
+            })
+    }
+    /// Writes a lossless PNG bitmap (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into the controlled host OS clipboard.
+    fn set_clipboard_image(&self, _target_id: &str, _png_bytes: &[u8]) -> Result<(), String> {
+        Err("IMAGE_CLIPBOARD_UNSUPPORTED".into())
     }
     /// Stages remote file paths into the controlled host OS file clipboard so `Ctrl+V`/`Cmd+V` pastes them.
     fn stage_clipboard_files(
@@ -1314,25 +1337,81 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostClipboardSnapshot {
+    pub text: Option<String>,
+    pub files: Vec<ClipboardFileItem>,
+    pub image_png: Option<Vec<u8>>,
+    pub seq: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ClipboardFingerprint {
     seq: u64,
     text: String,
     files: Vec<ClipboardFileItem>,
+    image_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ClipboardSyncState {
     fingerprint: ClipboardFingerprint,
     write_epoch: u64,
+    write_in_flight: u32,
 }
 
-fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem]) -> String {
+struct AtomicFlagResetGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn probe_written_clipboard_seq(b: &dyn RemoteHostBackend, tid: &str) -> u64 {
+    b.clipboard_change_seq(tid)
+        .filter(|&s| s != 0)
+        .or_else(|| {
+            b.get_clipboard_bundle_with_meta(tid)
+                .map(|(_, _, seq, _)| seq)
+                .filter(|&s| s != 0)
+        })
+        .or_else(|| b.get_clipboard_bundle_full(tid).map(|s| s.seq))
+        .unwrap_or(0)
+}
+
+const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn sha256_bytes_32(data: &[u8]) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn validate_clipboard_png_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < PNG_MAGIC_HEADER.len() || bytes[..8] != PNG_MAGIC_HEADER {
+        return Err("INVALID_CLIPBOARD_PNG: missing PNG header".into());
+    }
+    if bytes.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+        return Err(format!(
+            "CLIPBOARD_IMAGE_TOO_LARGE: {} > {} bytes",
+            bytes.len(),
+            kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+        ));
+    }
+    Ok(())
+}
+
+fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem], has_image: bool) -> String {
     if !files.is_empty() && !text.is_empty() {
         "mixed".to_owned()
     } else if !files.is_empty() {
         "files".to_owned()
     } else if !text.is_empty() {
         "text".to_owned()
+    } else if has_image {
+        "image".to_owned()
     } else {
         "empty".to_owned()
     }
@@ -1390,6 +1469,128 @@ fn classify_krp_input_activity(pkt: &KrpInputPacket) -> (&'static str, bool) {
         KrpInputPacket::NavAction(_) => ("system_nav", true),
         KrpInputPacket::Gamepad { .. } => ("gamepad_input", false),
         KrpInputPacket::TargetBind { .. } => ("target_bind", false),
+    }
+}
+
+#[inline]
+fn update_hover_state_for_input_ack(pkt: &KrpInputPacket, prev_buttons: &mut u8) -> bool {
+    match pkt {
+        KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons,
+            ..
+        } => {
+            let pure_hover = *buttons == 0 && *prev_buttons == 0;
+            *prev_buttons = *buttons;
+            pure_hover
+        }
+        KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons,
+            ..
+        } => {
+            *prev_buttons = *buttons;
+            false
+        }
+        KrpInputPacket::ReleaseAll => {
+            *prev_buttons = 0;
+            false
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn should_emit_input_ack_for_hover(
+    pure_hover: bool,
+    ok: bool,
+    last_hover_ack: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if ok && pure_hover {
+        if last_hover_ack
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(25))
+        {
+            return false;
+        }
+        *last_hover_ack = Some(now);
+    }
+    true
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+fn should_send_input_ack(
+    pkt: &KrpInputPacket,
+    prev_buttons: &mut u8,
+    ok: bool,
+    last_hover_ack: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let pure_hover = update_hover_state_for_input_ack(pkt, prev_buttons);
+    should_emit_input_ack_for_hover(pure_hover, ok, last_hover_ack, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_resolved_input_with_ack(
+    backend: &Arc<dyn RemoteHostBackend>,
+    session_id: &str,
+    tid: &str,
+    pkt: KrpInputPacket,
+    last_input_activity_report: &mut (Instant, &'static str),
+    cadence: &mut AdaptiveFrameCadence,
+    last_user_input_at: &mut Instant,
+    next_frame_at: &mut tokio::time::Instant,
+    qos: &VideoQosController,
+    target_stream_fps: u32,
+    mask_outbound: bool,
+    is_lan: bool,
+    next_input_ack_seq: &mut u32,
+    last_pointer_buttons: &mut u8,
+    last_hover_input_ack_at: &mut Option<Instant>,
+    ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
+) {
+    let now_in = Instant::now();
+    let (act_kind, discrete) = classify_krp_input_activity(&pkt);
+    if (discrete && last_input_activity_report.1 != act_kind)
+        || now_in.saturating_duration_since(last_input_activity_report.0)
+            >= Duration::from_millis(350)
+    {
+        *last_input_activity_report = (now_in, act_kind);
+        backend.on_controller_activity(session_id, act_kind, None);
+    }
+    cadence.on_input(now_in);
+    *last_user_input_at = now_in;
+    *next_frame_at = tokio::time::Instant::now();
+    let wake_fps = qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
+    let pure_hover = update_hover_state_for_input_ack(&pkt, last_pointer_buttons);
+    let dispatch_t0 = Instant::now();
+    let dispatch_res = backend.dispatch_input(tid, pkt);
+    let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
+    backend.wake_capture(tid, wake_fps);
+    if should_emit_input_ack_for_hover(
+        pure_hover,
+        dispatch_res.is_ok(),
+        last_hover_input_ack_at,
+        now_in,
+    ) {
+        *next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+        if *next_input_ack_seq == 0 {
+            *next_input_ack_seq = 1;
+        }
+        let status = match dispatch_res {
+            Ok(()) => InputAckStatus::Acked,
+            Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
+                InputAckStatus::RejectedPaused
+            }
+            Err(_) => InputAckStatus::RejectedPermission,
+        };
+        let ack = InputAckPacket {
+            action_seq: *next_input_ack_seq,
+            status,
+            native_tenths_ms,
+        };
+        let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
     }
 }
 
@@ -3172,6 +3373,8 @@ struct ExtraStreamSlot {
     force_keyframe: bool,
     next_frame_at: tokio::time::Instant,
     prev_rgb565: Option<(u32, u32, Vec<u8>)>,
+    target_supports_yuv444: bool,
+    prev_effective_yuv444: bool,
 }
 
 impl ExtraStreamSlot {
@@ -3181,8 +3384,15 @@ impl ExtraStreamSlot {
     }
 
     #[inline]
+    fn accepts_yuv444(&self) -> bool {
+        self.accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual)
+    }
+
+    #[inline]
     fn accepts_h264(&self) -> bool {
-        self.accepted_codecs.contains(&VideoFrameCodec::H264AnnexB) || self.accepts_hevc()
+        self.accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
+            || self.accepts_hevc()
+            || self.accepts_yuv444()
     }
 }
 
@@ -3223,6 +3433,8 @@ struct SubscriberStreamSpec {
     max_height: u32,
     accepts_h264: bool,
     accepts_hevc: bool,
+    accepts_yuv444: bool,
+    want_yuv444: bool,
     want_shared_sw_enc: bool,
 }
 
@@ -3237,6 +3449,7 @@ struct TargetSharedStreamState {
     applied_hw_max_h: Option<u32>,
     applied_prefer_h264: Option<bool>,
     applied_prefer_hevc: Option<bool>,
+    applied_yuv444: Option<bool>,
     sw_capture_max_h_override: Option<u32>,
     sw_capture_fps_override: Option<u32>,
     shared_ring: std::collections::VecDeque<SharedEncodedVideoUnit>,
@@ -3564,6 +3777,19 @@ impl SharedStreamHub {
         )
     }
 
+    fn all_subscribers_yuv444(st: &TargetSharedStreamState) -> bool {
+        let any_hw = st
+            .subscribers
+            .values()
+            .any(|s| s.accepts_h264 || s.accepts_hevc);
+        any_hw
+            && st
+                .subscribers
+                .values()
+                .filter(|s| s.accepts_h264 || s.accepts_hevc)
+                .all(|s| s.accepts_yuv444 && s.want_yuv444)
+    }
+
     fn sync_subscriber(
         self: &Arc<Self>,
         backend: &Arc<dyn RemoteHostBackend>,
@@ -3632,6 +3858,15 @@ impl SharedStreamHub {
                 all_hevc,
                 any_sw_enc,
             ) = Self::aggregate_for_state(st);
+            let all_yuv444 = Self::all_subscribers_yuv444(st);
+            if st.applied_yuv444 != Some(all_yuv444) {
+                let prev_yuv444 = st.applied_yuv444;
+                st.applied_yuv444 = Some(all_yuv444);
+                if prev_yuv444.is_some() {
+                    st.force_keyframe = true;
+                    wake_worker = true;
+                }
+            }
             if force_kf || is_new_sub {
                 let capped_wake = match st.sw_capture_fps_override {
                     Some(cap) => agg_moving_fps.min(cap),
@@ -3639,18 +3874,20 @@ impl SharedStreamHub {
                 };
                 wake_backend_fps = Some(capped_wake);
             }
-            if st.applied_prefer_hevc != Some(all_hevc) {
+            let prefer_native_hevc = all_hevc && !all_yuv444;
+            let prefer_native_h264 = any_hw && !all_yuv444;
+            if st.applied_prefer_hevc != Some(prefer_native_hevc) {
                 let prev_applied_hevc = st.applied_prefer_hevc;
-                st.applied_prefer_hevc = Some(all_hevc);
-                to_apply_hevc = Some(all_hevc);
+                st.applied_prefer_hevc = Some(prefer_native_hevc);
+                to_apply_hevc = Some(prefer_native_hevc);
                 if prev_applied_hevc.is_some() {
                     st.force_keyframe = true;
-                    to_req_kf = any_hw;
+                    to_req_kf = prefer_native_h264;
                 }
             }
-            if st.applied_prefer_h264 != Some(any_hw) {
-                st.applied_prefer_h264 = Some(any_hw);
-                to_apply_h264 = Some(any_hw);
+            if st.applied_prefer_h264 != Some(prefer_native_h264) {
+                st.applied_prefer_h264 = Some(prefer_native_h264);
+                to_apply_h264 = Some(prefer_native_h264);
             }
             if any_hw {
                 let eff_hw_fps = match st.sw_capture_fps_override {
@@ -3800,8 +4037,46 @@ impl SharedStreamHub {
         const STATIC_REFINEMENT_MIN_GAP: Duration = Duration::from_millis(95);
 
         tokio::spawn(async move {
-            let mut encoder: Option<VideoToolboxH264Encoder> = None;
+            enum SharedVideoEncoder {
+                Single(Box<VideoToolboxH264Encoder>),
+                DualYuv444(Box<crate::h264_vt::DualYuv444H264Encoder>),
+            }
+            impl SharedVideoEncoder {
+                fn is_hevc(&self) -> bool {
+                    match self {
+                        Self::Single(e) => e.is_hevc(),
+                        Self::DualYuv444(_) => false,
+                    }
+                }
+                fn is_hardware_accelerated(&self) -> bool {
+                    match self {
+                        Self::Single(e) => e.is_hardware_accelerated(),
+                        Self::DualYuv444(e) => e.is_hardware_accelerated(),
+                    }
+                }
+                fn set_fps(&mut self, fps: u32) {
+                    match self {
+                        Self::Single(e) => e.set_fps(fps),
+                        Self::DualYuv444(e) => e.set_fps(fps),
+                    }
+                }
+                fn set_bitrate(&mut self, bps: u32) {
+                    match self {
+                        Self::Single(e) => e.set_bitrate(bps),
+                        Self::DualYuv444(e) => e.set_bitrate(bps),
+                    }
+                }
+                fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+                    match self {
+                        Self::Single(e) => e.set_quality_bounds(qp_min, qp_max),
+                        Self::DualYuv444(e) => e.set_quality_bounds(qp_min, qp_max),
+                    }
+                }
+            }
+
+            let mut encoder: Option<SharedVideoEncoder> = None;
             let mut encoder_hevc = false;
+            let mut encoder_yuv444 = false;
             let mut sw_enc_active = false;
             let mut ewma_sw_encode_ms: f32 = 0.0;
             let mut last_sw_encode_dur = Duration::ZERO;
@@ -3843,6 +4118,7 @@ impl SharedStreamHub {
                         all_hevc,
                         any_sw_enc,
                     ) = Self::aggregate_for_state(st);
+                    let all_yuv444 = Self::all_subscribers_yuv444(st);
                     if !any_sw_enc {
                         st.worker_running = false;
                         st.shared_ring.clear();
@@ -3891,6 +4167,7 @@ impl SharedStreamHub {
                         agg_qp_max,
                         agg_max_h,
                         all_hevc,
+                        all_yuv444,
                         force_kf,
                         eff_backlog,
                     )
@@ -3906,6 +4183,7 @@ impl SharedStreamHub {
                     qp_max,
                     max_h,
                     prefer_hevc,
+                    want_yuv444,
                     force_kf,
                     ring_backlog,
                 ) = step_cfg;
@@ -3984,9 +4262,9 @@ impl SharedStreamHub {
                     }
                 }
 
-                let want_hevc = prefer_hevc && VideoToolboxH264Encoder::supports_hevc();
+                let want_hevc = !want_yuv444 && prefer_hevc && VideoToolboxH264Encoder::supports_hevc();
 
-                if encoder.is_some() && encoder_hevc != want_hevc {
+                if encoder.is_some() && (encoder_yuv444 != want_yuv444 || (!want_yuv444 && encoder_hevc != want_hevc)) {
                     encoder = None;
                     sw_enc_active = false;
                     pending_static_refinements = 0;
@@ -4079,7 +4357,7 @@ impl SharedStreamHub {
                     && last_encode_done_at.is_none_or(|t| t.elapsed() >= STATIC_REFINEMENT_MIN_GAP);
 
                 struct SharedEncodeStepOut {
-                    encoder: Option<VideoToolboxH264Encoder>,
+                    encoder: Option<SharedVideoEncoder>,
                     enc_err: Option<(u32, u32, String)>,
                     units: Vec<SharedEncodedVideoUnit>,
                     unchanged: bool,
@@ -4095,7 +4373,7 @@ impl SharedStreamHub {
                 let job = tokio::task::spawn_blocking(move || -> SharedEncodeStepOut {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
-                        if let Some(ref mut enc) = enc_take {
+                        if let Some(SharedVideoEncoder::Single(ref mut enc)) = enc_take {
                             match Self::poll_delayed_encoder_units(enc, 0) {
                                 Ok(units) if !units.is_empty() => {
                                     return SharedEncodeStepOut {
@@ -4134,7 +4412,7 @@ impl SharedStreamHub {
                     };
                     let mut used_static_refinement = false;
                     if s == prev_cap_seq && !eff_force_kf {
-                        if let Some(ref mut enc) = enc_take {
+                        if let Some(SharedVideoEncoder::Single(ref mut enc)) = enc_take {
                             match Self::poll_delayed_encoder_units(enc, rot) {
                                 Ok(units) if !units.is_empty() => {
                                     return SharedEncodeStepOut {
@@ -4183,14 +4461,27 @@ impl SharedStreamHub {
                         ew, eh, target_bps, qp_min, qp_max,
                     );
                     if enc_take.is_none() {
-                        match VideoToolboxH264Encoder::new_with_codec_and_qp(
-                            ew,
-                            eh,
-                            encoder_fps,
-                            target_bps,
-                            want_hevc,
-                            Some((init_qmin, init_qmax)),
-                        ) {
+                        let init_res = if want_yuv444 {
+                            crate::h264_vt::DualYuv444H264Encoder::new_with_qp(
+                                ew,
+                                eh,
+                                encoder_fps,
+                                target_bps,
+                                Some((init_qmin, init_qmax)),
+                            )
+                            .map(|enc| SharedVideoEncoder::DualYuv444(Box::new(enc)))
+                        } else {
+                            VideoToolboxH264Encoder::new_with_codec_and_qp(
+                                ew,
+                                eh,
+                                encoder_fps,
+                                target_bps,
+                                want_hevc,
+                                Some((init_qmin, init_qmax)),
+                            )
+                            .map(|enc| SharedVideoEncoder::Single(Box::new(enc)))
+                        };
+                        match init_res {
                             Ok(new_enc) => enc_take = Some(new_enc),
                             Err(e) => {
                                 return SharedEncodeStepOut {
@@ -4216,10 +4507,12 @@ impl SharedStreamHub {
                             did_static_refinement: false,
                         };
                     };
-                    let out_codec = if enc.is_hevc() {
-                        VideoFrameCodec::HevcAnnexB
-                    } else {
-                        VideoFrameCodec::H264AnnexB
+                    let out_codec = match enc {
+                        SharedVideoEncoder::DualYuv444(_) => VideoFrameCodec::H264Yuv444Dual,
+                        SharedVideoEncoder::Single(single) if single.is_hevc() => {
+                            VideoFrameCodec::HevcAnnexB
+                        }
+                        SharedVideoEncoder::Single(_) => VideoFrameCodec::H264AnnexB,
                     };
                     let enc_is_sw = !enc.is_hardware_accelerated();
                     let step_enc_fps = if enc_is_sw {
@@ -4247,7 +4540,15 @@ impl SharedStreamHub {
                     );
                     enc.set_quality_bounds(eff_qmin, eff_qmax);
                     let t_enc = Instant::now();
-                    match enc.encode_rgba_scaled(&rgba, w, h, step_max_h, eff_force_kf) {
+                    let enc_res = match enc {
+                        SharedVideoEncoder::Single(single) => {
+                            single.encode_rgba_scaled(&rgba, w, h, step_max_h, eff_force_kf)
+                        }
+                        SharedVideoEncoder::DualYuv444(dual) => {
+                            dual.encode_rgba_scaled(&rgba, w, h, step_max_h, eff_force_kf)
+                        }
+                    };
+                    match enc_res {
                         Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
                             let enc_dur = t_enc.elapsed();
                             let encode_tenths_ms = duration_to_tenths_ms(enc_dur);
@@ -4263,21 +4564,23 @@ impl SharedStreamHub {
                                 capture_tenths_ms,
                                 encode_tenths_ms,
                             });
-                            while let Some((extra_b, extra_key, extra_w, extra_h)) =
-                                enc.take_pending_output()
-                            {
-                                if !extra_b.is_empty() {
-                                    units.push(SharedEncodedVideoUnit {
-                                        codec: out_codec,
-                                        width: extra_w,
-                                        height: extra_h,
-                                        seq: 0,
-                                        rot,
-                                        keyframe: extra_key,
-                                        annex_b: Arc::new(extra_b),
-                                        capture_tenths_ms: 0,
-                                        encode_tenths_ms: 0,
-                                    });
+                            if let SharedVideoEncoder::Single(single) = enc {
+                                while let Some((extra_b, extra_key, extra_w, extra_h)) =
+                                    single.take_pending_output()
+                                {
+                                    if !extra_b.is_empty() {
+                                        units.push(SharedEncodedVideoUnit {
+                                            codec: out_codec,
+                                            width: extra_w,
+                                            height: extra_h,
+                                            seq: 0,
+                                            rot,
+                                            keyframe: extra_key,
+                                            annex_b: Arc::new(extra_b),
+                                            capture_tenths_ms: 0,
+                                            encode_tenths_ms: 0,
+                                        });
+                                    }
                                 }
                             }
                             SharedEncodeStepOut {
@@ -4324,6 +4627,7 @@ impl SharedStreamHub {
                     }) => {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
+                        encoder_yuv444 = matches!(encoder, Some(SharedVideoEncoder::DualYuv444(_)));
                         sw_enc_active = encoder
                             .as_ref()
                             .is_some_and(|e| !e.is_hardware_accelerated());
@@ -4466,7 +4770,9 @@ impl SharedStreamHub {
                             u.keyframe
                                 && matches!(
                                     u.codec,
-                                    VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB
+                                    VideoFrameCodec::H264AnnexB
+                                        | VideoFrameCodec::HevcAnnexB
+                                        | VideoFrameCodec::H264Yuv444Dual
                                 )
                         });
                         let relatch_force_kf = eff_force_kf && !emitted_kf;
@@ -4637,6 +4943,7 @@ impl SharedStreamHub {
     #[allow(clippy::too_many_arguments)]
     fn update_subscriber_quality(
         &self,
+        backend: &Arc<dyn RemoteHostBackend>,
         session_id: &str,
         target_id: &str,
         qos_fps: u32,
@@ -4647,10 +4954,14 @@ impl SharedStreamHub {
         is_auto_bitrate: bool,
         dynamic_fps: Option<bool>,
         max_height: u32,
+        want_yuv444: bool,
         force_kf: bool,
     ) -> (u32, u32) {
         let mut eff_max_h = max_height;
         let mut eff_fps = qos_fps;
+        let mut to_apply_hevc = None;
+        let mut to_apply_h264 = None;
+        let mut yuv444_flipped = false;
         if let Ok(mut guard) = self.targets.lock()
             && let Some(st) = guard.get_mut(target_id)
         {
@@ -4667,6 +4978,7 @@ impl SharedStreamHub {
                         spec.target_bps = target_bps;
                         spec.is_auto_bitrate = is_auto_bitrate;
                         spec.max_height = max_height;
+                        spec.want_yuv444 = want_yuv444 && spec.accepts_yuv444;
                     }
                     matched = true;
                 }
@@ -4684,9 +4996,28 @@ impl SharedStreamHub {
                     agg_qp_max,
                     agg_max_h,
                     any_hw,
-                    _,
+                    all_hevc,
                     _,
                 ) = Self::aggregate_for_state(st);
+                let all_yuv444 = Self::all_subscribers_yuv444(st);
+                if st.applied_yuv444 != Some(all_yuv444) {
+                    let prev_yuv444 = st.applied_yuv444;
+                    st.applied_yuv444 = Some(all_yuv444);
+                    if prev_yuv444.is_some() {
+                        st.force_keyframe = true;
+                        yuv444_flipped = true;
+                    }
+                }
+                let prefer_native_hevc = all_hevc && !all_yuv444;
+                let prefer_native_h264 = any_hw && !all_yuv444;
+                if st.applied_prefer_hevc != Some(prefer_native_hevc) {
+                    st.applied_prefer_hevc = Some(prefer_native_hevc);
+                    to_apply_hevc = Some(prefer_native_hevc);
+                }
+                if st.applied_prefer_h264 != Some(prefer_native_h264) {
+                    st.applied_prefer_h264 = Some(prefer_native_h264);
+                    to_apply_h264 = Some(prefer_native_h264);
+                }
                 eff_max_h = match st.sw_capture_max_h_override {
                     Some(sw_h) => {
                         if agg_max_h > 0 {
@@ -4710,7 +5041,13 @@ impl SharedStreamHub {
                 }
             }
         }
-        if force_kf {
+        if let Some(hevc) = to_apply_hevc {
+            backend.set_preferred_stream_hevc(target_id, hevc);
+        }
+        if let Some(h264) = to_apply_h264 {
+            backend.set_preferred_stream_h264(target_id, h264);
+        }
+        if force_kf || yuv444_flipped {
             self.worker_notify.notify_waiters();
             self.worker_notify.notify_one();
         }
@@ -4923,6 +5260,28 @@ enum AsyncDisplayPostAction {
     },
 }
 
+#[inline]
+const fn host_supports_yuv444_os() -> bool {
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    ))
+}
+
+#[inline]
+fn compute_effective_yuv444(
+    client_accepts_yuv444: bool,
+    target_supports_yuv444: bool,
+    qos: &VideoQosController,
+) -> bool {
+    client_accepts_yuv444
+        && qos.want_yuv444()
+        && qos.quality_tier() < 3
+        && host_supports_yuv444_os()
+        && target_supports_yuv444
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_and_send_async_display_result(
     req_id: Option<u64>,
@@ -4937,6 +5296,8 @@ fn apply_and_send_async_display_result(
     is_relay: bool,
     client_accepts_h264: bool,
     client_accepts_hevc: bool,
+    client_accepts_yuv444: bool,
+    target_supports_yuv444: bool,
     target_stream_fps: u32,
     frame_interval: &mut Duration,
     next_frame_at: &mut tokio::time::Instant,
@@ -4977,6 +5338,8 @@ fn apply_and_send_async_display_result(
                     is_relay,
                     client_accepts_h264,
                     client_accepts_hevc,
+                    client_accepts_yuv444,
+                    target_supports_yuv444,
                     target_stream_fps,
                     frame_interval,
                     next_frame_at,
@@ -5088,6 +5451,9 @@ async fn serve_krp_ws_stream(
     let _tcp_tunnels_guard = HostSessionTcpTunnelsGuard(Arc::clone(&tcp_tunnels));
     let mut client_accepts_h264 = false;
     let mut client_accepts_hevc = false;
+    let mut client_accepts_yuv444 = false;
+    let mut target_supports_yuv444 = true;
+    let mut prev_effective_yuv444 = false;
     let mut target_stream_fps: u32 = 60;
     let mut frame_interval = Duration::from_millis(11);
     let mut next_frame_at = tokio::time::Instant::now();
@@ -5121,6 +5487,7 @@ async fn serve_krp_ws_stream(
     let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
     let last_pushed_clipboard = Arc::new(Mutex::new(ClipboardSyncState::default()));
+    let clipboard_poll_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_clipboard_poll = Instant::now();
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
     let mut downloads: HashMap<String, InFlightDownload> = HashMap::new();
@@ -5873,6 +6240,8 @@ async fn serve_krp_ws_stream(
     let mut extra_stream_slots: HashMap<u16, ExtraStreamSlot> = HashMap::new();
     let mut last_udp_wire_seq: u32 = 0;
     let mut next_input_ack_seq: u32 = 0;
+    let mut last_pointer_buttons: u8 = 0;
+    let mut last_hover_input_ack_at: Option<Instant> = None;
     let mut pending_auth: Option<PendingHandshakeAuth> = None;
     let mut deferred_welcome: Option<KrpRpcMessage> = None;
     let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
@@ -6077,41 +6446,24 @@ async fn serve_krp_ws_stream(
                                 first
                             });
                         if let Some(tid) = resolved_tid {
-                            let now_in = Instant::now();
-                            let (act_kind, discrete) = classify_krp_input_activity(&pkt);
-                            if (discrete && last_input_activity_report.1 != act_kind)
-                                || now_in.saturating_duration_since(last_input_activity_report.0)
-                                    >= Duration::from_millis(350)
-                            {
-                                last_input_activity_report = (now_in, act_kind);
-                                backend.on_controller_activity(&session_id, act_kind, None);
-                            }
-                            cadence.on_input(now_in);
-                            last_user_input_at = now_in;
-                            next_frame_at = tokio::time::Instant::now();
-                            let wake_fps =
-                                qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                            let dispatch_t0 = Instant::now();
-                            let dispatch_res = backend.dispatch_input(&tid, pkt);
-                            let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
-                            backend.wake_capture(&tid, wake_fps);
-                            next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
-                            if next_input_ack_seq == 0 {
-                                next_input_ack_seq = 1;
-                            }
-                            let status = match dispatch_res {
-                                Ok(()) => InputAckStatus::Acked,
-                                Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
-                                    InputAckStatus::RejectedPaused
-                                }
-                                Err(_) => InputAckStatus::RejectedPermission,
-                            };
-                            let ack = InputAckPacket {
-                                action_seq: next_input_ack_seq,
-                                status,
-                                native_tenths_ms,
-                            };
-                            let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                            dispatch_resolved_input_with_ack(
+                                &backend,
+                                &session_id,
+                                &tid,
+                                pkt,
+                                &mut last_input_activity_report,
+                                &mut cadence,
+                                &mut last_user_input_at,
+                                &mut next_frame_at,
+                                &qos,
+                                target_stream_fps,
+                                mask_outbound,
+                                is_lan,
+                                &mut next_input_ack_seq,
+                                &mut last_pointer_buttons,
+                                &mut last_hover_input_ack_at,
+                                &ctrl_tx,
+                            );
                         }
                     }
                 }
@@ -6140,6 +6492,8 @@ async fn serve_krp_ws_stream(
                 mask_outbound,
                 client_accepts_h264,
                 client_accepts_hevc,
+                client_accepts_yuv444,
+                target_supports_yuv444,
                 target_stream_fps,
                 &mut frame_interval,
                 &mut next_frame_at,
@@ -6447,41 +6801,24 @@ async fn serve_krp_ws_stream(
                                     first
                                 });
                             if let Some(tid) = resolved_tid {
-                                let now_in = Instant::now();
-                                let (act_kind, discrete) = classify_krp_input_activity(&pkt);
-                                if (discrete && last_input_activity_report.1 != act_kind)
-                                    || now_in.saturating_duration_since(last_input_activity_report.0)
-                                        >= Duration::from_millis(350)
-                                {
-                                    last_input_activity_report = (now_in, act_kind);
-                                    backend.on_controller_activity(&session_id, act_kind, None);
-                                }
-                                cadence.on_input(now_in);
-                                last_user_input_at = now_in;
-                                next_frame_at = tokio::time::Instant::now();
-                                let wake_fps = qos
-                                    .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                let dispatch_t0 = Instant::now();
-                                let dispatch_res = backend.dispatch_input(&tid, pkt);
-                                let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
-                                backend.wake_capture(&tid, wake_fps);
-                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
-                                if next_input_ack_seq == 0 {
-                                    next_input_ack_seq = 1;
-                                }
-                                let status = match dispatch_res {
-                                    Ok(()) => InputAckStatus::Acked,
-                                    Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
-                                        InputAckStatus::RejectedPaused
-                                    }
-                                    Err(_) => InputAckStatus::RejectedPermission,
-                                };
-                                let ack = InputAckPacket {
-                                    action_seq: next_input_ack_seq,
-                                    status,
-                                    native_tenths_ms,
-                                };
-                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                                dispatch_resolved_input_with_ack(
+                                    &backend,
+                                    &session_id,
+                                    &tid,
+                                    pkt,
+                                    &mut last_input_activity_report,
+                                    &mut cadence,
+                                    &mut last_user_input_at,
+                                    &mut next_frame_at,
+                                    &qos,
+                                    target_stream_fps,
+                                    mask_outbound,
+                                    is_lan,
+                                    &mut next_input_ack_seq,
+                                    &mut last_pointer_buttons,
+                                    &mut last_hover_input_ack_at,
+                                    &ctrl_tx,
+                                );
                             }
                         }
                     }
@@ -6493,6 +6830,7 @@ async fn serve_krp_ws_stream(
                     let prev_sub = subscribed_target.clone();
                     let prev_h264 = client_accepts_h264;
                     let prev_hevc = client_accepts_hevc;
+                    let prev_yuv444 = client_accepts_yuv444;
                     let was_auth = authenticated;
                     let (mut resp_list, fatal_auth) = handle_rpc_text(
                         txt,
@@ -6518,6 +6856,8 @@ async fn serve_krp_ws_stream(
                         &mut subscribed_target,
                         &mut client_accepts_h264,
                         &mut client_accepts_hevc,
+                        &mut client_accepts_yuv444,
+                        &mut target_supports_yuv444,
                         &mut target_stream_fps,
                         &mut frame_interval,
                         &mut last_sent_seq,
@@ -6596,6 +6936,7 @@ async fn serve_krp_ws_stream(
                         || subscribed_target != prev_sub
                         || client_accepts_h264 != prev_h264
                         || client_accepts_hevc != prev_hevc
+                        || client_accepts_yuv444 != prev_yuv444
                     {
                         if let Some(h) = encode_task.take() {
                             h.abort();
@@ -6604,6 +6945,7 @@ async fn serve_krp_ws_stream(
                         prev_rgb565 = None;
                         h264_failed = false;
                         last_sent_cursor = None;
+                        prev_effective_yuv444 = false;
                         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                         last_udp_ack_ms.store(0, std::sync::atomic::Ordering::Relaxed);
                         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -6786,62 +7128,109 @@ async fn serve_krp_ws_stream(
             if let Some(ref tid) = subscribed_target {
                 if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(550) {
                     last_clipboard_poll = Instant::now();
-                    let b = Arc::clone(&backend);
-                    let tid_clone = tid.clone();
-                    let clip_cache = Arc::clone(&last_pushed_clipboard);
-                    let tx = async_rpc_tx.clone();
-                    let epoch_before = clip_cache.lock().map(|g| g.write_epoch).unwrap_or(0);
-                    tokio::spawn(async move {
-                        if let Ok(Some((text_opt, files, seq, updated_at_ms))) =
-                            tokio::task::spawn_blocking(move || {
-                                b.get_clipboard_bundle_with_meta(&tid_clone)
+                    let skip_for_inflight_write = last_pushed_clipboard
+                        .lock()
+                        .map(|g| g.write_in_flight > 0)
+                        .unwrap_or(false);
+                    if !skip_for_inflight_write
+                        && clipboard_poll_in_flight
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        let b = Arc::clone(&backend);
+                        let tid_clone = tid.clone();
+                        let clip_cache = Arc::clone(&last_pushed_clipboard);
+                        let poll_flag = Arc::clone(&clipboard_poll_in_flight);
+                        let tx = async_rpc_tx.clone();
+                        let (epoch_before, cached_seq) = clip_cache
+                            .lock()
+                            .map(|g| (g.write_epoch, g.fingerprint.seq))
+                            .unwrap_or((0, 0));
+                        tokio::spawn(async move {
+                            let _poll_guard = AtomicFlagResetGuard(poll_flag);
+                            let snap_res = tokio::task::spawn_blocking(move || {
+                                if let Some(probe_seq) = b.clipboard_change_seq(&tid_clone)
+                                    && probe_seq != 0
+                                    && probe_seq == cached_seq
+                                {
+                                    return None;
+                                }
+                                b.get_clipboard_bundle_full(&tid_clone)
                             })
-                            .await
-                        {
-                            let text = text_opt.unwrap_or_default();
-                            if (!text.is_empty() || !files.is_empty()) && text.len() <= 256 * 1024 {
-                                let next_fp = ClipboardFingerprint {
+                            .await;
+                            if let Ok(Some(snap)) = snap_res {
+                                let HostClipboardSnapshot {
+                                    text: text_opt,
+                                    files,
+                                    image_png,
                                     seq,
-                                    text: text.clone(),
-                                    files: files.clone(),
-                                };
-                                let should_push = clip_cache
-                                    .lock()
-                                    .map(|mut g| {
-                                        if g.write_epoch == epoch_before && g.fingerprint != next_fp
-                                        {
-                                            g.fingerprint = next_fp;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .unwrap_or(false);
-                                if should_push {
-                                    let now_ms = now_ms_u64();
-                                    let eff_updated_at = if updated_at_ms > 0 {
-                                        updated_at_ms
-                                    } else {
-                                        now_ms
+                                    updated_at_ms,
+                                } = snap;
+                                let text = text_opt.unwrap_or_default();
+                                let valid_image = image_png
+                                    .filter(|bytes| validate_clipboard_png_bytes(bytes).is_ok());
+                                let text_ok = !text.is_empty() && text.len() <= 256 * 1024;
+                                if text_ok || !files.is_empty() || valid_image.is_some() {
+                                    let eff_text = if text_ok { text } else { String::new() };
+                                    let image_hash = valid_image.as_deref().map(sha256_bytes_32);
+                                    let next_fp = ClipboardFingerprint {
+                                        seq,
+                                        text: eff_text.clone(),
+                                        files: files.clone(),
+                                        image_hash,
                                     };
-                                    let age_ms = Some(now_ms.saturating_sub(eff_updated_at));
-                                    let kind = Some(infer_clipboard_kind(&text, &files));
-                                    let _ = tx.send((
-                                        None,
-                                        vec![KrpRpcMessage::ClipboardData {
-                                            target_id: String::new(),
-                                            text,
-                                            files,
-                                            kind,
-                                            seq,
-                                            updated_at_ms: eff_updated_at,
-                                            age_ms,
-                                        }],
-                                    ));
+                                    let should_push = clip_cache
+                                        .lock()
+                                        .map(|mut g| {
+                                            if g.write_in_flight == 0
+                                                && g.write_epoch == epoch_before
+                                                && g.fingerprint != next_fp
+                                            {
+                                                g.fingerprint = next_fp;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if should_push {
+                                        let now_ms = now_ms_u64();
+                                        let eff_updated_at = if updated_at_ms > 0 {
+                                            updated_at_ms
+                                        } else {
+                                            now_ms
+                                        };
+                                        let age_ms = Some(now_ms.saturating_sub(eff_updated_at));
+                                        let kind = Some(infer_clipboard_kind(
+                                            &eff_text,
+                                            &files,
+                                            valid_image.is_some(),
+                                        ));
+                                        let image_png_base64 =
+                                            valid_image.as_deref().map(base64_encode);
+                                        let _ = tx.send((
+                                            None,
+                                            vec![KrpRpcMessage::ClipboardData {
+                                                target_id: String::new(),
+                                                text: eff_text,
+                                                files,
+                                                kind,
+                                                seq,
+                                                updated_at_ms: eff_updated_at,
+                                                age_ms,
+                                                image_png_base64,
+                                            }],
+                                        ));
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
                 let now = tokio::time::Instant::now();
                 let wall_now = Instant::now();
@@ -6850,10 +7239,22 @@ async fn serve_krp_ws_stream(
                 qos.poll_deferred_pli(wall_now);
                 let force_kf_pending = qos.has_pending_keyframe_request();
                 let accepts_hw_video = client_accepts_h264 || client_accepts_hevc;
+                let effective_yuv444 = compute_effective_yuv444(
+                    client_accepts_yuv444,
+                    target_supports_yuv444,
+                    &qos,
+                );
+                if effective_yuv444 != prev_effective_yuv444 {
+                    prev_effective_yuv444 = effective_yuv444;
+                    qos.force_keyframe = true;
+                    stream_hub.request_keyframe(tid);
+                    backend.wake_capture(tid, target_stream_fps);
+                }
                 if stream_hub.is_sw_h264_failed(tid) {
                     h264_failed = true;
                 }
-                let native_h264_ring = accepts_hw_video && backend.has_native_h264_ring(tid);
+                let native_h264_ring =
+                    !effective_yuv444 && accepts_hw_video && backend.has_native_h264_ring(tid);
                 let want_h264 = cfg!(any(
                     target_os = "macos",
                     target_os = "ios",
@@ -6900,16 +7301,23 @@ async fn serve_krp_ws_stream(
                 let mut sent_preencoded_h264 = false;
                 if accepts_hw_video && encode_task.is_none() {
                     let target_bps = clamp_policy_bps(
-                        qos.target_h264_bitrate_bps(mask_outbound, is_lan, client_accepts_hevc),
+                        qos.target_h264_bitrate_bps_for_mode(
+                            mask_outbound,
+                            is_lan,
+                            client_accepts_hevc,
+                            effective_yuv444,
+                        ),
                     );
-                    let hw_max_h = qos.target_max_height_for_link(
+                    let hw_max_h = qos.target_max_height_for_link_yuv444(
                         base_max_h,
                         last_sent_seq == 0,
                         mask_outbound,
                         is_lan,
                         true,
+                        effective_yuv444,
                     );
                     let max_drain = 4;
+                    if !effective_yuv444 {
                     for _ in 0..max_drain {
                         if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                             break;
@@ -6938,7 +7346,7 @@ async fn serve_krp_ws_stream(
                         let hdr = VideoFrameHeader {
                             codec: hw_codec,
                             keyframe: is_key,
-                            yuv444: false,
+                            yuv444: hw_codec == VideoFrameCodec::H264Yuv444Dual,
                             source_id: 0,
                             rotation_deg: rot,
                             width: ew,
@@ -6970,6 +7378,7 @@ async fn serve_krp_ws_stream(
                             break;
                         }
                     }
+                    }
 
                     let use_shared_sw_enc = !native_h264_ring && !sent_preencoded_h264 && want_h264;
                     let (qp_min, qp_max) = qos.h264_qp_bounds();
@@ -6989,6 +7398,8 @@ async fn serve_krp_ws_stream(
                             max_height: hw_max_h,
                             accepts_h264: client_accepts_h264,
                             accepts_hevc: client_accepts_hevc,
+                            accepts_yuv444: client_accepts_yuv444,
+                            want_yuv444: effective_yuv444,
                             want_shared_sw_enc: use_shared_sw_enc,
                         },
                         qos.has_pending_keyframe_request(),
@@ -7013,7 +7424,7 @@ async fn serve_krp_ws_stream(
                             let hdr = VideoFrameHeader {
                                 codec: unit.codec,
                                 keyframe: unit.keyframe,
-                                yuv444: false,
+                                yuv444: unit.codec == VideoFrameCodec::H264Yuv444Dual,
                                 source_id: 0,
                                 rotation_deg: unit.rot,
                                 width: unit.width,
@@ -7071,6 +7482,8 @@ async fn serve_krp_ws_stream(
                             max_height: base_max_h,
                             accepts_h264: false,
                             accepts_hevc: false,
+                            accepts_yuv444: false,
+                            want_yuv444: false,
                             want_shared_sw_enc: false,
                         },
                         false,
@@ -7209,10 +7622,23 @@ async fn serve_krp_ws_stream(
                     let hub_sub_id = format!("{session_id}#slot{slot}");
                     let slot_accepts_hevc = slot_st.accepts_hevc();
                     let slot_accepts_h264 = slot_st.accepts_h264();
+                    let slot_accepts_yuv444 = slot_st.accepts_yuv444();
+                    let slot_effective_yuv444 = compute_effective_yuv444(
+                        slot_accepts_yuv444,
+                        slot_st.target_supports_yuv444,
+                        &qos,
+                    );
+                    if slot_effective_yuv444 != slot_st.prev_effective_yuv444 {
+                        slot_st.prev_effective_yuv444 = slot_effective_yuv444;
+                        slot_st.force_keyframe = true;
+                        stream_hub.request_keyframe(&slot_st.target_id);
+                        backend.wake_capture(&slot_st.target_id, slot_st.max_fps.max(1));
+                    }
                     let accepts_hw = slot_accepts_h264 || slot_accepts_hevc;
                     let sw_failed = stream_hub.is_sw_h264_failed(&slot_st.target_id);
-                    let native_ring =
-                        accepts_hw && backend.has_native_h264_ring(&slot_st.target_id);
+                    let native_ring = !slot_effective_yuv444
+                        && accepts_hw
+                        && backend.has_native_h264_ring(&slot_st.target_id);
                     let want_h264 = cfg!(any(
                         target_os = "macos",
                         target_os = "ios",
@@ -7228,23 +7654,29 @@ async fn serve_krp_ws_stream(
                     let slot_interval =
                         Duration::from_micros((1_000_000 / eff_slot_fps as u64).max(4_500));
 
-                    let raw_bps =
-                        qos.target_h264_bitrate_bps(mask_outbound, is_lan, slot_accepts_hevc);
+                    let raw_bps = qos.target_h264_bitrate_bps_for_mode(
+                        mask_outbound,
+                        is_lan,
+                        slot_accepts_hevc,
+                        slot_effective_yuv444,
+                    );
                     let req_kbps = (raw_bps / 1000).max(100);
                     let target_bps = session_policy
                         .effective_bitrate_kbps(req_kbps, is_wan_or_relay)
                         .saturating_mul(1000)
                         .clamp(100_000, 60_000_000);
-                    let hw_max_h = qos.target_max_height_for_link(
+                    let hw_max_h = qos.target_max_height_for_link_yuv444(
                         base_max_h,
                         slot_st.last_sent_seq == 0,
                         mask_outbound,
                         is_lan,
                         true,
+                        slot_effective_yuv444,
                     );
 
                     let mut sent_slot_hw = false;
                     if accepts_hw {
+                        if !slot_effective_yuv444 {
                         for _ in 0..2 {
                             if video_tx.capacity() == 0 {
                                 break;
@@ -7265,7 +7697,7 @@ async fn serve_krp_ws_stream(
                             let hdr = VideoFrameHeader {
                                 codec: hw_codec,
                                 keyframe: is_key,
-                                yuv444: false,
+                                yuv444: hw_codec == VideoFrameCodec::H264Yuv444Dual,
                                 source_id: slot,
                                 rotation_deg: rot,
                                 width: ew,
@@ -7295,6 +7727,7 @@ async fn serve_krp_ws_stream(
                                 break;
                             }
                         }
+                        }
 
                         let use_shared_sw_enc = !native_ring && !sent_slot_hw && want_h264;
                         stream_hub.sync_subscriber(
@@ -7313,6 +7746,8 @@ async fn serve_krp_ws_stream(
                                 max_height: hw_max_h,
                                 accepts_h264: slot_accepts_h264,
                                 accepts_hevc: slot_accepts_hevc,
+                                accepts_yuv444: slot_accepts_yuv444,
+                                want_yuv444: slot_effective_yuv444,
                                 want_shared_sw_enc: use_shared_sw_enc,
                             },
                             slot_st.force_keyframe,
@@ -7333,7 +7768,7 @@ async fn serve_krp_ws_stream(
                                 let hdr = VideoFrameHeader {
                                     codec: unit.codec,
                                     keyframe: unit.keyframe,
-                                    yuv444: false,
+                                    yuv444: unit.codec == VideoFrameCodec::H264Yuv444Dual,
                                     source_id: slot,
                                     rotation_deg: unit.rot,
                                     width: unit.width,
@@ -7389,6 +7824,8 @@ async fn serve_krp_ws_stream(
                                 max_height: base_max_h,
                                 accepts_h264: false,
                                 accepts_hevc: false,
+                                accepts_yuv444: false,
+                                want_yuv444: false,
                                 want_shared_sw_enc: false,
                             },
                             false,
@@ -7495,12 +7932,13 @@ async fn serve_krp_ws_stream(
                 // `tokio::select!` in <50µs on every encoded frame; avoid 800µs (1,250 Hz) Win32
                 // timer polling spin unless polling a C-ring native encoder without `Notify`.
                 let any_unnotified_native_ring = backend.frame_notify().is_none()
-                    && (subscribed_target
-                        .as_deref()
-                        .is_some_and(|t| backend.has_native_h264_ring(t))
-                        || extra_stream_slots
-                            .values()
-                            .any(|s| backend.has_native_h264_ring(&s.target_id)));
+                    && ((!prev_effective_yuv444
+                        && subscribed_target
+                            .as_deref()
+                            .is_some_and(|t| backend.has_native_h264_ring(t)))
+                        || extra_stream_slots.values().any(|s| {
+                            !s.prev_effective_yuv444 && backend.has_native_h264_ring(&s.target_id)
+                        }));
                 let event_driven_video = !any_unnotified_native_ring;
                 let poll_dur = if event_driven_video {
                     if cadence.is_still(wall_check) && !post_input_hot {
@@ -7608,41 +8046,24 @@ async fn serve_krp_ws_stream(
                                     first
                                 });
                             if let Some(tid) = resolved_tid {
-                                let now_in = Instant::now();
-                                let (act_kind, discrete) = classify_krp_input_activity(&pkt);
-                                if (discrete && last_input_activity_report.1 != act_kind)
-                                    || now_in.saturating_duration_since(last_input_activity_report.0)
-                                        >= Duration::from_millis(350)
-                                {
-                                    last_input_activity_report = (now_in, act_kind);
-                                    backend.on_controller_activity(&session_id, act_kind, None);
-                                }
-                                cadence.on_input(now_in);
-                                last_user_input_at = now_in;
-                                next_frame_at = tokio::time::Instant::now();
-                                let wake_fps = qos
-                                    .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                let dispatch_t0 = Instant::now();
-                                let dispatch_res = backend.dispatch_input(&tid, pkt);
-                                let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
-                                backend.wake_capture(&tid, wake_fps);
-                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
-                                if next_input_ack_seq == 0 {
-                                    next_input_ack_seq = 1;
-                                }
-                                let status = match dispatch_res {
-                                    Ok(()) => InputAckStatus::Acked,
-                                    Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
-                                        InputAckStatus::RejectedPaused
-                                    }
-                                    Err(_) => InputAckStatus::RejectedPermission,
-                                };
-                                let ack = InputAckPacket {
-                                    action_seq: next_input_ack_seq,
-                                    status,
-                                    native_tenths_ms,
-                                };
-                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                                dispatch_resolved_input_with_ack(
+                                    &backend,
+                                    &session_id,
+                                    &tid,
+                                    pkt,
+                                    &mut last_input_activity_report,
+                                    &mut cadence,
+                                    &mut last_user_input_at,
+                                    &mut next_frame_at,
+                                    &qos,
+                                    target_stream_fps,
+                                    mask_outbound,
+                                    is_lan,
+                                    &mut next_input_ack_seq,
+                                    &mut last_pointer_buttons,
+                                    &mut last_hover_input_ack_at,
+                                    &ctrl_tx,
+                                );
                             }
                         }
                     }
@@ -7685,6 +8106,8 @@ async fn serve_krp_ws_stream(
                         mask_outbound,
                         client_accepts_h264,
                         client_accepts_hevc,
+                        client_accepts_yuv444,
+                        target_supports_yuv444,
                         target_stream_fps,
                         &mut frame_interval,
                         &mut next_frame_at,
@@ -7718,6 +8141,7 @@ async fn serve_krp_ws_stream(
                                     seq: 0,
                                     updated_at_ms: ts,
                                     age_ms: Some(0),
+                                    image_png_base64: None,
                                 },
                                 None,
                             ) {
@@ -8477,6 +8901,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::SetBlackoutKeepAwake { .. }
         | KrpRpcRequest::GetClipboard { .. }
         | KrpRpcRequest::SetClipboard { .. }
+        | KrpRpcRequest::SetClipboardImage { .. }
         | KrpRpcRequest::GetClipboardBundle { .. }
         | KrpRpcRequest::StageClipboardFiles { .. }
         | KrpRpcRequest::SetAutoClipboard { .. }
@@ -8532,6 +8957,8 @@ fn sync_qos_to_stream_hub_and_backend(
     is_relay: bool,
     client_accepts_h264: bool,
     client_accepts_hevc: bool,
+    client_accepts_yuv444: bool,
+    target_supports_yuv444: bool,
     target_stream_fps: u32,
     frame_interval: &mut Duration,
     next_frame_at: &mut tokio::time::Instant,
@@ -8547,9 +8974,23 @@ fn sync_qos_to_stream_hub_and_backend(
     } else {
         0
     };
+    let effective_yuv444 =
+        compute_effective_yuv444(client_accepts_yuv444, target_supports_yuv444, qos);
     let accepts_hw = client_accepts_h264 || client_accepts_hevc;
-    let req_max_h = qos.target_max_height_for_link(base_max_h, false, is_relay, is_lan, accepts_hw);
-    let raw_bps = qos.target_h264_bitrate_bps(is_relay, is_lan, client_accepts_hevc);
+    let req_max_h = qos.target_max_height_for_link_yuv444(
+        base_max_h,
+        false,
+        is_relay,
+        is_lan,
+        accepts_hw,
+        effective_yuv444,
+    );
+    let raw_bps = qos.target_h264_bitrate_bps_for_mode(
+        is_relay,
+        is_lan,
+        client_accepts_hevc,
+        effective_yuv444,
+    );
     let eff_bps = effective_policy
         .effective_bitrate_kbps((raw_bps / 1000).max(100), is_wan_or_relay)
         .saturating_mul(1000)
@@ -8558,6 +8999,7 @@ fn sync_qos_to_stream_hub_and_backend(
     let (qp_min, qp_max) = qos.h264_qp_bounds();
     let force_kf = force_keyframe_always || qos.has_pending_keyframe_request();
     let (eff_hub_max_h, eff_hub_fps) = stream_hub.update_subscriber_quality(
+        backend,
         session_id,
         target_id,
         paced_fps,
@@ -8568,6 +9010,7 @@ fn sync_qos_to_stream_hub_and_backend(
         is_auto_bps,
         qos.dynamic_fps(),
         req_max_h,
+        effective_yuv444,
         force_kf,
     );
     backend.set_h264_max_height(target_id, eff_hub_max_h);
@@ -8616,6 +9059,8 @@ async fn handle_rpc_text(
     subscribed_target: &mut Option<String>,
     client_accepts_h264: &mut bool,
     client_accepts_hevc: &mut bool,
+    client_accepts_yuv444: &mut bool,
+    target_supports_yuv444: &mut bool,
     target_stream_fps: &mut u32,
     frame_interval: &mut Duration,
     last_sent_seq: &mut u32,
@@ -8697,6 +9142,7 @@ async fn handle_rpc_text(
         hello_flags,
         handoff_token,
         preferred_direct_cipher,
+        expected_host_id,
     } = &req
     {
         // Legacy controllers (`preferred_direct_cipher == None`) only understand `0x7F` Full AEAD.
@@ -8736,6 +9182,22 @@ async fn handle_rpc_text(
             );
         }
         let (self_host_id, self_host_name, _) = backend.host_identity();
+        if let Some(exp) = expected_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && exp != self_host_id
+        {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "host_identity_mismatch".into(),
+                    message: format!(
+                        "HOST_IDENTITY_MISMATCH: 目标设备标识不匹配（期望 {exp}，实际 {self_host_id}）"
+                    ),
+                }],
+                true,
+            );
+        }
         if !client_id.trim().is_empty() && client_id.trim() == self_host_id {
             return (
                 vec![KrpRpcMessage::Error {
@@ -9495,29 +9957,47 @@ async fn handle_rpc_text(
                         let cache_seed = Arc::clone(last_pushed_clipboard);
                         let epoch_seed = cache_seed.lock().map(|g| g.write_epoch).unwrap_or(0);
                         tokio::task::spawn_blocking(move || {
-                            if let Some((text_opt, files, seq, _)) =
-                                b_seed.get_clipboard_bundle_with_meta(&tid_seed)
+                            if let Some(snap) = b_seed.get_clipboard_bundle_full(&tid_seed)
                                 && let Ok(mut g) = cache_seed.lock()
                                 && g.write_epoch == epoch_seed
                                 && g.fingerprint == ClipboardFingerprint::default()
                             {
                                 g.fingerprint = ClipboardFingerprint {
-                                    seq,
-                                    text: text_opt.unwrap_or_default(),
-                                    files,
+                                    seq: snap.seq,
+                                    text: snap.text.unwrap_or_default(),
+                                    files: snap.files,
+                                    image_hash: snap
+                                        .image_png
+                                        .as_deref()
+                                        .filter(|p| validate_clipboard_png_bytes(p).is_ok())
+                                        .map(sha256_bytes_32),
                                 };
                             }
                         });
                     }
+                    let accepts_yuv444 =
+                        accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
                     *client_accepts_hevc = accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
                     *client_accepts_h264 = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
-                        || *client_accepts_hevc;
+                        || *client_accepts_hevc
+                        || accepts_yuv444;
+                    *client_accepts_yuv444 = accepts_yuv444;
+                    *target_supports_yuv444 = backend
+                        .list_targets()
+                        .iter()
+                        .find(|t| t.id == target_id)
+                        .is_none_or(|t| t.capabilities.media.supports_yuv444);
+                    let eff_yuv444 = compute_effective_yuv444(
+                        *client_accepts_yuv444,
+                        *target_supports_yuv444,
+                        qos,
+                    );
                     *last_sent_seq = 0;
                     backend.set_h264_fps(&target_id, *target_stream_fps);
                     let (qp_min, qp_max) = qos.h264_qp_bounds();
                     backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
-                    backend.set_preferred_stream_hevc(&target_id, *client_accepts_hevc);
-                    backend.set_preferred_stream_h264(&target_id, *client_accepts_h264);
+                    backend.set_preferred_stream_hevc(&target_id, *client_accepts_hevc && !eff_yuv444);
+                    backend.set_preferred_stream_h264(&target_id, *client_accepts_h264 && !eff_yuv444);
                     stream_hub.reset_subscriber_for_resubscribe(
                         backend,
                         session_id,
@@ -9542,6 +10022,11 @@ async fn handle_rpc_text(
                 }
                 Some(slot) if (1..=15).contains(&slot) => {
                     let clamped_fps = eff_fps.max(1);
+                    let slot_target_supports_yuv444 = backend
+                        .list_targets()
+                        .iter()
+                        .find(|t| t.id == target_id)
+                        .is_none_or(|t| t.capabilities.media.supports_yuv444);
                     let slot_entry = ExtraStreamSlot {
                         target_id: target_id.clone(),
                         max_fps: clamped_fps,
@@ -9550,16 +10035,23 @@ async fn handle_rpc_text(
                         force_keyframe: true,
                         next_frame_at: tokio::time::Instant::now(),
                         prev_rgb565: None,
+                        target_supports_yuv444: slot_target_supports_yuv444,
+                        prev_effective_yuv444: false,
                     };
                     let accepts_hevc = slot_entry.accepts_hevc();
                     let accepts_h264 = slot_entry.accepts_h264();
+                    let slot_eff_yuv444 = compute_effective_yuv444(
+                        slot_entry.accepts_yuv444(),
+                        slot_target_supports_yuv444,
+                        qos,
+                    );
                     extra_stream_slots.insert(slot, slot_entry);
                     let hub_sub_id = format!("{session_id}#slot{slot}");
                     backend.set_h264_fps(&target_id, clamped_fps);
                     let (qp_min, qp_max) = qos.h264_qp_bounds();
                     backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
-                    backend.set_preferred_stream_hevc(&target_id, accepts_hevc);
-                    backend.set_preferred_stream_h264(&target_id, accepts_h264);
+                    backend.set_preferred_stream_hevc(&target_id, accepts_hevc && !slot_eff_yuv444);
+                    backend.set_preferred_stream_h264(&target_id, accepts_h264 && !slot_eff_yuv444);
                     stream_hub.reset_subscriber_for_resubscribe(
                         backend,
                         &hub_sub_id,
@@ -10044,28 +10536,40 @@ async fn handle_rpc_text(
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             match tokio::task::spawn_blocking(move || {
-                if let Some((text_opt, files, seq, updated_at_ms)) =
+                if let Some((text, files, seq, updated_at_ms)) =
                     b.get_clipboard_bundle_with_meta(&tid)
                 {
-                    Ok((text_opt.unwrap_or_default(), files, seq, updated_at_ms))
+                    Ok(HostClipboardSnapshot {
+                        text,
+                        files,
+                        image_png: None,
+                        seq,
+                        updated_at_ms,
+                    })
                 } else {
-                    b.get_clipboard(&tid).map(|text| (text, Vec::new(), 0, 0))
+                    b.get_clipboard(&tid).map(|text| HostClipboardSnapshot {
+                        text: Some(text),
+                        ..Default::default()
+                    })
                 }
             })
             .await
             {
-                Ok(Ok((text, files, seq, updated_at_ms))) => {
+                Ok(Ok(snap)) => {
+                    let text = snap.text.unwrap_or_default();
                     let now_ms = now_ms_u64();
-                    let age_ms = (updated_at_ms > 0).then(|| now_ms.saturating_sub(updated_at_ms));
-                    let kind = Some(infer_clipboard_kind(&text, &files));
+                    let age_ms =
+                        (snap.updated_at_ms > 0).then(|| now_ms.saturating_sub(snap.updated_at_ms));
+                    let kind = Some(infer_clipboard_kind(&text, &snap.files, false));
                     vec![KrpRpcMessage::ClipboardData {
                         target_id,
                         text,
-                        files,
+                        files: snap.files,
                         kind,
-                        seq,
-                        updated_at_ms,
+                        seq: snap.seq,
+                        updated_at_ms: snap.updated_at_ms,
                         age_ms,
+                        image_png_base64: None,
                     }]
                 }
                 Ok(Err(e)) => vec![KrpRpcMessage::Error {
@@ -10081,32 +10585,31 @@ async fn handle_rpc_text(
         KrpRpcRequest::SetClipboard { target_id, text } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_add(1);
                 g.write_epoch = g.write_epoch.wrapping_add(1);
-                g.fingerprint = ClipboardFingerprint {
-                    seq: g.fingerprint.seq,
-                    text: text.clone(),
-                    files: Vec::new(),
-                };
             }
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             let txt = text.clone();
-            match tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 b.set_clipboard(&tid, &txt)?;
-                Ok::<_, String>(b.get_clipboard_bundle(&tid))
+                Ok::<u64, String>(probe_written_clipboard_seq(b.as_ref(), &tid))
             })
-            .await
-            {
-                Ok(Ok(bundle_opt)) => {
-                    if let Some((opt_text, files, seq)) = bundle_opt
-                        && let Ok(mut g) = last_pushed_clipboard.lock()
-                    {
-                        g.fingerprint = ClipboardFingerprint {
-                            seq,
-                            text: opt_text.unwrap_or_else(|| text.clone()),
-                            files,
-                        };
-                    }
+            .await;
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+                if let Ok(Ok(next_seq)) = res {
+                    g.fingerprint = ClipboardFingerprint {
+                        seq: next_seq,
+                        text: text.clone(),
+                        files: Vec::new(),
+                        image_hash: None,
+                    };
+                }
+            }
+            match res {
+                Ok(Ok(_)) => {
                     vec![KrpRpcMessage::ActionOk {
                         action: "set_clipboard".into(),
                         detail: format!("len={}", text.len()),
@@ -10122,27 +10625,122 @@ async fn handle_rpc_text(
                 }],
             }
         }
+        KrpRpcRequest::SetClipboardImage {
+            target_id,
+            image_png_base64,
+        } => {
+            backend.on_controller_activity(session_id, "clipboard_sync", None);
+            let trimmed = image_png_base64.trim();
+            if trimmed.is_empty() {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "invalid_clipboard_image".into(),
+                        message: "EMPTY_CLIPBOARD_IMAGE".into(),
+                    }],
+                    false,
+                );
+            }
+            if trimmed.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "clipboard_image_too_large".into(),
+                        message: format!(
+                            "CLIPBOARD_IMAGE_TOO_LARGE: encoded PNG exceeds {} bytes",
+                            kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+                        ),
+                    }],
+                    false,
+                );
+            }
+            let Some(png_bytes) = base64_decode(trimmed) else {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "invalid_clipboard_image".into(),
+                        message: "INVALID_CLIPBOARD_PNG_BASE64".into(),
+                    }],
+                    false,
+                );
+            };
+            if let Err(err) = validate_clipboard_png_bytes(&png_bytes) {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: extract_error_code_or_default(&err, "invalid_clipboard_image"),
+                        message: err,
+                    }],
+                    false,
+                );
+            }
+            let img_hash = sha256_bytes_32(&png_bytes);
+            let byte_len = png_bytes.len();
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_add(1);
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+            }
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                b.set_clipboard_image(&tid, &png_bytes)?;
+                Ok::<u64, String>(probe_written_clipboard_seq(b.as_ref(), &tid))
+            })
+            .await;
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+                if let Ok(Ok(next_seq)) = res {
+                    g.fingerprint = ClipboardFingerprint {
+                        seq: next_seq,
+                        text: String::new(),
+                        files: Vec::new(),
+                        image_hash: Some(img_hash),
+                    };
+                }
+            }
+            match res {
+                Ok(Ok(_)) => {
+                    vec![KrpRpcMessage::ActionOk {
+                        action: "set_clipboard_image".into(),
+                        detail: format!("bytes={byte_len}"),
+                    }]
+                }
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&message, "clipboard_set_image_failed"),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
         KrpRpcRequest::GetClipboardBundle { target_id } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle_with_meta(&tid)).await
-            {
-                Ok(bundle_opt) => {
-                    let (text_opt, files, seq, updated_at_ms) =
-                        bundle_opt.unwrap_or((None, Vec::new(), 0, 0));
-                    let text = text_opt.unwrap_or_default();
+            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle_full(&tid)).await {
+                Ok(snap_opt) => {
+                    let snap = snap_opt.unwrap_or_default();
+                    let text = snap.text.unwrap_or_default();
+                    let valid_image = snap
+                        .image_png
+                        .filter(|bytes| validate_clipboard_png_bytes(bytes).is_ok());
                     let now_ms = now_ms_u64();
-                    let age_ms = (updated_at_ms > 0).then(|| now_ms.saturating_sub(updated_at_ms));
-                    let kind = Some(infer_clipboard_kind(&text, &files));
+                    let age_ms =
+                        (snap.updated_at_ms > 0).then(|| now_ms.saturating_sub(snap.updated_at_ms));
+                    let kind = Some(infer_clipboard_kind(
+                        &text,
+                        &snap.files,
+                        valid_image.is_some(),
+                    ));
+                    let image_png_base64 = valid_image.as_deref().map(base64_encode);
                     vec![KrpRpcMessage::ClipboardData {
                         target_id,
                         text,
-                        files,
+                        files: snap.files,
                         kind,
-                        seq,
-                        updated_at_ms,
+                        seq: snap.seq,
+                        updated_at_ms: snap.updated_at_ms,
                         age_ms,
+                        image_png_base64,
                     }]
                 }
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -10157,27 +10755,42 @@ async fn handle_rpc_text(
         } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_add(1);
                 g.write_epoch = g.write_epoch.wrapping_add(1);
             }
             let count = remote_paths.len();
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 b.stage_clipboard_files(&tid, &remote_paths)?;
-                Ok::<_, String>(b.get_clipboard_bundle(&tid))
+                let meta = b
+                    .get_clipboard_bundle_with_meta(&tid)
+                    .filter(|(txt, files, seq, _)| {
+                        *seq != 0
+                            || !files.is_empty()
+                            || txt.as_deref().is_some_and(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        b.get_clipboard_bundle_full(&tid)
+                            .map(|s| (s.text, s.files, s.seq, s.updated_at_ms))
+                    });
+                Ok::<_, String>(meta)
             })
-            .await
-            {
-                Ok(Ok(bundle_opt)) => {
-                    if let Some((text_opt, files, seq)) = bundle_opt
-                        && let Ok(mut g) = last_pushed_clipboard.lock()
-                    {
-                        g.fingerprint = ClipboardFingerprint {
-                            seq,
-                            text: text_opt.unwrap_or_default(),
-                            files,
-                        };
-                    }
+            .await;
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+                if let Ok(Ok(Some((text_opt, files, seq, _)))) = &res {
+                    g.fingerprint = ClipboardFingerprint {
+                        seq: *seq,
+                        text: text_opt.clone().unwrap_or_default(),
+                        files: files.clone(),
+                        image_hash: None,
+                    };
+                }
+            }
+            match res {
+                Ok(Ok(_)) => {
                     vec![KrpRpcMessage::ActionOk {
                         action: "stage_clipboard_files".into(),
                         detail: format!("staged {count}"),
@@ -10644,8 +11257,10 @@ async fn handle_rpc_text(
             max_height_px,
             bitrate_kbps,
             dynamic_fps,
+            yuv444,
         } => {
             qos.set_dynamic_fps(dynamic_fps);
+            qos.set_want_yuv444(yuv444);
             if let Some(fps_req) = max_fps.filter(|&f| f > 0) {
                 let eff_fps = effective_policy.effective_fps(fps_req, !is_relay).max(1);
                 *target_stream_fps = eff_fps;
@@ -10664,6 +11279,8 @@ async fn handle_rpc_text(
                 is_relay,
                 *client_accepts_h264,
                 *client_accepts_hevc,
+                *client_accepts_yuv444,
+                *target_supports_yuv444,
                 *target_stream_fps,
                 frame_interval,
                 next_frame_at,
@@ -10763,17 +11380,23 @@ async fn handle_rpc_text(
                     .lock()
                     .map(|g| g.write_epoch)
                     .unwrap_or(0);
-                if let Ok(Some((text_opt, files, seq, _))) = tokio::task::spawn_blocking(move || {
-                    b_seed.get_clipboard_bundle_with_meta(&tid_seed)
+                if let Ok(Some(snap)) = tokio::task::spawn_blocking(move || {
+                    b_seed.get_clipboard_bundle_full(&tid_seed)
                 })
                 .await
                     && let Ok(mut g) = last_pushed_clipboard.lock()
+                    && g.write_in_flight == 0
                     && g.write_epoch == epoch_before
                 {
                     g.fingerprint = ClipboardFingerprint {
-                        seq,
-                        text: text_opt.unwrap_or_default(),
-                        files,
+                        seq: snap.seq,
+                        text: snap.text.unwrap_or_default(),
+                        files: snap.files,
+                        image_hash: snap
+                            .image_png
+                            .as_deref()
+                            .filter(|p| validate_clipboard_png_bytes(p).is_ok())
+                            .map(sha256_bytes_32),
                     };
                 }
             }
@@ -13050,6 +13673,7 @@ pub(crate) struct VideoQosController {
     ewma_pacer_tenths_ms: u16,
     preset: StreamQualityPreset,
     dynamic_fps_override: Option<bool>,
+    want_yuv444: bool,
     manual_max_height_px: Option<u32>,
     manual_bitrate_bps: Option<u32>,
     auto_res_cap_px: u32,
@@ -13174,6 +13798,7 @@ impl VideoQosController {
             ewma_pacer_tenths_ms: 0,
             preset: StreamQualityPreset::Auto,
             dynamic_fps_override: None,
+            want_yuv444: false,
             manual_max_height_px: None,
             manual_bitrate_bps: None,
             auto_res_cap_px: 1080,
@@ -14855,9 +15480,21 @@ impl VideoQosController {
         prev
     }
 
-    #[cfg(test)]
     pub fn quality_tier(&self) -> u8 {
         self.quality_tier
+    }
+
+    pub fn set_want_yuv444(&mut self, yuv444: Option<bool>) {
+        if let Some(v) = yuv444
+            && self.want_yuv444 != v
+        {
+            self.want_yuv444 = v;
+            self.force_keyframe = true;
+        }
+    }
+
+    pub fn want_yuv444(&self) -> bool {
+        self.want_yuv444
     }
 
     /// Delay-first FPS pacer: scales frame cadence smoothly across `1..=144 FPS` under congestion
@@ -14903,21 +15540,49 @@ impl VideoQosController {
     pub fn target_max_height_for_link(
         &self,
         base_max_h: u32,
+        is_first: bool,
+        is_relay: bool,
+        is_lan: bool,
+        is_h264: bool,
+    ) -> u32 {
+        self.target_max_height_for_link_yuv444(
+            base_max_h,
+            is_first,
+            is_relay,
+            is_lan,
+            is_h264,
+            self.want_yuv444 && self.quality_tier < 3,
+        )
+    }
+
+    pub fn target_max_height_for_link_yuv444(
+        &self,
+        base_max_h: u32,
         _is_first: bool,
         is_relay: bool,
         is_lan: bool,
         is_h264: bool,
+        effective_yuv444: bool,
     ) -> u32 {
         let is_wan_or_relay = is_relay || !is_lan;
         let floored_base = if base_max_h == 0
             || (base_max_h >= 2160
                 && (matches!(self.preset, StreamQualityPreset::Original)
+                    || effective_yuv444
                     || self.manual_max_height_px.is_some_and(|h| h > 2160)))
         {
             0
         } else {
             base_max_h.clamp(720, 4320)
         };
+        if effective_yuv444 {
+            return if let Some(manual_h) = self.manual_max_height_px {
+                let hc = manual_h.clamp(720, 4320);
+                if floored_base > 0 { hc.min(floored_base) } else { hc }
+            } else {
+                floored_base
+            };
+        }
         if !matches!(self.preset, StreamQualityPreset::Auto)
             && let Some(manual_h) = self.manual_max_height_px
         {
@@ -15013,9 +15678,20 @@ impl VideoQosController {
     }
 
     pub fn target_h264_bitrate_bps(&self, is_relay: bool, is_lan: bool, is_hevc: bool) -> u32 {
+        self.target_h264_bitrate_bps_for_mode(is_relay, is_lan, is_hevc, false)
+    }
+
+    pub fn target_h264_bitrate_bps_for_mode(
+        &self,
+        is_relay: bool,
+        is_lan: bool,
+        is_hevc: bool,
+        effective_yuv444: bool,
+    ) -> u32 {
         if let Some(manual) = self.manual_bitrate_bps {
             return manual;
         }
+        let eff_hevc = is_hevc && !effective_yuv444;
         let prof = crate::net_profile::active_network_profile();
         let is_auto = matches!(self.preset, StreamQualityPreset::Auto);
         let is_4k = self.manual_max_height_px.is_some_and(|h| h >= 2000);
@@ -15156,9 +15832,17 @@ impl VideoQosController {
             }
         }
         let min_floor = if is_auto { 220_000 } else { 2_000_000 };
-        if is_hevc {
+        if eff_hevc {
             let hevc_floor = if is_auto { 180_000 } else { 1_600_000 };
             ((u64::from(raw_bps) * 80) / 100).clamp(hevc_floor, 48_000_000) as u32
+        } else if effective_yuv444 {
+            let boosted = ((u64::from(raw_bps) * 7) / 5).clamp(u64::from(min_floor), 60_000_000) as u32;
+            if self.has_live_rate_control && self.btl_bw_bps > 0.0 {
+                let bwe_cap = (self.btl_bw_bps * 1.15).clamp(f64::from(min_floor), 60_000_000.0) as u32;
+                boosted.min(bwe_cap)
+            } else {
+                boosted
+            }
         } else {
             raw_bps.clamp(min_floor, 60_000_000)
         }
@@ -16140,6 +16824,8 @@ mod tests {
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
+                    accepts_yuv444: false,
+                    want_yuv444: false,
                     want_shared_sw_enc: true,
                 },
             );
@@ -16221,6 +16907,8 @@ mod tests {
                         max_height: 0,
                         accepts_h264: true,
                         accepts_hevc: false,
+                        accepts_yuv444: false,
+                        want_yuv444: false,
                         want_shared_sw_enc: true,
                     },
                 );
@@ -16725,6 +17413,8 @@ mod tests {
                 max_height: 0,
                 accepts_h264: true,
                 accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
                 want_shared_sw_enc: false,
             },
             false,
@@ -16745,6 +17435,8 @@ mod tests {
                 max_height: 1080,
                 accepts_h264: true,
                 accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
                 want_shared_sw_enc: false,
             },
             false,
@@ -16774,6 +17466,8 @@ mod tests {
                 max_height: 1080,
                 accepts_h264: true,
                 accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
                 want_shared_sw_enc: false,
             },
             false,
@@ -17022,6 +17716,8 @@ mod tests {
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
+                    accepts_yuv444: false,
+                    want_yuv444: false,
                     want_shared_sw_enc: true,
                 },
             );
@@ -17244,6 +17940,8 @@ mod tests {
                     max_height: 0,
                     accepts_h264: true,
                     accepts_hevc: false,
+                    accepts_yuv444: false,
+                    want_yuv444: false,
                     want_shared_sw_enc: true,
                 },
             );
@@ -19414,6 +20112,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clipboard_image_roundtrip_echo_suppression_and_auto_push() {
+        struct ImageClipBackend {
+            staging: PathBuf,
+            state: Mutex<HostClipboardSnapshot>,
+        }
+        impl RemoteHostBackend for ImageClipBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("img-clip-host".into(), "Img Clip Host".into(), "windows".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 0".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard_bundle_full(&self, _: &str) -> Option<HostClipboardSnapshot> {
+                Some(self.state.lock().unwrap().clone())
+            }
+            fn set_clipboard_image(&self, _: &str, png_bytes: &[u8]) -> Result<(), String> {
+                let mut g = self.state.lock().unwrap();
+                g.seq = g.seq.saturating_add(1);
+                g.text = None;
+                g.files.clear();
+                g.image_png = Some(png_bytes.to_vec());
+                g.updated_at_ms = 1_765_000_010_000;
+                Ok(())
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-imgclip-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let png1 = encode_rgba_png(2, 2, &[255; 16]);
+        let png1_b64 = base64_encode(&png1);
+        let png2 = encode_rgba_png(2, 2, &[0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
+        let png2_b64 = base64_encode(&png2);
+
+        let backend = Arc::new(ImageClipBackend {
+            staging: staging.clone(),
+            state: Mutex::new(HostClipboardSnapshot {
+                seq: 1,
+                ..Default::default()
+            }),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Img-Clip-Client",
+            "windows",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        cli.subscribe_stream("display-0", 30).await.unwrap();
+        cli.set_auto_clipboard(true).await.unwrap();
+
+        // Controller pushes image -> host stores it without echoing back
+        cli.set_clipboard_image("display-0", &png1_b64).await.unwrap();
+        let got = cli.get_clipboard_bundle("display-0").await.unwrap();
+        assert_eq!(got.kind, "image");
+        assert_eq!(got.image_png_base64.as_deref(), Some(png1_b64.as_str()));
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert!(
+            cli.pushed_clipboard_bundle_since(0).is_none(),
+            "SetClipboardImage must not echo back via auto-clipboard poller"
+        );
+
+        // Host copies a new image -> poller pushes it automatically
+        {
+            let mut g = backend.state.lock().unwrap();
+            g.seq = 3;
+            g.image_png = Some(png2);
+            g.updated_at_ms = 1_765_000_020_000;
+        }
+        let mut pushed = None;
+        for _ in 0..30 {
+            if let Some((_, b)) = cli.pushed_clipboard_bundle_since(0) {
+                pushed = Some(b);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pushed = pushed.expect("host image clipboard change must auto-push");
+        assert_eq!(pushed.kind, "image");
+        assert_eq!(pushed.seq, 3);
+        assert_eq!(pushed.image_png_base64.as_deref(), Some(png2_b64.as_str()));
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[tokio::test]
     async fn smart_clipboard_metadata_roundtrip_and_pre_subscribe_auto_clipboard_no_stale_push() {
         struct MetaClipBackend {
             staging: PathBuf,
@@ -20617,6 +21477,8 @@ mod tests {
                 max_height: 0,
                 accepts_h264: true,
                 accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
                 want_shared_sw_enc: true,
             },
             true,
@@ -20962,6 +21824,8 @@ mod tests {
                 max_height: 1080,
                 accepts_h264: true,
                 accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
                 want_shared_sw_enc: false,
             },
             false,
@@ -20991,6 +21855,8 @@ mod tests {
             false,
             true,
             false,
+            false,
+            true,
             60,
             &mut frame_interval,
             &mut next_frame_at,
@@ -21509,5 +22375,135 @@ mod tests {
             qos.target_max_height_for_link(0, false, false, false, true),
             1080
         );
+    }
+
+    #[test]
+    fn yuv444_qos_bypasses_relay_1080p_clamp_boosts_bitrate_and_gates_on_quality_tier() {
+        let mut qos = VideoQosController::new_for_link(true);
+        assert!(!qos.want_yuv444());
+        assert_eq!(qos.quality_tier(), 1);
+
+        // Baseline relay Auto without YUV 4:4:4 clamps to 1080p
+        assert_eq!(qos.target_max_height_for_link(0, false, true, false, true), 1080);
+
+        qos.set_want_yuv444(Some(true));
+        assert!(qos.want_yuv444());
+        assert!(qos.take_force_keyframe(), "enabling yuv444 must trigger IDR");
+
+        // Setting same value again does not trigger a spurious IDR
+        qos.set_want_yuv444(Some(true));
+        assert!(!qos.take_force_keyframe());
+
+        // When YUV 4:4:4 is active on relay Auto, relay_max_height_px (1080) clamp is bypassed -> 0 (native)
+        assert_eq!(
+            qos.target_max_height_for_link_yuv444(0, false, true, false, true, true),
+            0
+        );
+        // Explicit manual_max_height_px > 0 is still honored
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, Some(1440), None);
+        assert_eq!(
+            qos.target_max_height_for_link_yuv444(0, false, true, false, true, true),
+            1440
+        );
+
+        // Bitrate is boosted ~1.4x when effective_yuv444 is active
+        let base_bps = qos.target_h264_bitrate_bps_for_mode(true, false, true, false);
+        let h264_bps = qos.target_h264_bitrate_bps_for_mode(true, false, false, false);
+        let yuv444_bps = qos.target_h264_bitrate_bps_for_mode(true, false, true, true);
+        assert!(yuv444_bps > base_bps);
+        assert_eq!(yuv444_bps, ((u64::from(h264_bps) * 7) / 5).min(60_000_000) as u32);
+
+        // Congestion tier >= 3 (Smooth/Low/UltraLow) disables effective YUV 4:4:4 automatically
+        assert!(compute_effective_yuv444(true, true, &qos));
+        qos.apply_quality_preset(StreamQualityPreset::Low, None, None);
+        assert!(qos.quality_tier() >= 3);
+        assert!(!compute_effective_yuv444(true, true, &qos));
+        assert!(!compute_effective_yuv444(false, true, &qos));
+        assert!(!compute_effective_yuv444(true, false, &qos));
+    }
+
+    #[test]
+    fn pure_hover_input_ack_is_throttled_while_clicks_releases_keys_and_errors_ack_immediately() {
+        let mut prev_buttons = 0u8;
+        let mut last_hover = None;
+        let t0 = Instant::now();
+        let hover = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0,
+            x_or_dx: 1000,
+            y_or_dy: 2000,
+        };
+        let click = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0x01,
+            x_or_dx: 1000,
+            y_or_dy: 2000,
+        };
+        let drag = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0x01,
+            x_or_dx: 1200,
+            y_or_dy: 2200,
+        };
+        let key = KrpInputPacket::HidKey {
+            usb_hid_usage: 0x04,
+            pressed: true,
+            modifiers: 0,
+            lock_flags: 0,
+        };
+
+        // First pure hover (e.g. MCP single-shot move) MUST ack; rapid second within 25ms is throttled
+        assert!(should_send_input_ack(&hover, &mut prev_buttons, true, &mut last_hover, t0));
+        assert!(!should_send_input_ack(
+            &hover,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(5)
+        ));
+        // After 25ms, pure hover acks again
+        assert!(should_send_input_ack(
+            &hover,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(26)
+        ));
+        // Click, drag, release (buttons: 1 -> 0), key, and any error MUST always ack immediately
+        assert!(should_send_input_ack(
+            &click,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(27)
+        ));
+        assert!(should_send_input_ack(
+            &drag,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(28)
+        ));
+        assert!(should_send_input_ack(
+            &hover,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(29)
+        ));
+        assert!(should_send_input_ack(
+            &key,
+            &mut prev_buttons,
+            true,
+            &mut last_hover,
+            t0 + Duration::from_millis(30)
+        ));
+        assert!(should_send_input_ack(
+            &hover,
+            &mut prev_buttons,
+            false,
+            &mut last_hover,
+            t0 + Duration::from_millis(31)
+        ));
     }
 }

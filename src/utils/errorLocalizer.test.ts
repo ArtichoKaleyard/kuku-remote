@@ -212,3 +212,22 @@ describe("errorLocalizer WoL host configuration errors", () => {
     );
   });
 });
+
+describe("errorLocalizer PIN vs non-PIN unauthorized errors", () => {
+  it("maps invalid_pin_or_token to errors.invalidPinOrToken while excluding non-PIN unauthorized errors", () => {
+    assert.equal(
+      localizeRemoteError("invalid_pin_or_token: invalid security code", mockT),
+      "errors.invalidPinOrToken"
+    );
+    assert.equal(
+      localizeRemoteError("unauthorized: no pending authentication handshake", mockT) !==
+        "errors.invalidPinOrToken",
+      true
+    );
+    assert.equal(
+      localizeRemoteError("HTTP 401 unauthorized: sign in to KuKu account first", mockT) !==
+        "errors.invalidPinOrToken",
+      true
+    );
+  });
+});

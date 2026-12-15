@@ -39,9 +39,19 @@ export function computeFileSetSignature(
     .join(";;");
 }
 
+export const MAX_CLIPBOARD_IMAGE_PNG_BYTES = 4 * 1024 * 1024;
+
+export function decodedBase64ByteLength(b64: string): number {
+  const trimmed = b64.trim();
+  if (!trimmed) return 0;
+  const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+}
+
 function fastStringDigest(input: string): string {
   let h1 = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
+  const step = Math.max(1, Math.floor(input.length / 4096));
+  for (let i = 0; i < input.length; i += step) {
     h1 ^= input.charCodeAt(i);
     h1 = Math.imul(h1, 0x01000193);
   }
@@ -52,6 +62,8 @@ export function computeClipboardContentSignature(bundle: {
   kind: string;
   text: string;
   files: ReadonlyArray<{ name: string; sizeBytes: number; isDir: boolean }>;
+  imagePngBase64?: string | null;
+  imageSha256?: string | null;
 }): string {
   if (bundle.files.length > 0 || bundle.kind === "files") {
     const sig = computeFileSetSignature(bundle.files);
@@ -59,6 +71,12 @@ export function computeClipboardContentSignature(bundle: {
   }
   if (bundle.text.length > 0) {
     return `text:${fastStringDigest(bundle.text)}`;
+  }
+  if (bundle.imagePngBase64 && bundle.imagePngBase64.length > 0) {
+    return `image:b64:${fastStringDigest(bundle.imagePngBase64)}`;
+  }
+  if (bundle.imageSha256 && bundle.imageSha256.length > 0) {
+    return `image:sha:${bundle.imageSha256}`;
   }
   return "empty";
 }
@@ -155,6 +173,19 @@ export type SmartClipboardEntryDecision =
       signature: string;
     }
   | {
+      action: "push_local_image";
+      imagePngBase64: string;
+      imageSha256?: string | null;
+      ageMs: number | null;
+      signature: string;
+    }
+  | {
+      action: "pull_remote_image";
+      imagePngBase64: string;
+      ageMs: number | null;
+      signature: string;
+    }
+  | {
       action: "prompt_local_files";
       files: LocalClipboardFileItem[];
       totalBytes: number;
@@ -202,14 +233,22 @@ export function evaluateSmartClipboardEntrySync(
     (params.local.kind === "files" || params.local.files.length > 0) &&
     params.local.files.length > 0;
   const localHasText = !localHasFiles && params.local.text.length > 0;
-  const localHasPayload = localHasFiles || localHasText;
+  const localHasImage =
+    !localHasFiles &&
+    !localHasText &&
+    Boolean(params.local.imagePngBase64 && params.local.imagePngBase64.length > 0);
+  const localHasPayload = localHasFiles || localHasText || localHasImage;
 
   const remoteHasFiles =
     params.supportsFileClipboard &&
     (params.remote.kind === "files" || params.remote.files.length > 0) &&
     params.remote.files.length > 0;
   const remoteHasText = !remoteHasFiles && params.remote.text.length > 0;
-  const remoteHasPayload = remoteHasFiles || remoteHasText;
+  const remoteHasImage =
+    !remoteHasFiles &&
+    !remoteHasText &&
+    Boolean(params.remote.imagePngBase64 && params.remote.imagePngBase64.length > 0);
+  const remoteHasPayload = remoteHasFiles || remoteHasText || remoteHasImage;
 
   if (!localHasPayload && !remoteHasPayload) {
     return { action: "none", reason: "both_empty" };
@@ -217,24 +256,36 @@ export function evaluateSmartClipboardEntrySync(
 
   const localSig = localHasPayload
     ? computeClipboardContentSignature({
-        kind: localHasFiles ? "files" : "text",
+        kind: localHasFiles ? "files" : localHasText ? "text" : "image",
         text: localHasText ? params.local.text : "",
         files: localHasFiles ? params.local.files : [],
+        imagePngBase64: localHasImage ? params.local.imagePngBase64 : null,
+        imageSha256: localHasImage ? params.local.imageSha256 : null,
       })
     : "empty";
   const remoteSig = remoteHasPayload
     ? computeClipboardContentSignature({
-        kind: remoteHasFiles ? "files" : "text",
+        kind: remoteHasFiles ? "files" : remoteHasText ? "text" : "image",
         text: remoteHasText ? params.remote.text : "",
         files: remoteHasFiles ? params.remote.files : [],
+        imagePngBase64: remoteHasImage ? params.remote.imagePngBase64 : null,
+        imageSha256: remoteHasImage ? params.remote.imageSha256 : null,
       })
     : "empty";
 
+  const imagesMatch =
+    !localHasImage ||
+    !remoteHasImage ||
+    (params.local.imageSha256 &&
+    params.remote.imageSha256 &&
+    params.local.imageSha256 === params.remote.imageSha256
+      ? true
+      : params.local.imagePngBase64 === params.remote.imagePngBase64);
+
   if (localHasPayload && remoteHasPayload && localSig === remoteSig) {
     if (
-      !localHasText ||
-      !remoteHasText ||
-      params.local.text === params.remote.text
+      (!localHasText || !remoteHasText || params.local.text === params.remote.text) &&
+      imagesMatch
     ) {
       return { action: "none", reason: "already_equal", signature: localSig };
     }
@@ -295,6 +346,15 @@ export function evaluateSmartClipboardEntrySync(
         signature: decisionSig,
       };
     }
+    if (localHasImage && params.local.imagePngBase64) {
+      return {
+        action: "push_local_image",
+        imagePngBase64: params.local.imagePngBase64,
+        imageSha256: params.local.imageSha256 ?? null,
+        ageMs: localAgeMs,
+        signature: decisionSig,
+      };
+    }
     return {
       action: "push_local_text",
       text: params.local.text,
@@ -320,6 +380,14 @@ export function evaluateSmartClipboardEntrySync(
       action: "prompt_remote_files",
       files: params.remote.files,
       totalBytes,
+      ageMs: remoteAgeMs,
+      signature: decisionSig,
+    };
+  }
+  if (remoteHasImage && params.remote.imagePngBase64) {
+    return {
+      action: "pull_remote_image",
+      imagePngBase64: params.remote.imagePngBase64,
       ageMs: remoteAgeMs,
       signature: decisionSig,
     };

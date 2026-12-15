@@ -19,7 +19,7 @@
         "minWidth": 380,
         "minHeight": 540,
         "resizable": true,
-        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays"
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
       }
     ],
     "security": {

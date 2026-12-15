@@ -306,10 +306,7 @@ fn store_win_autostart_cache(enabled: bool) {
 }
 
 #[cfg(target_os = "windows")]
-fn query_windows_autostart_uncached() -> bool {
-    if win_reg::query_run_entry_exists() {
-        return true;
-    }
+fn query_windows_scheduled_task_exists() -> bool {
     let sys_root = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
@@ -317,7 +314,7 @@ fn query_windows_autostart_uncached() -> bool {
     if task_path.is_file() {
         return true;
     }
-    // When running elevated (`requireAdministrator`), `System32\Tasks` is directly readable,
+    // When running elevated (`Administrators`), `System32\Tasks` is directly readable,
     // so absence of `KuKuRemoteAutostart` on disk is authoritative with zero child processes.
     if crate::desktop_host::is_process_elevated() {
         return false;
@@ -329,6 +326,39 @@ fn query_windows_autostart_uncached() -> bool {
         .args(["/Query", "/TN", "KuKuRemoteAutostart"])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "windows")]
+fn delete_windows_autostart_task_elevated() -> bool {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = "schtasks.exe\0".encode_utf16().collect();
+    let params: Vec<u16> = "/Delete /TN KuKuRemoteAutostart /F\0".encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            0,
+        ) > 32
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_autostart_uncached() -> bool {
+    win_reg::query_run_entry_exists() || query_windows_scheduled_task_exists()
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -423,26 +453,34 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
         let res = if enabled {
             let exe = current_executable_string()?;
             let cmd_val = format!("\"{exe}\" --autostart");
-            // Register highest-privilege Scheduled Task so `requireAdministrator` binary launches
-            // silently at Windows logon without UAC prompts or Run-key suppression!
-            let task_ok = std::process::Command::new("schtasks")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "/Create",
-                    "/TN",
-                    "KuKuRemoteAutostart",
-                    "/TR",
-                    &cmd_val,
-                    "/SC",
-                    "ONLOGON",
-                    "/RL",
-                    "HIGHEST",
-                    "/F",
-                ])
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if task_ok {
-                let _ = win_reg::set_run_entry(None);
+            if crate::desktop_host::is_process_elevated() {
+                // Register highest-privilege Scheduled Task when running elevated so future
+                // admin launches start silently at Windows logon without UAC prompts.
+                let task_ok = std::process::Command::new("schtasks")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "/Create",
+                        "/TN",
+                        "KuKuRemoteAutostart",
+                        "/TR",
+                        &cmd_val,
+                        "/SC",
+                        "ONLOGON",
+                        "/RL",
+                        "HIGHEST",
+                        "/F",
+                    ])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if task_ok {
+                    let _ = win_reg::set_run_entry(None);
+                    Ok(true)
+                } else {
+                    win_reg::set_run_entry(Some(&cmd_val))
+                }
+            } else if query_windows_scheduled_task_exists() {
+                // Existing highest-privilege Scheduled Task is already registered; keep it and
+                // avoid creating a duplicate `HKCU\Run` entry under non-elevated `asInvoker`.
                 Ok(true)
             } else {
                 win_reg::set_run_entry(Some(&cmd_val))
@@ -452,7 +490,25 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["/Delete", "/TN", "KuKuRemoteAutostart", "/F"])
                 .output();
-            win_reg::set_run_entry(None)
+            let reg_res = win_reg::set_run_entry(None);
+            if !crate::desktop_host::is_process_elevated() && query_windows_scheduled_task_exists()
+            {
+                let _ = delete_windows_autostart_task_elevated();
+                for _ in 0..8 {
+                    if !query_windows_scheduled_task_exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                if query_windows_scheduled_task_exists() {
+                    WIN_AUTOSTART_CACHE_STATE.store(0, std::sync::atomic::Ordering::Release);
+                    return Err(
+                        "需要管理员权限以移除高权限开机自启任务（UAC 授权被取消或失败）"
+                            .into(),
+                    );
+                }
+            }
+            reg_res
         };
         if let Ok(applied) = res {
             store_win_autostart_cache(applied);

@@ -19,6 +19,7 @@ import type {
   DiscoveredPeer,
   DynamicNetworkProfile,
   KeymapProfile,
+  LinuxPreloginStatus,
   MacosPreloginStatus,
   MeshNodeSummary,
   NetworkProxySettingsView,
@@ -137,7 +138,7 @@ function demoLanguageTag(): "en-US" | "zh-CN" {
 
 function demoThemeMode(): "dark" | "light" {
   const q = readDemoQueryParam("demoTheme").toLowerCase();
-  return q === "light" ? "light" : "dark";
+  return q === "dark" ? "dark" : "light";
 }
 
 export function seedDemoLocalStorage(): void {
@@ -1391,6 +1392,35 @@ export async function demoInvoke<T>(
         service_running: false,
         sas_enabled: false,
       } satisfies WindowsPreloginStatus as unknown as T;
+
+    case "get_linux_prelogin_status":
+    case "install_linux_prelogin_service":
+    case "uninstall_linux_prelogin_service":
+    case "set_linux_prefer_drm_capture":
+      return {
+        supported: false,
+        service_installed: false,
+        service_running: false,
+        helper_connected: false,
+        drm_capable: false,
+        active_crtc_count: 0,
+        uinput_ready: false,
+        active_display_manager: null,
+        nvidia_modeset_ok: null,
+        prefer_drm_capture: Boolean(args.enabled),
+        is_appimage: false,
+        detail: "Demo mode",
+      } satisfies LinuxPreloginStatus as unknown as T;
+
+    case "reset_linux_wayland_portal_token":
+      return {
+        supported: true,
+        platform: "macos",
+        screen_capture_granted: true,
+        input_control_granted: true,
+        is_elevated: true,
+        firewall_ready: true,
+      } satisfies DesktopPermissionStatus as unknown as T;
 
     case "get_virtual_display_host_status":
       return { ...vddStatusState } as unknown as T;

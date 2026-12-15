@@ -5994,6 +5994,7 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
         }
 
         NSString *text = @"";
+        NSString *imagePngBase64 = @"";
         if (paths.count == 0 && !isRemoteContinuity) {
             NSString *s = [pb stringForType:NSPasteboardTypeString];
             if (!s) {
@@ -6009,12 +6010,43 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
                     text = s;
                 }
             }
+            if (text.length == 0) {
+                static const uint8_t kPngMagic[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+                NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+                if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                    const uint8_t *bytes = (const uint8_t *)pngData.bytes;
+                    if (memcmp(bytes, kPngMagic, 8) != 0) {
+                        pngData = nil;
+                    }
+                } else {
+                    pngData = nil;
+                }
+                if (!pngData) {
+                    NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+                    if (tiffData && tiffData.length > 0 && tiffData.length <= 32 * 1024 * 1024) {
+                        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                        if (rep &&
+                            rep.pixelsWide > 0 && rep.pixelsWide <= 8192 &&
+                            rep.pixelsHigh > 0 && rep.pixelsHigh <= 8192 &&
+                            (uint64_t)rep.pixelsWide * (uint64_t)rep.pixelsHigh <= 16777216ULL) {
+                            pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                        }
+                    }
+                }
+                if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                    const uint8_t *bytes = (const uint8_t *)pngData.bytes;
+                    if (memcmp(bytes, kPngMagic, 8) == 0) {
+                        imagePngBase64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                    }
+                }
+            }
         }
 
         NSDictionary *payload = @{
             @"seq": @(seq),
             @"paths": paths,
-            @"text": text ?: @""
+            @"text": text ?: @"",
+            @"image_png_base64": imagePngBase64 ?: @""
         };
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         if (!jsonData || jsonData.length == 0) {
@@ -6027,7 +6059,7 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
         memcpy(buf, jsonData.bytes, jsonData.length);
         buf[jsonData.length] = '\0';
 
-        if (!isRemoteContinuity && seq != 0) {
+        if (!isRemoteContinuity && seq != 0 && [pb changeCount] == cc) {
             os_unfair_lock_lock(&gPasteboardBundleCacheLock);
             if (gCachedPasteboardJson) {
                 free(gCachedPasteboardJson);
@@ -6077,6 +6109,36 @@ int kuku_macos_write_clipboard_files(
         BOOL ok = [pb writeObjects:urls];
         NSInteger cc = [pb changeCount];
         if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
+        return ok ? 0 : -3;
+    }
+}
+
+int32_t kuku_macos_write_clipboard_image(
+    const uint8_t *png_bytes,
+    size_t len,
+    uint64_t *out_seq
+) {
+    if (out_seq) *out_seq = 0;
+    if (!png_bytes || len < 8 || len > 4 * 1024 * 1024) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:png_bytes length:len];
+        if (!data) {
+            return -2;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        BOOL ok = [pb setData:data forType:NSPasteboardTypePNG];
+        NSInteger cc = [pb changeCount];
+        if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
+        os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+        gCachedPasteboardSeq = UINT64_MAX;
+        if (gCachedPasteboardJson) {
+            free(gCachedPasteboardJson);
+            gCachedPasteboardJson = NULL;
+        }
+        os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
         return ok ? 0 : -3;
     }
 }

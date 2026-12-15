@@ -911,10 +911,10 @@ pub fn format_linux_permission_hint(
     if is_wayland {
         let mut missing = Vec::new();
         if !screen_ok {
-            missing.push("install grim (Wayland / Hyprland / Sway screen capture)");
+            missing.push("click \"Grant Wayland Screen & Input\" to authorize xdg-desktop-portal + PipeWire (with persistent RestoreToken), or install grim on wlroots / Root DRM service for unattended capture");
         }
         if !input_ok {
-            missing.push("grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
+            missing.push("authorize Wayland RemoteDesktop portal input, or grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
         }
         return Some(format!(
             "Wayland session missing permissions/tools: {}",
@@ -1131,7 +1131,8 @@ pub fn classify_xfixes_cursor_name(raw_name: &str) -> Option<CursorShapeKind> {
         "not-allowed" | "crossed_circle" | "forbidden" | "pirate" | "no-drop" | "circle" => {
             CursorShapeKind::NotAllowed
         }
-        "watch" | "wait" | "left_ptr_watch" | "progress" | "half-busy" => CursorShapeKind::Wait,
+        "watch" | "wait" => CursorShapeKind::Wait,
+        "left_ptr_watch" | "progress" | "half-busy" => CursorShapeKind::Progress,
         "blank" | "none" => CursorShapeKind::Hidden,
         _ => return None,
     };
@@ -1174,10 +1175,6 @@ mod sys_dl {
     unsafe extern "C" {
         pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    unsafe extern "C" {
-        pub fn geteuid() -> u32;
     }
 
     pub unsafe fn open_any(candidates: &[&CStr]) -> *mut c_void {
@@ -1569,7 +1566,10 @@ fn is_wayland_session() -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_gui_session() -> bool {
-    has_x11_env() || has_wayland_env()
+    has_x11_env()
+        || has_wayland_env()
+        || crate::linux_service::is_linux_prelogin_service_mode()
+        || crate::linux::helper_ipc::is_helper_connected_or_available()
 }
 
 #[cfg(target_os = "linux")]
@@ -1613,11 +1613,12 @@ fn apply_preserved_wayland_env(cmd: &mut Command) {
 /// Runs a subprocess capturing `stdout` (up to `max_bytes`) with a strict wall-clock `timeout`,
 /// killing the child if it hangs so frozen X11/Wayland utilities never stall host worker threads.
 #[cfg(target_os = "linux")]
-fn run_command_stdout_bounded(
+fn run_command_stdout_bounded_inner(
     bin: &str,
     args: &[&str],
     timeout: Duration,
     max_bytes: usize,
+    reject_if_exceeds: bool,
 ) -> Option<Vec<u8>> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -1628,11 +1629,16 @@ fn run_command_stdout_bounded(
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let read_limit = if reject_if_exceeds {
+        (max_bytes as u64).saturating_add(1)
+    } else {
+        max_bytes as u64
+    };
     let _ = std::thread::Builder::new()
         .name("kuku-cmd-out".into())
         .spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+            let _ = stdout.take(read_limit).read_to_end(&mut buf);
             let _ = tx.send(buf);
         });
 
@@ -1643,7 +1649,11 @@ fn run_command_stdout_bounded(
                 if !status.success() {
                     return None;
                 }
-                return rx.recv_timeout(Duration::from_millis(200)).ok();
+                let buf = rx.recv_timeout(Duration::from_millis(200)).ok()?;
+                if reject_if_exceeds && buf.len() > max_bytes {
+                    return None;
+                }
+                return Some(buf);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -1658,6 +1668,26 @@ fn run_command_stdout_bounded(
             Err(_) => return None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_stdout_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    run_command_stdout_bounded_inner(bin, args, timeout, max_bytes, false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_stdout_strict_max(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    run_command_stdout_bounded_inner(bin, args, timeout, max_bytes, true)
 }
 
 /// Writes `stdin_bytes` to a subprocess with `stdout`/`stderr` redirected to `/dev/null` so
@@ -1741,6 +1771,7 @@ static LINUX_TOPOLOGY_EPOCH: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "linux")]
 struct MonitorCacheState {
     fetched_at: Option<Instant>,
+    has_initial_snapshot: bool,
     topology_sig: u64,
     monitors: Vec<DesktopMonitorInfo>,
 }
@@ -1749,7 +1780,7 @@ struct MonitorCacheState {
 static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
-fn invalidate_monitor_cache() {
+pub fn invalidate_monitor_cache() {
     if let Some(lk) = LINUX_MONITOR_CACHE.get()
         && let Ok(mut g) = lk.lock()
     {
@@ -1970,11 +2001,27 @@ pub fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
 
 #[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        let drm = crate::linux::drm_capture::list_drm_monitors();
+        if !drm.is_empty() {
+            return drm;
+        }
+    }
+    if super::is_linux_prefer_drm_capture()
+        && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
+        && !resp.monitors.is_empty()
+    {
+        return resp.monitors;
+    }
     if !has_gui_session() {
         return Vec::new();
     }
     let wayland = is_wayland_session();
     if wayland {
+        let portal_mons = crate::linux::pipewire_capture::list_portal_monitors();
+        if !portal_mons.is_empty() {
+            return portal_mons;
+        }
         if (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some() || command_exists("hyprctl"))
             && let Some(stdout) =
                 run_command_stdout_bounded("hyprctl", &["monitors", "-j"], Duration::from_millis(650), 256 * 1024)
@@ -2019,6 +2066,11 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if !drm_mons.is_empty() {
         return drm_mons;
     }
+    if let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
+        && !resp.monitors.is_empty()
+    {
+        return resp.monitors;
+    }
     if has_wayland_env() && command_exists("grim") {
         // Nested/headless Wayland compositor without DRM sysfs entries: probe geometry via grim PPM header.
         if let Some(ppm) =
@@ -2049,6 +2101,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
                 Mutex::new(MonitorCacheState {
                     fetched_at: None,
+                    has_initial_snapshot: false,
                     topology_sig: 0,
                     monitors: Vec::new(),
                 })
@@ -2059,6 +2112,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
                     g.topology_sig = 0;
                     LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
+                g.has_initial_snapshot = true;
                 g.fetched_at = Some(Instant::now());
             }
             return Vec::new();
@@ -2067,6 +2121,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
             Mutex::new(MonitorCacheState {
                 fetched_at: None,
+                has_initial_snapshot: false,
                 topology_sig: 0,
                 monitors: Vec::new(),
             })
@@ -2081,10 +2136,11 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         let fresh = query_monitors_uncached();
         let sig = super::hash_monitor_topology(&fresh);
         if let Ok(mut g) = lk.lock() {
-            if g.fetched_at.is_some() && g.topology_sig != sig {
+            if g.has_initial_snapshot && g.topology_sig != sig {
                 LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
             g.topology_sig = sig;
+            g.has_initial_snapshot = true;
             g.fetched_at = Some(Instant::now());
             g.monitors = fresh.clone();
         }
@@ -2256,43 +2312,8 @@ static LINUX_INPUT_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
 pub fn core_capture_input_permissions() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
-        let gui = has_gui_session();
-        let wayland = is_wayland_session();
-        let (x11_ok, xtest_ok) = if wayland {
-            (false, false)
-        } else {
-            probe_x11_and_xtest_capabilities()
-        };
-        let uinput_ok = probe_uinput_writable();
-        let wayland_capture_ok = has_wayland_env() && command_exists("grim");
-        let cli_input_ok = if wayland {
-            command_exists("ydotool")
-                || (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-                    && command_exists("hyprctl")
-                    && (command_exists("wlrctl") || command_exists("wtype")))
-        } else {
-            (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool")
-        };
-        let screen_ok = if wayland {
-            gui && wayland_capture_ok
-        } else {
-            gui && (x11_ok || wayland_capture_ok)
-        };
-        let input_ok = if wayland {
-            gui && (uinput_ok || cli_input_ok)
-        } else {
-            gui && (xtest_ok || uinput_ok || cli_input_ok)
-        };
-        if gui && !input_ok {
-            if !LINUX_INPUT_HINT_LOGGED.swap(true, Ordering::Relaxed)
-                && let Some(hint) = build_linux_permission_hint(screen_ok, false)
-            {
-                tracing::warn!(%hint, "Linux desktop GUI input control unavailable");
-            }
-        } else {
-            LINUX_INPUT_HINT_LOGGED.store(false, Ordering::Relaxed);
-        }
-        (screen_ok, input_ok)
+        let st = compute_linux_permission_status(false);
+        (st.screen_capture_granted, st.input_control_granted)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2300,21 +2321,177 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
     }
 }
 
-pub fn permission_status() -> DesktopPermissionStatus {
-    #[cfg(target_os = "linux")]
-    {
-        let gui = has_gui_session();
-        let (screen_ok, input_ok) = core_capture_input_permissions();
-        let elevated = unsafe { sys_dl::geteuid() == 0 };
-        DesktopPermissionStatus {
-            supported: gui,
+#[cfg(target_os = "linux")]
+fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatus {
+    let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+    let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
+    let uinput_ok = probe_uinput_writable();
+    if prelogin {
+        let drm = crate::linux::drm_capture::probe_drm_kms_status();
+        let screen_ok = drm.active_crtcs > 0;
+        let input_ok = uinput_ok;
+        return DesktopPermissionStatus {
+            supported: false,
             platform: "linux".to_owned(),
             screen_capture_granted: screen_ok,
             input_control_granted: input_ok,
-            is_elevated: elevated,
+            is_elevated: unsafe { libc::geteuid() == 0 },
             firewall_ready: true,
             virtual_display_ready: is_virtual_display_ready(),
+            session_type: Some("drm_prelogin".to_owned()),
+            permission_hint: if include_hint {
+                build_linux_permission_hint(screen_ok, input_ok)
+            } else {
+                None
+            },
+            capture_backend: Some("linux_prelogin_drm".to_owned()),
+            input_backend: Some("linux_uinput".to_owned()),
+            wayland_restore_token_saved: None,
+            portal_session_active: None,
+        };
+    }
+
+    let gui = has_gui_session();
+    let wayland = is_wayland_session();
+    let (x11_ok, xtest_ok) = if wayland {
+        (false, false)
+    } else {
+        probe_x11_and_xtest_capabilities()
+    };
+    let portal_active = wayland && crate::linux::pipewire_capture::is_portal_session_active();
+    let tok_saved = if wayland {
+        let data_dir = kuku_remote::portable::resolve_remote_data_dir();
+        let key = crate::linux::portal_token_store::current_portal_token_key();
+        Some(crate::linux::portal_token_store::has_saved_restore_token(
+            &data_dir, &key,
+        ))
+    } else {
+        None
+    };
+    let portal_tok_saved = tok_saved == Some(true);
+    let portal_probe = if wayland {
+        crate::linux::portal_dbus::probe_portal_desktop_available()
+    } else {
+        crate::linux::portal_dbus::PortalProbeInfo::default()
+    };
+    let pw_ok = wayland && crate::linux::pipewire_dl::PipeWireLib::is_available();
+    let portal_ready = portal_active || (portal_probe.screencast_available && pw_ok && portal_tok_saved);
+    let wayland_capture_ok = has_wayland_env() && command_exists("grim");
+    let cli_input_ok = if wayland {
+        command_exists("ydotool")
+            || (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+                && command_exists("hyprctl")
+                && (command_exists("wlrctl") || command_exists("wtype")))
+    } else {
+        (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool")
+    };
+    let screen_ok = if wayland {
+        gui && (portal_ready || helper_ok || wayland_capture_ok)
+    } else {
+        gui && (x11_ok || helper_ok || wayland_capture_ok)
+    };
+    let portal_input_ready =
+        portal_active || (portal_probe.remote_desktop_available && portal_tok_saved);
+    let input_ok = if wayland {
+        gui && (portal_input_ready || uinput_ok || helper_ok || cli_input_ok)
+    } else {
+        gui && (xtest_ok || uinput_ok || helper_ok || cli_input_ok)
+    };
+    if gui && !input_ok {
+        if !LINUX_INPUT_HINT_LOGGED.swap(true, Ordering::Relaxed)
+            && let Some(hint) = build_linux_permission_hint(screen_ok, false)
+        {
+            tracing::warn!(%hint, "Linux desktop GUI input control unavailable");
         }
+    } else {
+        LINUX_INPUT_HINT_LOGGED.store(false, Ordering::Relaxed);
+    }
+
+    let elevated = unsafe { libc::geteuid() == 0 };
+    let session_type = Some(
+        if !gui {
+            "headless"
+        } else if wayland {
+            "wayland"
+        } else {
+            "x11"
+        }
+        .to_owned(),
+    );
+    let capture_backend = Some(
+        if super::is_linux_prefer_drm_capture() && helper_ok {
+            "linux_helper_drm"
+        } else if wayland {
+            if portal_active || (portal_tok_saved && pw_ok) {
+                "wayland_portal_pipewire"
+            } else if helper_ok {
+                "linux_helper_drm"
+            } else if wayland_capture_ok {
+                "wayland_grim"
+            } else {
+                "none"
+            }
+        } else if x11_ok {
+            "x11_xshm"
+        } else if helper_ok {
+            "linux_helper_drm"
+        } else {
+            "none"
+        }
+        .to_owned(),
+    );
+    let input_backend = Some(
+        if wayland {
+            if let Some(lbl) = crate::linux::pipewire_capture::active_portal_input_backend_label() {
+                lbl
+            } else if uinput_ok {
+                "linux_uinput"
+            } else if helper_ok {
+                "linux_helper_uinput"
+            } else if command_exists("ydotool") {
+                "cli_fallback"
+            } else {
+                "none"
+            }
+        } else if xtest_ok {
+            "x11_xtest"
+        } else if uinput_ok {
+            "linux_uinput"
+        } else if helper_ok {
+            "linux_helper_uinput"
+        } else if cli_input_ok {
+            "cli_fallback"
+        } else {
+            "none"
+        }
+        .to_owned(),
+    );
+
+    DesktopPermissionStatus {
+        supported: gui,
+        platform: "linux".to_owned(),
+        screen_capture_granted: screen_ok,
+        input_control_granted: input_ok,
+        is_elevated: elevated,
+        firewall_ready: true,
+        virtual_display_ready: is_virtual_display_ready(),
+        session_type,
+        permission_hint: if include_hint {
+            build_linux_permission_hint(screen_ok, input_ok)
+        } else {
+            None
+        },
+        capture_backend,
+        input_backend,
+        wayland_restore_token_saved: tok_saved,
+        portal_session_active: if wayland { Some(portal_active) } else { None },
+    }
+}
+
+pub fn permission_status() -> DesktopPermissionStatus {
+    #[cfg(target_os = "linux")]
+    {
+        compute_linux_permission_status(true)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2327,6 +2504,12 @@ pub fn permission_status() -> DesktopPermissionStatus {
             is_elevated: false,
             firewall_ready: false,
             virtual_display_ready: false,
+            session_type: None,
+            permission_hint: None,
+            capture_backend: None,
+            input_backend: None,
+            wayland_restore_token_saved: None,
+            portal_session_active: None,
         }
     }
 }
@@ -2334,6 +2517,18 @@ pub fn permission_status() -> DesktopPermissionStatus {
 pub fn request_permission(kind: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if is_wayland_session() && !crate::linux_service::is_linux_prelogin_service_mode() {
+            let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            if probe.screencast_available
+                && crate::linux::pipewire_dl::PipeWireLib::is_available()
+            {
+                if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
+                    tracing::warn!(%err, "Interactive Wayland Portal authorization failed or cancelled");
+                } else {
+                    invalidate_monitor_cache();
+                }
+            }
+        }
         let st = permission_status();
         match kind {
             "screen" | "capture" => st.screen_capture_granted,
@@ -2915,6 +3110,9 @@ fn capture_wayland_grim_full_desktop() -> Option<(u32, u32, Vec<u8>)> {
 }
 
 #[cfg(target_os = "linux")]
+static ACTIVE_CAPTURE_USING_DRM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 fn linux_capture_worker_loop() {
     let (lock, cvar) = capture_ctrl();
     let mut x11_sess: Option<X11CaptureSession> = None;
@@ -2924,6 +3122,9 @@ fn linux_capture_worker_loop() {
     let mut last_dirty_hash: u64 = 0;
     let mut has_emitted_seed = false;
     let mut active_mon_key: (String, u32, u32, i32, i32) = (String::new(), 0, 0, 0, 0);
+    let mut last_lock_probe_at: Option<Instant> = None;
+    let mut cached_session_locked = false;
+    ensure_linux_lockscreen_watcher();
 
     loop {
         let (mon, force_seed) = {
@@ -2935,6 +3136,9 @@ fn linux_capture_worker_loop() {
                     g.active = false;
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
+                    // Keep Wayland Portal Session open and pause PipeWire streams (`set_active(false)`).
+                    crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     x11_sess = None;
                     x11_multi_sessions.clear();
                     x11_multi_sessions.shrink_to_fit();
@@ -2976,8 +3180,88 @@ fn linux_capture_worker_loop() {
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
         let max_short = LINUX_MAX_HEIGHT.load(Ordering::Relaxed);
+        let prelogin_mode = crate::linux_service::is_linux_prelogin_service_mode();
+        let prefer_drm = super::is_linux_prefer_drm_capture();
+        let include_cursor = super::is_cursor_capture_enabled();
+        let session_locked = if !prelogin_mode && wayland_sess {
+            let next_locked = if LINUX_LOCK_WATCHER_HEALTHY.load(Ordering::Acquire) {
+                LINUX_SESSION_LOCKED_CACHE.load(Ordering::Acquire)
+            } else if last_lock_probe_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                last_lock_probe_at = Some(Instant::now());
+                query_session_lock_state().1
+            } else {
+                cached_session_locked
+            };
+            if next_locked != cached_session_locked {
+                cached_session_locked = next_locked;
+                invalidate_monitor_cache();
+            }
+            next_locked
+        } else {
+            false
+        };
 
-        if mon.id == super::ALL_MONITORS_TARGET_ID {
+        if prelogin_mode {
+            x11_sess = None;
+            x11_multi_sessions.clear();
+            if let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+                &mon,
+                max_short,
+                include_cursor,
+                &mut scratch_rgba,
+            ) {
+                captured_dims = Some(d);
+                already_scaled = true;
+                ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
+            }
+        } else if (prefer_drm || session_locked)
+            && crate::linux::helper_ipc::is_helper_connected_or_available()
+        {
+            x11_sess = None;
+            x11_multi_sessions.clear();
+            if let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
+                &mon,
+                max_short,
+                include_cursor,
+                &mut scratch_rgba,
+            ) {
+                captured_dims = Some(d);
+                already_scaled = true;
+                if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
+                    invalidate_monitor_cache();
+                }
+            }
+        } else if wayland_sess {
+            x11_sess = None;
+            x11_multi_sessions.clear();
+            if let Some(d) = crate::linux::pipewire_capture::capture_portal_monitor_into(
+                &mon,
+                max_short,
+                include_cursor,
+                &mut scratch_rgba,
+            ) {
+                captured_dims = Some(d);
+                already_scaled = true;
+                if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
+                    invalidate_monitor_cache();
+                }
+            } else if crate::linux::helper_ipc::is_helper_connected_or_available()
+                && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
+                    &mon,
+                    max_short,
+                    include_cursor,
+                    &mut scratch_rgba,
+                )
+            {
+                captured_dims = Some(d);
+                already_scaled = true;
+                if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
+                    invalidate_monitor_cache();
+                }
+            }
+        }
+
+        if captured_dims.is_none() && !prelogin_mode && mon.id == super::ALL_MONITORS_TARGET_ID {
             let mons: Vec<DesktopMonitorInfo> = list_monitors()
                 .into_iter()
                 .filter(|m| m.id != super::ALL_MONITORS_TARGET_ID)
@@ -3133,16 +3417,17 @@ fn linux_capture_worker_loop() {
         // CRITICAL: Under Wayland compositors with XWayland enabled (Hyprland, Sway, KDE, GNOME),
         // `DISPLAY` is set (`has_x11_env() == true`), and `XShmGetImage` on the XWayland root window
         // succeeds with zero X11 errors — returning a 100% solid black framebuffer (`RGB = 0,0,0`)!
-        // Therefore, Wayland sessions MUST capture via native Wayland (`grim` / `wlr-screencopy`)
+        // Therefore, Wayland sessions MUST capture via native Wayland (`Portal+PipeWire` / `DRM` / `grim`)
         // and never touch `X11CaptureSession`.
-        } else if wayland_sess {
+        } else if captured_dims.is_none() && !prelogin_mode && wayland_sess {
             x11_sess = None;
             if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon) {
                 scratch_rgba = grgba;
                 captured_dims = Some((gw, gh));
                 using_wayland_grim = true;
+                ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
             }
-        } else {
+        } else if captured_dims.is_none() && !prelogin_mode {
             if has_x11_env() {
                 if x11_sess.is_none() {
                     x11_sess = X11CaptureSession::open();
@@ -3152,8 +3437,24 @@ fn linux_capture_worker_loop() {
                     if captured_dims.is_none() {
                         // Display connection dropped or root reconfigured: reopen on next tick.
                         x11_sess = None;
+                    } else {
+                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     }
                 }
+            }
+
+            if captured_dims.is_none()
+                && crate::linux::helper_ipc::is_helper_connected_or_available()
+                && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
+                    &mon,
+                    max_short,
+                    include_cursor,
+                    &mut scratch_rgba,
+                )
+            {
+                captured_dims = Some(d);
+                already_scaled = true;
+                ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
             }
 
             if captured_dims.is_none()
@@ -3162,6 +3463,7 @@ fn linux_capture_worker_loop() {
                 scratch_rgba = grgba;
                 captured_dims = Some((gw, gh));
                 using_wayland_grim = true;
+                ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
             }
         }
 
@@ -3261,6 +3563,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
 pub fn stop_capture() {
     #[cfg(target_os = "linux")]
     {
+        crate::linux::pipewire_capture::pause_portal_streams_idle();
         let (lock, cvar) = capture_ctrl();
         if let Ok(mut g) = lock.lock() {
             g.active = false;
@@ -4366,6 +4669,34 @@ impl Drop for LinuxUinputInjector {
 static LINUX_UINPUT_INJECTOR: OnceLock<Mutex<Option<LinuxUinputInjector>>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
+pub fn probe_uinput_writable_public() -> bool {
+    probe_uinput_writable()
+}
+
+#[cfg(target_os = "linux")]
+pub fn inject_via_root_uinput_direct(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+    wheel_clicks: (i32, i32),
+) -> bool {
+    try_dispatch_via_uinput(monitor, state, packet, wheel_clicks)
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_key_combo_root_uinput(combo: &str) -> Result<String, String> {
+    send_key_combo(combo)
+}
+
+#[cfg(target_os = "linux")]
+pub fn release_all_root_uinput_direct(held_buttons: u8) -> bool {
+    let _ = held_buttons;
+    with_existing_uinput_injector(|inj| {
+        inj.release_all_modifiers_and_buttons(true);
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn probe_uinput_writable() -> bool {
     if let Some(store) = LINUX_UINPUT_INJECTOR.get()
         && let Ok(g) = store.lock()
@@ -4550,9 +4881,19 @@ pub fn release_all_modifiers() {
         if cfg!(test) {
             return;
         }
+        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+        let released_via_portal = !prelogin
+            && is_wayland_session()
+            && crate::linux::pipewire_capture::release_portal_modifiers_and_buttons(0);
         let released_via_uinput =
             with_existing_uinput_injector(|inj| inj.release_all_modifiers_and_buttons(false));
-        let released_via_xtest = if is_wayland_session() && released_via_uinput {
+        let released_via_helper = !prelogin
+            && (ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire) || is_wayland_session())
+            && crate::linux::helper_ipc::is_helper_connected_or_available()
+            && crate::linux::helper_ipc::helper_release_all(0);
+        let released_via_xtest = if is_wayland_session()
+            && (released_via_portal || released_via_uinput || released_via_helper)
+        {
             true
         } else {
             with_xtest_conn(|conn| {
@@ -4579,7 +4920,8 @@ pub fn release_all_modifiers() {
             .is_some()
         };
 
-        if !released_via_uinput && !released_via_xtest {
+        if !released_via_portal && !released_via_uinput && !released_via_helper && !released_via_xtest
+        {
             if !is_wayland_session() && has_x11_env() && command_exists("xdotool") {
                 let _ = spawn_fire_and_forget(
                     "xdotool",
@@ -5257,9 +5599,18 @@ pub fn dispatch_input(
         state.pinch_zoom_accum = 0.0;
         #[cfg(target_os = "linux")]
         if !cfg!(test) {
+            let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+            if !prelogin && is_wayland_session() {
+                let _ = crate::linux::pipewire_capture::release_portal_modifiers_and_buttons(
+                    held_btns,
+                );
+            }
             let _ = with_existing_uinput_injector(|inj| {
                 inj.release_all_modifiers_and_buttons(true);
             });
+            if !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available() {
+                let _ = crate::linux::helper_ipc::helper_release_all(held_btns);
+            }
         }
         release_all_modifiers();
         #[cfg(target_os = "linux")]
@@ -5329,7 +5680,19 @@ pub fn dispatch_input(
                     lock_flags: 0,
                 };
                 if is_wayland_session() {
-                    if !try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0)) {
+                    if !(crate::linux::pipewire_capture::try_dispatch_portal_input(
+                        monitor,
+                        state,
+                        &release_pkt,
+                        (0, 0),
+                    ) || try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0))
+                        || (crate::linux::helper_ipc::is_helper_connected_or_available()
+                            && crate::linux::helper_ipc::helper_inject_uinput(
+                                monitor,
+                                &release_pkt,
+                                (0, 0),
+                            )))
+                    {
                         let _ = try_dispatch_via_xtest(monitor, state, &release_pkt, (0, 0));
                     }
                 } else if !try_dispatch_via_xtest(monitor, state, &release_pkt, (0, 0)) {
@@ -5428,13 +5791,49 @@ pub fn dispatch_input(
         };
 
         // Session-aware input tiering:
+        // - Pre-login Root service: direct root `/dev/uinput`.
         // - Wayland (`XDG_SESSION_TYPE == "wayland"` or pure `WAYLAND_DISPLAY`):
-        //     Tier 1 `/dev/uinput` (`LinuxUinputInjector`) -> Tier 2 `ydotool`/`wtype` CLI -> Tier 3 XWayland `libXtst`.
+        //     If DRM capture is active (lockscreen / Prefer DRM): Helper IPC `uinput` -> `/dev/uinput`.
+        //     Otherwise: Tier 1a/1b `Portal (EIS -> Notify*)` -> Tier 2 `/dev/uinput` / Helper IPC
+        //     -> Tier 3 `ydotool`/`wtype` CLI -> Tier 4 XWayland `libXtst`.
         // - Pure X11 (`XDG_SESSION_TYPE != "wayland"`):
-        //     Tier 1 `libXtst` (`X11InputConn`) -> Tier 2 `/dev/uinput` (`LinuxUinputInjector`) -> Tier 3 `xdotool`/`ydotool`.
-        if is_wayland_session() {
+        //     Tier 1 `libXtst` -> Tier 2 `/dev/uinput` / Helper IPC -> Tier 3 `xdotool`/`ydotool`.
+        if crate::linux_service::is_linux_prelogin_service_mode() {
             if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
                 return Ok(());
+            }
+            return Err("root uinput injector unavailable".into());
+        }
+
+        if is_wayland_session() {
+            let drm_active = ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+                || super::is_linux_prefer_drm_capture();
+            if drm_active {
+                if crate::linux::helper_ipc::is_helper_connected_or_available()
+                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                {
+                    return Ok(());
+                }
+                if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
+                    return Ok(());
+                }
+            } else {
+                if crate::linux::pipewire_capture::try_dispatch_portal_input(
+                    monitor,
+                    state,
+                    packet,
+                    wheel_clicks,
+                ) {
+                    return Ok(());
+                }
+                if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
+                    return Ok(());
+                }
+                if crate::linux::helper_ipc::is_helper_connected_or_available()
+                    && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+                {
+                    return Ok(());
+                }
             }
             if command_exists("ydotool")
                 || (matches!(packet, KrpInputPacket::TextCommit(_)) && command_exists("wtype"))
@@ -5452,6 +5851,11 @@ pub fn dispatch_input(
             if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
                 return Ok(());
             }
+            if crate::linux::helper_ipc::is_helper_connected_or_available()
+                && crate::linux::helper_ipc::helper_inject_uinput(monitor, packet, wheel_clicks)
+            {
+                return Ok(());
+            }
             dispatch_input_cli_fallback(monitor, state, packet, Some(wheel_clicks))
         }
     }
@@ -5460,6 +5864,64 @@ pub fn dispatch_input(
         let _ = (monitor, state, packet);
         Err("CAPABILITY_UNSUPPORTED: desktop GUI input injection is unavailable on this target".into())
     }
+}
+
+#[cfg(target_os = "linux")]
+std::thread_local! {
+    static ACTIVE_KEY_COMBO: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+struct ActiveKeyComboGuard(Option<String>);
+
+#[cfg(target_os = "linux")]
+impl ActiveKeyComboGuard {
+    fn push(combo: &str) -> Self {
+        let prev = ACTIVE_KEY_COMBO.with(|c| c.replace(Some(combo.to_owned())));
+        Self(prev)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ActiveKeyComboGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_KEY_COMBO.with(|c| {
+            let _ = c.replace(prev);
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_portal_ydo_sequence_with_unwind(ydo_keys: &[&str]) -> bool {
+    if ydo_keys.is_empty() {
+        return false;
+    }
+    let mut parsed = Vec::with_capacity(ydo_keys.len());
+    for &spec in ydo_keys {
+        let Some((kc_s, st_s)) = spec.split_once(':') else {
+            return false;
+        };
+        let (Ok(kc), Ok(st)) = (kc_s.parse::<u16>(), st_s.parse::<i32>()) else {
+            return false;
+        };
+        parsed.push((kc, st != 0));
+    }
+    let mut held: Vec<u16> = Vec::with_capacity(4);
+    for (kc, down) in parsed {
+        if !crate::linux::pipewire_capture::try_portal_key_evdev(kc, down) {
+            for &pk in held.iter().rev() {
+                let _ = crate::linux::pipewire_capture::try_portal_key_evdev(pk, false);
+            }
+            return false;
+        }
+        if down {
+            held.push(kc);
+        } else if let Some(pos) = held.iter().rposition(|&x| x == kc) {
+            held.remove(pos);
+        }
+    }
+    true
 }
 
 #[cfg(target_os = "linux")]
@@ -5493,9 +5955,28 @@ fn inject_combo_with_fallback(
             })
             .is_some()
     };
+    let try_helper_combo = || {
+        if crate::linux_service::is_linux_prelogin_service_mode()
+            || !crate::linux::helper_ipc::is_helper_connected_or_available()
+        {
+            return false;
+        }
+        let combo_opt = ACTIVE_KEY_COMBO.with(|c| c.borrow().clone());
+        combo_opt
+            .as_deref()
+            .is_some_and(|c| crate::linux::helper_ipc::helper_send_key_combo(c).is_ok())
+    };
 
     if is_wayland_session() {
         if try_uinput() {
+            return Ok(());
+        }
+        if !crate::linux_service::is_linux_prelogin_service_mode()
+            && try_portal_ydo_sequence_with_unwind(ydo_keys)
+        {
+            return Ok(());
+        }
+        if try_helper_combo() {
             return Ok(());
         }
         if command_exists("ydotool") && !ydo_keys.is_empty() {
@@ -5520,6 +6001,9 @@ fn inject_combo_with_fallback(
             return Ok(());
         }
         if try_uinput() {
+            return Ok(());
+        }
+        if try_helper_combo() {
             return Ok(());
         }
         if has_x11_env()
@@ -5661,19 +6145,37 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        match parsed {
+        if !cfg!(test)
+            && !crate::linux_service::is_linux_prelogin_service_mode()
+            && ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+            && crate::linux::helper_ipc::is_helper_connected_or_available()
+            && let Ok(msg) = crate::linux::helper_ipc::helper_send_key_combo(combo)
+        {
+            return Ok(msg);
+        }
+        let _combo_guard = ActiveKeyComboGuard::push(combo);
+        let res = match parsed {
             ParsedKeyAction::SystemMacro(macro_name) => match macro_name {
                 "lock_screen" => {
                     if cfg!(test) {
                         return Ok("locked Linux session".into());
                     }
-                    if run_command_stdout_bounded(
-                        "loginctl",
-                        &["lock-session"],
-                        Duration::from_millis(900),
-                        1024,
-                    )
-                    .is_some()
+                    let locked_specific = non_empty_env("XDG_SESSION_ID").is_some()
+                        && run_command_stdout_bounded(
+                            "loginctl",
+                            &["lock-session"],
+                            Duration::from_millis(900),
+                            1024,
+                        )
+                        .is_some();
+                    if locked_specific
+                        || run_command_stdout_bounded(
+                            "loginctl",
+                            &["lock-sessions"],
+                            Duration::from_millis(900),
+                            1024,
+                        )
+                        .is_some()
                         || spawn_fire_and_forget("xdg-screensaver", &["lock"])
                     {
                         return Ok("locked Linux session".into());
@@ -5687,9 +6189,49 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                     Ok("sent Super+L lock shortcut".into())
                 }
                 "wake_screen" => {
-                    if !cfg!(test) && has_x11_env() && command_exists("xset") {
-                        let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
-                        let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                    if !cfg!(test) {
+                        if has_x11_env() && command_exists("xset") {
+                            let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
+                            let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                        }
+                        if is_wayland_session() || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire) {
+                            let mon = list_monitors()
+                                .into_iter()
+                                .next()
+                                .unwrap_or(DesktopMonitorInfo {
+                                    id: "display-0".into(),
+                                    name: "Primary".into(),
+                                    width: 1920,
+                                    height: 1080,
+                                    origin_x: 0,
+                                    origin_y: 0,
+                                    refresh_rate: 60,
+                                    is_primary: true,
+                                    is_virtual: false,
+                                    native_id: 1,
+                                });
+                            let mut tmp_state = DesktopInputState::default();
+                            let _ = dispatch_input(
+                                &mon,
+                                &mut tmp_state,
+                                &KrpInputPacket::PointerMouse {
+                                    relative: true,
+                                    buttons: 0,
+                                    x_or_dx: 1,
+                                    y_or_dy: 0,
+                                },
+                            );
+                            let _ = dispatch_input(
+                                &mon,
+                                &mut tmp_state,
+                                &KrpInputPacket::PointerMouse {
+                                    relative: true,
+                                    buttons: 0,
+                                    x_or_dx: -1,
+                                    y_or_dy: 0,
+                                },
+                            );
+                        }
                     }
                     Ok("woke Linux display".into())
                 }
@@ -5985,7 +6527,16 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 usb_hid_usage,
                 canonical,
             } => inject_linux_hid_chord(modifiers, usb_hid_usage, &canonical),
+        };
+        if res.is_err()
+            && !cfg!(test)
+            && !crate::linux_service::is_linux_prelogin_service_mode()
+            && crate::linux::helper_ipc::is_helper_connected_or_available()
+            && let Ok(msg) = crate::linux::helper_ipc::helper_send_key_combo(combo)
+        {
+            return Ok(msg);
         }
+        res
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -6011,7 +6562,7 @@ pub fn get_clipboard() -> Result<String, String> {
         let candidates: &[(&str, &[&str])] = if has_wayland_env() {
             &[
                 ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
-                ("wl-paste", &["--no-newline"]),
+                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
                 ("xclip", &["-selection", "clipboard", "-o"]),
                 ("xsel", &["--clipboard", "--output"]),
             ]
@@ -6019,7 +6570,8 @@ pub fn get_clipboard() -> Result<String, String> {
             &[
                 ("xclip", &["-selection", "clipboard", "-o"]),
                 ("xsel", &["--clipboard", "--output"]),
-                ("wl-paste", &["--no-newline"]),
+                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
+                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
             ]
         };
         const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
@@ -6243,6 +6795,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                         seq,
                         updated_at_ms,
                         age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
                     });
                 }
             }
@@ -6261,9 +6815,27 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 })
             }
             Ok(_) => {
+                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                    let sha = super::sha256_hex_bytes(&png_bytes);
+                    let fp = format!("image:{sha}");
+                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                    let age_ms = super::clipboard_age_ms(updated_at_ms);
+                    return Ok(super::LocalClipboardBundle {
+                        kind: "image".into(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                        image_sha256: Some(sha),
+                    });
+                }
                 let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
@@ -6273,9 +6845,27 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 })
             }
             Err(_) if has_tool => {
+                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                    let sha = super::sha256_hex_bytes(&png_bytes);
+                    let fp = format!("image:{sha}");
+                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                    let age_ms = super::clipboard_age_ms(updated_at_ms);
+                    return Ok(super::LocalClipboardBundle {
+                        kind: "image".into(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                        image_sha256: Some(sha),
+                    });
+                }
                 let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
@@ -6285,6 +6875,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 })
             }
             Err(e) => Err(e),
@@ -6364,6 +6956,93 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
     {
         let _ = paths;
         Err("CAPABILITY_UNSUPPORTED: file clipboard is unsupported on this platform".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
+    let probes: &[(&str, &[&str], &str, &[&str])] = if has_wayland_env() {
+        &[
+            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
+            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
+        ]
+    };
+    for &(list_bin, list_args, read_bin, read_args) in probes {
+        if !command_exists(list_bin) {
+            continue;
+        }
+        let Some(types_raw) =
+            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(450), 64 * 1024)
+        else {
+            continue;
+        };
+        let types_str = String::from_utf8_lossy(&types_raw);
+        if !types_str.lines().any(|line| line.trim().eq_ignore_ascii_case("image/png")) {
+            continue;
+        }
+        if let Some(png_bytes) = run_command_stdout_strict_max(
+            read_bin,
+            read_args,
+            Duration::from_millis(900),
+            kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+        ) && super::is_valid_png_bytes(&png_bytes)
+        {
+            return Some(png_bytes);
+        }
+    }
+    None
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_image(png_bytes);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+        }
+        if !super::is_valid_png_bytes(png_bytes) {
+            return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
+        }
+        let candidates: [(&str, &[&str]); 2] = if has_wayland_env() {
+            [
+                ("wl-copy", &["--type", "image/png"]),
+                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+            ]
+        } else {
+            [
+                ("xclip", &["-selection", "clipboard", "-t", "image/png", "-i"]),
+                ("wl-copy", &["--type", "image/png"]),
+            ]
+        };
+        for (bin, args) in candidates {
+            if !command_exists(bin) {
+                continue;
+            }
+            if run_command_stdin_detached_safe(
+                bin,
+                args,
+                png_bytes,
+                Duration::from_millis(900),
+            ) {
+                let fp = format!("image:{}", super::sha256_hex_bytes(png_bytes));
+                return Ok(bump_or_read_linux_clip_seq(&fp, true).0);
+            }
+        }
+        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip (X11) to stage Linux image clipboard".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = png_bytes;
+        Err("CAPABILITY_UNSUPPORTED: image clipboard is unsupported on this platform".into())
     }
 }
 
@@ -7092,10 +7771,212 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+static LINUX_SESSION_LOCKED_CACHE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_LOCK_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_LOCK_WATCHER_HEALTHY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+async fn next_zbus_stream_item<S>(stream: &mut S) -> Option<S::Item>
+where
+    S: zbus::export::futures_core::Stream + Unpin,
+{
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_screensaver_bus() -> bool {
+    let Ok(conn) = zbus::Connection::session().await else {
+        return false;
+    };
+    let mut subscribed = false;
+    for (dest, path, iface) in [
+        (
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ),
+        (
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ),
+        (
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ),
+    ] {
+        let Ok(builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+            .destination(dest)
+            .and_then(|b| b.path(path))
+            .and_then(|b| b.interface(iface))
+        else {
+            continue;
+        };
+        let Ok(proxy) = builder
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+        else {
+            continue;
+        };
+        if let Ok(reply) = proxy.call_method("GetActive", &()).await
+            && let Ok(active) = reply.body().deserialize::<bool>()
+        {
+            LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+            subscribed = true;
+        }
+        if let Ok(mut sigs) = proxy.receive_signal("ActiveChanged").await {
+            subscribed = true;
+            LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
+            tokio::spawn(async move {
+                let _proxy_keep = proxy;
+                while let Some(msg) = next_zbus_stream_item(&mut sigs).await {
+                    if let Ok(active) = msg.body().deserialize::<bool>() {
+                        LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+                    }
+                }
+            });
+            break;
+        }
+    }
+    subscribed
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_login1_session_lock() -> bool {
+    let Ok(conn) = zbus::Connection::system().await else {
+        return false;
+    };
+    let mgr = match zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+        .destination("org.freedesktop.login1")
+        .and_then(|b| b.path("/org/freedesktop/login1"))
+        .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
+    {
+        Ok(b) => match b
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+        {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+
+    let sid = non_empty_env("XDG_SESSION_ID").unwrap_or_else(|| "auto".to_owned());
+    let sess_path: zbus::zvariant::OwnedObjectPath = match mgr.call_method("GetSession", &(sid.as_str(),)).await {
+        Ok(m) => match m.body().deserialize() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+        Err(_) => {
+            let Ok(m) = mgr.call_method("GetSession", &("auto",)).await else {
+                return false;
+            };
+            let Ok(p) = m.body().deserialize() else {
+                return false;
+            };
+            p
+        }
+    };
+
+    let Ok(sess_builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+        .destination("org.freedesktop.login1")
+        .and_then(|b| b.path(sess_path))
+        .and_then(|b| b.interface("org.freedesktop.login1.Session"))
+    else {
+        return false;
+    };
+    let Ok(sess_proxy) = sess_builder
+        .cache_properties(zbus::proxy::CacheProperties::Yes)
+        .build()
+        .await
+    else {
+        return false;
+    };
+    if let Ok(hint) = sess_proxy.get_property::<bool>("LockedHint").await {
+        LINUX_SESSION_LOCKED_CACHE.store(hint, Ordering::Release);
+    }
+    let Ok(mut lock_sig) = sess_proxy.receive_signal("Lock").await else {
+        return false;
+    };
+    let Ok(mut unlock_sig) = sess_proxy.receive_signal("Unlock").await else {
+        return false;
+    };
+    let mut hint_stream = sess_proxy.receive_property_changed::<bool>("LockedHint").await;
+    LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
+
+    tokio::spawn(async move {
+        let _keep = (conn, mgr, sess_proxy);
+        loop {
+            tokio::select! {
+                msg = next_zbus_stream_item(&mut lock_sig) => {
+                    if msg.is_none() { break; }
+                    LINUX_SESSION_LOCKED_CACHE.store(true, Ordering::Release);
+                }
+                msg = next_zbus_stream_item(&mut unlock_sig) => {
+                    if msg.is_none() { break; }
+                    LINUX_SESSION_LOCKED_CACHE.store(false, Ordering::Release);
+                }
+                prop = next_zbus_stream_item(&mut hint_stream) => {
+                    let Some(p) = prop else { break; };
+                    if let Ok(v) = p.get().await {
+                        LINUX_SESSION_LOCKED_CACHE.store(v, Ordering::Release);
+                    }
+                }
+            }
+        }
+        LINUX_LOCK_WATCHER_HEALTHY.store(false, Ordering::Release);
+    });
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_lockscreen_watcher() {
+    if cfg!(test) || crate::linux_service::is_linux_prelogin_service_mode() || !has_gui_session() {
+        return;
+    }
+    if LINUX_LOCK_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-linux-lock-watch".into())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                for attempt in 0..3 {
+                    let s1 = watch_screensaver_bus().await;
+                    let s2 = watch_login1_session_lock().await;
+                    if s1 || s2 {
+                        LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            });
+        });
+}
+
 pub fn query_session_lock_state() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
         let logged_in = has_gui_session() || non_empty_env("XDG_SESSION_ID").is_some();
+        ensure_linux_lockscreen_watcher();
+        if LINUX_LOCK_WATCHER_HEALTHY.load(Ordering::Acquire) {
+            return (logged_in, LINUX_SESSION_LOCKED_CACHE.load(Ordering::Acquire));
+        }
         if let Some(out) = run_command_stdout_bounded(
             "loginctl",
             &["show-session", "auto", "-p", "LockedHint", "--value"],
@@ -7103,6 +7984,7 @@ pub fn query_session_lock_state() -> (bool, bool) {
             4096,
         ) && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
         {
+            LINUX_SESSION_LOCKED_CACHE.store(locked, Ordering::Release);
             return (true, locked);
         }
         if let Some(sid) = non_empty_env("XDG_SESSION_ID")
@@ -7114,6 +7996,7 @@ pub fn query_session_lock_state() -> (bool, bool) {
             )
             && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
         {
+            LINUX_SESSION_LOCKED_CACHE.store(locked, Ordering::Release);
             return (true, locked);
         }
         (logged_in, false)
@@ -7382,6 +8265,7 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             Some(CursorShapeKind::EwResize)
         );
         assert_eq!(classify_xfixes_cursor_name("watch"), Some(CursorShapeKind::Wait));
+        assert_eq!(classify_xfixes_cursor_name("progress"), Some(CursorShapeKind::Progress));
         assert_eq!(classify_xfixes_cursor_name("crosshair"), Some(CursorShapeKind::Crosshair));
 
         assert_eq!(parse_loginctl_locked_hint("yes\n"), Some(true));
@@ -7500,6 +8384,9 @@ DP-2 disconnected (normal left inverted right x axis y axis)
 
         // Hint surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok`
         assert!(format_linux_permission_hint(true, true, true, true, true).is_none());
+        let wayland_screen_missing =
+            format_linux_permission_hint(true, true, false, false, true).expect("missing wayland screen hint");
+        assert!(wayland_screen_missing.contains("xdg-desktop-portal"));
         let wayland_missing =
             format_linux_permission_hint(true, true, false, true, false).expect("missing input hint");
         assert!(wayland_missing.contains("sudo usermod -aG input $USER"));

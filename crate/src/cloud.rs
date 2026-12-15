@@ -5966,9 +5966,6 @@ async fn connect_via_relay_paths_probe_unboxed(
                         {
                             Ok(()) => (url, self_user_id.map(str::to_owned)),
                             Err(sig_err) => {
-                                if is_terminal_host_auth_error(&sig_err) {
-                                    return Err(sig_err);
-                                }
                                 if let Some(peer_room) =
                                     lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
                                         .filter(|r| !r.is_empty())
@@ -5977,7 +5974,14 @@ async fn connect_via_relay_paths_probe_unboxed(
                                         "{}/v1/relay/{peer_room}",
                                         sh.ws_url.trim_end_matches('/')
                                     );
-                                    (fb_url, self_user_id.map(str::to_owned))
+                                    let fb_uid = self_user_id
+                                        .map(str::to_owned)
+                                        .or_else(|| {
+                                            Some(private_node_scope_id(sh.access_token.as_deref()))
+                                        });
+                                    (fb_url, fb_uid)
+                                } else if is_terminal_host_auth_error(&sig_err) {
+                                    return Err(sig_err);
                                 } else {
                                     return Err(format!(
                                         "self-hosted signal bridge failed ({sig_err}); skipping empty ephemeral room"
@@ -7816,7 +7820,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
     let direct_p2p_fut = async move {
         let mut tried: HashSet<String> = HashSet::new();
         let mut set = tokio::task::JoinSet::new();
-        let mut best_auth_err: Option<String> = None;
+        let mut best_auth_err: Option<(String, bool)> = None;
         let (prflx_tx, mut prflx_rx) =
             tokio::sync::mpsc::unbounded_channel::<std::net::SocketAddr>();
         let mut latched_prflx_addr: Option<String> = None;
@@ -7842,13 +7846,15 @@ async fn smart_connect_mesh_node_internal_unboxed(
                            track_lan_tcp: Option<(
                                Arc<std::sync::atomic::AtomicUsize>,
                                Arc<tokio::sync::Notify>,
-                           )>| {
+                           )>,
+                           identity_verified: bool| {
             let cname = dname_for_p2p.clone();
             let cos = os_for_p2p.clone();
             let pin_c = pin_for_p2p.clone();
             let tok_c = tok_for_p2p.clone();
             let uid_c = uid_for_p2p.clone();
             let pin_gate_c = explicit_pin_gate.clone();
+            let target_for_probe = target_for_p2p.clone();
             let is_udp_addr = addr.starts_with("udp://");
             let stripped = addr.strip_prefix("udp://").unwrap_or(addr.as_str());
             let (is_same_subnet_v4, is_routed_private_v4) = stripped
@@ -7902,10 +7908,15 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     inherited_auto_reconnect,
                     gated,
                 );
-                match inherited_attempt_id {
-                    Some(att_id) => crate::client::with_connect_attempt_id(att_id, auto_scoped).await,
-                    None => auto_scoped.await,
-                }
+                let id_scoped = crate::client::with_direct_identity_verified(
+                    identity_verified,
+                    with_expected_target_host_id(target_for_probe, auto_scoped),
+                );
+                let res = match inherited_attempt_id {
+                    Some(att_id) => crate::client::with_connect_attempt_id(att_id, id_scoped).await,
+                    None => id_scoped.await,
+                };
+                (identity_verified, res)
             });
         };
 
@@ -7937,6 +7948,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         Arc::clone(&lan_tcp_inflight),
                         Arc::clone(&lan_tcp_done_notify),
                     )),
+                    false,
                 );
             }
         }
@@ -7944,7 +7956,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         if lan_udp_launched {
             for addr in &lan_udp_candidates {
                 if tried.insert(addr.clone()) {
-                    spawn_probe(&mut set, addr.clone(), None);
+                    spawn_probe(&mut set, addr.clone(), None, false);
                 }
             }
         }
@@ -7975,7 +7987,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         if wan_launched {
             for addr in &wan_direct {
                 if tried.insert(addr.clone()) {
-                    spawn_probe(&mut set, addr.clone(), None);
+                    spawn_probe(&mut set, addr.clone(), None, false);
                 }
             }
         }
@@ -9014,7 +9026,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 lan_udp_launched = true;
                 for addr in &lan_udp_candidates {
                     if tried.insert(addr.clone()) {
-                        spawn_probe(&mut set, addr.clone(), None);
+                        spawn_probe(&mut set, addr.clone(), None, false);
                     }
                 }
             }
@@ -9022,7 +9034,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 wan_launched = true;
                 for addr in &wan_direct {
                     if tried.insert(addr.clone()) {
-                        spawn_probe(&mut set, addr.clone(), None);
+                        spawn_probe(&mut set, addr.clone(), None, false);
                     }
                 }
                 if want_wan_punch {
@@ -9035,8 +9047,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 && wan_launched
                 && set.is_empty()
             {
-                return Err::<(ProbeStageAbortGuard, TransportPathKind), String>(
-                    best_auth_err.unwrap_or_else(|| "direct P2P unreachable".into()),
+                return Err::<(ProbeStageAbortGuard, TransportPathKind), (String, bool)>(
+                    best_auth_err.unwrap_or_else(|| ("direct P2P unreachable".into(), false)),
                 );
             }
             tokio::select! {
@@ -9044,7 +9056,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     lan_udp_launched = true;
                     for addr in &lan_udp_candidates {
                         if tried.insert(addr.clone()) {
-                            spawn_probe(&mut set, addr.clone(), None);
+                            spawn_probe(&mut set, addr.clone(), None, false);
                         }
                     }
                 }
@@ -9053,7 +9065,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         lan_udp_launched = true;
                         for addr in &lan_udp_candidates {
                             if tried.insert(addr.clone()) {
-                                spawn_probe(&mut set, addr.clone(), None);
+                                spawn_probe(&mut set, addr.clone(), None, false);
                             }
                         }
                     }
@@ -9062,7 +9074,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     wan_launched = true;
                     for addr in &wan_direct {
                         if tried.insert(addr.clone()) {
-                            spawn_probe(&mut set, addr.clone(), None);
+                            spawn_probe(&mut set, addr.clone(), None, false);
                         }
                     }
                     if want_wan_punch {
@@ -9077,7 +9089,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     {
                         let mut spawned_live_lan = false;
                         if tried.insert(live_lan_addr.clone()) {
-                            spawn_probe(&mut set, live_lan_addr.clone(), None);
+                            spawn_probe(&mut set, live_lan_addr.clone(), None, true);
                             spawned_live_lan = true;
                         }
                         if enable_udp_punch_flag
@@ -9087,7 +9099,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             let live_udp = format!("udp://{sa}");
                             if lan_udp_launched {
                                 if tried.insert(live_udp.clone()) {
-                                    spawn_probe(&mut set, live_udp, None);
+                                    spawn_probe(&mut set, live_udp, None, true);
                                     spawned_live_lan = true;
                                 }
                             } else if !lan_udp_candidates.contains(&live_udp) {
@@ -9105,7 +9117,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let prflx_cand = format!("udp://{prflx_sa}");
                     latched_prflx_addr = Some(prflx_cand.clone());
                     if tried.insert(prflx_cand.clone()) {
-                        spawn_probe(&mut set, prflx_cand, None);
+                        spawn_probe(&mut set, prflx_cand, None, false);
                     }
                 }
                 (extra, latched_prflx) = &mut punch_fut, if punch_pending => {
@@ -9114,7 +9126,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let prflx_cand = format!("udp://{prflx_sa}");
                         latched_prflx_addr = Some(prflx_cand.clone());
                         if tried.insert(prflx_cand.clone()) {
-                            spawn_probe(&mut set, prflx_cand, None);
+                            spawn_probe(&mut set, prflx_cand, None, false);
                         }
                     }
                     let has_wan_cands = !wan_direct.is_empty()
@@ -9171,12 +9183,12 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let is_freshly_punched_udp = a.starts_with("udp://")
                             && latched_prflx_addr.as_deref() != Some(a.as_str());
                         if tried.insert(a.clone()) || is_freshly_punched_udp {
-                            spawn_probe(&mut set, a, None);
+                            spawn_probe(&mut set, a, None, false);
                         }
                     }
                 }
                 res = set.join_next(), if !set.is_empty() => {
-                    if let Some(Ok(Ok(probe_res))) = res {
+                    if let Some(Ok((probe_verified, Ok(probe_res)))) = res {
                         match probe_res {
                             Ok(stage_guard) => {
                                 if !target_for_p2p.trim().is_empty()
@@ -9189,16 +9201,25 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 drop(set);
                                 return Ok((stage_guard, TransportPathKind::DirectP2p));
                             }
+                            Err(err)
+                                if err.contains("HOST_IDENTITY_MISMATCH")
+                                    || err.contains("host_identity_mismatch") =>
+                            {
+                                continue;
+                            }
                             Err(err) if is_terminal_host_auth_error(&err) => {
                                 let is_cross = err.contains("cross-account")
                                     || err.contains("cross_account");
-                                if !is_cross {
+                                if !is_cross && probe_verified {
                                     set.abort_all();
                                     drop(set);
-                                    return Err(err);
+                                    return Err((err, true));
                                 }
-                                if best_auth_err.is_none() {
-                                    best_auth_err = Some(err);
+                                if best_auth_err
+                                    .as_ref()
+                                    .is_none_or(|(_, def)| !*def && probe_verified)
+                                {
+                                    best_auth_err = Some((err, probe_verified));
                                 }
                             }
                             Err(_) => {}
@@ -9215,7 +9236,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 p2p_diag_guard.emit("direct_p2p", None);
                 return finish_probe_stage_for_mode(stage_guard, kind, direct_only).await;
             }
-            Err(err) => {
+            Err((err, _)) => {
                 p2p_diag_guard.emit("direct_p2p_failed", Some(&err));
                 return Err(err);
             }
@@ -9250,6 +9271,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let mut direct_p2p_fut = Box::pin(direct_p2p_fut);
         let mut head_winner: Option<(ProbeStageAbortGuard, TransportPathKind)> = None;
         let mut p2p_exhausted = false;
+        let mut p2p_unverified_auth_err: Option<String> = None;
         if !head_start.is_zero() {
             let timer = tokio::time::sleep(head_start);
             tokio::pin!(timer);
@@ -9257,11 +9279,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 res = &mut direct_p2p_fut => {
                     match res {
                         Ok(ok) => head_winner = Some(ok),
-                        Err(err) if is_terminal_host_auth_error(&err) => {
+                        Err((err, definitive)) if definitive && is_terminal_host_auth_error(&err) => {
                             p2p_diag_guard.emit("direct_p2p_auth_err", Some(&err));
                             return Err(err);
                         }
-                        Err(err) => {
+                        Err((err, _)) => {
+                            if is_terminal_host_auth_error(&err) {
+                                p2p_unverified_auth_err = Some(err.clone());
+                            }
                             p2p_diag_stats.set_failure(&err);
                             p2p_exhausted = true;
                         }
@@ -9309,6 +9334,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 allow_official_relay_fallback,
             )
             .await
+            .map_err(|err| {
+                if !is_terminal_host_auth_error(&err)
+                    && let Some(prev_auth) = p2p_unverified_auth_err.take()
+                {
+                    return prev_auth;
+                }
+                err
+            })
             .inspect_err(|err| {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Error,
@@ -9358,9 +9391,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             );
                             ok
                         }
-                        Err(p2p_err) => {
+                        Err((p2p_err, definitive)) => {
                             p2p_diag_guard.emit("relay_after_p2p_err", Some(&p2p_err));
-                            if is_terminal_host_auth_error(&p2p_err) {
+                            if definitive && is_terminal_host_auth_error(&p2p_err) {
                                 return Err(p2p_err);
                             }
                             if same_lan_subnet {
@@ -9373,16 +9406,26 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     ),
                                 );
                             }
-                            relay_fut.await.inspect_err(|relay_err| {
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Error,
-                                    "net.connect",
-                                    &format!(
-                                        "smart_connect failed for target={} (p2p={p2p_err}): {relay_err}",
-                                        node.device_id
-                                    ),
-                                );
-                            })?
+                            relay_fut
+                                .await
+                                .map_err(|relay_err| {
+                                    if !is_terminal_host_auth_error(&relay_err)
+                                        && is_terminal_host_auth_error(&p2p_err)
+                                    {
+                                        return p2p_err.clone();
+                                    }
+                                    relay_err
+                                })
+                                .inspect_err(|relay_err| {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Error,
+                                        "net.connect",
+                                        &format!(
+                                            "smart_connect failed for target={} (p2p={p2p_err}): {relay_err}",
+                                            node.device_id
+                                        ),
+                                    );
+                                })?
                         }
                     }
                 }
@@ -9449,7 +9492,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                     p2p_diag_guard.emit("direct_p2p_after_relay_err", None);
                                     ok
                                 }
-                                Err(p2p_err) => {
+                                Err((p2p_err, _)) => {
                                     p2p_diag_guard.emit("failed", Some(&p2p_err));
                                     if is_terminal_host_auth_error(&p2p_err) {
                                         return Err(p2p_err);
@@ -11604,6 +11647,152 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(pkts.lock().unwrap().len(), 2);
         client.disconnect();
+        let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn smart_connect_skips_colliding_wrong_host_in_lan_addrs_without_false_pin_error() {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use kuku_proto::{RemoteTargetSummary, TargetCapabilities};
+        struct PinHost {
+            id: &'static str,
+            pin: &'static str,
+            verify_calls: Arc<AtomicUsize>,
+        }
+        impl RemoteHostBackend for PinHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.id.into(), format!("Host {}", self.id), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some(self.pin)
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                self.verify_calls.fetch_add(1, Ordering::SeqCst);
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, self.pin))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_kukuvm_instance(false, 60),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Ok("d".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> { Some(1) }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
+            fn dispatch_input(&self, _: &str, _: kuku_proto::KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        let wrong_calls = Arc::new(AtomicUsize::new(0));
+        let real_calls = Arc::new(AtomicUsize::new(0));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let wrong_port = crate::server::spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::new(PinHost {
+                id: "h-wrong-collision",
+                pin: "OtherPin#11",
+                verify_calls: Arc::clone(&wrong_calls),
+            }),
+            shut_rx.clone(),
+        )
+        .unwrap();
+        let real_port = crate::server::spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::new(PinHost {
+                id: "h-real-target",
+                pin: "RealPin#99",
+                verify_calls: Arc::clone(&real_calls),
+            }),
+            shut_rx,
+        )
+        .unwrap();
+
+        // 1. Direct dial carrying expected_target_host_id must reject wrong host BEFORE PIN verification
+        let mismatch_err = match with_expected_target_host_id(
+            "h-real-target",
+            crate::client::KrpRemoteClient::connect_with_account(
+                &format!("127.0.0.1:{wrong_port}"),
+                "Tester",
+                "macos",
+                Some("RealPin#99".into()),
+                None,
+                None,
+            ),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected HOST_IDENTITY_MISMATCH against colliding wrong host"),
+        };
+        assert!(
+            mismatch_err.contains("HOST_IDENTITY_MISMATCH"),
+            "expected HOST_IDENTITY_MISMATCH, got: {mismatch_err}"
+        );
+        assert_eq!(
+            wrong_calls.load(Ordering::SeqCst),
+            0,
+            "mismatched expected_host_id must not verify PIN or consume brute-force strikes"
+        );
+
+        // 2. smart_connect_mesh_node with colliding wrong IP ahead of real IP succeeds cleanly!
+        let node = MeshNodeSummary {
+            device_id: "h-real-target".into(),
+            user_id: "u-host".into(),
+            display_name: "Real Target".into(),
+            os_platform: "windows".into(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: None,
+            online: true,
+            krp_port: real_port,
+            lan_addrs: vec![
+                format!("127.0.0.1:{wrong_port}"),
+                format!("127.0.0.1:{real_port}"),
+            ],
+            wan_addrs: vec![],
+            wol_enabled: false,
+            wol_macs: vec![],
+            wol_broadcast_addrs: vec![],
+            requires_pin: true,
+            targets: vec![],
+            last_seen_ms: 0,
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        let (cli, kind) = smart_connect_mesh_node(
+            None,
+            None,
+            Some("u-ctrl"),
+            "ctrl-collision-test",
+            "Tester",
+            "macos",
+            &node,
+            Some("RealPin#99".into()),
+            None,
+            None,
+        )
+        .await
+        .expect("smart_connect_mesh_node must skip colliding wrong host and connect to real host");
+        assert_eq!(kind, TransportPathKind::DirectP2p);
+        assert_eq!(cli.host_id, "h-real-target");
+        assert!(real_calls.load(Ordering::SeqCst) >= 1);
+        cli.disconnect();
         let _ = shut_tx.send(true);
     }
 

@@ -1,0 +1,878 @@
+//! Linux Root Pre-Login & Lockscreen Systemd Service (`kuku-remote.service`).
+//!
+//! Mirrors `win_service.rs` / `autostart.rs` (`MacosPreloginStatus`) so Linux hosts can accept
+//! remote connections at SDDM/GDM/LightDM/greetd login screens and lockscreens via DRM/KMS +
+//! `/dev/uinput`, and cleanly yield KRP Host ownership to the unprivileged user GUI upon login.
+
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+use crate::desktop_host::{DesktopInputState, DesktopMonitorInfo};
+
+pub const LINUX_SERVICE_NAME: &str = "kuku-remote.service";
+pub const LINUX_SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/kuku-remote.service";
+pub const LINUX_SYSTEM_HOST_DATA_DIR: &str = "/var/lib/kuku-remote/SystemHost";
+pub const LINUX_HELPER_RUN_DIR: &str = "/run/kuku-remote";
+pub const LINUX_HELPER_SOCK_PATH: &str = "/run/kuku-remote/helper.sock";
+pub const SOURCE_USER_DIR_FILE: &str = "source_user_data_dir.txt";
+pub const OWNER_UID_FILE: &str = "owner_uid.txt";
+
+static LINUX_PRELOGIN_SERVICE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_linux_prelogin_service_mode() {
+    LINUX_PRELOGIN_SERVICE_MODE.store(true, Ordering::Release);
+}
+
+pub fn is_linux_prelogin_service_mode() -> bool {
+    LINUX_PRELOGIN_SERVICE_MODE.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinuxPreloginStatus {
+    pub supported: bool,
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub helper_connected: bool,
+    pub drm_capable: bool,
+    pub active_crtc_count: u32,
+    pub uinput_ready: bool,
+    pub active_display_manager: Option<String>,
+    pub nvidia_modeset_ok: bool,
+    pub prefer_drm_capture: bool,
+    #[serde(default)]
+    pub is_appimage: bool,
+    pub detail: Option<String>,
+}
+
+/// Formats the hardened systemd unit file for `kuku-remote.service`.
+pub fn format_linux_systemd_unit(exe_path: &str) -> String {
+    let escaped = exe_path.replace('"', "\\\"");
+    format!(
+        "[Unit]\n\
+Description=KuKu Remote Pre-Login DRM/KMS & Lockscreen Host Service\n\
+After=network-online.target systemd-logind.service display-manager.service\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+User=root\n\
+Environment=\"KUKU_REMOTE_DATA_DIR={LINUX_SYSTEM_HOST_DATA_DIR}\"\n\
+ExecStart=\"{escaped}\" --linux-prelogin-service\n\
+Restart=always\n\
+RestartSec=2\n\
+UMask=0077\n\
+OOMScoreAdjust=-500\n\
+RuntimeDirectory=kuku-remote\n\
+RuntimeDirectoryMode=0755\n\
+StateDirectory=kuku-remote\n\
+StateDirectoryMode=0700\n\
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_SETUID CAP_SETGID\n\
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_SETUID CAP_SETGID\n\
+NoNewPrivileges=yes\n\
+PrivateTmp=yes\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n"
+    )
+}
+
+/// Extracts the active display manager name (`sddm`, `gdm`, `lightdm`, `greetd`, etc.) from a
+/// systemd `display-manager.service` symlink target path.
+pub fn parse_display_manager_from_target(target_path: &str) -> Option<String> {
+    let file = Path::new(target_path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())?;
+    let stem = file.strip_suffix(".service").unwrap_or(file).trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_ascii_lowercase())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_linux_display_manager() -> Option<String> {
+    let dm_link = Path::new("/etc/systemd/system/display-manager.service");
+    if let Ok(target) = fs::read_link(dm_link) {
+        return parse_display_manager_from_target(&target.to_string_lossy());
+    }
+    for cand in ["sddm", "gdm", "gdm3", "lightdm", "greetd", "lxdm"] {
+        let p = format!("/usr/lib/systemd/system/{cand}.service");
+        let p2 = format!("/lib/systemd/system/{cand}.service");
+        if Path::new(&p).exists() || Path::new(&p2).exists() {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_linux_display_manager() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_persistent_linux_exe_path() -> Result<String, String> {
+    if let Ok(appimage) = std::env::var("APPIMAGE") {
+        let trimmed = appimage.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("unable to locate executable: {e}"))?;
+    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+    let raw = resolved.to_string_lossy().into_owned();
+    if raw.starts_with("/tmp/.mount_") {
+        return Err(
+            "AppImage is mounted ephemerally; set $APPIMAGE or move the binary to a persistent path before installing the systemd service."
+                .to_owned(),
+        );
+    }
+    Ok(raw)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::create_dir_all(dst_dir);
+    for fname in [
+        "cloud_session.json",
+        "account.json",
+        "host_ed25519.key",
+        "host_security.json",
+        ".host_pin_master.key",
+        "device-id.txt",
+        "network_proxy.json",
+        "mcp_policy.json",
+        "host_policy.json",
+        "trusted_devices.json",
+        "device_acl.json",
+        "portable_mode.json",
+    ] {
+        let src = src_dir.join(fname);
+        if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+            let dst = dst_dir.join(fname);
+            if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = fs::remove_file(&dst);
+            }
+            if fs::copy(&src, &dst).is_ok() {
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    if !fs::symlink_metadata(src_dir.join("cloud_session.json"))
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(dst_dir.join("cloud_session.json"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn command_exists(bin: &str) -> bool {
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|d| d.join(bin).is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn run_root_shell_script(script_body: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stage = std::env::temp_dir().join(format!(
+        "kuku-linux-svc-{}-{}.sh",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&stage, script_body).map_err(|e| format!("failed to write setup script: {e}"))?;
+    let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o700));
+
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let res = if is_root {
+        std::process::Command::new("/bin/sh").arg(&stage).output()
+    } else if command_exists("pkexec") {
+        std::process::Command::new("pkexec")
+            .args(["/bin/sh", &stage.to_string_lossy()])
+            .output()
+    } else {
+        let _ = fs::remove_file(&stage);
+        return Err(
+            "Polkit (`pkexec`) is unavailable in this environment. Install via `sudo` from terminal."
+                .to_owned(),
+        );
+    };
+
+    let _ = fs::remove_file(&stage);
+    let out = res.map_err(|e| format!("failed to invoke privileged installer: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("privileged installer exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn systemctl_is_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", LINUX_SERVICE_NAME])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn get_linux_prelogin_status() -> LinuxPreloginStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let installed = Path::new(LINUX_SYSTEMD_UNIT_PATH).is_file();
+        let running = installed && systemctl_is_active();
+        let helper_connected =
+            is_linux_prelogin_service_mode() || super::linux::helper_ipc::is_helper_connected_or_available();
+        let probe = if is_linux_prelogin_service_mode() {
+            super::linux::drm_capture::probe_drm_kms_status()
+        } else if helper_connected {
+            super::linux::helper_ipc::helper_list_drm_monitors()
+                .map(|r| r.probe)
+                .unwrap_or_else(super::linux::drm_capture::probe_drm_kms_status)
+        } else {
+            super::linux::drm_capture::probe_drm_kms_status()
+        };
+        let uinput_ready = crate::desktop_host::platform::probe_uinput_writable_public()
+            || helper_connected;
+        let dm = detect_linux_display_manager();
+        let prefer_drm = crate::desktop_host::is_linux_prefer_drm_capture();
+        let mut detail_parts = Vec::new();
+        if probe.nvidia_detected && !probe.nvidia_modeset_ok {
+            detail_parts.push(
+                "NVIDIA GPU detected without nvidia-drm.modeset=1; DRM/KMS pre-login capture requires kernel param nvidia-drm.modeset=1."
+                    .to_owned(),
+            );
+        }
+        if probe.active_crtcs == 0 {
+            detail_parts.push("No active DRM/KMS CRTC display scanouts detected.".to_owned());
+        }
+        let is_appimage = std::env::var_os("APPIMAGE").is_some();
+        LinuxPreloginStatus {
+            supported: !kuku_remote::portable::is_portable_mode()
+                && command_exists("systemctl"),
+            service_installed: installed,
+            service_running: running,
+            helper_connected,
+            drm_capable: probe.cards_found > 0 && probe.active_crtcs > 0,
+            active_crtc_count: probe.active_crtcs,
+            uinput_ready,
+            active_display_manager: dm,
+            nvidia_modeset_ok: probe.nvidia_modeset_ok,
+            prefer_drm_capture: prefer_drm,
+            is_appimage,
+            detail: if detail_parts.is_empty() {
+                None
+            } else {
+                Some(detail_parts.join(" "))
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LinuxPreloginStatus {
+            supported: false,
+            service_installed: false,
+            service_running: false,
+            helper_connected: false,
+            drm_capable: false,
+            active_crtc_count: 0,
+            uinput_ready: false,
+            active_display_manager: None,
+            nvidia_modeset_ok: true,
+            prefer_drm_capture: false,
+            is_appimage: false,
+            detail: None,
+        }
+    }
+}
+
+pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPreloginStatus, String> {
+    if kuku_remote::portable::is_portable_mode() {
+        return Err("便携模式下禁止安装宿主机系统服务".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("APPIMAGE").is_some() {
+            return Err(
+                "AppImage 运行时路径不固定，请改用 .deb 或系统包管理器安装后再启用开机预登录系统服务 (AppImage uses an ephemeral path; install via .deb or system package before enabling the pre-login systemd service)."
+                    .to_owned(),
+            );
+        }
+
+        let exe = resolve_persistent_linux_exe_path()?;
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku-linux-prelogin-stage-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let stage_data = stage_dir.join("SystemHost");
+        fs::create_dir_all(&stage_data)
+            .map_err(|e| format!("failed to create staging dir: {e}"))?;
+        let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
+
+        copy_host_profile_files(user_data_dir, &stage_data);
+        let _ = fs::write(
+            stage_data.join(SOURCE_USER_DIR_FILE),
+            user_data_dir.to_string_lossy().as_bytes(),
+        );
+        let owner_uid: u32 = std::env::var("SUDO_UID")
+            .ok()
+            .or_else(|| std::env::var("PKEXEC_UID").ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&uid| uid != 0)
+            .unwrap_or_else(|| unsafe { libc::geteuid() });
+        let _ = fs::write(stage_data.join(OWNER_UID_FILE), owner_uid.to_string().as_bytes());
+
+        // Ensure hosting_remembered + silent_autostart are active in SystemHost
+        let sec_path = stage_data.join("host_security.json");
+        let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = sec_json.as_object_mut() {
+            obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
+            obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
+            obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
+        }
+        if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
+            let _ = fs::write(&sec_path, serialized);
+        }
+
+        let stage_unit = stage_dir.join(LINUX_SERVICE_NAME);
+        fs::write(&stage_unit, format_linux_systemd_unit(&exe))
+            .map_err(|e| format!("failed to stage systemd unit: {e}"))?;
+
+        let q_stage_data = shell_single_quote(&stage_data.to_string_lossy());
+        let q_sys_dir = shell_single_quote(LINUX_SYSTEM_HOST_DATA_DIR);
+        let q_stage_unit = shell_single_quote(&stage_unit.to_string_lossy());
+        let q_dest_unit = shell_single_quote(LINUX_SYSTEMD_UNIT_PATH);
+        let q_svc = shell_single_quote(LINUX_SERVICE_NAME);
+
+        let script = format!(
+            "#!/bin/sh\nset -eu\n\
+             mkdir -p {q_sys_dir}\n\
+             cp -f {q_stage_data}/* {q_sys_dir}/ 2>/dev/null || true\n\
+             if [ -f {q_stage_data}/.host_pin_master.key ]; then cp -f {q_stage_data}/.host_pin_master.key {q_sys_dir}/; fi\n\
+             chown -R root:root {q_sys_dir}\n\
+             chmod 700 /var/lib/kuku-remote {q_sys_dir}\n\
+             find {q_sys_dir} -maxdepth 1 -type f -exec chmod 600 {{}} +\n\
+             cp -f {q_stage_unit} {q_dest_unit}\n\
+             chown root:root {q_dest_unit}\n\
+             chmod 644 {q_dest_unit}\n\
+             systemctl daemon-reload\n\
+             systemctl enable --now {q_svc}\n"
+        );
+        let res = run_root_shell_script(&script);
+        let _ = fs::remove_dir_all(&stage_dir);
+        res?;
+        ensure_linux_prelogin_yield_keeper();
+        Ok(get_linux_prelogin_status())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = user_data_dir;
+        Err("Linux pre-login service is only supported on Linux".to_owned())
+    }
+}
+
+pub fn uninstall_linux_prelogin_service() -> Result<LinuxPreloginStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let q_dest_unit = shell_single_quote(LINUX_SYSTEMD_UNIT_PATH);
+        let q_sys_parent = shell_single_quote("/var/lib/kuku-remote");
+        let q_run_dir = shell_single_quote(LINUX_HELPER_RUN_DIR);
+        let q_svc = shell_single_quote(LINUX_SERVICE_NAME);
+        let script = format!(
+            "#!/bin/sh\n\
+             systemctl disable --now {q_svc} >/dev/null 2>&1 || true\n\
+             rm -f {q_dest_unit}\n\
+             systemctl daemon-reload >/dev/null 2>&1 || true\n\
+             rm -rf {q_sys_parent} {q_run_dir}\n"
+        );
+        run_root_shell_script(&script)?;
+        Ok(get_linux_prelogin_status())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Linux pre-login service is only supported on Linux".to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_prelogin_yield_keeper() {
+    static YIELD_KEEPER_STARTED: AtomicBool = AtomicBool::new(false);
+    if is_linux_prelogin_service_mode() || kuku_remote::portable::is_portable_mode() {
+        return;
+    }
+    if YIELD_KEEPER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-linux-yield-keeper".into())
+        .spawn(|| {
+            let mut yielded_on_conn = false;
+            loop {
+                if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
+                    if !yielded_on_conn {
+                        if super::linux::helper_ipc::helper_yield_prelogin_host() {
+                            yielded_on_conn = true;
+                        }
+                    } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
+                        yielded_on_conn = false;
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(2000));
+                } else {
+                    yielded_on_conn = false;
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+            }
+        });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_linux_prelogin_yield_keeper() {}
+
+#[cfg(target_os = "linux")]
+pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) {
+    ensure_linux_prelogin_yield_keeper();
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) {}
+
+#[cfg(target_os = "linux")]
+fn clear_system_dir_cloud_session_direct(sys_dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !sys_dir.is_dir() {
+        return false;
+    }
+    let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+    let acc_path = sys_dir.join("account.json");
+    let ok = fs::write(&acc_path, b"{\"signed_in\":false}").is_ok();
+    if ok {
+        let _ = fs::set_permissions(&acc_path, fs::Permissions::from_mode(0o600));
+    }
+    ok
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_linux_system_host_cloud_session(user_data_dir: &Path) {
+    let sys_dir = PathBuf::from(LINUX_SYSTEM_HOST_DATA_DIR);
+    if !sys_dir.is_dir() || sys_dir == user_data_dir {
+        return;
+    }
+    if unsafe { libc::geteuid() != 0 } {
+        let _ = super::linux::helper_ipc::helper_clear_system_cloud_session();
+        return;
+    }
+    let src_matches = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE))
+        .ok()
+        .is_some_and(|raw| Path::new(raw.trim()) == user_data_dir);
+    if !src_matches {
+        return;
+    }
+    let _ = clear_system_dir_cloud_session_direct(&sys_dir);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn clear_linux_system_host_cloud_session(_user_data_dir: &Path) {}
+
+#[cfg(target_os = "linux")]
+fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
+    let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
+        return;
+    };
+    let user_dir = PathBuf::from(raw.trim());
+    if user_dir.is_dir() && user_dir != sys_dir {
+        copy_host_profile_files(&user_dir, sys_dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn atomic_copy_to_user_file(from: &Path, to: &Path, owner_uid: u32, owner_gid: u32) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(bytes) = fs::read(from) else {
+        return;
+    };
+    let Some(parent) = to.parent() else {
+        return;
+    };
+    let Some(fname) = to.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)
+    else {
+        return;
+    };
+    if f.write_all(&bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    if owner_uid != 0 {
+        let _ = unsafe {
+            libc::fchown(
+                f.as_raw_fd(),
+                owner_uid as libc::uid_t,
+                owner_gid as libc::gid_t,
+            )
+        };
+    }
+    let _ = f.sync_all();
+    drop(f);
+    if fs::rename(&tmp_path, to).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
+        return;
+    };
+    let user_dir = PathBuf::from(raw.trim());
+    if !user_dir.is_dir() || user_dir == sys_dir {
+        return;
+    }
+    let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
+        return;
+    };
+    let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
+        let _ = clear_system_dir_cloud_session_direct(sys_dir);
+        return;
+    };
+    if user_sess.lease.user_id != sys_sess.lease.user_id {
+        return;
+    }
+    let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let owner_gid: u32 = fs::metadata(&user_dir)
+        .map(|m| m.gid())
+        .unwrap_or(owner_uid);
+    for fname in ["cloud_session.json", "account.json"] {
+        let from = sys_dir.join(fname);
+        if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
+            atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState) {
+    let needs_refresh = state
+        .account
+        .read()
+        .map(|a| !a.signed_in && a.refresh_token.is_some())
+        .unwrap_or(false);
+    if !needs_refresh {
+        return;
+    }
+    let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
+        return;
+    };
+    if persisted.refresh_token.trim().is_empty() {
+        return;
+    }
+    let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
+    if let Ok(res) = client
+        .refresh_session(&persisted.refresh_token, &state.device_id)
+        .await
+    {
+        let updated = kuku_remote::PersistedCloudSession {
+            cloud_base_url: persisted.cloud_base_url.clone(),
+            access_token: res.access_token.clone(),
+            refresh_token: res.refresh_token.clone(),
+            lease: res.lease.clone(),
+        };
+        let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.email = Some(res.lease.email.clone());
+            acc.display_name = Some(res.lease.display_name.clone());
+            acc.cloud_url = Some(persisted.cloud_base_url);
+            acc.device_id = state.device_id.clone();
+            acc.access_token = Some(res.access_token);
+            acc.refresh_token = Some(res.refresh_token);
+            acc.lease = Some(res.lease);
+            acc.policy = res.policy;
+        }
+        sync_cloud_session_back_to_user_dir(&state.data_dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxServiceIpcState {
+    gui_yielded: AtomicBool,
+    active_yield_clients: AtomicUsize,
+    prelogin_hosting_active: Arc<AtomicBool>,
+    last_gui_seen_ms: AtomicU64,
+    disconnected_at_ms: AtomicU64,
+    input_state: Mutex<DesktopInputState>,
+    sys_dir: PathBuf,
+    epoch: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxServiceIpcState {
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
+    fn on_user_gui_yield_request(&self) -> bool {
+        self.active_yield_clients.fetch_add(1, Ordering::AcqRel);
+        self.last_gui_seen_ms
+            .store(self.now_ms(), Ordering::Release);
+        self.disconnected_at_ms.store(0, Ordering::Release);
+        self.gui_yielded.store(true, Ordering::Release);
+
+        // Wait up to 400ms for the pre-login KRP/LAN host loop to finish yielding
+        let start = Instant::now();
+        while self.prelogin_hosting_active.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_millis(400)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn on_user_gui_heartbeat(&self) {
+        self.last_gui_seen_ms
+            .store(self.now_ms(), Ordering::Release);
+    }
+
+    fn on_user_gui_disconnected(&self) {
+        let prev = self
+            .active_yield_clients
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        if prev.unwrap_or(0) <= 1 {
+            self.disconnected_at_ms
+                .store(self.now_ms().max(1), Ordering::Release);
+        }
+    }
+
+    fn on_inject_uinput(
+        &self,
+        monitor: &DesktopMonitorInfo,
+        packet: &kuku_proto::KrpInputPacket,
+        wheel_clicks: (i32, i32),
+    ) -> bool {
+        let Ok(mut st) = self.input_state.lock() else {
+            return false;
+        };
+        crate::desktop_host::platform::inject_via_root_uinput_direct(
+            monitor,
+            &mut st,
+            packet,
+            wheel_clicks,
+        )
+    }
+
+    fn on_send_key_combo(&self, combo: &str) -> Result<String, String> {
+        crate::desktop_host::platform::send_key_combo_root_uinput(combo)
+    }
+
+    fn on_clear_system_cloud_session(&self) -> bool {
+        clear_system_dir_cloud_session_direct(&self.sys_dir)
+    }
+
+    fn on_release_all(&self, held_buttons: u8) -> bool {
+        crate::desktop_host::platform::release_all_root_uinput_direct(held_buttons)
+    }
+}
+
+/// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero
+/// GTK/WebKitGTK/cpui windows).
+#[cfg(target_os = "linux")]
+pub fn run_linux_prelogin_service() {
+    mark_linux_prelogin_service_mode();
+    let sys_dir = PathBuf::from(LINUX_SYSTEM_HOST_DATA_DIR);
+    let _ = fs::create_dir_all(&sys_dir);
+    kuku_proto::init_diagnostic_logger(
+        "kuku-remote-prelogin",
+        &kuku_proto::native_build_version(),
+        &sys_dir,
+    );
+
+    let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let prelogin_hosting_flag = Arc::new(AtomicBool::new(false));
+    let ipc_state = Arc::new(LinuxServiceIpcState {
+        gui_yielded: AtomicBool::new(false),
+        active_yield_clients: AtomicUsize::new(0),
+        prelogin_hosting_active: Arc::clone(&prelogin_hosting_flag),
+        last_gui_seen_ms: AtomicU64::new(0),
+        disconnected_at_ms: AtomicU64::new(0),
+        input_state: Mutex::new(DesktopInputState::default()),
+        sys_dir: sys_dir.clone(),
+        epoch: Instant::now(),
+    });
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    if let Err(e) = super::linux::helper_ipc::start_helper_ipc_server(
+        Path::new(LINUX_HELPER_RUN_DIR),
+        Path::new(LINUX_HELPER_SOCK_PATH),
+        owner_uid,
+        Arc::clone(&ipc_state) as Arc<dyn super::linux::helper_ipc::HelperServiceHandler>,
+        Arc::clone(&stop_flag),
+    ) {
+        tracing::error!(error = %e, "Failed to bind Linux helper IPC socket");
+    }
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+
+    rt.block_on(async move {
+        crate::register_runtime_handle(tokio::runtime::Handle::current());
+        sync_from_registered_user_dir_to_system(&sys_dir);
+
+        let state = crate::RemoteAppState::with_data_dir(sys_dir.clone());
+        let boot_cloud_url = state
+            .account
+            .read()
+            .ok()
+            .and_then(|a| a.cloud_url.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+
+        let mut prelogin_hosting_active = false;
+        let mut tick: u64 = 0;
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            tick = tick.wrapping_add(1);
+
+            let yielded = ipc_state.gui_yielded.load(Ordering::Acquire);
+            if yielded {
+                if prelogin_hosting_active {
+                    sync_cloud_session_back_to_user_dir(&sys_dir);
+                    crate::desktop_host::release_all_modifiers();
+                    state.replace_cloud_handle(None);
+                    if let Ok(mut sh) = state.standby_sh_shutdown.lock()
+                        && let Some(prev) = sh.take()
+                    {
+                        let _ = prev.send(true);
+                    }
+                    #[cfg(feature = "role-agent")]
+                    state.agent_backend.emergency_stop("user_session_takeover");
+                    prelogin_hosting_active = false;
+                    prelogin_hosting_flag.store(false, Ordering::Release);
+                    tracing::info!("Linux pre-login KRP host yielded to user GUI session");
+                }
+
+                // If all yielded user GUI clients disconnected and did not reconnect within 1.5s, resume pre-login host
+                let disc_at = ipc_state.disconnected_at_ms.load(Ordering::Acquire);
+                if disc_at > 0
+                    && ipc_state.active_yield_clients.load(Ordering::Acquire) == 0
+                    && ipc_state.now_ms().saturating_sub(disc_at) > 1_500
+                {
+                    ipc_state.gui_yielded.store(false, Ordering::Release);
+                    ipc_state.disconnected_at_ms.store(0, Ordering::Release);
+                    sync_from_registered_user_dir_to_system(&sys_dir);
+                    tracing::info!("User GUI disconnected >1.5s; resuming Linux pre-login host");
+                }
+                continue;
+            }
+
+            if !prelogin_hosting_active {
+                refresh_linux_headless_session_if_needed(&state).await;
+                crate::ops::force_start_loginwindow_hosting(&state);
+                prelogin_hosting_active = true;
+                prelogin_hosting_flag.store(true, Ordering::Release);
+                tracing::info!("Linux pre-login KRP host active (DRM/KMS + uinput)");
+            } else if tick.is_multiple_of(125) {
+                // Every ~10s, ensure LAN listener / Cloud Mesh stays alive after DHCP/network up
+                #[cfg(feature = "role-agent")]
+                if state.agent_backend.krp_port() == 0 {
+                    refresh_linux_headless_session_if_needed(&state).await;
+                    crate::ops::force_start_loginwindow_hosting(&state);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_linux_prelogin_service() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_unit_format_sets_hardened_caps_and_data_dir() {
+        let unit = format_linux_systemd_unit("/usr/bin/kuku-remote-lite");
+        assert!(unit.contains("ExecStart=\"/usr/bin/kuku-remote-lite\" --linux-prelogin-service"));
+        assert!(unit.contains(LINUX_SYSTEM_HOST_DATA_DIR));
+        assert!(unit.contains("CAP_SYS_ADMIN"));
+        assert!(unit.contains("NoNewPrivileges=yes"));
+        assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn display_manager_target_parses_sddm_and_gdm() {
+        assert_eq!(
+            parse_display_manager_from_target("/usr/lib/systemd/system/sddm.service").as_deref(),
+            Some("sddm")
+        );
+        assert_eq!(
+            parse_display_manager_from_target("/lib/systemd/system/gdm3.service").as_deref(),
+            Some("gdm3")
+        );
+        assert_eq!(parse_display_manager_from_target(""), None);
+    }
+}

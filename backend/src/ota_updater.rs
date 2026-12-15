@@ -2062,6 +2062,12 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    #[cfg(target_os = "linux")]
+    if !crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind()) {
+        let msg = "Linux .deb 软件包安装不支持核心静默补丁，请通过 .deb 安装包升级".to_owned();
+        emit_app_update_progress(Some(ui.as_ref()), "error", &clean_ver, 0, 0, 0, &msg);
+        return Err(msg);
+    }
     let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
     let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
     artifact
@@ -2510,7 +2516,7 @@ pub(crate) fn prepare_core_patch_handoff_before_spawn(
     handoff_broadcast
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub async fn prepare_pre_installer_handoff(
     ui: &dyn crate::ui_port::UiPort,
     new_version: &str,
@@ -2905,6 +2911,297 @@ pub(crate) fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), S
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_linux_deb_pkexec_args(deb_path: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "/bin/sh".into(),
+        "-e".into(),
+        "-c".into(),
+        r#"dpkg -i -- "$1" || { apt-get install -f -y && dpkg -i -- "$1"; }"#.into(),
+        "_".into(),
+        deb_path.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_linux_binary_install_pkexec_args(
+    staged_bin: &Path,
+    target_bin: &Path,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "/bin/sh".into(),
+        "-e".into(),
+        "-c".into(),
+        r#"tmp="${2}.kuku-stage.$$"; install -m 0755 -- "$1" "$tmp" && mv -f -- "$tmp" "$2" || { rm -f -- "$tmp"; exit 1; }"#.into(),
+        "_".into(),
+        staged_bin.as_os_str().to_os_string(),
+        target_bin.as_os_str().to_os_string(),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn run_pkexec_and_capture_err(
+    args: &[std::ffi::OsString],
+    cancel_msg: &str,
+    fail_prefix: &str,
+) -> Result<(), String> {
+    let out = std::process::Command::new("pkexec")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{fail_prefix}: 未找到 pkexec 提权工具，请使用管理员权限手动完成安装")
+            } else {
+                format!("{fail_prefix}: 无法启动 pkexec ({e})")
+            }
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let code = out.status.code().unwrap_or(-1);
+    if code == 126 || code == 127 {
+        return Err(cancel_msg.to_owned());
+    }
+    let stderr_tail = String::from_utf8_lossy(&out.stderr);
+    let stderr_trimmed = stderr_tail.trim();
+    let detail = if stderr_trimmed.is_empty() {
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    } else {
+        stderr_trimmed.to_owned()
+    };
+    let tail: String = detail
+        .chars()
+        .rev()
+        .take(360)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if tail.is_empty() {
+        Err(format!("{fail_prefix} (exit={code})"))
+    } else {
+        Err(format!("{fail_prefix} (exit={code}): {tail}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_linux_staged_binary_with_pkexec_fallback(
+    source_bin: &Path,
+    target_bin: &Path,
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = target_bin
+        .parent()
+        .ok_or_else(|| "无法解析目标可执行文件所在目录".to_owned())?;
+    let dir_staging = bin_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
+    let direct_err = match fs::copy(source_bin, &dir_staging) {
+        Ok(_) => {
+            if let Ok(meta) = fs::metadata(&dir_staging) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&dir_staging, perms);
+            }
+            match fs::rename(&dir_staging, target_bin) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let _ = fs::remove_file(&dir_staging);
+                    e
+                }
+            }
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&dir_staging);
+            e
+        }
+    };
+
+    if direct_err.kind() != ErrorKind::PermissionDenied {
+        return Err(format!("原子替换 Linux 二进制失败: {direct_err}"));
+    }
+
+    let args = build_linux_binary_install_pkexec_args(source_bin, target_bin);
+    run_pkexec_and_capture_err(
+        &args,
+        "已取消系统管理员授权（polkit），无法替换只读目录中的程序文件",
+        "提权替换 Linux 程序文件失败",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_relaunch_exe() -> Option<PathBuf> {
+    if let Ok(appimage) = std::env::var("APPIMAGE") {
+        let p = PathBuf::from(appimage);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::current_exe().ok().map(|p| {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            PathBuf::from(stripped)
+        } else {
+            p
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn relaunch_linux_user_session_and_exit(
+    ui: &dyn crate::ui_port::UiPort,
+    data_dir: &Path,
+    relaunch_exe: Option<&Path>,
+    handoff_active: bool,
+) {
+    crate::thread_guard::execute_global_ordered_shutdown(400);
+    ui.mark_quitting();
+    kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::release_single_instance_mutex();
+    if let Some(exe) = relaunch_exe {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--ota-relaunch");
+        if handoff_active {
+            cmd.arg("--handoff");
+        }
+        let _ = cmd.spawn();
+    }
+    ui.request_exit(0);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn install_linux_tier3_package(
+    ui: &dyn crate::ui_port::UiPort,
+    data_dir: &Path,
+    saved: &Path,
+    latest_version: &str,
+) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lower_name = saved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let relaunch_exe = resolve_linux_relaunch_exe();
+
+    if lower_name.ends_with(".deb") {
+        if !saved.is_file() {
+            return Err(format!("下载的 .deb 更新包不存在: {}", saved.display()));
+        }
+        prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
+        let saved_len = fs::metadata(saved).map(|m| m.len()).unwrap_or(0);
+        emit_app_update_progress(
+            Some(ui),
+            "applying",
+            latest_version,
+            saved_len,
+            saved_len,
+            0,
+            "正在请求系统授权安装 .deb 更新包...",
+        );
+        let deb_path = saved.to_path_buf();
+        let install_res = tokio::task::spawn_blocking(move || {
+            let args = build_linux_deb_pkexec_args(&deb_path);
+            run_pkexec_and_capture_err(
+                &args,
+                "已取消系统管理员授权（polkit），无法安装 .deb 更新包",
+                "安装 .deb 更新包失败",
+            )
+        })
+        .await
+        .map_err(|e| format!("安装 .deb 更新包任务异常: {e}"))?;
+        if let Err(msg) = install_res {
+            emit_app_update_progress(Some(ui), "error", latest_version, 0, 0, 0, &msg);
+            return Err(msg);
+        }
+        emit_app_update_progress(
+            Some(ui),
+            "done",
+            latest_version,
+            100,
+            100,
+            0,
+            "更新安装完成，正在自动重启...",
+        );
+        relaunch_linux_user_session_and_exit(ui, data_dir, relaunch_exe.as_deref(), true);
+        return Ok(format!("installer_deb:{}", saved.to_string_lossy()));
+    }
+
+    if lower_name.ends_with(".appimage") {
+        if !saved.is_file() {
+            return Err(format!("下载的 AppImage 更新包不存在: {}", saved.display()));
+        }
+        if let Ok(meta) = fs::metadata(saved) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(saved, perms);
+        }
+        let target_appimage = std::env::var("APPIMAGE")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        if let Some(target_bin) = target_appimage {
+            prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
+            let saved_len = fs::metadata(saved).map(|m| m.len()).unwrap_or(0);
+            emit_app_update_progress(
+                Some(ui),
+                "applying",
+                latest_version,
+                saved_len,
+                saved_len,
+                0,
+                "正在替换 AppImage 更新包...",
+            );
+            let src = saved.to_path_buf();
+            let dst = target_bin.clone();
+            let swap_res = tokio::task::spawn_blocking(move || {
+                install_linux_staged_binary_with_pkexec_fallback(&src, &dst)
+            })
+            .await
+            .map_err(|e| format!("替换 AppImage 任务异常: {e}"))?;
+            if let Err(msg) = swap_res {
+                emit_app_update_progress(Some(ui), "error", latest_version, 0, 0, 0, &msg);
+                return Err(msg);
+            }
+            let _ = fs::remove_file(saved);
+            emit_app_update_progress(
+                Some(ui),
+                "done",
+                latest_version,
+                100,
+                100,
+                0,
+                "更新完成，正在自动重启...",
+            );
+            relaunch_linux_user_session_and_exit(ui, data_dir, Some(&target_bin), true);
+            return Ok(format!("installer_appimage:{}", target_bin.to_string_lossy()));
+        }
+        prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
+        emit_app_update_progress(
+            Some(ui),
+            "done",
+            latest_version,
+            100,
+            100,
+            0,
+            "新版 AppImage 已就绪，正在启动新版本...",
+        );
+        relaunch_linux_user_session_and_exit(ui, data_dir, Some(saved), true);
+        return Ok(format!("installer_appimage:{}", saved.to_string_lossy()));
+    }
+
+    let msg = format!(
+        "不支持自动安装的 Linux 更新包格式（请手动安装）: {}",
+        saved.display()
+    );
+    emit_app_update_progress(Some(ui), "error", latest_version, 0, 0, 0, &msg);
+    Err(msg)
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux_core_patch_in_place(
     ui: &dyn crate::ui_port::UiPort,
@@ -2916,17 +3213,21 @@ fn apply_linux_core_patch_in_place(
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
 
+    if !crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind()) {
+        return Err("Linux .deb 软件包安装不支持核心静默补丁，请通过 .deb 安装包升级".into());
+    }
+
     let target_bin = std::env::var("APPIMAGE")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| std::env::current_exe().ok())
         .ok_or_else(|| "无法定位当前 Linux 可执行文件".to_owned())?;
-    let bin_dir = target_bin
-        .parent()
-        .ok_or_else(|| "无法解析可执行文件所在目录".to_owned())?;
 
-    let staging = bin_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
+    let updates_dir = data_dir.join("updates");
+    fs::create_dir_all(&updates_dir)
+        .map_err(|e| format!("无法创建用户更新暂存目录: {e}"))?;
+    let staging = updates_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
     {
         let gz_file =
             fs::File::open(saved_gz_path).map_err(|e| format!("读取 Linux 核心补丁失败: {e}"))?;
@@ -2935,9 +3236,8 @@ fn apply_linux_core_patch_in_place(
             gz_file,
         ))
         .take(128 * 1024 * 1024);
-        let out_file = fs::File::create(&staging).map_err(|e| {
-            format!("当前安装目录无写入权限（如通过 root .deb 安装），请使用完整 .deb 包升级: {e}")
-        })?;
+        let out_file = fs::File::create(&staging)
+            .map_err(|e| format!("创建 Linux 更新暂存文件失败: {e}"))?;
         let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
         let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
             let _ = fs::remove_file(&staging);
@@ -2983,11 +3283,12 @@ fn apply_linux_core_patch_in_place(
         perms.set_mode(0o755);
         let _ = fs::set_permissions(&staging, perms);
     }
-    if let Err(e) = fs::rename(&staging, &target_bin) {
+    if let Err(e) = install_linux_staged_binary_with_pkexec_fallback(&staging, &target_bin) {
         crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
         let _ = fs::remove_file(&staging);
-        return Err(format!("原子替换 Linux 二进制失败: {e}"));
+        return Err(e);
     }
+    let _ = fs::remove_file(&staging);
     let _ = fs::remove_file(saved_gz_path);
 
     emit_app_update_progress(
@@ -3178,7 +3479,11 @@ pub async fn remote_check_host_self_update(
             detail: "当前已是最新版本".into(),
         });
     }
-    let update_mode = if view.update_mode.trim().is_empty() {
+    let core_patch_allowed = !cfg!(target_os = "linux")
+        || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
+    let update_mode = if view.update_mode.trim().is_empty()
+        || (view.update_mode == "core_silent" && !core_patch_allowed)
+    {
         "full_installer".to_owned()
     } else {
         view.update_mode.clone()
@@ -3347,52 +3652,72 @@ pub async fn remote_trigger_host_self_update(
         let info = if info.update_mode == "core_silent"
             && let Some(ref patch) = info.ota_core_patch
         {
-            if !allow_restart {
-                return Err((
-                    "restart_not_allowed".into(),
-                    "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
-                ));
-            }
-            let Some(ref ui_port) = ui else {
-                return Err((
-                    "headless_restart_unsupported".into(),
-                    "无界面宿主模式暂不支持触发重启类自更新".into(),
-                ));
-            };
-            match download_and_apply_desktop_core_patch(
-                ui_port,
-                &data_dir,
-                &official_base,
-                patch,
-                &info.authority_pubkey_hex,
-            )
-            .await
-            {
-                Ok(_) => {
-                    return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
-                        current_version: effective_ver,
-                        latest_version: Some(clean_latest),
-                        update_mode: "core_silent".into(),
-                        stage: "handoff_ready".into(),
-                        percent: 100,
-                        file_size_bytes: patch.file_size_bytes,
-                        changelog,
-                        detail: "核心补丁已就绪，正在执行无感会话交接重启".into(),
-                    });
+            let core_patch_allowed = !cfg!(target_os = "linux")
+                || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
+            if !core_patch_allowed {
+                if !info.download_url.trim().is_empty() {
+                    info
+                } else if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
+                    .check_latest_release("kuku-remote", slot, &native_ver)
+                    .await
+                    && full_fallback.has_update
+                    && !full_fallback.download_url.trim().is_empty()
+                {
+                    full_fallback
+                } else {
+                    return Err((
+                        "ota_download_unavailable".into(),
+                        "Linux .deb 安装版本不支持核心热补丁，且未获取到完整 .deb 下载地址".into(),
+                    ));
                 }
-                Err(core_err) => {
-                    if is_non_recoverable_ota_security_error(&core_err) {
-                        return Err(("ota_security_rejected".to_owned(), core_err));
+            } else {
+                if !allow_restart {
+                    return Err((
+                        "restart_not_allowed".into(),
+                        "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
+                    ));
+                }
+                let Some(ref ui_port) = ui else {
+                    return Err((
+                        "headless_restart_unsupported".into(),
+                        "无界面宿主模式暂不支持触发重启类自更新".into(),
+                    ));
+                };
+                match download_and_apply_desktop_core_patch(
+                    ui_port,
+                    &data_dir,
+                    &official_base,
+                    patch,
+                    &info.authority_pubkey_hex,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                            current_version: effective_ver,
+                            latest_version: Some(clean_latest),
+                            update_mode: "core_silent".into(),
+                            stage: "handoff_ready".into(),
+                            percent: 100,
+                            file_size_bytes: patch.file_size_bytes,
+                            changelog,
+                            detail: "核心补丁已就绪，正在执行无感会话交接重启".into(),
+                        });
                     }
-                    if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
-                        .check_latest_release("kuku-remote", slot, &native_ver)
-                        .await
-                        && full_fallback.has_update
-                        && !full_fallback.download_url.trim().is_empty()
-                    {
-                        full_fallback
-                    } else {
-                        return Err(("ota_apply_failed".to_owned(), core_err));
+                    Err(core_err) => {
+                        if is_non_recoverable_ota_security_error(&core_err) {
+                            return Err(("ota_security_rejected".to_owned(), core_err));
+                        }
+                        if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
+                            .check_latest_release("kuku-remote", slot, &native_ver)
+                            .await
+                            && full_fallback.has_update
+                            && !full_fallback.download_url.trim().is_empty()
+                        {
+                            full_fallback
+                        } else {
+                            return Err(("ota_apply_failed".to_owned(), core_err));
+                        }
                     }
                 }
             }
@@ -3544,28 +3869,30 @@ pub async fn remote_trigger_host_self_update(
 
         #[cfg(target_os = "linux")]
         {
-            let _ = allow_restart;
-            #[cfg(unix)]
-            if safe_name.to_ascii_lowercase().ends_with(".appimage") {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&saved) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    let _ = fs::set_permissions(&saved, perms);
-                }
+            if !allow_restart {
+                return Err((
+                    "restart_not_allowed".into(),
+                    "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
+                ));
             }
-            if ui.is_some() {
-                let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
-            }
+            let Some(ref ui_port) = ui else {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持拉起桌面安装器".into(),
+                ));
+            };
+            install_linux_tier3_package(ui_port.as_ref(), &data_dir, &saved, &clean_latest)
+                .await
+                .map_err(|msg| ("ota_installer_launch_failed".to_owned(), msg))?;
             Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
                 current_version: effective_ver,
                 latest_version: Some(clean_latest),
                 update_mode: "full_installer".into(),
-                stage: "available".into(),
+                stage: "handoff_ready".into(),
                 percent: 100,
                 file_size_bytes: info.file_size_bytes,
                 changelog,
-                detail: "Linux 完整安装包已下载完成，请在被控端确认安装".into(),
+                detail: "已启动 Linux 安装包升级并准备自动重连".into(),
             })
         }
 
@@ -3927,5 +4254,32 @@ mod tests {
         assert!(verify_elf_header(&make_elf_hdr(2, 2, 183), "aarch64").is_err());
         assert!(verify_elf_header(b"MZ\x00\x00\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3e\x00", "x86_64").is_err());
         assert!(verify_elf_header(b"\x7fELF\x02\x01", "x86_64").is_err());
+    }
+
+    #[test]
+    fn linux_pkexec_positional_args_prevent_shell_interpolation() {
+        let tricky_deb = Path::new("/tmp/kuku $(touch /tmp/pwn) `id`.deb");
+        let deb_args = build_linux_deb_pkexec_args(tricky_deb);
+        assert_eq!(deb_args[0], "/bin/sh");
+        assert_eq!(deb_args[1], "-e");
+        assert_eq!(deb_args[2], "-c");
+        assert!(deb_args[3].to_string_lossy().contains("\"$1\""));
+        assert!(!deb_args[3].to_string_lossy().contains("touch"));
+        assert_eq!(deb_args[4], "_");
+        assert_eq!(deb_args[5], tricky_deb.as_os_str());
+
+        let staged = Path::new("/home/u/.local/share/kuku/updates/.stage $(id)");
+        let target = Path::new("/opt/KuKu Remote.AppImage");
+        let bin_args = build_linux_binary_install_pkexec_args(staged, target);
+        assert_eq!(bin_args[0], "/bin/sh");
+        assert_eq!(bin_args[1], "-e");
+        assert_eq!(bin_args[2], "-c");
+        let script = bin_args[3].to_string_lossy();
+        assert!(script.contains("install -m 0755 -- \"$1\""));
+        assert!(script.contains("\"$2\""));
+        assert!(!script.contains(".stage"));
+        assert_eq!(bin_args[4], "_");
+        assert_eq!(bin_args[5], staged.as_os_str());
+        assert_eq!(bin_args[6], target.as_os_str());
     }
 }

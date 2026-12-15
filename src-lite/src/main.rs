@@ -156,6 +156,7 @@ impl KuKuLiteApp {
             self.state.remote_fullscreen = false;
             self.state.remote_hud_hidden = false;
             self.state.remote_hud_hover_revealed = false;
+            self.state.remote_hud_popover_open = false;
             self.state.remote_hud_bottom_px = None;
             self.state.remote_needs_focus = false;
             self.state.zeroize_sensitive_ram();
@@ -179,6 +180,7 @@ impl KuKuLiteApp {
     }
 
     fn cleanup_before_quit(&mut self) {
+        self.state.stop_qr_poller();
         if let Some(prev) = self.state.active_remote.take() {
             prev.shutdown();
         }
@@ -219,6 +221,7 @@ impl KuKuLiteApp {
             LiteMsg::AccountUpdated(Ok(acc)) => {
                 self.state.account = acc;
                 self.state.piv_status = self.state.backend.piv.status();
+                self.state.stop_qr_poller();
                 self.state.qr_challenge = None;
                 self.state.app_sso_challenge = None;
                 self.state.password_input.clear();
@@ -235,6 +238,7 @@ impl KuKuLiteApp {
             }
             LiteMsg::QrChallenge(Ok(qr)) => {
                 if let Some(sess) = qr.session.clone() {
+                    self.state.stop_qr_poller();
                     self.state.account = sess;
                     self.state.qr_challenge = None;
                     self.state.refresh_all_async();
@@ -243,10 +247,41 @@ impl KuKuLiteApp {
                         false,
                     );
                 } else {
+                    let qr_id = qr.qr_id.clone();
+                    let exp = qr.expires_at_ms;
+                    let st = qr.status.clone();
                     self.state.qr_challenge = Some(qr);
+                    self.state.ensure_qr_poller(&qr_id, exp, &st);
                 }
             }
             LiteMsg::QrChallenge(Err(err)) => self.state.toast(err, true),
+            LiteMsg::QrPolled(Ok(qr)) => {
+                if self.state.qr_poll_active_id.as_deref() == Some(qr.qr_id.as_str()) {
+                    if let Some(sess) = qr.session.clone() {
+                        self.state.stop_qr_poller();
+                        self.state.account = sess;
+                        self.state.qr_challenge = None;
+                        self.state.refresh_all_async();
+                        self.state.toast(
+                            self.state.lang.pick("扫码登录成功", "QR login succeeded"),
+                            false,
+                        );
+                    } else {
+                        let qr_id = qr.qr_id.clone();
+                        let exp = qr.expires_at_ms;
+                        let st = qr.status.clone();
+                        self.state.qr_challenge = Some(qr);
+                        self.state.ensure_qr_poller(&qr_id, exp, &st);
+                    }
+                }
+            }
+            LiteMsg::QrPolled(Err(err)) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.qr",
+                    &format!("qr poll failed: {err}"),
+                );
+            }
             LiteMsg::AppSsoChallenge(Ok(sso)) => {
                 if let Some(sess) = sso.session.clone() {
                     self.state.account = sess;
@@ -307,6 +342,13 @@ impl KuKuLiteApp {
             LiteMsg::MacosPrelogin(Err(err)) => self.state.toast(err, true),
             LiteMsg::WindowsPrelogin(Ok(w)) => self.state.windows_prelogin = Some(w),
             LiteMsg::WindowsPrelogin(Err(err)) => self.state.toast(err, true),
+            LiteMsg::LinuxPrelogin(Ok(l)) => {
+                self.state.linux_prelogin = Some(l);
+                self.state.spawn_backend(async move {
+                    LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
+                });
+            }
+            LiteMsg::LinuxPrelogin(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
@@ -329,11 +371,14 @@ impl KuKuLiteApp {
                         if let Some(prev) = self.state.active_remote.take() {
                             prev.shutdown();
                         }
+                        kuku_remote::zeroize_string(&mut self.state.direct_pin_input);
                         self.state.active_remote = Some(session);
                         self.state.remote_needs_focus = true;
                         self.state.remote_hud_hidden = false;
                         self.state.remote_hud_hover_revealed = false;
+                        self.state.remote_hud_popover_open = false;
                         self.state.remote_hud_bottom_px = None;
+                        self.state.refresh_active_display_modes();
                         self.state.tab = Tab::Remote;
                         self.state.toast(
                             self.state.lang.pick("远程控制已连接", "Remote session connected"),
@@ -370,6 +415,7 @@ impl KuKuLiteApp {
                 self.state.remote_fullscreen = false;
                 self.state.remote_hud_hidden = false;
                 self.state.remote_hud_hover_revealed = false;
+                self.state.remote_hud_popover_open = false;
                 self.state.remote_hud_bottom_px = None;
                 self.state.remote_needs_focus = false;
                 self.state.toast(reason, true);
@@ -377,6 +423,72 @@ impl KuKuLiteApp {
             LiteMsg::RemoteClipboardPulled(res) => {
                 if let Some(txt) = ui_remote::sync_clipboard_msg(&mut self.state, res) {
                     self.pending_copy_text = Some(txt);
+                }
+            }
+            LiteMsg::RemoteDisplayModes {
+                host_id,
+                target_id,
+                result,
+            } => {
+                if let Some(ref mut session) = self.state.active_remote
+                    && session.host_id == host_id
+                    && session.selected_target_id == target_id
+                {
+                    session.display_modes_loading = false;
+                    match result {
+                        Ok(snap) => {
+                            session.display_modes = Some(snap);
+                            session.display_modes_target_id = target_id;
+                        }
+                        Err(err) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "lite.display",
+                                &format!(
+                                    "list_display_modes failed host={host_id} target={target_id}: {err}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            LiteMsg::RemoteDisplayResolutionApplied {
+                host_id,
+                target_id,
+                result,
+            } => {
+                let mut should_refresh = false;
+                let mut pending_toast: Option<(String, bool)> = None;
+                if let Some(ref mut session) = self.state.active_remote
+                    && session.host_id == host_id
+                {
+                    session.display_modes_applying = false;
+                    match result {
+                        Ok(msg) => {
+                            let _ = session.client.request_keyframe();
+                            should_refresh = session.selected_target_id == target_id;
+                            let toast_msg = if msg.trim().is_empty() {
+                                self.state
+                                    .lang
+                                    .pick("已更新远程显示设置", "Remote display settings updated")
+                                    .to_owned()
+                            } else if self.state.lang == Lang::Zh {
+                                format!("显示设置已应用: {msg}")
+                            } else {
+                                format!("Display updated: {msg}")
+                            };
+                            pending_toast = Some((toast_msg, false));
+                        }
+                        Err(err) => {
+                            pending_toast = Some((err, true));
+                        }
+                    }
+                }
+                if let Some((msg, is_err)) = pending_toast {
+                    self.state.toast(msg, is_err);
+                }
+                if should_refresh {
+                    self.state.refresh_active_display_modes();
                 }
             }
             LiteMsg::PivCard(card) => {
@@ -1134,6 +1246,21 @@ impl App for KuKuLiteApp {
         if let Some(clip) = self.pending_copy_text.take() {
             ui.copy_text(&clip);
         }
+        ui.set_toast_position(cpui::ToastPosition::TopCenter);
+        let top_inset = if matches!(self.state.tab, Tab::Remote) && self.state.active_remote.is_some()
+        {
+            if self.state.remote_hud_hidden {
+                12.0
+            } else {
+                52.0
+            }
+        } else {
+            0.0
+        };
+        ui.set_toast_insets(cpui::Edges {
+            top: top_inset,
+            ..cpui::Edges::default()
+        });
         if !self.state.pending_toasts.is_empty() {
             let toasts = std::mem::take(&mut self.state.pending_toasts);
             for t in toasts {
@@ -1226,9 +1353,8 @@ impl App for KuKuLiteApp {
             });
         }
 
-        // Periodic light poll for live approval / session state when QR or active hosting runs
-        if self.state.qr_challenge.is_some()
-            || !self.state.host_status.active_controllers.is_empty()
+        // Periodic light poll for active hosting approval / session state
+        if !self.state.host_status.active_controllers.is_empty()
             || self.state.host_status.pending_approval.is_some()
         {
             ui.request_repaint_after(std::time::Duration::from_millis(900));
@@ -1862,6 +1988,10 @@ fn main() -> Result<(), cpui::Error> {
     #[cfg(target_os = "windows")]
     if !kuku_remote::portable::is_portable_mode() {
         kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
+    }
+    #[cfg(target_os = "linux")]
+    if !kuku_remote::portable::is_portable_mode() {
+        kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(&data_dir);
     }
 
     let explicit_hidden_boot = std::env::args().any(|a| a == "--hidden" || a == "--background");

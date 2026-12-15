@@ -23,6 +23,7 @@ import type {
   StreamQualityPreset,
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
+import type { StageScaleMode } from "../utils/stageViewportEngine";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -109,6 +110,11 @@ interface MobileControlCenterProps {
   qualityPreset: StreamQualityPreset;
   customBitrateMbps: number | null;
   onApplyStreamQuality: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  stageScaleMode?: StageScaleMode;
+  onChangeStageScaleMode?: (mode: StageScaleMode, options?: { transient?: boolean }) => void;
+  preferYuv444?: boolean;
+  liveYuv444?: boolean;
+  onTogglePreferYuv444?: () => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -415,6 +421,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     qualityPreset,
     customBitrateMbps,
     onApplyStreamQuality,
+    stageScaleMode = "adaptive",
+    onChangeStageScaleMode,
+    preferYuv444 = false,
+    liveYuv444 = false,
+    onTogglePreferYuv444,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -716,6 +727,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const estMbPerMin = (effectiveMbps * 7.5).toFixed(effectiveMbps < 1 ? 1 : 0);
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
   const transportBadge = resolveStageTransportBadge(t, activeHost, udpFastActive);
+  const yuv444StatusBadge = preferYuv444
+    ? liveYuv444
+      ? t("stage.yuv444ActiveBadge")
+      : t("stage.yuv444FallbackBadge")
+    : null;
   const qualitySummary =
     customBitrateMbps != null
       ? `${customBitrateMbps}M`
@@ -1072,6 +1088,56 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
                   </div>
                 )}
+
+                {(() => {
+                  const currentLongPress = stagePrefs.mobileLongPressAction ?? "right_click";
+                  const longPressOpts: Array<{ mode: "right_click" | "drag"; label: string }> = [
+                    { mode: "right_click", label: t("kuku.longPressRightClick") },
+                    { mode: "drag", label: t("kuku.longPressDrag") },
+                  ];
+                  return (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "4px 4px 2px",
+                      }}
+                    >
+                      <span style={{ fontSize: 13, fontWeight: 500 }}>
+                        {t("kuku.longPressActionTitle")}
+                      </span>
+                      <div className="kr-kuku-segmented" style={{ minWidth: 168 }}>
+                        {longPressOpts.map((opt) => {
+                          const active = currentLongPress === opt.mode;
+                          return (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              key={opt.mode}
+                              type="button"
+                              aria-pressed={active}
+                              className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                              style={{ height: 30, fontSize: 11.5, padding: "0 10px" }}
+                              onClick={() => {
+                                const next = saveStageShortcutPreferences({
+                                  mobileLongPressAction: opt.mode,
+                                });
+                                setStagePrefs(next);
+                              }}
+                            >
+                              <span>{opt.label}</span>
+                              {active && (
+                                <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                              )}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1223,6 +1289,106 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </>
               );
             })()}
+
+            {isDesktopTarget && onChangeStageScaleMode && (
+              <>
+                <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
+                  {t("stage.scaleSectionTitle")}
+                </div>
+                <div className="kr-kuku-card-group" style={{ padding: 10, gap: 8 }}>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                      gap: 6,
+                    }}
+                  >
+                    {(
+                      [
+                        { mode: "adaptive" as StageScaleMode, label: t("stage.scaleAdaptiveBtn") },
+                        { mode: "cover" as StageScaleMode, label: t("stage.scaleCover") },
+                        { mode: "stretch" as StageScaleMode, label: t("stage.scaleStretchBtn") },
+                        { mode: "actual_1_1" as StageScaleMode, label: t("stage.scaleActual1To1Btn") },
+                      ]
+                    ).map((opt) => {
+                      const active = stageScaleMode === opt.mode;
+                      return (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          key={opt.mode}
+                          type="button"
+                          aria-pressed={active}
+                          className={`kr-kuku-seg-btn ${active ? "active" : ""}`}
+                          style={{ height: 34, fontSize: 12 }}
+                          onClick={() => onChangeStageScaleMode(opt.mode)}
+                        >
+                          <span>{opt.label}</span>
+                          {active && (
+                            <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                          )}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  {stageScaleMode === "cover" && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--muted-foreground)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {t("stage.scaleCoverHint")}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {isDesktopTarget &&
+              activeTarget.capabilities.desktop?.supports_virtual_display !== false && (
+                <div className="kr-kuku-card-group" style={{ padding: "10px 12px", gap: 6 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)" }}>
+                      {t("stage.autoVddToggle")}
+                    </span>
+                    <ToggleSwitch
+                      label={t("stage.autoVddToggle")}
+                      checked={Boolean(stagePrefs.mobileAutoVddOnAspectMismatch)}
+                      onChange={() => {
+                        const nextEnabled = !stagePrefs.mobileAutoVddOnAspectMismatch;
+                        const next = saveStageShortcutPreferences({
+                          mobileAutoVddOnAspectMismatch: nextEnabled,
+                        });
+                        setStagePrefs(next);
+                        if (
+                          nextEnabled &&
+                          activeTarget.capabilities.desktop?.virtual_display_ready === false
+                        ) {
+                          onShowToast?.(t("stage.autoVddDriverMissing"));
+                        }
+                      }}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--muted-foreground)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t("stage.autoVddHint")}
+                  </div>
+                </div>
+              )}
 
             {(onToggleMobileNative1To1 ||
               (isDesktopTarget &&
@@ -1462,12 +1628,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         saveDisplaySystemScale(
                           activeHost.host_id,
                           activeTarget.id,
-                          appliedPct,
+                          pct,
                           true,
                           isVirtualTarget
                         );
                         onShowToast?.(
-                          t("stage.systemScaleAppliedPersistToast", { pct: appliedPct })
+                          t("stage.systemScaleAppliedPersistToast", { pct })
                         );
                       } else {
                         onShowToast?.(t("stage.systemScaleAppliedToast", { pct: appliedPct }));
@@ -1592,6 +1758,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                                 );
                                 return;
                               }
+                              const reqWinScale =
+                                !isMacTarget && savedSystemScale?.applyOnConnect
+                                  ? savedSystemScale.scalePercent
+                                  : !isMacTarget && currentSystemScale != null
+                                  ? currentSystemScale
+                                  : null;
+                              const reqEffHiDpi =
+                                reqWinScale != null ? reqWinScale > 100 : reqHiDpi;
                               setSwitchingDisplayRes(true);
                               void remoteApi
                                 .setRemoteDisplayResolution(
@@ -1599,7 +1773,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                                   activeTarget.id,
                                   w,
                                   h,
-                                  reqHiDpi
+                                  reqEffHiDpi,
+                                  false,
+                                  reqWinScale
                                 )
                                 .then((detail) =>
                                   remoteApi
@@ -1950,6 +2126,71 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
                 {t("kuku.estDataPerMin", { mb: estMbPerMin })}
               </div>
+
+              {onTogglePreferYuv444 && (() => {
+                const supportsYuv444 = Boolean(activeTarget?.capabilities.media?.supports_yuv444);
+                return (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      paddingTop: 8,
+                      borderTop: "1px solid var(--muted)",
+                      opacity: supportsYuv444 ? 1 : 0.62,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 600,
+                          color: "var(--foreground)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <span>{t("stage.yuv444Toggle")}</span>
+                        {yuv444StatusBadge && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              background: liveYuv444
+                                ? "rgba(34, 197, 94, 0.16)"
+                                : "rgba(245, 158, 11, 0.16)",
+                              color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {yuv444StatusBadge}
+                          </span>
+                        )}
+                      </span>
+                      <Switch
+                        aria-label={t("stage.yuv444Toggle")}
+                        checked={preferYuv444 && supportsYuv444}
+                        disabled={!supportsYuv444}
+                        onCheckedChange={() => {
+                          if (supportsYuv444) onTogglePreferYuv444();
+                        }}
+                      />
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.4 }}>
+                      {supportsYuv444 ? t("stage.yuv444Hint") : t("stage.yuv444UnsupportedHint")}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
@@ -3027,7 +3268,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netCodec")}</span>
-                <strong>{activeCodecLabel}</strong>
+                <strong>
+                  {activeCodecLabel}
+                  {yuv444StatusBadge ? ` · ${yuv444StatusBadge}` : ""}
+                </strong>
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netBitrate")}</span>

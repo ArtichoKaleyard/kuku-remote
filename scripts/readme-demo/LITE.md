@@ -49,8 +49,8 @@ For each locale (`en` and `zh`), the script writes into `<assets>/readme/<lang>/
 
 | File | Description |
 |---|---|
-| `lite-remote.png` | Devices & Remote Control hub (dark theme) |
-| `lite-remote-light.png` | Devices & Remote Control hub (light theme) |
+| `lite-remote.png` | Devices & Remote Control hub (light theme) |
+| `lite-remote-dark.png` | Devices & Remote Control hub (dark theme) |
 | `lite-host.png` | Local Host & Security tab (ID, dynamic code, toggles, trusted controllers) |
 | `lite-relay.png` | Relays, Private Cloud & Network Proxy tab |
 | `lite-service.png` | Settings, Updates & Diagnostics tab |

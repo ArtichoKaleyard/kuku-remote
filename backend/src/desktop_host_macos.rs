@@ -232,6 +232,11 @@ unsafe extern "C" {
         count: usize,
         out_seq: *mut u64,
     ) -> i32;
+    fn kuku_macos_write_clipboard_image(
+        png_bytes: *const u8,
+        len: usize,
+        out_seq: *mut u64,
+    ) -> i32;
     fn kuku_macos_notify_left_button_state(pressed: i32);
     fn kuku_macos_read_active_drag_bundle_json() -> *mut u8;
     fn kuku_macos_resolve_drop_target_json(qx: f64, qy: f64) -> *mut u8;
@@ -1946,6 +1951,12 @@ pub fn permission_status() -> DesktopPermissionStatus {
         is_elevated: true,
         firewall_ready: true,
         virtual_display_ready: true,
+        session_type: None,
+        permission_hint: None,
+        capture_backend: None,
+        input_backend: None,
+        wayland_restore_token_saved: None,
+        portal_session_active: None,
     }
 }
 
@@ -4185,6 +4196,8 @@ struct MacClipboardBundleJson {
     paths: Vec<String>,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    image_png_base64: String,
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -4216,6 +4229,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             seq: parsed.seq,
             updated_at_ms,
             age_ms,
+            image_png_base64: None,
+            image_sha256: None,
         });
     }
     if !parsed.text.is_empty() {
@@ -4226,6 +4241,24 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             seq: parsed.seq,
             updated_at_ms,
             age_ms,
+            image_png_base64: None,
+            image_sha256: None,
+        });
+    }
+    if !parsed.image_png_base64.is_empty()
+        && parsed.image_png_base64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+        && let Some(png_bytes) = kuku_remote::base64_decode(&parsed.image_png_base64)
+        && super::is_valid_png_bytes(&png_bytes)
+    {
+        return Ok(super::LocalClipboardBundle {
+            kind: "image".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: parsed.seq,
+            updated_at_ms,
+            age_ms,
+            image_png_base64: Some(parsed.image_png_base64),
+            image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
         });
     }
     Ok(super::LocalClipboardBundle {
@@ -4235,6 +4268,8 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         seq: parsed.seq,
         updated_at_ms,
         age_ms,
+        image_png_base64: None,
+        image_sha256: None,
     })
 }
 
@@ -4267,6 +4302,26 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
         }
         -2 => Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into()),
         other => Err(format!("MACOS_CLIPBOARD_WRITE_FAILED: NSPasteboard error {other}")),
+    }
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_image(png_bytes);
+    }
+    if !super::is_valid_png_bytes(png_bytes) {
+        return Err("INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".into());
+    }
+    let mut seq = 0u64;
+    let rc = unsafe { kuku_macos_write_clipboard_image(png_bytes.as_ptr(), png_bytes.len(), &mut seq) };
+    match rc {
+        0 => {
+            super::stamp_clipboard_write_seq(seq, super::now_clipboard_epoch_ms());
+            Ok(seq)
+        }
+        other => Err(format!("MACOS_CLIPBOARD_IMAGE_WRITE_FAILED: NSPasteboard error {other}")),
     }
 }
 

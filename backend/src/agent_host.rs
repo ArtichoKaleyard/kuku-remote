@@ -120,6 +120,8 @@ pub struct PersistedHostSecuritySettings {
     pub silent_autostart: bool,
     #[serde(default = "default_true")]
     pub headless_virtual_display: bool,
+    #[serde(default)]
+    pub linux_prefer_drm_capture: bool,
     #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
     #[serde(default)]
@@ -260,6 +262,7 @@ impl Default for PersistedHostSecuritySettings {
             close_to_tray: true,
             silent_autostart: true,
             headless_virtual_display: true,
+            linux_prefer_drm_capture: false,
             allow_remote_terminal: true,
             allow_guest_power_control: false,
             filesystem_scope: default_host_filesystem_scope(),
@@ -511,6 +514,7 @@ pub struct LocalAgentHostBackend {
     close_to_tray: AtomicBool,
     silent_autostart: AtomicBool,
     headless_virtual_display: AtomicBool,
+    linux_prefer_drm_capture: AtomicBool,
     allow_remote_terminal: AtomicBool,
     allow_guest_power_control: AtomicBool,
     filesystem_scope: RwLock<String>,
@@ -748,6 +752,7 @@ impl LocalAgentHostBackend {
         crate::desktop_host::init_headless_virtual_display_enabled(
             saved_sec.headless_virtual_display,
         );
+        crate::desktop_host::set_linux_prefer_drm_capture(saved_sec.linux_prefer_drm_capture);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !cfg!(test) {
             let boot_headless = saved_sec.headless_virtual_display;
@@ -795,6 +800,7 @@ impl LocalAgentHostBackend {
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
             headless_virtual_display: AtomicBool::new(saved_sec.headless_virtual_display),
+            linux_prefer_drm_capture: AtomicBool::new(saved_sec.linux_prefer_drm_capture),
             allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
             allow_guest_power_control: AtomicBool::new(saved_sec.allow_guest_power_control),
             filesystem_scope: RwLock::new(initial_filesystem_scope),
@@ -1340,6 +1346,7 @@ impl LocalAgentHostBackend {
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
             headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
+            linux_prefer_drm_capture: self.linux_prefer_drm_capture.load(Ordering::SeqCst),
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
             allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             filesystem_scope: self.current_filesystem_scope(),
@@ -1825,6 +1832,13 @@ impl LocalAgentHostBackend {
         crate::desktop_host::set_headless_virtual_display_enabled(enabled);
         self.persist_security_settings();
         self.invalidate_desktop_caps_cache();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn set_linux_prefer_drm_capture(&self, enabled: bool) {
+        self.linux_prefer_drm_capture.store(enabled, Ordering::SeqCst);
+        crate::desktop_host::set_linux_prefer_drm_capture(enabled);
+        self.persist_security_settings();
         self.notify_guard_ui_changed();
     }
 
@@ -2474,6 +2488,7 @@ impl LocalAgentHostBackend {
             let _ = desktop_host::set_host_cursor_hidden("all", false);
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
+            desktop_host::shutdown_linux_portal_session();
         }
         self.sync_desktop_power_keepawake();
         #[cfg(target_os = "ios")]
@@ -3033,6 +3048,7 @@ impl LocalAgentHostBackend {
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
             headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
+            linux_prefer_drm_capture: self.linux_prefer_drm_capture.load(Ordering::SeqCst),
             active_controllers: self
                 .active_controllers
                 .read()
@@ -4443,6 +4459,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
                 let (res, hz) = if kind == RemoteNodeKind::LinuxDesktop && !screen_ok {
                     caps.media.codecs.clear();
+                    caps.media.supports_yuv444 = false;
                     caps.media.max_refresh_rate = 0;
                     caps.input = kuku_proto::InputCapabilities {
                         multitouch_slots: 0,
@@ -5179,12 +5196,103 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
+    fn clipboard_change_seq(&self, _target_id: &str) -> Option<u64> {
+        if self.is_shield_paused() || !self.is_desktop_host() {
+            return None;
+        }
+        let seq = desktop_host::poll_clipboard_seq_probe();
+        (seq != 0).then_some(seq)
+    }
+
     fn get_clipboard_bundle(
         &self,
         target_id: &str,
     ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64)> {
         self.get_clipboard_bundle_with_meta(target_id)
             .map(|(txt, files, seq, _)| (txt, files, seq))
+    }
+
+    fn get_clipboard_bundle_full(&self, target_id: &str) -> Option<kuku_remote::HostClipboardSnapshot> {
+        if self.is_shield_paused() {
+            return None;
+        }
+        if self.is_desktop_host() {
+            let bundle = desktop_host::read_local_clipboard_bundle().ok()?;
+            if bundle.kind == "files" && !bundle.files.is_empty() {
+                let mut items = Vec::with_capacity(bundle.files.len());
+                for f in bundle.files {
+                    if let Ok((_fs_path, display_path, _)) =
+                        self.resolve_agent_file_path(Some(&f.local_path))
+                    {
+                        items.push(kuku_proto::ClipboardFileItem {
+                            name: f.name,
+                            remote_path: display_path,
+                            size_bytes: f.size_bytes,
+                            is_dir: f.is_dir,
+                        });
+                    }
+                }
+                return Some(kuku_remote::HostClipboardSnapshot {
+                    text: items.is_empty().then(String::new),
+                    files: items,
+                    image_png: None,
+                    seq: bundle.seq,
+                    updated_at_ms: bundle.updated_at_ms,
+                });
+            }
+            if bundle.kind == "text" {
+                if let Ok(mut g) = self.clipboard.write() {
+                    *g = bundle.text.clone();
+                }
+                return Some(kuku_remote::HostClipboardSnapshot {
+                    text: Some(bundle.text),
+                    files: Vec::new(),
+                    image_png: None,
+                    seq: bundle.seq,
+                    updated_at_ms: bundle.updated_at_ms,
+                });
+            }
+            if bundle.kind == "image"
+                && let Some(ref b64) = bundle.image_png_base64
+                && b64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+                && let Some(png_bytes) = kuku_remote::base64_decode(b64)
+                && desktop_host::is_valid_png_bytes(&png_bytes)
+            {
+                return Some(kuku_remote::HostClipboardSnapshot {
+                    text: Some(String::new()),
+                    files: Vec::new(),
+                    image_png: Some(png_bytes),
+                    seq: bundle.seq,
+                    updated_at_ms: bundle.updated_at_ms,
+                });
+            }
+            return Some(kuku_remote::HostClipboardSnapshot {
+                text: Some(String::new()),
+                files: Vec::new(),
+                image_png: None,
+                seq: bundle.seq,
+                updated_at_ms: bundle.updated_at_ms,
+            });
+        }
+        self.get_clipboard_bundle_with_meta(target_id).map(
+            |(text, files, seq, updated_at_ms)| kuku_remote::HostClipboardSnapshot {
+                text,
+                files,
+                image_png: None,
+                seq,
+                updated_at_ms,
+            },
+        )
+    }
+
+    fn set_clipboard_image(&self, _target_id: &str, png_bytes: &[u8]) -> Result<(), String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err("IMAGE_CLIPBOARD_UNSUPPORTED".into());
+        }
+        desktop_host::write_local_clipboard_image(png_bytes).map(|_| ())
     }
 
     fn stage_clipboard_files(

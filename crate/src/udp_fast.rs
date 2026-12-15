@@ -2045,7 +2045,10 @@ impl HostUdpSessionHandle {
         let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
-        if total_dgrams <= 20 && !exceeds_sndbuf_half {
+        let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
+        let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
+        let fast_burst_cap = if low_rtt_lan { 64 } else { 20 };
+        if total_dgrams <= fast_burst_cap && !exceeds_sndbuf_half {
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
                 if idx > 0 && idx % 16 == 0 {
@@ -2059,12 +2062,12 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~20 KB or exceeding
+            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> fast_burst_cap` or exceeding
             // half of the kernel-granted UDP SO_SNDBUF), gating the aggressive `<= 5ms` / `96 Mbps`
-            // LAN profile strictly on `is_lan_peer && srtt_ms < 15 && !exceeds_sndbuf_half`.
-            // Higher-RTT LANs (`srtt_ms >= 15`) and bursts exceeding half of Linux `wmem_max` use
+            // LAN profile on `is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half` (accounting for
+            // WebCodecs decode delay in `OP_VIDEO_ACK` RTT).
+            // Higher-RTT LANs (`srtt_ms >= 30`) and bursts exceeding half of Linux `wmem_max` use
             // smooth `25..=45ms` pacing so IDR bursts never tail-drop in OS/Wi-Fi queues.
-            let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
             let (pace_us, max_pace_budget) = compute_udp_pacing_params_for_sndbuf(
                 is_lan_peer,
@@ -2121,10 +2124,10 @@ fn compute_udp_pacing_params_for_sndbuf(
 ) -> (u64, Duration) {
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
-    let low_rtt_lan = is_lan_peer && srtt_ms < 15 && !exceeds_sndbuf_half;
+    let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
     let pace_bps = if low_rtt_lan {
         96_000_000u64
-    } else if is_lan_peer && srtt_ms < 15 {
+    } else if is_lan_peer && srtt_ms < 30 {
         (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
         (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
@@ -3296,7 +3299,7 @@ impl HostUdpMux {
                 } else {
                     return;
                 }
-                let ack_plain = &plain[..plain.len().min(UDP_PROBE_PLAIN_LEN)];
+                let ack_plain = select_probe_ack_payload(plain);
                 if let Ok(ack) = slot
                     .cipher
                     .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, ack_plain)
@@ -3311,6 +3314,9 @@ impl HostUdpMux {
             }
             UDP_PKT_CTRL_INPUT => {
                 slot.rx_confirmed.store(true, Ordering::Relaxed);
+                if should_drop_out_of_order_udp_ctrl(is_newest_seq, plain) {
+                    return;
+                }
                 let _ = slot.inbound_tx.send(plain.to_vec());
             }
             UDP_PKT_VIDEO_NACK => {
@@ -3545,6 +3551,24 @@ pub fn seal_client_probe_with_rx_state(
 
 pub fn seal_client_input_or_ack(cipher: &KrpUdpCipher, payload: &[u8]) -> Result<Vec<u8>, String> {
     cipher.seal_datagram(UDP_PKT_CTRL_INPUT, DIR_CLIENT_TO_HOST, payload)
+}
+
+#[inline]
+pub(crate) fn select_probe_ack_payload(plain: &[u8]) -> &[u8] {
+    if plain.len() >= 9 && plain[8] != 0 {
+        &plain[..plain.len().min(16)]
+    } else {
+        &plain[..plain.len().min(UDP_PROBE_PLAIN_LEN)]
+    }
+}
+
+#[inline]
+pub(crate) fn should_drop_out_of_order_udp_ctrl(is_newest_seq: bool, plain: &[u8]) -> bool {
+    !is_newest_seq
+        && plain.len() == 11
+        && plain[0] == kuku_proto::OP_INPUT_POINTER_MOUSE
+        && plain[1] == 0
+        && plain[2] == 0
 }
 
 /// Seals a compact selective fragment NACK (`[frame_seq(4B), count(1B), idx_0(2B), ...]`, max 8 indices).
@@ -4479,5 +4503,32 @@ mod tests {
         assert_eq!(kind_ku, UDP_PKT_CTRL_INPUT);
         assert!(is_auth_ku);
         assert_eq!(plain_ku, &[0xCA, 0xFE]);
+    }
+
+    #[test]
+    fn lan_pacing_fast_path_tolerates_decode_rtt_and_keeps_confirmed_probe_compact() {
+        // LAN with 22ms OP_VIDEO_ACK RTT (including WebCodecs decode delay) must stay in 5ms fast path
+        let (_, budget_22ms) = compute_udp_pacing_params(true, 22, 24_000_000, 150);
+        assert_eq!(budget_22ms, Duration::from_millis(5));
+
+        // Initial unconfirmed PMTU probe keeps full UDP_PROBE_PLAIN_LEN echo; confirmed keepalive is 16B
+        let mut probe_unconfirmed = vec![0u8; UDP_PROBE_PLAIN_LEN];
+        probe_unconfirmed[8] = 0;
+        assert_eq!(select_probe_ack_payload(&probe_unconfirmed).len(), UDP_PROBE_PLAIN_LEN);
+        let mut probe_confirmed = vec![0u8; UDP_PROBE_PLAIN_LEN];
+        probe_confirmed[8] = 1;
+        assert_eq!(select_probe_ack_payload(&probe_confirmed).len(), 16);
+
+        // Out-of-order legacy absolute pure-hover mouse packet is dropped, while clicks & newest stay
+        let mut hover_pkt = [0u8; 11];
+        hover_pkt[0] = kuku_proto::OP_INPUT_POINTER_MOUSE;
+        assert!(should_drop_out_of_order_udp_ctrl(false, &hover_pkt));
+        assert!(!should_drop_out_of_order_udp_ctrl(true, &hover_pkt));
+        let mut click_pkt = hover_pkt;
+        click_pkt[2] = 0x01;
+        assert!(!should_drop_out_of_order_udp_ctrl(false, &click_pkt));
+        let mut rel_pkt = hover_pkt;
+        rel_pkt[1] = 1;
+        assert!(!should_drop_out_of_order_udp_ctrl(false, &rel_pkt));
     }
 }

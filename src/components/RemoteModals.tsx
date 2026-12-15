@@ -1412,6 +1412,7 @@ export function PinPromptModal({
       title={live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
       description={pinPrompt.label}
       icon={KeyRound}
+      busy={submitting}
       onCancel={onCancel}
       actions={<>
         <Button type="button" variant="outline" size="sm"
@@ -1441,6 +1442,9 @@ export function PinPromptModal({
             aria-invalid={Boolean(errorMessage)}
             aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
             type="password"
+            autoComplete="new-password"
+            spellCheck={false}
+            autoCapitalize="none"
             disabled={submitting}
             value={pinPromptInput}
             onChange={(e) => {

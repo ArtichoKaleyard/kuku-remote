@@ -311,7 +311,7 @@ async function assertPageClean(page, label) {
 async function openDemoPage(browser, baseUrl, opts) {
   const {
     langCode,
-    demoTheme = "dark",
+    demoTheme = "light",
     viewport,
     deviceScaleFactor,
     userAgent,
@@ -379,11 +379,42 @@ async function waitForHomeReady(page) {
   await page.waitForFunction(
     () => {
       const img = document.querySelector('.ku-screen img[src^="data:image/"]');
+      if (img && img.complete && img.naturalWidth > 0) return true;
+      return Boolean(document.querySelector(".ku-screen svg.ku-picture"));
+    },
+    null,
+    { timeout: 12_000 }
+  );
+  await sleep(250);
+}
+
+async function primeHomeDesktopThumbnail(page) {
+  const hasImg = await page.evaluate(() => {
+    const img = document.querySelector('.ku-screen img[src^="data:image/"]');
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  });
+  if (hasImg) return;
+  await page.click(".kr-pro-sidebar-list .kr-pro-dev-cell:first-of-type");
+  await sleep(150);
+  await page.click(".ku-device-actions button:first-of-type");
+  await waitForLiveStage(page);
+  await page.click(".kr-pro-user-chip");
+  await waitForHomeReady(page);
+  await page.waitForFunction(
+    () => {
+      const img = document.querySelector('.ku-screen img[src^="data:image/"]');
       return Boolean(img && img.complete && img.naturalWidth > 0);
     },
     null,
     { timeout: 12_000 }
   );
+  await page
+    .waitForFunction(
+      () => !(document.querySelector(".ku-toast")?.textContent?.trim()),
+      null,
+      { timeout: 4_500 }
+    )
+    .catch(() => {});
   await sleep(250);
 }
 
@@ -410,7 +441,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
   const want = (name) => !onlySet || onlySet.has(name);
 
   // -------------------------------------------------------------------------
-  // 1. Desktop Dark Session (home, devices, remote-connect, stage, screen-wall,
+  // 1. Desktop Light Session (home, devices, remote-connect, stage, screen-wall,
   //    terminal, files, toolbox, settings-security, announcements)
   // -------------------------------------------------------------------------
   const desktopNeeded = [
@@ -429,7 +460,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
   if (desktopNeeded) {
     const { context, page, pageErrors } = await openDemoPage(browser, baseUrl, {
       langCode,
-      demoTheme: "dark",
+      demoTheme: "light",
       viewport: { width: 1440, height: 900 },
       deviceScaleFactor: 2,
     });
@@ -439,6 +470,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
       if (want("home")) {
         await withRetry(`${locale}/home`, async () => {
           await waitForHomeReady(page);
+          await primeHomeDesktopThumbnail(page);
           await capturePng(
             page,
             path.join(tmpLocaleDir, "raw-home.png"),
@@ -610,6 +642,9 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
             timeout: 10_000,
           });
           await page.click('.ku-settings-sections button[data-section="security"]');
+          await page.waitForSelector(".ku-settings-toc .ku-settings-toc-item", {
+            timeout: 10_000,
+          });
           await page.waitForFunction(
             () => (document.body.innerText || "").includes("k7m 4q2"),
             null,
@@ -617,10 +652,16 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
           );
           await sleep(300);
           await page.evaluate(() => {
-            const scroller = document.querySelector(".ku-settings .kr-scroll, .kr-pro-split-body .kr-scroll");
-            if (scroller) scroller.scrollTop = 385;
+            const scroller = document.querySelector(".ku-settings-main, .ku-settings .kr-scroll, .kr-pro-split-body .kr-scroll");
+            const shield = document.getElementById("sec-sec-host-shield");
+            if (shield) {
+              shield.scrollIntoView({ behavior: "instant", block: "start" });
+            } else if (scroller) {
+              scroller.scrollTop = 385;
+            }
+            scroller?.dispatchEvent(new Event("scroll", { bubbles: false }));
           });
-          await sleep(200);
+          await sleep(250);
           await capturePng(
             page,
             path.join(tmpLocaleDir, "raw-settings-security.png"),
@@ -650,7 +691,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
       }
 
       if (pageErrors.length > 0) {
-        throw new Error(`Uncaught pageerror(s) in desktop dark session: ${pageErrors.join("; ")}`);
+        throw new Error(`Uncaught pageerror(s) in desktop light session: ${pageErrors.join("; ")}`);
       }
     } finally {
       await context.close();
@@ -672,6 +713,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
       await withRetry(`${locale}/settings-appearance`, async () => {
         await page.click('.ku-rail button[data-page="settings"]');
         await page.waitForSelector(".ku-style-controls", { timeout: 10_000 });
+        await page.waitForSelector(".ku-settings-toc .ku-settings-toc-item", { timeout: 10_000 });
         await sleep(300);
         await capturePng(
           page,
@@ -695,7 +737,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
   if (want("mobile-devices") || want("mobile-profile")) {
     const { context, page, pageErrors } = await openDemoPage(browser, baseUrl, {
       langCode,
-      demoTheme: "dark",
+      demoTheme: "light",
       viewport: { width: 390, height: 844 },
       deviceScaleFactor: 3,
       userAgent: IPHONE_UA,
@@ -747,7 +789,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
   if (want("mobile-stage")) {
     const { context, page, pageErrors } = await openDemoPage(browser, baseUrl, {
       langCode,
-      demoTheme: "dark",
+      demoTheme: "light",
       viewport: { width: 844, height: 390 },
       deviceScaleFactor: 3,
       userAgent: IPHONE_UA,
@@ -787,7 +829,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
     fs.mkdirSync(framesDir, { recursive: true });
     const { context, page, pageErrors } = await openDemoPage(browser, baseUrl, {
       langCode,
-      demoTheme: "dark",
+      demoTheme: "light",
       viewport: { width: 1440, height: 900 },
       deviceScaleFactor: 1,
     });
@@ -851,7 +893,7 @@ async function runLocaleCaptures(browser, baseUrl, locale, outDir, onlySet) {
     fs.mkdirSync(framesDir, { recursive: true });
     const { context, page, pageErrors } = await openDemoPage(browser, baseUrl, {
       langCode,
-      demoTheme: "dark",
+      demoTheme: "light",
       viewport: { width: 1440, height: 900 },
       deviceScaleFactor: 1,
     });

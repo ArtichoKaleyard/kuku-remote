@@ -87,7 +87,7 @@ fi
 
 SCENES=(
   "lite-remote"
-  "lite-remote-light"
+  "lite-remote-dark"
   "lite-host"
   "lite-relay"
   "lite-service"

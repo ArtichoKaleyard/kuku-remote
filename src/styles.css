@@ -984,8 +984,26 @@ canvas[data-crisp-webkit="1"] {
 .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-mobile-tabs,
 .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-desktop-topbar,
 .kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-desktop-toolbar,
-.kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-desktop-keybar {
+.kr-shell.kr-is-mobile.kr-mobile-immersive-stage .kr-stage-desktop-keybar,
+.kr-shell.kr-is-mobile.kr-mobile-terminal-active .kr-mobile-header,
+.kr-shell.kr-is-mobile.kr-mobile-terminal-active .kr-mobile-tabs {
   display: none !important;
+}
+
+.kr-shell.kr-is-mobile.kr-mobile-terminal-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: #0b1120 !important;
+}
+
+.kr-shell.kr-is-mobile.kr-mobile-terminal-fullscreen .kr-main-col {
+  background: #0b1120 !important;
+  min-height: 0;
+  height: 100%;
 }
 
 .kr-shell.kr-is-mobile.kr-mobile-immersive-stage {
@@ -1081,8 +1099,26 @@ canvas[data-crisp-webkit="1"] {
   .kr-shell.kr-mobile-immersive-stage .kr-mobile-tabs,
   .kr-shell.kr-mobile-immersive-stage .kr-stage-desktop-topbar,
   .kr-shell.kr-mobile-immersive-stage .kr-stage-desktop-toolbar,
-  .kr-shell.kr-mobile-immersive-stage .kr-stage-desktop-keybar {
+  .kr-shell.kr-mobile-immersive-stage .kr-stage-desktop-keybar,
+  .kr-shell.kr-mobile-terminal-active .kr-mobile-header,
+  .kr-shell.kr-mobile-terminal-active .kr-mobile-tabs {
     display: none !important;
+  }
+
+  .kr-shell.kr-mobile-terminal-fullscreen {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: #0b1120 !important;
+  }
+
+  .kr-shell.kr-mobile-terminal-fullscreen .kr-main-col {
+    background: #0b1120 !important;
+    min-height: 0;
+    height: 100%;
   }
 
   .kr-shell.kr-mobile-immersive-stage {
@@ -2631,9 +2667,9 @@ canvas[data-crisp-webkit="1"] {
   border-radius: 0 0 10px 10px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-top: none;
-  background: rgba(15, 19, 28, 0.72);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(15, 19, 28, 0.88);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   color: rgba(241, 245, 249, 0.88);
   display: inline-flex;
   align-items: center;

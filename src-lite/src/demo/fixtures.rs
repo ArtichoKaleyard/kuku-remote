@@ -69,6 +69,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         close_to_tray: false,
         silent_autostart: false,
         headless_virtual_display: false,
+        linux_prefer_drm_capture: false,
         active_controllers: Vec::new(),
         requires_pin: true,
         has_static_pin: true,
@@ -115,6 +116,14 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         external_wan_port: 0,
         enable_local_upnp: true,
         upnp_mapped_addr: None,
+        wol_enabled: false,
+        wol_selected_macs: Vec::new(),
+        wol_broadcast_addrs: Vec::new(),
+        wol_bios_confirmed: false,
+        wol_verified_at_ms: 0,
+        wol_verified_macs: Vec::new(),
+        wol_verified_os_ready: false,
+        require_piv_hardware_controller: false,
     }
 }
 
@@ -199,6 +208,7 @@ pub fn demo_mesh_nodes(now_ms: u64) -> Vec<MeshNodeSummary> {
             krp_port: 19850,
             lan_addrs: vec!["192.168.1.24".to_owned()],
             wan_addrs: vec!["203.0.113.24".to_owned()],
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -218,6 +228,7 @@ pub fn demo_mesh_nodes(now_ms: u64) -> Vec<MeshNodeSummary> {
             krp_port: 19850,
             lan_addrs: vec!["192.168.1.36".to_owned()],
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -237,6 +248,7 @@ pub fn demo_mesh_nodes(now_ms: u64) -> Vec<MeshNodeSummary> {
             krp_port: 0,
             lan_addrs: vec!["192.168.1.50".to_owned()],
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -256,6 +268,7 @@ pub fn demo_mesh_nodes(now_ms: u64) -> Vec<MeshNodeSummary> {
             krp_port: 0,
             lan_addrs: Vec::new(),
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -275,6 +288,7 @@ pub fn demo_mesh_nodes(now_ms: u64) -> Vec<MeshNodeSummary> {
             krp_port: 0,
             lan_addrs: vec!["192.168.1.18".to_owned()],
             wan_addrs: Vec::new(),
+            wol_enabled: false,
             wol_macs: Vec::new(),
             wol_broadcast_addrs: Vec::new(),
             requires_pin: false,
@@ -370,6 +384,12 @@ pub fn demo_permissions() -> DesktopPermissionStatus {
         is_elevated: true,
         firewall_ready: true,
         virtual_display_ready: true,
+        session_type: None,
+        permission_hint: None,
+        capture_backend: None,
+        input_backend: None,
+        wayland_restore_token_saved: None,
+        portal_session_active: None,
     }
 }
 
@@ -423,7 +443,7 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
     state.demo_active = true;
     state.demo_krp_port = Some(krp_port);
     state.lang = lang;
-    state.dark_mode = true;
+    state.dark_mode = false;
     state.connect_mode = ConnectMode::Direct;
     state.device_filter = DeviceFilter::All;
     state.device_search_input.clear();

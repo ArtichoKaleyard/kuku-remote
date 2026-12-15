@@ -19,8 +19,10 @@ const assert: NodeAssertStrict = (
 
 import type { LocalClipboardBundle, RemoteClipboardBundle } from "../types/remote.ts";
 import {
+  decodedBase64ByteLength,
   evaluateSmartClipboardEntrySync,
   formatClipboardRelativeAge,
+  MAX_CLIPBOARD_IMAGE_PNG_BYTES,
   normalizeSmartClipboardWindowMinutes,
   resolveClipboardAgeMs,
 } from "./smartClipboard.ts";
@@ -291,5 +293,133 @@ await describe("Smart Clipboard Timestamp & Entry Reconciliation", async () => {
     assert.equal(formatClipboardRelativeAge(1_200, mockT), "stage.clipAgeJustNow");
     assert.equal(formatClipboardRelativeAge(15_000, mockT), "stage.clipAgeSeconds:15");
     assert.equal(formatClipboardRelativeAge(180_000, mockT), "stage.clipAgeMinutes:3");
+  });
+
+  await it("pushes newer local clipboard image and pulls newer remote clipboard image within window", () => {
+    const nowMs = 1_800_000_000_000;
+    const pngA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const pngB = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    const pushDecision = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngA,
+        imageSha256: "sha-local-a",
+        files: [],
+        seq: 11,
+        ageMs: 3_000,
+      } satisfies LocalClipboardBundle,
+      remote: makeRemoteText("older-remote-text", { ageMs: 60_000 }),
+      nowMs,
+    });
+    assert.equal(pushDecision.action, "push_local_image");
+    if (pushDecision.action === "push_local_image") {
+      assert.equal(pushDecision.imagePngBase64, pngA);
+      assert.equal(pushDecision.imageSha256, "sha-local-a");
+    }
+
+    const pullDecision = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: makeLocalText("older-local-text", { ageMs: 90_000 }),
+      remote: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngB,
+        files: [],
+        seq: 22,
+        ageMs: 4_000,
+      } satisfies RemoteClipboardBundle,
+      nowMs,
+    });
+    assert.equal(pullDecision.action, "pull_remote_image");
+    if (pullDecision.action === "pull_remote_image") {
+      assert.equal(pullDecision.imagePngBase64, pngB);
+    }
+  });
+
+  await it("skips sync with already_equal when local and remote clipboard images match", () => {
+    const nowMs = 1_800_000_000_000;
+    const pngSame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const res = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngSame,
+        imageSha256: "sha-same",
+        files: [],
+        seq: 12,
+        ageMs: 2_000,
+      } satisfies LocalClipboardBundle,
+      remote: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngSame,
+        files: [],
+        seq: 30,
+        ageMs: 5_000,
+      } satisfies RemoteClipboardBundle,
+      nowMs,
+    });
+    assert.equal(res.action, "none");
+    if (res.action === "none") {
+      assert.equal(res.reason, "already_equal");
+    }
+  });
+
+  await it("calculates padded base64 byte lengths accurately at exact 4 MiB boundary", () => {
+    // 4,194,304 bytes encodes to ceil(4194304/3)*4 = 5,592,408 base64 chars with "==" padding.
+    const exact4MibB64 = `${"A".repeat(5_592_406)}==`;
+    assert.equal(decodedBase64ByteLength(exact4MibB64), MAX_CLIPBOARD_IMAGE_PNG_BYTES);
+
+    // 4,194,305 bytes (mod 3 == 2) encodes to 5,592,408 base64 chars with "=" padding.
+    const over4MibB64 = `${"A".repeat(5_592_407)}=`;
+    assert.equal(decodedBase64ByteLength(over4MibB64), MAX_CLIPBOARD_IMAGE_PNG_BYTES + 1);
+    assert.ok(decodedBase64ByteLength(over4MibB64) > MAX_CLIPBOARD_IMAGE_PNG_BYTES);
+  });
+
+  await it("treats matching imageSha256 with identical PNG base64 as already_equal", () => {
+    const nowMs = 1_800_000_000_000;
+    const pngSame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const res = evaluateSmartClipboardEntrySync({
+      enabled: true,
+      windowMinutes: 5,
+      viewOnly: false,
+      supportsFileClipboard: true,
+      local: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngSame,
+        imageSha256: "abc123",
+        files: [],
+        seq: 15,
+        ageMs: 1_000,
+      } satisfies LocalClipboardBundle,
+      remote: {
+        kind: "image",
+        text: "",
+        imagePngBase64: pngSame,
+        imageSha256: "abc123",
+        files: [],
+        seq: 42,
+        ageMs: 2_000,
+      } satisfies RemoteClipboardBundle,
+      nowMs,
+    });
+    assert.equal(res.action, "none");
+    if (res.action === "none") {
+      assert.equal(res.reason, "already_equal");
+    }
   });
 });

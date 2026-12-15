@@ -1,7 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
@@ -17,7 +17,7 @@ const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-c
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>
@@ -47,7 +47,7 @@ fn main() {
         _ => {}
     }
     let attrs = tauri_build::Attributes::new().windows_attributes(
-        tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_ADMIN_MANIFEST),
+        tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_APP_MANIFEST),
     );
     tauri_build::try_build(attrs).expect("tauri_build failed");
 }

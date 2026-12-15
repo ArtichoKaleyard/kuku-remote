@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
+png = "0.18"
 rand.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
@@ -30,6 +31,10 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

@@ -56,6 +56,7 @@ import {
   panViewportByPixels,
   panViewportToRevealPoint,
   saveDesktopTouchMode,
+  settleTouchViewport,
   type ViewportTransform,
 } from "./kukuDesktopInput.ts";
 import {
@@ -457,6 +458,69 @@ describe("touchVirtualMouseEngine - full [0..1]x[0..1] corner reachability via c
     });
     const zoomed: ViewportTransform = { zoom: 2.4, panX: -0.31, panY: 0.18 };
     assert.deepEqual(resetZoom1EdgePan(zoomed), zoomed);
+
+    // Cover-mode 1.0x overflow preserves pan within overflow bounds on reset and edge pan
+    const coverWrap = makeRect(0, 0, 390, 844);
+    const coverStage = makeRect(-555, 0, 1500, 844);
+    const coverBounds: VirtualMouseContainerBounds = {
+      wrapWidth: 390,
+      wrapHeight: 844,
+      safeLeft: 0,
+      safeTop: 0,
+      safeRight: 0,
+      safeBottom: 0,
+      rightRailWidth: 0,
+      bottomBarHeight: 0,
+    };
+    assert.equal(isViewportPannable({ zoom: 1, panX: 0, panY: 0 }, 1500, 844, 390, 844), true);
+
+    const pannedCover = panViewportByPixels(
+      { zoom: 1, panX: 0, panY: 0 },
+      300,
+      0,
+      1500,
+      844,
+      390,
+      844
+    );
+    assertApprox(pannedCover.panX, 0.2, 1e-4, "cover 1x finger pan");
+    assert.equal(pannedCover.panY, 0);
+
+    const settledCover = settleTouchViewport(
+      { zoom: 1, panX: 0.6, panY: 0.2 },
+      1500,
+      844,
+      390,
+      844,
+      195,
+      422,
+      { left: 0, top: 0, right: 0, bottom: 0 }
+    );
+    assertApprox(settledCover.panX, (1500 - 390) / (2 * 1500), 1e-4, "cover settle clamps panX");
+    assert.equal(settledCover.panY, 0);
+
+    const edgePannedCover = computeVirtualMouseEdgePan({
+      bodyLeftPx: Math.abs(CURSOR_TIP_OFFSET_X_PX),
+      bodyTopPx: 422,
+      overflowDxPx: -1200,
+      overflowDyPx: 0,
+      viewport: { zoom: 1, panX: 0, panY: 0 },
+      bounds: coverBounds,
+      wrapRect: coverWrap,
+      stageRect: coverStage,
+      cssRotated90: false,
+    });
+    assertApprox(edgePannedCover.panX, (1500 - 390) / (2 * 1500), 1e-4, "cover edge pan reaches left edge");
+
+    const resetPreservedCover = resetZoom1EdgePan(
+      { zoom: 1, panX: 0.25, panY: 0.1 },
+      1500,
+      844,
+      390,
+      844
+    );
+    assertApprox(resetPreservedCover.panX, 0.25, 1e-4, "resetZoom1EdgePan keeps cover overflow panX");
+    assert.equal(resetPreservedCover.panY, 0);
   });
 });
 

@@ -1460,7 +1460,20 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_WV2_DEFAULT_BROWSER_ARGS: &str =
+    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays";
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS: &str =
     "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays";
+
+#[cfg(target_os = "windows")]
+fn is_windows_dcomp_disabled_by_env() -> bool {
+    std::env::var("KUKU_DISABLE_DIRECT_COMPOSITION")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
 
 #[cfg(not(mobile))]
 pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
@@ -1468,7 +1481,12 @@ pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: taur
 ) -> tauri::WebviewWindowBuilder<'a, R, M> {
     #[cfg(target_os = "windows")]
     {
-        builder.additional_browser_args(WINDOWS_WV2_DEFAULT_BROWSER_ARGS)
+        let args = if is_windows_dcomp_disabled_by_env() {
+            WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS
+        } else {
+            WINDOWS_WV2_DEFAULT_BROWSER_ARGS
+        };
+        builder.additional_browser_args(args)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1477,15 +1495,20 @@ pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: taur
 }
 
 /// Builds deduplicated `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` for Windows WebView2 startup,
-/// preserving any caller-supplied flags while disabling Chromium DirectComposition overlays by
-/// default (`!enable_dcomp`) to avoid blank/black WebView2 swapchain frames on Windows.
+/// preserving any caller-supplied flags. DirectComposition (`DCompPresenter` + GPU swapchain +
+/// `D3D11VideoDecoder` hardware decode) is enabled by default while keeping
+/// `--disable-direct-composition-video-overlays` for Win10 MPO cursor safety; set
+/// `KUKU_DISABLE_DIRECT_COMPOSITION=1` (`disable_dcomp == true`) only as an opt-in fallback.
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_webview2_browser_args(existing: Option<&str>, enable_dcomp: bool) -> String {
-    const BASE_FLAGS: [&str; 2] = [
+fn build_windows_webview2_browser_args(existing: Option<&str>, disable_dcomp: bool) -> String {
+    const BASE_FLAGS: [&str; 3] = [
+        "--autoplay-policy=no-user-gesture-required",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        "--disable-direct-composition-video-overlays",
+    ];
+    const NO_DCOMP_FLAGS: [&str; 4] = [
         "--autoplay-policy=no-user-gesture-required",
         "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter",
-    ];
-    const DISABLE_DCOMP_FLAGS: [&str; 2] = [
         "--disable-direct-composition",
         "--disable-direct-composition-video-overlays",
     ];
@@ -1498,12 +1521,12 @@ fn build_windows_webview2_browser_args(existing: Option<&str>, enable_dcomp: boo
             }
         }
     }
-    for flag in BASE_FLAGS.iter().copied().chain(
-        (!enable_dcomp)
-            .then_some(DISABLE_DCOMP_FLAGS.iter().copied())
-            .into_iter()
-            .flatten(),
-    ) {
+    let required: &[&str] = if disable_dcomp {
+        &NO_DCOMP_FLAGS
+    } else {
+        &BASE_FLAGS
+    };
+    for &flag in required {
         if !tokens.contains(&flag) {
             tokens.push(flag);
         }
@@ -1530,23 +1553,137 @@ pub(crate) fn is_transient_webview2_init_error(err_msg: &str) -> bool {
         || lower.contains("webview2 error")
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_windows_webview2_profile_folder_name(
+    is_crash_dialog: bool,
+    is_elevated: bool,
+) -> &'static str {
+    if is_crash_dialog {
+        "webview2-crash-dialog"
+    } else if is_elevated {
+        "webview2-elevated"
+    } else {
+        "webview2-user"
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn derive_windows_local_dir_from_roaming_data_dir(
+    boot_data_dir: &Path,
+) -> Option<PathBuf> {
+    let raw = boot_data_dir.to_str()?;
+    let lower = raw.to_ascii_lowercase();
+    for needle in [r"\appdata\roaming", "/appdata/roaming"] {
+        if let Some(pos) = lower.find(needle) {
+            let after_idx = pos + needle.len();
+            if raw
+                .as_bytes()
+                .get(after_idx)
+                .is_some_and(|b| *b != b'\\' && *b != b'/')
+            {
+                continue;
+            }
+            let roaming_prefix_end = pos + needle.len() - "roaming".len();
+            let tail = &raw[after_idx..];
+            return Some(PathBuf::from(format!(
+                "{}{}Local{tail}",
+                &raw[..pos],
+                &raw[pos..roaming_prefix_end]
+            )));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_webview2_user_data_candidates(
+    boot_data_dir: &Path,
+    local_app_data: Option<&Path>,
+    temp_dir: &Path,
+    folder_name: &str,
+    pid: u32,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut push_unique = |cand: PathBuf| {
+        let key = cand
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !out.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                == key
+        }) {
+            out.push(cand);
+        }
+    };
+    if let Some(derived_local) = derive_windows_local_dir_from_roaming_data_dir(boot_data_dir) {
+        push_unique(derived_local.join(folder_name));
+    }
+    if let Some(local) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
+        push_unique(local.join("KuKuRemote").join(folder_name));
+    }
+    push_unique(boot_data_dir.join(folder_name));
+    push_unique(temp_dir.join(format!("kuku-{folder_name}-{pid}")));
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_webview2_user_data_dir(
+    boot_data_dir: &Path,
+    is_crash_dialog: bool,
+    is_elevated: bool,
+) -> PathBuf {
+    let folder_name = select_windows_webview2_profile_folder_name(is_crash_dialog, is_elevated);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let temp_dir = std::env::temp_dir();
+    let mut candidates = windows_webview2_user_data_candidates(
+        boot_data_dir,
+        local_app_data.as_deref(),
+        &temp_dir,
+        folder_name,
+        std::process::id(),
+    );
+    for cand in &candidates {
+        if kuku_remote::portable::probe_dir_writable(cand) {
+            return cand.clone();
+        }
+    }
+    let last = candidates
+        .pop()
+        .unwrap_or_else(|| boot_data_dir.join(folder_name));
+    let _ = fs::create_dir_all(&last);
+    last
+}
+
 /// Bounded backoff schedule `(delay_ms, optional_fallback_data_dir)` for recovering WebView2
 /// window creation without panicking the Tauri host process.
 ///
 /// The first two retries preserve the primary `WEBVIEW2_USER_DATA_FOLDER` (`localStorage` & session
-/// cache) once an exiting `msedgewebview2.exe` releases its singleton pipe; the final two retries
-/// isolate into `fallback_folder` if the primary profile directory lock is wedged.
+/// cache) once an exiting `msedgewebview2.exe` releases its singleton pipe; retry #3 uses a local
+/// fallback profile and retry #4 isolates into an ephemeral `%TEMP%` directory if `AppData` fails
+/// WebView2 sandbox/ACL checks (e.g. Over-The-Shoulder UAC elevation).
 #[cfg(any(not(mobile), test))]
 pub(crate) fn webview2_recovery_attempts(
     base_data_dir: &Path,
     fallback_folder: &str,
 ) -> Vec<(u64, Option<PathBuf>)> {
-    let fallback = base_data_dir.join(fallback_folder);
+    #[cfg(target_os = "windows")]
+    let local_fallback = derive_windows_local_dir_from_roaming_data_dir(base_data_dir)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("KuKuRemote")))
+        .unwrap_or_else(|| base_data_dir.to_path_buf())
+        .join(fallback_folder);
+    #[cfg(not(target_os = "windows"))]
+    let local_fallback = base_data_dir.join(fallback_folder);
+    let temp_fallback =
+        std::env::temp_dir().join(format!("kuku-{fallback_folder}-{}", std::process::id()));
     vec![
         (350, None),
         (800, None),
-        (1500, Some(fallback.clone())),
-        (3000, Some(fallback)),
+        (1500, Some(local_fallback)),
+        (3000, Some(temp_fallback)),
     ]
 }
 
@@ -1647,8 +1784,16 @@ pub(crate) async fn ensure_main_window_async(
     if !skip_immediate && try_build_main_window_once(&app, show_and_focus, None).is_ok() {
         return;
     }
+    #[cfg(target_os = "windows")]
+    let fallback_folder = if desktop_host::is_process_elevated() {
+        "webview2-elevated-fallback"
+    } else {
+        "webview2-user-fallback"
+    };
+    #[cfg(not(target_os = "windows"))]
+    let fallback_folder = "webview2-user-fallback";
     for (idx, (delay_ms, custom_dir)) in
-        webview2_recovery_attempts(&base_data_dir, "webview2-elevated-fallback")
+        webview2_recovery_attempts(&base_data_dir, fallback_folder)
             .into_iter()
             .enumerate()
     {
@@ -1902,6 +2047,11 @@ pub fn run() {
     {
         #[cfg(target_os = "linux")]
         {
+            if !is_crash_dialog && !kuku_remote::portable::is_portable_mode() {
+                kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(
+                    &boot_data_dir,
+                );
+            }
             if kuku_remote::portable::is_portable_mode() {
                 let ts = kuku_remote::now_epoch_ms();
                 let pid = std::process::id();
@@ -1952,14 +2102,11 @@ pub fn run() {
                     let _ = PORTABLE_EPHEMERAL_WV2_DIR.set(ephemeral.clone());
                     ephemeral
                 } else {
-                    let folder_name = if is_crash_dialog {
-                        "webview2-crash-dialog"
-                    } else {
-                        "webview2-elevated"
-                    };
-                    let dir = boot_data_dir.join(folder_name);
-                    let _ = fs::create_dir_all(&dir);
-                    dir
+                    resolve_windows_webview2_user_data_dir(
+                        &boot_data_dir,
+                        is_crash_dialog,
+                        desktop_host::is_process_elevated(),
+                    )
                 };
                 // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
                 unsafe {
@@ -1970,15 +2117,10 @@ pub fn run() {
             // renderer backgrounding, and occluded-window backgrounding enabled so any covered or
             // minimized window (e.g. `main` sitting behind `remote-vm-*`) automatically enters
             // Chromium EcoQoS / background mode while visible foreground windows run at 60–144fps.
-            let enable_dcomp = std::env::var("KUKU_ENABLE_DIRECT_COMPOSITION")
-                .ok()
-                .is_some_and(|v| {
-                    let trimmed = v.trim();
-                    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-                });
+            let disable_dcomp = is_windows_dcomp_disabled_by_env();
             let existing_args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
             let merged_args =
-                build_windows_webview2_browser_args(existing_args.as_deref(), enable_dcomp);
+                build_windows_webview2_browser_args(existing_args.as_deref(), disable_dcomp);
             // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
             unsafe {
                 std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
@@ -2038,7 +2180,15 @@ pub fn run() {
                     kuku_proto::DiagLevel::Info,
                     "webview2.init",
                     &format!(
-                        "programmatic_additional_browser_args={WINDOWS_WV2_DEFAULT_BROWSER_ARGS}"
+                        "user_data_folder={:?} elevated={} dcomp_disabled={} programmatic_additional_browser_args={}",
+                        std::env::var_os("WEBVIEW2_USER_DATA_FOLDER"),
+                        desktop_host::is_process_elevated(),
+                        is_windows_dcomp_disabled_by_env(),
+                        if is_windows_dcomp_disabled_by_env() {
+                            WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS
+                        } else {
+                            WINDOWS_WV2_DEFAULT_BROWSER_ARGS
+                        }
                     ),
                 );
                 #[cfg(target_os = "windows")]
@@ -2729,6 +2879,10 @@ pub fn run() {
             commands::start_control_app_sso_login,
             commands::poll_control_app_sso_login,
             commands::cancel_control_app_sso_login,
+            commands::list_my_oauth_identities,
+            commands::start_oauth_bind_flow,
+            commands::poll_oauth_bind_status,
+            commands::unbind_oauth_provider,
             commands::start_desktop_qr_login,
             commands::poll_desktop_qr_login,
             commands::scan_qr_login_uri,
@@ -2879,6 +3033,7 @@ pub fn run() {
             commands::send_remote_text,
             commands::get_remote_clipboard,
             commands::set_remote_clipboard,
+            commands::set_remote_clipboard_image,
             commands::get_remote_clipboard_bundle,
             commands::stage_remote_clipboard_files,
             commands::sync_remote_clipboard_files_to_local,
@@ -2952,6 +3107,11 @@ pub fn run() {
             commands::get_windows_prelogin_status,
             commands::install_windows_prelogin_service,
             commands::uninstall_windows_prelogin_service,
+            commands::get_linux_prelogin_status,
+            commands::install_linux_prelogin_service,
+            commands::uninstall_linux_prelogin_service,
+            commands::set_linux_prefer_drm_capture,
+            commands::reset_linux_wayland_portal_token,
             commands::get_virtual_display_host_status,
             commands::set_headless_virtual_display_pref,
             commands::prepare_local_virtual_display_driver,
@@ -2968,6 +3128,7 @@ pub fn run() {
             commands::read_local_clipboard_bundle,
             commands::write_local_clipboard_text,
             commands::write_local_clipboard_files,
+            commands::write_local_clipboard_image,
             commands::set_mobile_keep_screen_awake,
             commands::trigger_mobile_haptic,
             commands::decode_qr_rgba_frame,
@@ -3142,10 +3303,97 @@ mod tests {
             plan[2].1.as_deref(),
             Some(base.join("webview2-elevated-fallback").as_path())
         );
-        assert_eq!(
-            plan[3].1.as_deref(),
-            Some(base.join("webview2-elevated-fallback").as_path())
+        let temp_fallback = plan[3]
+            .1
+            .as_ref()
+            .expect("retry #4 provides temp fallback");
+        assert!(temp_fallback.starts_with(std::env::temp_dir()));
+        let fallback_name = temp_fallback
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("fallback dir name");
+        assert!(
+            fallback_name.starts_with("kuku-webview2-elevated-fallback-"),
+            "unexpected temp fallback name: {fallback_name}"
         );
+    }
+
+    #[test]
+    fn windows_webview2_user_data_folder_separates_elevation_and_derives_local_from_roaming() {
+        assert_eq!(
+            select_windows_webview2_profile_folder_name(true, false),
+            "webview2-crash-dialog"
+        );
+        assert_eq!(
+            select_windows_webview2_profile_folder_name(true, true),
+            "webview2-crash-dialog"
+        );
+        assert_eq!(
+            select_windows_webview2_profile_folder_name(false, true),
+            "webview2-elevated"
+        );
+        assert_eq!(
+            select_windows_webview2_profile_folder_name(false, false),
+            "webview2-user"
+        );
+
+        assert_eq!(
+            derive_windows_local_dir_from_roaming_data_dir(Path::new(
+                r"C:\Users\fraic\AppData\Roaming\KuKuRemote"
+            )),
+            Some(PathBuf::from(r"C:\Users\fraic\AppData\Local\KuKuRemote"))
+        );
+        assert_eq!(
+            derive_windows_local_dir_from_roaming_data_dir(Path::new(
+                "/Users/fraic/appdata/roaming/KuKuRemote"
+            )),
+            Some(PathBuf::from("/Users/fraic/appdata/Local/KuKuRemote"))
+        );
+        assert_eq!(
+            derive_windows_local_dir_from_roaming_data_dir(Path::new(
+                r"D:\Portable\KuKuRemote\kuku-data"
+            )),
+            None
+        );
+
+        // Simulated Over-The-Shoulder UAC elevation: `boot_data_dir` was forwarded from
+        // standard user `fraic`, while `%LOCALAPPDATA%` belongs to `Administrator`.
+        let cands = windows_webview2_user_data_candidates(
+            Path::new(r"C:\Users\fraic\AppData\Roaming\KuKuRemote"),
+            Some(Path::new(r"C:\Users\Administrator\AppData\Local")),
+            Path::new(r"C:\Windows\Temp"),
+            "webview2-elevated",
+            4242,
+        );
+        assert_eq!(cands.len(), 4);
+        assert_eq!(
+            cands[0],
+            PathBuf::from(r"C:\Users\fraic\AppData\Local\KuKuRemote").join("webview2-elevated")
+        );
+        assert_eq!(
+            cands[1],
+            PathBuf::from(r"C:\Users\Administrator\AppData\Local")
+                .join("KuKuRemote")
+                .join("webview2-elevated")
+        );
+        assert_eq!(
+            cands[2],
+            PathBuf::from(r"C:\Users\fraic\AppData\Roaming\KuKuRemote").join("webview2-elevated")
+        );
+        assert_eq!(
+            cands[3],
+            PathBuf::from(r"C:\Windows\Temp").join("kuku-webview2-elevated-4242")
+        );
+
+        // Standard user run where derived Local matches `%LOCALAPPDATA%\KuKuRemote` must deduplicate.
+        let dedup = windows_webview2_user_data_candidates(
+            Path::new(r"C:\Users\fraic\AppData\Roaming\KuKuRemote"),
+            Some(Path::new(r"C:\Users\fraic\AppData\Local")),
+            Path::new(r"C:\Users\fraic\AppData\Local\Temp"),
+            "webview2-user",
+            100,
+        );
+        assert_eq!(dedup.len(), 3);
     }
 
     #[test]
@@ -3255,30 +3503,35 @@ mod tests {
     }
 
     #[test]
-    fn windows_webview2_browser_args_disable_dcomp_by_default_and_deduplicate() {
+    fn windows_webview2_browser_args_enable_dcomp_by_default_and_deduplicate() {
         let default_args = build_windows_webview2_browser_args(None, false);
         assert_eq!(default_args, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
         assert_eq!(
             default_args,
-            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays"
+            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
         );
+        assert!(!default_args.contains("DCompPresenter"));
+        assert!(!default_args.contains("--disable-direct-composition "));
+        assert!(!default_args.ends_with("--disable-direct-composition"));
+        assert!(default_args.contains("--disable-direct-composition-video-overlays"));
 
         let deduped = build_windows_webview2_browser_args(
-            Some("  --custom-flag=1   --autoplay-policy=no-user-gesture-required  --custom-flag=1 --disable-direct-composition "),
+            Some("  --custom-flag=1   --autoplay-policy=no-user-gesture-required  --custom-flag=1 --disable-direct-composition-video-overlays "),
             false,
         );
         assert_eq!(
             deduped,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays"
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
         );
 
-        let with_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);
+        let without_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);
         assert_eq!(
-            with_dcomp,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter"
+            without_dcomp,
+            format!("--custom-flag=1 {WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS}")
         );
-        assert!(!with_dcomp.contains("--disable-direct-composition"));
-        assert!(!with_dcomp.contains("--disable-direct-composition-video-overlays"));
+        assert!(without_dcomp.contains("DCompPresenter"));
+        assert!(without_dcomp.contains("--disable-direct-composition"));
+        assert!(without_dcomp.contains("--disable-direct-composition-video-overlays"));
     }
 
     #[test]

@@ -54,12 +54,47 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             ));
                         });
                         if needs_screen || needs_input {
-                            ui.text(lang.pick(
-                                "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
-                                "KuKu Remote Lite requires separate Screen Recording and Accessibility/Input Control permissions; otherwise remote clicks and keyboard input will be blocked.",
-                            ))
-                            .text_sm()
-                            .muted();
+                            if perm.platform == "linux" {
+                                ui.row().gap(6).flex_wrap().children(|ui| {
+                                    if let Some(ref stype) = perm.session_type {
+                                        ui.badge(format!("Session: {stype}"));
+                                    }
+                                    if let Some(ref cap) = perm.capture_backend {
+                                        let badge = ui.badge(format!("Capture: {cap}"));
+                                        if cap != "none" {
+                                            badge.success();
+                                        }
+                                    }
+                                    if let Some(ref inp) = perm.input_backend {
+                                        let badge = ui.badge(format!("Input: {inp}"));
+                                        if inp != "none" {
+                                            badge.success();
+                                        }
+                                    }
+                                });
+                                ui.text(perm.permission_hint.as_deref().unwrap_or_else(|| {
+                                    if perm.session_type.as_deref() == Some("wayland") {
+                                        lang.pick(
+                                            "当前为 Linux Wayland 会话：支持 xdg-desktop-portal + PipeWire + ConnectToEIS（授权后自动保存 RestoreToken 免二次弹窗），也可安装系统级 Root DRM/KMS 登录前服务。",
+                                            "Linux Wayland supports xdg-desktop-portal + PipeWire + ConnectToEIS (RestoreToken persisted to skip repeat prompts), or the Root DRM/KMS pre-login daemon.",
+                                        )
+                                    } else {
+                                        lang.pick(
+                                            "当前为 Linux 会话：请检查 X11/Wayland 录屏与输入权限，或在服务页安装系统级 Root DRM/KMS 登录前服务。",
+                                            "Linux session: check X11/Wayland capture & input access, or install the Root DRM/KMS pre-login daemon in Service.",
+                                        )
+                                    }
+                                }))
+                                .text_sm()
+                                .muted();
+                            } else {
+                                ui.text(lang.pick(
+                                    "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
+                                    "KuKu Remote Lite requires separate Screen Recording and Accessibility/Input Control permissions; otherwise remote clicks and keyboard input will be blocked.",
+                                ))
+                                .text_sm()
+                                .muted();
+                            }
                         }
                         if needs_admin {
                             ui.text(lang.pick(
@@ -117,6 +152,41 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             .await,
                                     )
                                 });
+                            }
+                            if perm.platform == "linux"
+                                && (perm.session_type.as_deref() == Some("wayland")
+                                    || perm.wayland_restore_token_saved == Some(true))
+                            {
+                                if ui
+                                    .button(lang.pick("重置 Wayland 屏幕授权", "Reset Wayland Auth"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::reset_linux_wayland_portal_token(&b).await,
+                                        )
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick(
+                                        "重新弹窗授权 Wayland Portal",
+                                        "Re-authorize Wayland Portal",
+                                    ))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission("all".to_owned(), &b)
+                                                .await,
+                                        )
+                                    });
+                                }
                             }
                             if ui
                                 .button(lang.pick("刷新权限状态", "Refresh Status"))
@@ -207,6 +277,35 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ui.badge(lang.pick("已暂停被控", "Hosting Paused")).warning();
                     }
                 });
+                if let Some(ref perm) = state.permissions
+                    && perm.platform == "linux"
+                {
+                    ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                        if let Some(ref stype) = perm.session_type {
+                            ui.badge(format!("Session: {stype}"));
+                        }
+                        if let Some(ref cap) = perm.capture_backend {
+                            let badge = ui.badge(format!("Capture: {cap}"));
+                            if cap != "none" {
+                                badge.success();
+                            }
+                        }
+                        if let Some(ref inp) = perm.input_backend {
+                            let badge = ui.badge(format!("Input: {inp}"));
+                            if inp != "none" {
+                                badge.success();
+                            }
+                        }
+                        if perm.session_type.as_deref() == Some("wayland") {
+                            if perm.wayland_restore_token_saved == Some(true) {
+                                ui.badge(lang.pick("RestoreToken: 已保存", "RestoreToken: Saved"))
+                                    .success();
+                            } else {
+                                ui.badge(lang.pick("RestoreToken: 未保存", "RestoreToken: Missing"));
+                            }
+                        }
+                    });
+                }
 
                 // Two-column credential grid
                 ui.row().w_fill().gap(12).children(|ui| {

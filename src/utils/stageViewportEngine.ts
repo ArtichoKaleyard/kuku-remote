@@ -4,7 +4,7 @@
  * Separates:
  * 1. `displayFrameSize` (available CSS viewport container in pixels)
  * 2. `contentSize` (remote stream resolution `frameW x frameH` in pixels)
- * 3. `scaleMode` (`adaptive` | `actual_1_1` | `stretch` | `custom`) + `customPhysicalScale` + pixel `panOffset`
+ * 3. `scaleMode` (`adaptive` | `cover` | `actual_1_1` | `stretch` | `custom`) + `customPhysicalScale` + pixel `panOffset`
  *
  * Guarantees exact `1:1` physical Retina/HiDPI pixel mapping (`renderedCssWidth = frameW / dpr`),
  * integer physical device pixel grid snapping across all fractional Windows/Linux DPIs (`125%`/`150%`/`175%`),
@@ -13,7 +13,7 @@
  * with reverse displacement compensation.
  */
 
-export type StageScaleMode = "adaptive" | "actual_1_1" | "stretch" | "custom";
+export type StageScaleMode = "adaptive" | "cover" | "actual_1_1" | "stretch" | "custom";
 
 export interface StagePanOffset {
   x: number;
@@ -140,6 +140,10 @@ export function computeStageViewportMetrics(params: {
       logicalScale = phys / dpr;
       rawCssWidth = (frameWidth * phys) / dpr;
       rawCssHeight = (frameHeight * phys) / dpr;
+    } else if (state.scaleMode === "cover") {
+      logicalScale = Math.max(displayWidth / frameWidth, displayHeight / frameHeight);
+      rawCssWidth = frameWidth * logicalScale;
+      rawCssHeight = frameHeight * logicalScale;
     } else {
       logicalScale = Math.min(displayWidth / frameWidth, displayHeight / frameHeight);
       rawCssWidth = frameWidth * logicalScale;

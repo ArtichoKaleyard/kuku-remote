@@ -188,8 +188,16 @@ function computeViewportPanBounds(
     boxHeight > 0 && wrapHeight > boxHeight
       ? Math.max(0, (wrapHeight - boxHeight * 0.35) / (2 * boxHeight * zoom))
       : 0;
-  const maxPanXBase = Math.min(0.88, Math.max(zoomBoundX, containerBoundX));
-  const maxPanYBase = Math.min(0.88, Math.max(zoomBoundY, containerBoundY));
+  const overflowX =
+    boxWidth > 0 && wrapWidth > 0 && boxWidth * zoom > wrapWidth
+      ? Math.max(0, (boxWidth * zoom - wrapWidth) / (2 * boxWidth * zoom))
+      : 0;
+  const overflowY =
+    boxHeight > 0 && wrapHeight > 0 && boxHeight * zoom > wrapHeight
+      ? Math.max(0, (boxHeight * zoom - wrapHeight) / (2 * boxHeight * zoom))
+      : 0;
+  const maxPanXBase = Math.min(0.88, Math.max(zoomBoundX, containerBoundX, overflowX));
+  const maxPanYBase = Math.min(0.88, Math.max(zoomBoundY, containerBoundY, overflowY));
 
   let minPanX = -maxPanXBase;
   let maxPanX = maxPanXBase;
@@ -238,7 +246,8 @@ export function clampViewport(
   );
   const rawPanX = Number.isFinite(v.panX) ? v.panX : 0;
   const rawPanY = Number.isFinite(v.panY) ? v.panY : 0;
-  const snapEps = bounds.hasObstacle ? 0.004 : 0.008;
+  const hasOverflow = bounds.maxPanX > 0.002 || bounds.maxPanY > 0.002;
+  const snapEps = bounds.hasObstacle || hasOverflow ? 0.002 : 0.008;
   if (
     bounds.zoom <= 1.005 &&
     Math.abs(rawPanX) < snapEps &&
@@ -269,6 +278,8 @@ export function isViewportPannable(
 ): boolean {
   if (vp.zoom > 1.01) return true;
   if (Math.abs(vp.panX) > 0.005 || Math.abs(vp.panY) > 0.005) return true;
+  if (boxWidth > 0 && wrapWidth > 0 && boxWidth * vp.zoom > wrapWidth + 2) return true;
+  if (boxHeight > 0 && wrapHeight > 0 && boxHeight * vp.zoom > wrapHeight + 2) return true;
   const safeBottomObs =
     Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
   if (
@@ -536,7 +547,20 @@ export function settleTouchViewport(
   wrapWidth: number, wrapHeight: number, centerX: number, centerY: number,
   insets: { left: number; top: number; right: number; bottom: number }
 ): ViewportTransform {
-  if (vp.zoom <= 1.005) return DEFAULT_VIEWPORT;
+  if (vp.zoom <= 1.005) {
+    const hasOverflow =
+      (width > 0 && wrapWidth > 0 && width > wrapWidth + 2) ||
+      (height > 0 && wrapHeight > 0 && height > wrapHeight + 2);
+    if (!hasOverflow) {
+      return DEFAULT_VIEWPORT;
+    }
+    const bounds = computeViewportPanBounds(1, width, height, wrapWidth, wrapHeight);
+    return {
+      zoom: 1,
+      panX: normalizeZero(Math.min(bounds.maxPanX, Math.max(bounds.minPanX, vp.panX))),
+      panY: normalizeZero(Math.min(bounds.maxPanY, Math.max(bounds.minPanY, vp.panY))),
+    };
+  }
   function axis(current: number, size: number, center: number, low: number, high: number) {
     const span = size * vp.zoom;
     if (span <= 0 || low >= high) return current;

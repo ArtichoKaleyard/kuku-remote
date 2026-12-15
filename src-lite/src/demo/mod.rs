@@ -274,7 +274,7 @@ fn reset_to_remote_hub(
     app.state.pending_toasts.clear();
     app.state.busy_flags.insert("remote_connect", false);
     app.state.tab = Tab::Remote;
-    app.state.dark_mode = true;
+    app.state.dark_mode = false;
     ctx.input.pointer = None;
     *now += Duration::from_secs(6);
     settle_frames(ctx, target, app, now, 6);
@@ -426,13 +426,13 @@ pub fn run_headless_demo() -> Result<(), String> {
         &fonts,
     )
     .map_err(|e| e.to_string())?;
-    let mut ctx = build_demo_context(lang, true, false);
+    let mut ctx = build_demo_context(lang, false, false);
     let mut now = Instant::now();
     let mut rgb_scratch = Vec::new();
 
     // --- 1. Static PNG screenshots ---
     app.state.tab = Tab::Remote;
-    app.state.dark_mode = true;
+    app.state.dark_mode = false;
     settle_frames(&mut ctx, &mut target, &mut app, &mut now, 6);
     write_snapshot_ppm(
         &out_dir.join("lite-remote.ppm"),
@@ -441,16 +441,16 @@ pub fn run_headless_demo() -> Result<(), String> {
         &mut rgb_scratch,
     )?;
 
-    app.state.dark_mode = false;
+    app.state.dark_mode = true;
     settle_frames(&mut ctx, &mut target, &mut app, &mut now, 6);
     write_snapshot_ppm(
-        &out_dir.join("lite-remote-light.ppm"),
+        &out_dir.join("lite-remote-dark.ppm"),
         target.snapshot(),
         None,
         &mut rgb_scratch,
     )?;
 
-    app.state.dark_mode = true;
+    app.state.dark_mode = false;
     for (tab, file_name) in [
         (Tab::Host, "lite-host.ppm"),
         (Tab::Relay, "lite-relay.ppm"),

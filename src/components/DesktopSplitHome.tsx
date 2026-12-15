@@ -63,6 +63,12 @@ import {
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
 import type { SettingsMenuSection } from "./SettingsCenterView";
+import {
+  isTerminalOnlyConnected,
+  isTransferOnlyConnected,
+  shouldShowDesktopThumbnail,
+  type HostSessionScopeMap,
+} from "../utils/hostSessionScope";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -96,6 +102,7 @@ export interface DesktopSplitHomeProps {
   discovered: DiscoveredPeer[];
   bookmarks: SavedHostBookmark[];
   thumbnails: Record<string, string>;
+  hostSessionScopes?: HostSessionScopeMap;
   agentHostStatus: AgentHostStatusView | null;
   desktopPermissions?: DesktopPermissionStatus | null;
   onRequestCapturePerm?: () => void;
@@ -254,6 +261,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     discovered,
     bookmarks,
     thumbnails,
+    hostSessionScopes = {},
     agentHostStatus,
     desktopPermissions = null,
     onRequestCapturePerm,
@@ -961,7 +969,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           />
                           <span>
                             {isControlledSelf
-                              ? `${t("proHome.statusOnline")} · ${t("bento.deviceConnectedTag")}`
+                              ? `${t("proHome.statusOnline")} · ${
+                                  item.kind === "connected" &&
+                                  isTerminalOnlyConnected(item.host.host_id, hostSessionScopes)
+                                    ? t("bento.terminalConnectedTag")
+                                    : item.kind === "connected" &&
+                                      isTransferOnlyConnected(item.host.host_id, hostSessionScopes)
+                                    ? t("bento.transferConnectedTag")
+                                    : t("bento.deviceConnectedTag")
+                                }`
                               : item.kind === "cloud" && item.hostDisabled
                               ? t("proHome.statusNoHost")
                               : item.online
@@ -1287,7 +1303,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             /* KuKu Pro Selected Device Detail Page (`NowDevice`: Wallpaper + Hero Card + Toolbar + Quick Launch + Controlling Card) */
             (() => {
               const thumbUrl =
-                selectedItem.kind === "connected"
+                selectedItem.kind === "connected" &&
+                shouldShowDesktopThumbnail(selectedItem.host.host_id, hostSessionScopes)
                   ? thumbnails[`${selectedItem.host.host_id}:${selectedItem.target.id}`]
                   : undefined;
               const resTuple =
@@ -1397,6 +1414,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       allItems={sidebarItems}
                       deviceMetaMap={deviceMetaMap}
                       thumbnails={thumbnails}
+                      hostSessionScopes={hostSessionScopes}
                       effectiveSelfHostedRelayId={effectiveSelfHostedRelayId}
                       selectedOfficialNodeId={selectedOfficialNodeId}
                       onWall={onWall}

@@ -176,7 +176,11 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64,
                 }) => {
+                    let has_image = image_png_base64
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
                     let resolved_kind = kind
                         .filter(|k| !k.trim().is_empty())
                         .unwrap_or_else(|| {
@@ -184,6 +188,8 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                                 "files".to_owned()
                             } else if !text.is_empty() {
                                 "text".to_owned()
+                            } else if has_image {
+                                "image".to_owned()
                             } else {
                                 "empty".to_owned()
                             }
@@ -199,6 +205,7 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                             "seq": seq,
                             "updated_at_ms": updated_at_ms,
                             "age_ms": age_ms,
+                            "image_png_base64": image_png_base64,
                         }),
                     );
                 }
@@ -594,6 +601,37 @@ pub async fn poll_control_app_sso_login(
 #[tauri::command]
 pub fn cancel_control_app_sso_login() {
     kuku_remote_backend::ops::cancel_control_app_sso_login();
+}
+
+#[tauri::command]
+pub async fn list_my_oauth_identities(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::app_sso::OAuthIdentitiesSnapshot, String> {
+    Box::pin(kuku_remote_backend::ops::list_my_oauth_identities(&state)).await
+}
+
+#[tauri::command]
+pub async fn start_oauth_bind_flow(
+    provider_code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::app_sso::OAuthBindStartResult, String> {
+    Box::pin(kuku_remote_backend::ops::start_oauth_bind_flow(provider_code, &state)).await
+}
+
+#[tauri::command]
+pub async fn poll_oauth_bind_status(
+    oauth_state: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::app_sso::OAuthBindStatusResult, String> {
+    Box::pin(kuku_remote_backend::ops::poll_oauth_bind_status(oauth_state, &state)).await
+}
+
+#[tauri::command]
+pub async fn unbind_oauth_provider(
+    provider_code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    Box::pin(kuku_remote_backend::ops::unbind_oauth_provider(provider_code, &state)).await
 }
 
 #[tauri::command]
@@ -2066,14 +2104,45 @@ async fn smart_connect_mesh_node_inner(
             )
         })
         .unwrap_or((None, None, None));
-    let cloud_client = url_opt.as_deref().map(CloudClient::new);
-    let chosen_sh = resolve_preferred_self_hosted_relay(&state, self_hosted_relay_id.as_deref());
-    let effective_uid = self_uid_opt.or_else(|| {
+    let is_private_peer = node.user_id.trim().starts_with("private:");
+    let chosen_sh = if is_private_peer {
+        resolve_preferred_self_hosted_relay(&state, self_hosted_relay_id.as_deref()).or_else(
+            || {
+                state
+                    .standby_sh_config
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| load_standby_self_hosted(&state.data_dir))
+                    .map(standby_cfg_to_relay_node)
+            },
+        )
+    } else {
+        resolve_preferred_self_hosted_relay(&state, self_hosted_relay_id.as_deref())
+    };
+    let use_official_cloud = !is_private_peer || chosen_sh.is_none();
+    let cloud_client = if use_official_cloud {
+        url_opt.as_deref().map(CloudClient::new)
+    } else {
+        None
+    };
+    let effective_token = if use_official_cloud {
+        token_opt.as_deref()
+    } else {
+        None
+    };
+    let effective_uid = if use_official_cloud {
+        self_uid_opt.or_else(|| {
+            chosen_sh
+                .as_ref()
+                .filter(|_| cloud_client.is_none())
+                .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+        })
+    } else {
         chosen_sh
             .as_ref()
-            .filter(|_| cloud_client.is_none())
             .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
-    });
+    };
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let mut clean_pin = security_pin
@@ -2093,7 +2162,7 @@ async fn smart_connect_mesh_node_inner(
         is_auto,
         core_smart_connect_with_options(
             cloud_client.as_ref(),
-            token_opt.as_deref(),
+            effective_token,
             effective_uid.as_deref(),
             &state.device_id,
             &local_client_name,
@@ -4791,26 +4860,12 @@ pub fn send_remote_gamepad(
     client.send_gamepad(buttons, lx, ly, rx, ry, lt, rt)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_stream_quality_preset_arg(
     preset: &str,
     max_height_px: Option<u32>,
 ) -> (kuku_proto::StreamQualityPreset, Option<u32>) {
-    let (parsed, implied_height) = match preset.trim().to_ascii_lowercase().as_str() {
-        "original" | "lossless" | "native" => (kuku_proto::StreamQualityPreset::Original, None),
-        "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
-        "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
-        "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
-        "p1080" | "balanced" => (kuku_proto::StreamQualityPreset::Balanced, Some(1080)),
-        "p720" | "smooth" | "low" | "ultra_low" => {
-            (kuku_proto::StreamQualityPreset::Smooth, Some(720))
-        }
-        _ => (kuku_proto::StreamQualityPreset::Auto, None),
-    };
-    let eff_height = max_height_px
-        .filter(|&h| h > 0)
-        .or(implied_height)
-        .map(|h| h.clamp(720, 4320));
-    (parsed, eff_height)
+    kuku_remote_backend::ops::parse_stream_quality_preset_arg(preset, max_height_px)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4823,6 +4878,7 @@ pub async fn set_remote_stream_quality(
     max_height_px: Option<u32>,
     bitrate_kbps: Option<u32>,
     dynamic_fps: Option<bool>,
+    yuv444: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     Box::pin(set_remote_stream_quality_inner(
@@ -4833,6 +4889,7 @@ pub async fn set_remote_stream_quality(
         max_height_px,
         bitrate_kbps,
         dynamic_fps,
+        yuv444,
         state,
     ))
     .await
@@ -4847,20 +4904,21 @@ async fn set_remote_stream_quality_inner(
     max_height_px: Option<u32>,
     bitrate_kbps: Option<u32>,
     dynamic_fps: Option<bool>,
+    yuv444: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    let client = get_client(&state, &host_id)?;
-    let (parsed, eff_height) = parse_stream_quality_preset_arg(&preset, max_height_px);
-    client
-        .set_stream_quality_ex(
-            &target_id,
-            parsed,
-            max_fps,
-            eff_height,
-            bitrate_kbps,
-            dynamic_fps,
-        )
-        .await
+    kuku_remote_backend::ops::set_remote_stream_quality(
+        &host_id,
+        &target_id,
+        &preset,
+        max_fps,
+        max_height_px,
+        bitrate_kbps,
+        dynamic_fps,
+        yuv444,
+        &state,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -5027,7 +5085,6 @@ pub async fn submit_pending_connect_auth(
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     Box::pin(async move {
-        state.stage_pending_auth_pin(attempt_id.as_deref(), host_id.as_deref(), &security_pin);
         let res = kuku_remote::submit_pending_auth(
             attempt_id.as_deref(),
             host_id.as_deref(),
@@ -5035,6 +5092,13 @@ pub async fn submit_pending_connect_auth(
             trust_device,
         )
         .await;
+        if res.is_ok() {
+            state.stage_pending_auth_pin(
+                attempt_id.as_deref(),
+                host_id.as_deref(),
+                &security_pin,
+            );
+        }
         kuku_remote::zeroize_string(&mut security_pin);
         res
     })
@@ -5069,8 +5133,13 @@ pub fn set_native_pointer_lock(
 pub fn set_native_system_key_capture(
     window: tauri::WebviewWindow,
     enabled: bool,
+    reason: Option<String>,
 ) -> Result<bool, String> {
-    crate::system_key_hook::set_system_key_capture(&window, enabled)
+    crate::system_key_hook::set_system_key_capture_with_reason(
+        &window,
+        enabled,
+        reason.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -5109,9 +5178,12 @@ pub async fn set_window_fullscreen(
             .set_fullscreen(fullscreen)
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
-        if !crate::pointer_lock::is_pointer_locked() {
-            let _ = window.set_cursor_visible(true);
-            let _ = window.set_focus();
+        {
+            if !crate::pointer_lock::is_pointer_locked() {
+                let _ = window.set_cursor_visible(true);
+                let _ = window.set_focus();
+            }
+            crate::system_key_hook::on_window_fullscreen_changed();
         }
         Ok(())
     }
@@ -5399,6 +5471,10 @@ pub fn send_remote_hid_key(
     lock_flags: Option<u8>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if pressed {
+        crate::system_key_hook::check_liveness_on_dom_key();
+    }
     let client = get_client(&state, &host_id)?;
     client.send_hid_key_with_locks(
         usb_hid_usage,
@@ -5439,6 +5515,20 @@ pub async fn set_remote_clipboard(
     client.set_clipboard(&target_id, &text).await
 }
 
+#[tauri::command]
+pub async fn set_remote_clipboard_image(
+    host_id: String,
+    target_id: String,
+    image_png_base64: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    Box::pin(async move {
+        let client = get_client(&state, &host_id)?;
+        client.set_clipboard_image(&target_id, &image_png_base64).await
+    })
+    .await
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RemoteClipboardFileDto {
     pub name: String,
@@ -5457,12 +5547,18 @@ pub struct RemoteClipboardBundleDto {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LocalClipboardWriteResult {
     pub written: usize,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -5502,35 +5598,61 @@ const CLIPBOARD_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 struct SuppressedClipboardEcho {
     seq: u64,
     paths: HashSet<String>,
+    image_sha256: Option<String>,
+    source_host_id: Option<String>,
 }
 
 static SUPPRESSED_CLIPBOARD_ECHO: std::sync::LazyLock<
     std::sync::Mutex<Option<SuppressedClipboardEcho>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
-fn record_suppressed_clipboard_echo(paths: &[String], seq: u64) {
+fn record_suppressed_clipboard_echo(
+    paths: &[String],
+    image_sha256: Option<String>,
+    seq: u64,
+    source_host_id: Option<String>,
+) {
     if let Ok(mut g) = SUPPRESSED_CLIPBOARD_ECHO.lock() {
         *g = Some(SuppressedClipboardEcho {
             seq,
             paths: paths.iter().cloned().collect(),
+            image_sha256,
+            source_host_id: source_host_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         });
     }
 }
 
-fn is_suppressed_clipboard_echo(bundle: &crate::desktop_host::LocalClipboardBundle) -> bool {
+fn is_suppressed_clipboard_echo(
+    bundle: &crate::desktop_host::LocalClipboardBundle,
+    target_host_id: Option<&str>,
+) -> bool {
     let Ok(g) = SUPPRESSED_CLIPBOARD_ECHO.lock() else {
         return false;
     };
     let Some(ref suppressed) = *g else {
         return false;
     };
-    if bundle.seq == 0 || bundle.seq != suppressed.seq || bundle.files.is_empty() {
+    if let (Some(target), Some(src)) = (target_host_id, suppressed.source_host_id.as_deref())
+        && !target.is_empty()
+        && target != src
+    {
         return false;
     }
-    bundle
-        .files
-        .iter()
-        .all(|f| suppressed.paths.contains(&f.local_path))
+    if bundle.seq == 0 || bundle.seq != suppressed.seq {
+        return false;
+    }
+    if !bundle.files.is_empty() && !suppressed.paths.is_empty() {
+        return bundle
+            .files
+            .iter()
+            .all(|f| suppressed.paths.contains(&f.local_path));
+    }
+    if bundle.kind == "image" && suppressed.image_sha256.is_some() {
+        return true;
+    }
+    false
 }
 
 fn is_ignored_folder_junk(name: &str) -> bool {
@@ -5709,7 +5831,65 @@ pub async fn write_local_clipboard_files(
         }
         let written = cleaned.len();
         let seq = write_local_clipboard_files_blocking(cleaned).await?;
-        Ok(LocalClipboardWriteResult { written, seq })
+        Ok(LocalClipboardWriteResult {
+            written,
+            seq,
+            image_sha256: None,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn write_local_clipboard_image(
+    image_png_base64: String,
+    source_host_id: Option<String>,
+) -> Result<LocalClipboardWriteResult, String> {
+    Box::pin(async move {
+        let trimmed = image_png_base64.trim();
+        if trimmed.is_empty() {
+            return Err("INVALID_CLIPBOARD_PNG_BASE64".to_owned());
+        }
+        if trimmed.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN {
+            return Err(format!(
+                "CLIPBOARD_IMAGE_TOO_LARGE: encoded PNG exceeds {} bytes",
+                kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+            ));
+        }
+        let b64_owned = trimmed.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Some(png_bytes) = kuku_remote::base64_decode(&b64_owned) else {
+                return Err("INVALID_CLIPBOARD_PNG_BASE64".to_owned());
+            };
+            if !crate::desktop_host::is_valid_png_bytes(&png_bytes) {
+                return Err(
+                    "INVALID_CLIPBOARD_PNG: invalid PNG header or exceeds max size".to_owned(),
+                );
+            }
+            let sha = crate::desktop_host::sha256_hex_bytes(&png_bytes);
+            let cur_seq = crate::desktop_host::poll_clipboard_seq_probe();
+            if cur_seq != 0
+                && let Ok(g) = SUPPRESSED_CLIPBOARD_ECHO.lock()
+                && let Some(ref suppressed) = *g
+                && suppressed.seq == cur_seq
+                && suppressed.image_sha256.as_deref() == Some(sha.as_str())
+            {
+                return Ok(LocalClipboardWriteResult {
+                    written: 0,
+                    seq: cur_seq,
+                    image_sha256: Some(sha),
+                });
+            }
+            let seq = crate::desktop_host::write_local_clipboard_image(&png_bytes)?;
+            record_suppressed_clipboard_echo(&[], Some(sha.clone()), seq, source_host_id);
+            Ok(LocalClipboardWriteResult {
+                written: 1,
+                seq,
+                image_sha256: Some(sha),
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     })
     .await
 }
@@ -5724,6 +5904,25 @@ pub async fn get_remote_clipboard_bundle(
         let (client, tid) =
             resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
         let bundle = client.get_clipboard_bundle(&tid).await?;
+        let image_b64 = bundle.image_png_base64;
+        let (image_b64, image_sha256) = if let Some(b64) = image_b64 {
+            tokio::task::spawn_blocking(move || {
+                let sha = (b64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN)
+                    .then(|| kuku_remote::base64_decode(&b64))
+                    .flatten()
+                    .filter(|bytes| crate::desktop_host::is_valid_png_bytes(bytes))
+                    .map(|bytes| crate::desktop_host::sha256_hex_bytes(&bytes));
+                if sha.is_some() {
+                    (Some(b64), sha)
+                } else {
+                    (None, None)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        } else {
+            (None, None)
+        };
         Ok(RemoteClipboardBundleDto {
             kind: bundle.kind,
             text: bundle.text,
@@ -5740,6 +5939,8 @@ pub async fn get_remote_clipboard_bundle(
             seq: bundle.seq,
             updated_at_ms: bundle.updated_at_ms,
             age_ms: bundle.age_ms,
+            image_png_base64: image_b64,
+            image_sha256,
         })
     })
     .await
@@ -6507,7 +6708,7 @@ pub async fn sync_remote_clipboard_files_to_local(
                 0
             } else {
                 let s = write_local_clipboard_files_blocking(paths.clone()).await?;
-                record_suppressed_clipboard_echo(&paths, s);
+                record_suppressed_clipboard_echo(&paths, None, s, Some(client.host_id.clone()));
                 s
             };
             (paths, s, None)
@@ -6651,7 +6852,12 @@ pub async fn pull_remote_drag_files_to_local(
         } else {
             match write_local_clipboard_files_blocking(staged_paths.clone()).await {
                 Ok(s) => {
-                    record_suppressed_clipboard_echo(&staged_paths, s);
+                    record_suppressed_clipboard_echo(
+                        &staged_paths,
+                        None,
+                        s,
+                        Some(client.host_id.clone()),
+                    );
                     s
                 }
                 Err(_) => 0,
@@ -8656,6 +8862,44 @@ pub async fn uninstall_windows_prelogin_service() -> Result<crate::win_service::
 }
 
 #[tauri::command]
+pub async fn get_linux_prelogin_status() -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    Box::pin(kuku_remote_backend::ops::get_linux_prelogin_status()).await
+}
+
+#[tauri::command]
+pub async fn install_linux_prelogin_service(
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    Box::pin(kuku_remote_backend::ops::install_linux_prelogin_service(&state)).await
+}
+
+#[tauri::command]
+pub async fn uninstall_linux_prelogin_service() -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    Box::pin(kuku_remote_backend::ops::uninstall_linux_prelogin_service()).await
+}
+
+#[tauri::command]
+pub async fn set_linux_prefer_drm_capture(
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    Box::pin(kuku_remote_backend::ops::set_linux_prefer_drm_capture(
+        enabled, &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_linux_wayland_portal_token(
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::desktop_host::DesktopPermissionStatus, String> {
+    Box::pin(kuku_remote_backend::ops::reset_linux_wayland_portal_token(
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
 pub async fn get_virtual_display_host_status() -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
     Box::pin(kuku_remote_backend::ops::get_virtual_display_host_status()).await
 }
@@ -9181,9 +9425,15 @@ pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String>
 pub async fn read_local_clipboard_bundle(
     app: AppHandle,
     suppress_echo: Option<bool>,
+    suppress_host_id: Option<String>,
 ) -> Result<crate::desktop_host::LocalClipboardBundle, String> {
     Box::pin(async move {
         let should_suppress = suppress_echo.unwrap_or(false);
+        let target_host = suppress_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let bundle = {
             let _ = app;
@@ -9207,6 +9457,8 @@ pub async fn read_local_clipboard_bundle(
                 seq,
                 updated_at_ms,
                 age_ms,
+                image_png_base64: None,
+                image_sha256: None,
             }
         };
         #[cfg(target_os = "ios")]
@@ -9246,6 +9498,8 @@ pub async fn read_local_clipboard_bundle(
                         seq,
                         updated_at_ms,
                         age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
                     });
                 }
                 let raw = unsafe { kuku_ios_get_clipboard() };
@@ -9271,12 +9525,14 @@ pub async fn read_local_clipboard_bundle(
                     seq,
                     updated_at_ms,
                     age_ms,
+                    image_png_base64: None,
+                    image_sha256: None,
                 })
             })
             .await
             .map_err(|e| e.to_string())??
         };
-        if should_suppress && is_suppressed_clipboard_echo(&bundle) {
+        if should_suppress && is_suppressed_clipboard_echo(&bundle, target_host.as_deref()) {
             return Ok(crate::desktop_host::LocalClipboardBundle {
                 kind: "empty".to_owned(),
                 text: String::new(),
@@ -9284,6 +9540,8 @@ pub async fn read_local_clipboard_bundle(
                 seq: bundle.seq,
                 updated_at_ms: bundle.updated_at_ms,
                 age_ms: bundle.age_ms,
+                image_png_base64: None,
+                image_sha256: None,
             });
         }
         Ok(bundle)
@@ -11737,11 +11995,19 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "read_local_clipboard_bundle",
-                ret_sz_2::<AppHandle, _, _>(read_local_clipboard_bundle),
+                ret_sz_3::<AppHandle, _, _, _>(read_local_clipboard_bundle),
+            ),
+            (
+                "set_remote_clipboard_image",
+                ret_sz_4::<_, _, _, St, _>(set_remote_clipboard_image),
             ),
             (
                 "write_local_clipboard_files",
                 ret_sz_1::<_, _>(write_local_clipboard_files),
+            ),
+            (
+                "write_local_clipboard_image",
+                ret_sz_2::<_, _, _>(write_local_clipboard_image),
             ),
             (
                 "get_remote_clipboard_bundle",
@@ -11780,8 +12046,24 @@ mod ipc_stack_budget_tests {
                 ret_sz_3::<_, _, St, _>(release_remote_modifiers),
             ),
             (
+                "list_my_oauth_identities",
+                ret_sz_1::<St, _>(list_my_oauth_identities),
+            ),
+            (
+                "start_oauth_bind_flow",
+                ret_sz_2::<_, St, _>(start_oauth_bind_flow),
+            ),
+            (
+                "poll_oauth_bind_status",
+                ret_sz_2::<_, St, _>(poll_oauth_bind_status),
+            ),
+            (
+                "unbind_oauth_provider",
+                ret_sz_2::<_, St, _>(unbind_oauth_provider),
+            ),
+            (
                 "set_remote_stream_quality",
-                ret_sz_8::<_, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
+                ret_sz_9::<_, _, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
             ),
             (
                 "host_power_control",

@@ -198,11 +198,11 @@
   </tr>
   <tr>
     <th align="center">服务、更新与诊断</th>
-    <th align="center">浅色主题</th>
+    <th align="center">深色主题</th>
   </tr>
   <tr>
     <td><img src="./assets/readme/zh/lite-service.png" alt="Lite 服务页" /></td>
-    <td><img src="./assets/readme/zh/lite-remote-light.png" alt="Lite 浅色主题" /></td>
+    <td><img src="./assets/readme/zh/lite-remote-dark.png" alt="Lite 深色主题" /></td>
   </tr>
 </table>
 

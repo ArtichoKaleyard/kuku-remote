@@ -385,6 +385,59 @@ impl WinSystemKeyFilter {
         releases
     }
 
+    /// Reconciles swallowed and held VKs against physical OS key state during a
+    /// `WM_APP_REFRESH_HOOK` hook re-installation:
+    /// 1. Any key in `swallowed_vks` that is NO LONGER physically down is cleared from both
+    ///    `swallowed_vks` and `held_vks` and returned as a synthetic release so remote state stays
+    ///    1-to-1 paired without deadlocking hook refresh.
+    /// 2. Any key in `swallowed_vks` that IS still physically down stays tracked in `swallowed_vks`
+    ///    and `held_vks` so its upcoming `WM_KEYUP` is still captured cleanly.
+    /// 3. Unswallowed `held_vks` and passive/active modifiers are synced to `os_mods`.
+    pub(crate) fn reconcile_on_hook_refresh<F>(
+        &mut self,
+        os_mods: u8,
+        mut is_vk_down: F,
+    ) -> Vec<(&'static str, u8)>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut releases = Vec::new();
+        for vk in 1usize..256usize {
+            let was_swallowed = Self::is_bit_set(&self.swallowed_vks, vk);
+            if was_swallowed {
+                if !is_vk_down(vk as u32) {
+                    Self::clear_bit(&mut self.swallowed_vks, vk);
+                    Self::clear_bit(&mut self.held_vks, vk);
+                    let mod_bit = modifier_bit_for_vk(vk as u32, 0, 0);
+                    self.phys_mods &= !mod_bit;
+                    if let Some(code) = win32_vk_to_dom_code(vk as u32, 0, 0) {
+                        releases.push((code, self.phys_mods));
+                    }
+                } else {
+                    Self::set_bit(&mut self.held_vks, vk);
+                    self.phys_mods |= modifier_bit_for_vk(vk as u32, 0, 0);
+                }
+            } else if Self::is_bit_set(&self.held_vks, vk) && !is_vk_down(vk as u32) {
+                Self::clear_bit(&mut self.held_vks, vk);
+                let mod_bit = modifier_bit_for_vk(vk as u32, 0, 0);
+                self.phys_mods &= !mod_bit;
+            }
+        }
+        for &(vk, bit) in &Self::MOD_VK_BITS {
+            if Self::is_bit_set(&self.swallowed_vks, vk) {
+                continue;
+            }
+            if (os_mods & bit) != 0 {
+                self.phys_mods |= bit;
+                Self::set_bit(&mut self.held_vks, vk);
+            } else {
+                self.phys_mods &= !bit;
+                Self::clear_bit(&mut self.held_vks, vk);
+            }
+        }
+        releases
+    }
+
     pub(crate) fn has_any_swallowed(&self) -> bool {
         (self.swallowed_vks[0]
             | self.swallowed_vks[1]
@@ -412,6 +465,22 @@ impl WinSystemKeyFilter {
         was
     }
 
+    #[inline]
+    fn is_modifier_vk(canon_vk: u32) -> bool {
+        matches!(canon_vk, 0xA0..=0xA5 | 0x10..=0x12 | 0x5B | 0x5C)
+    }
+
+    #[inline]
+    fn is_system_chord(canon_vk: u32, mods: u8) -> bool {
+        let any_win = (mods & (MOD_LWIN | MOD_RWIN)) != 0;
+        let any_alt = (mods & (MOD_LALT | MOD_RALT)) != 0;
+        let any_ctrl = (mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
+            || any_win
+            || any_alt
+            || (any_ctrl && !Self::is_modifier_vk(canon_vk))
+    }
+
     #[cfg(test)]
     pub(crate) fn is_system_key_candidate(
         &self,
@@ -433,14 +502,7 @@ impl WinSystemKeyFilter {
             return false;
         }
         let next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
-        let any_win = (next_mods & (MOD_LWIN | MOD_RWIN)) != 0;
-        let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
-        let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
-        was_swallowed
-            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
-            || any_win
-            || any_alt
-            || (canon_vk == 0x1B && any_ctrl)
+        was_swallowed || Self::is_system_chord(canon_vk, next_mods)
     }
 
     /// Evaluates an incoming `WH_KEYBOARD_LL` event and returns:
@@ -505,15 +567,7 @@ impl WinSystemKeyFilter {
             return (false, None);
         };
 
-        let any_win = (next_mods & (MOD_LWIN | MOD_RWIN)) != 0;
-        let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
-        let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
-
-        let should_swallow = was_swallowed
-            || matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
-            || any_win
-            || any_alt
-            || (canon_vk == 0x1B && any_ctrl);
+        let should_swallow = was_swallowed || Self::is_system_chord(canon_vk, next_mods);
 
         self.phys_mods = next_mods;
         if should_swallow {
@@ -523,6 +577,22 @@ impl WinSystemKeyFilter {
             (false, None)
         }
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn refresh_reason_code(reason: Option<&str>) -> usize {
+    match reason.map(str::trim) {
+        Some(r) if r.eq_ignore_ascii_case("leak") => 4,
+        Some(r) if r.eq_ignore_ascii_case("watchdog") => 3,
+        Some(r) if r.eq_ignore_ascii_case("fullscreen") => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn is_hook_liveness_stale(cb_count: u64, last_cb_ms: u64, now_ms: u64) -> bool {
+    cb_count == 0 || now_ms.saturating_sub(last_cb_ms) >= 1_500
 }
 
 #[cfg(target_os = "windows")]
@@ -555,6 +625,7 @@ mod imp {
     const WM_APP_SYNC_HOOK: u32 = 0x804B;
     const WM_APP_REFRESH_HOOK: u32 = 0x804C;
     const PM_NOREMOVE: u32 = 0x0000;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
     const MAX_ARMED_WINDOWS: usize = 16;
 
     type HookProc = unsafe extern "system" fn(n_code: i32, w_param: usize, l_param: isize) -> isize;
@@ -619,6 +690,8 @@ mod imp {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
@@ -645,6 +718,20 @@ mod imp {
             matched_hwnd: isize,
             armed_count: usize,
             cb_count: u64,
+        },
+        DiagRearm {
+            reason_code: usize,
+            hook_active: bool,
+            cb_count: u64,
+            last_cb_age_ms: u64,
+            raw_fg: isize,
+            armed_count: usize,
+        },
+        DiagHookInstallFailed {
+            err: u32,
+        },
+        DiagHookActive {
+            armed_windows: usize,
         },
     }
 
@@ -682,6 +769,7 @@ mod imp {
     static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WATCHDOG_REARM_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
     static EMIT_TX: OnceLock<SyncSender<HookWorkerMsg>> = OnceLock::new();
 
@@ -830,6 +918,34 @@ mod imp {
         None
     }
 
+    fn match_process_owned_fallback(hwnd: *mut c_void) -> Option<isize> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 || pid != std::process::id() {
+            return None;
+        }
+        let last = LAST_ACTIVE_TOP_HWND.load(Ordering::Acquire);
+        if last != 0
+            && let Some(m) = find_non_iconic_armed_slot(last as *mut c_void)
+        {
+            return Some(m);
+        }
+        for slot in &ARMED_TOP_HWNDS {
+            let cur = slot.load(Ordering::Acquire);
+            if cur != 0
+                && let Some(m) = find_non_iconic_armed_slot(cur as *mut c_void)
+            {
+                return Some(m);
+            }
+        }
+        None
+    }
+
     fn active_armed_foreground_hwnd() -> Option<isize> {
         if ARMED_COUNT.load(Ordering::Acquire) == 0 {
             return None;
@@ -846,8 +962,43 @@ mod imp {
                 let (hwnd_active, hwnd_focus) =
                     crate::desktop_host::platform::query_gui_thread_active_and_focus_hwnds(0);
                 if !hwnd_active.is_null() || !hwnd_focus.is_null() {
-                    matched = match_armed_hwnd_chain(hwnd_active)
-                        .or_else(|| match_armed_hwnd_chain(hwnd_focus));
+                    matched = match_armed_hwnd_chain(hwnd_focus)
+                        .or_else(|| match_armed_hwnd_chain(hwnd_active));
+                    if matched.is_none() && fg.is_null() {
+                        matched = match_process_owned_fallback(hwnd_focus)
+                            .or_else(|| match_process_owned_fallback(hwnd_active));
+                    }
+                }
+            }
+
+            // When `GetForegroundWindow()` is transiently `NULL` (e.g. fullscreen style rebuild),
+            // `GetGUIThreadInfo(0, ...)` has no foreground thread to query; probe each non-iconic
+            // armed window's own UI thread directly so focus never leaks during style mutations.
+            if matched.is_none() && fg.is_null() {
+                for slot in &ARMED_TOP_HWNDS {
+                    let cur = slot.load(Ordering::Acquire);
+                    if cur == 0 {
+                        continue;
+                    }
+                    let slot_ptr = cur as *mut c_void;
+                    if IsIconic(slot_ptr) != 0 {
+                        continue;
+                    }
+                    let tid = GetWindowThreadProcessId(slot_ptr, ptr::null_mut());
+                    if tid == 0 {
+                        continue;
+                    }
+                    let (hwnd_active, hwnd_focus) =
+                        crate::desktop_host::platform::query_gui_thread_active_and_focus_hwnds(tid);
+                    if !hwnd_focus.is_null() || !hwnd_active.is_null() {
+                        matched = match_armed_hwnd_chain(hwnd_focus)
+                            .or_else(|| match_armed_hwnd_chain(hwnd_active))
+                            .or_else(|| match_process_owned_fallback(hwnd_focus))
+                            .or_else(|| match_process_owned_fallback(hwnd_active));
+                        if matched.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -893,8 +1044,7 @@ mod imp {
         filter.reconcile_os_modifiers(os_mods);
     }
 
-    fn emit_drained_swallowed_releases(filter: &mut WinSystemKeyFilter) {
-        let releases = filter.drain_swallowed_releases();
+    fn emit_key_releases(releases: Vec<(&'static str, u8)>) {
         if releases.is_empty() {
             return;
         }
@@ -918,6 +1068,10 @@ mod imp {
                 num_lock,
             }));
         }
+    }
+
+    fn emit_drained_swallowed_releases(filter: &mut WinSystemKeyFilter) {
+        emit_key_releases(filter.drain_swallowed_releases());
     }
 
     unsafe extern "system" fn low_level_keyboard_proc(
@@ -1080,13 +1234,72 @@ mod imp {
                             } => {
                                 let (fg_class, fg_pid) = query_hwnd_class_and_pid(fg_hwnd);
                                 let self_pid = std::process::id();
+                                // Cached once via OnceLock<bool> over OpenProcessToken + GetTokenInformation(TokenElevation).
+                                let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL Win key passed through unswallowed vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count}",
+                                        "WH_KEYBOARD_LL Win key passed through unswallowed vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count}",
                                         fg_hwnd as usize, matched_hwnd as usize
+                                    ),
+                                );
+                            }
+                            HookWorkerMsg::DiagRearm {
+                                reason_code,
+                                hook_active,
+                                cb_count,
+                                last_cb_age_ms,
+                                raw_fg,
+                                armed_count,
+                            } => {
+                                let reason_str = match reason_code {
+                                    4 => "leak",
+                                    3 => "watchdog",
+                                    2 => "fullscreen",
+                                    _ => "focus",
+                                };
+                                let (fg_class, fg_pid) = query_hwnd_class_and_pid(raw_fg);
+                                let self_pid = std::process::id();
+                                let is_elevated = crate::desktop_host::is_process_elevated();
+                                let armed_hwnds = format_armed_hwnds_hex();
+                                let msg = format!(
+                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}]",
+                                    if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
+                                    raw_fg as usize,
+                                );
+                                match reason_code {
+                                    3 | 4 => kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "input.keyhook",
+                                        &msg,
+                                    ),
+                                    2 => kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "input.keyhook",
+                                        &msg,
+                                    ),
+                                    _ => kuku_proto::record_diag_verbose("input.keyhook", &msg),
+                                }
+                            }
+                            HookWorkerMsg::DiagHookInstallFailed { err } => {
+                                let is_elevated = crate::desktop_host::is_process_elevated();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "input.keyhook",
+                                    &format!(
+                                        "WH_KEYBOARD_LL install failed err={err} is_elevated={is_elevated}"
+                                    ),
+                                );
+                            }
+                            HookWorkerMsg::DiagHookActive { armed_windows } => {
+                                let is_elevated = crate::desktop_host::is_process_elevated();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Info,
+                                    "input.keyhook",
+                                    &format!(
+                                        "WH_KEYBOARD_LL active (armed_windows={armed_windows} is_elevated={is_elevated})"
                                     ),
                                 );
                             }
@@ -1107,6 +1320,7 @@ mod imp {
         let spawn_res = std::thread::Builder::new()
             .name("kuku-win-kbd-hook".into())
             .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 let mut init_msg = WINMSG::default();
                 let _ = PeekMessageW(&mut init_msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
                 let tid = GetCurrentThreadId();
@@ -1144,7 +1358,16 @@ mod imp {
                         if ARMED_COUNT.load(Ordering::Acquire) > 0 {
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
                             let now_ms = monotonic_ms();
-                            if msg.w_param == 1 {
+                            let reason_code = if msg.w_param == 0 { 1 } else { msg.w_param };
+                            let should_diag = match reason_code {
+                                3 | 4 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 2_000),
+                                2 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 1_000),
+                                _ => {
+                                    kuku_proto::is_diag_verbose()
+                                        && try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 3_000)
+                                }
+                            };
+                            if should_diag && let Some(tx) = EMIT_TX.get() {
                                 let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
                                 let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
                                 let last_cb_age_ms = if last_cb_ms == 0 {
@@ -1152,37 +1375,40 @@ mod imp {
                                 } else {
                                     now_ms.saturating_sub(last_cb_ms)
                                 };
-                                if (cb_count == 0 || last_cb_age_ms >= 3_000)
-                                    && try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 3_000)
-                                {
-                                    let raw_fg = GetForegroundWindow() as isize;
-                                    let (fg_class, fg_pid) = query_hwnd_class_and_pid(raw_fg);
-                                    let self_pid = std::process::id();
-                                    let armed_hwnds = format_armed_hwnds_hex();
-                                    kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "input.keyhook",
-                                        &format!(
-                                            "WH_KEYBOARD_LL refresh requested (rearm/leak) hook_active={} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} armed={} armed_hwnds=[{armed_hwnds}]",
-                                            !active_hook.is_null(),
-                                            if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
-                                            raw_fg as usize,
-                                            ARMED_COUNT.load(Ordering::Acquire),
-                                        ),
-                                    );
-                                }
+                                let raw_fg = GetForegroundWindow() as isize;
+                                let _ = tx.try_send(HookWorkerMsg::DiagRearm {
+                                    reason_code,
+                                    hook_active: !active_hook.is_null(),
+                                    cb_count,
+                                    last_cb_age_ms,
+                                    raw_fg,
+                                    armed_count: ARMED_COUNT.load(Ordering::Acquire),
+                                });
                             }
                             if active_hook.is_null() {
                                 filter.seed_os_modifiers(query_async_os_modifiers());
                                 active_hook = try_install_low_level_keyboard_hook();
-                            } else if !filter.has_any_swallowed()
-                                && now_ms
-                                    .saturating_sub(LAST_HOOK_INSTALL_MS.load(Ordering::Acquire))
-                                    >= 300
-                            {
-                                let _ = UnhookWindowsHookEx(active_hook);
-                                active_hook = try_install_low_level_keyboard_hook();
-                                filter.seed_os_modifiers(query_async_os_modifiers());
+                            } else {
+                                let force_rearm = matches!(reason_code, 2..=4);
+                                if force_rearm
+                                    || now_ms.saturating_sub(
+                                        LAST_HOOK_INSTALL_MS.load(Ordering::Acquire),
+                                    ) >= 300
+                                {
+                                    let releases = filter.reconcile_on_hook_refresh(
+                                        query_async_os_modifiers(),
+                                        |vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0,
+                                    );
+                                    emit_key_releases(releases);
+                                    // Make-before-break: install replacement hook BEFORE unhooking
+                                    // the active hook so there is zero unhooked race window and
+                                    // transient install failures never leave `active_hook = NULL`.
+                                    let new_hook = try_install_low_level_keyboard_hook();
+                                    if !new_hook.is_null() {
+                                        let _ = UnhookWindowsHookEx(active_hook);
+                                        active_hook = new_hook;
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -1196,10 +1422,13 @@ mod imp {
                 }
             });
         if let Err(e) = spawn_res {
+            let is_elevated = crate::desktop_host::is_process_elevated();
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "input.keyhook",
-                &format!("WH_KEYBOARD_LL worker thread spawn failed: {e}"),
+                &format!(
+                    "WH_KEYBOARD_LL worker thread spawn failed: {e} is_elevated={is_elevated}"
+                ),
             );
             return 0;
         }
@@ -1212,34 +1441,33 @@ mod imp {
 
     fn try_install_low_level_keyboard_hook() -> *mut c_void {
         unsafe {
-            let hmod = GetModuleHandleW(ptr::null());
-            let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
-            if hook.is_null() && !hmod.is_null() {
-                hook = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    low_level_keyboard_proc,
-                    ptr::null_mut(),
-                    0,
-                );
+            // Microsoft recommended order for EXE-hosted `WH_KEYBOARD_LL`: try `hMod = NULL`
+            // first, falling back to `GetModuleHandleW(NULL)` only if NULL fails.
+            let mut hook = SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                low_level_keyboard_proc,
+                ptr::null_mut(),
+                0,
+            );
+            if hook.is_null() {
+                let hmod = GetModuleHandleW(ptr::null());
+                if !hmod.is_null() {
+                    hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_keyboard_proc, hmod, 0);
+                }
             }
             if hook.is_null() {
                 let err = GetLastError();
-                kuku_proto::record_diag(
-                    kuku_proto::DiagLevel::Warn,
-                    "input.keyhook",
-                    &format!("WH_KEYBOARD_LL install failed err={err}"),
-                );
+                if let Some(tx) = EMIT_TX.get() {
+                    let _ = tx.try_send(HookWorkerMsg::DiagHookInstallFailed { err });
+                }
             } else {
                 LAST_HOOK_INSTALL_MS.store(monotonic_ms(), Ordering::Release);
-                if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed) {
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Info,
-                        "input.keyhook",
-                        &format!(
-                            "WH_KEYBOARD_LL active (armed_windows={})",
-                            ARMED_COUNT.load(Ordering::Acquire)
-                        ),
-                    );
+                if !HOOK_INSTALLED_LOGGED_ONCE.swap(true, Ordering::Relaxed)
+                    && let Some(tx) = EMIT_TX.get()
+                {
+                    let _ = tx.try_send(HookWorkerMsg::DiagHookActive {
+                        armed_windows: ARMED_COUNT.load(Ordering::Acquire),
+                    });
                 }
             }
             hook
@@ -1266,6 +1494,7 @@ mod imp {
     pub fn set_system_key_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
+        reason: Option<&str>,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(enabled);
@@ -1278,10 +1507,13 @@ mod imp {
             let existed = map.contains_key(&label);
             if enabled {
                 let Some(top_hwnd) = resolve_top_hwnd(window) else {
+                    let is_elevated = crate::desktop_host::is_process_elevated();
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Warn,
                         "input.keyhook",
-                        &format!("WH_KEYBOARD_LL resolve_top_hwnd failed for window={label}"),
+                        &format!(
+                            "WH_KEYBOARD_LL resolve_top_hwnd failed for window={label} is_elevated={is_elevated}"
+                        ),
                     );
                     return Ok(false);
                 };
@@ -1300,7 +1532,8 @@ mod imp {
             if tid != 0 {
                 unsafe {
                     if enabled && was_already_armed {
-                        let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 1, 0);
+                        let reason_code = super::refresh_reason_code(reason);
+                        let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, reason_code, 0);
                     } else {
                         let _ = PostThreadMessageW(tid, WM_APP_SYNC_HOOK, usize::from(count > 0), 0);
                     }
@@ -1332,7 +1565,40 @@ mod imp {
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 0, 0);
+                let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 1, 0);
+            }
+        }
+    }
+
+    pub fn on_window_fullscreen_changed() {
+        if cfg!(test) || ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 2, 0);
+            }
+        }
+    }
+
+    pub fn check_liveness_on_dom_key() {
+        if cfg!(test) || ARMED_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
+        let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+        let now_ms = monotonic_ms();
+        if !super::is_hook_liveness_stale(cb_count, last_cb_ms, now_ms) {
+            return;
+        }
+        if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, 2_000) {
+            return;
+        }
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_APP_REFRESH_HOOK, 3, 0);
             }
         }
     }
@@ -2179,6 +2445,7 @@ mod imp {
     pub fn set_system_key_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
+        _reason: Option<&str>,
     ) -> Result<bool, String> {
         update_window_flags(window, Some(enabled), None)
     }
@@ -2203,6 +2470,10 @@ mod imp {
             kuku_macos_refresh_window_focus(ns_win);
         }
     }
+
+    pub fn on_window_fullscreen_changed() {}
+
+    pub fn check_liveness_on_dom_key() {}
 
     pub fn clear_window_capture(window_label: &str) {
         if cfg!(test) {
@@ -2262,6 +2533,7 @@ mod imp {
     pub fn set_system_key_capture(
         _window: &tauri::WebviewWindow,
         enabled: bool,
+        _reason: Option<&str>,
     ) -> Result<bool, String> {
         if !cfg!(test) {
             unsafe {
@@ -2285,6 +2557,10 @@ mod imp {
 
     pub fn on_window_focused(_window_label: &str) {}
 
+    pub fn on_window_fullscreen_changed() {}
+
+    pub fn check_liveness_on_dom_key() {}
+
     pub fn clear_window_capture(_window_label: &str) {
         if !cfg!(test) {
             unsafe {
@@ -2300,6 +2576,7 @@ mod imp {
     pub fn set_system_key_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
+        _reason: Option<&str>,
     ) -> Result<bool, String> {
         let _ = (window, enabled);
         Ok(false)
@@ -2315,6 +2592,10 @@ mod imp {
 
     pub fn on_window_focused(_window_label: &str) {}
 
+    pub fn on_window_fullscreen_changed() {}
+
+    pub fn check_liveness_on_dom_key() {}
+
     pub fn clear_window_capture(window_label: &str) {
         let _ = window_label;
     }
@@ -2327,7 +2608,17 @@ pub fn set_system_key_capture(
     window: &tauri::WebviewWindow,
     enabled: bool,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled)
+    imp::set_system_key_capture(window, enabled, None)
+}
+
+/// Same as [`set_system_key_capture`], with an optional telemetry/refresh `reason`
+/// (`"focus"`, `"fullscreen"`, `"watchdog"`, `"leak"`).
+pub fn set_system_key_capture_with_reason(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+    reason: Option<&str>,
+) -> Result<bool, String> {
+    imp::set_system_key_capture(window, enabled, reason)
 }
 
 /// Arms (`enabled == true`) or disarms (`enabled == false`) native trackpad multi-touch gesture &
@@ -2341,6 +2632,18 @@ pub fn set_trackpad_capture(window: &tauri::WebviewWindow, enabled: bool) -> Res
 /// refresh `WH_KEYBOARD_LL` health if evicted or stacked behind another hook.
 pub fn on_window_focused(window_label: &str) {
     imp::on_window_focused(window_label);
+}
+
+/// Notifies the native key-hook backend that a window's fullscreen style changed so Windows
+/// can re-seat `WH_KEYBOARD_LL` after `WS_POPUP` / `WS_OVERLAPPEDWINDOW` mutations.
+pub fn on_window_fullscreen_changed() {
+    imp::on_window_fullscreen_changed();
+}
+
+/// Lock-free dead-hook watchdog invoked on DOM key presses: re-seats `WH_KEYBOARD_LL`
+/// immediately if armed on Windows while callbacks have gone silent.
+pub fn check_liveness_on_dom_key() {
+    imp::check_liveness_on_dom_key();
 }
 
 /// Removes `window_label` from the armed system-shortcut capture set on window close/destroy.
@@ -2423,19 +2726,51 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_esc_and_ctrl_shift_esc_swallowed_while_plain_esc_and_ctrl_v_pass_through() {
+    fn ctrl_chords_swallowed_for_pixpin_wechat_and_paste_while_bare_modifiers_and_esc_pass_through() {
         let mut f = WinSystemKeyFilter::new();
         // Plain Esc passes through so Double-Tap Esc works natively
         assert_eq!(f.process_key(0x1B, 0x01, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0x1B, 0x01, 0, 0, false, true), (false, None));
 
-        // Ctrl+V passes through so clipboard pre-sync works natively
-        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        // Plain V passes through locally
         assert_eq!(f.process_key(0x56, 0x2F, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0x56, 0x2F, 0, 0, false, true), (false, None));
 
-        // Adding Shift + Esc while Ctrl is held -> swallowed for remote Task Manager!
+        // Bare LCtrl and LShift pass through locally (double-tap Ctrl unlock & IME toggle)
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
         assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+
+        // PixPin Ctrl+1 (0x31) is swallowed down+up so local RegisterHotKey cannot hijack it
+        assert_eq!(
+            f.process_key(0x31, 0x02, 0, 0, true, true),
+            (true, Some(("Digit1", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x31, 0x02, 0, 0, false, true),
+            (true, Some(("Digit1", false, MOD_LCTRL)))
+        );
+
+        // Ctrl+V (0x56) is swallowed down+up when armed
+        assert_eq!(
+            f.process_key(0x56, 0x2F, 0, 0, true, true),
+            (true, Some(("KeyV", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x56, 0x2F, 0, 0, false, true),
+            (true, Some(("KeyV", false, MOD_LCTRL)))
+        );
+
+        // WeChat Ctrl+Shift+A (0x41) is swallowed down+up; Ctrl+Shift+Esc (0x1B) also swallowed
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(
+            f.process_key(0x41, 0x1E, 0, 0, true, true),
+            (true, Some(("KeyA", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x41, 0x1E, 0, 0, false, true),
+            (true, Some(("KeyA", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
         assert_eq!(
             f.process_key(0x1B, 0x01, 0, 0, true, true),
             (true, Some(("Escape", false, MOD_LCTRL | MOD_LSHIFT)))
@@ -2446,6 +2781,8 @@ mod tests {
         );
         assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
     }
 
     #[test]
@@ -2547,10 +2884,10 @@ mod tests {
     #[test]
     fn win_plus_r_and_system_key_candidate_checks_work_cleanly() {
         let mut f = WinSystemKeyFilter::new();
-        // Plain KeyA / Ctrl+C are NOT system key candidates (no OpenInputDesktop churn)
+        // Plain KeyA is NOT a system key candidate, while Ctrl+C IS a system key candidate
         assert!(!f.is_system_key_candidate(0x41, 0x1E, 0, 0));
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
-        assert!(!f.is_system_key_candidate(0x43, 0x2E, 0, 0));
+        assert!(f.is_system_key_candidate(0x43, 0x2E, 0, 0));
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
 
         // Left Win + R IS a system key candidate and fully swallowed down+up
@@ -2589,6 +2926,88 @@ mod tests {
             (false, None)
         );
         assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn win_ctrl_shift_del_swallowed_and_refresh_reconciliation_handles_held_keys() {
+        let mut f = WinSystemKeyFilter::new();
+
+        // Plain Delete passes through unswallowed; Ctrl+Delete and Ctrl+Shift+Del are swallowed
+        assert!(!f.is_system_key_candidate(0x2E, 0x53, LLKHF_EXTENDED, 0));
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, true, true),
+            (false, None)
+        );
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, false, true),
+            (false, None)
+        );
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert!(f.is_system_key_candidate(0x2E, 0x53, LLKHF_EXTENDED, 0));
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("Delete", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("Delete", false, MOD_LCTRL)))
+        );
+
+        // Adding Shift -> Ctrl+Shift+Del is also swallowed down+up when armed
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert!(f.is_system_key_candidate(0x2E, 0x53, LLKHF_EXTENDED, 0));
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("Delete", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x2E, 0x53, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("Delete", false, MOD_LCTRL | MOD_LSHIFT)))
+        );
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+
+        // Telemetry reason mapping & lock-free watchdog liveness checks
+        assert_eq!(refresh_reason_code(None), 1);
+        assert_eq!(refresh_reason_code(Some("focus")), 1);
+        assert_eq!(refresh_reason_code(Some("fullscreen")), 2);
+        assert_eq!(refresh_reason_code(Some("watchdog")), 3);
+        assert_eq!(refresh_reason_code(Some("leak")), 4);
+        assert!(is_hook_liveness_stale(0, 0, 100));
+        assert!(!is_hook_liveness_stale(5, 1_000, 2_499));
+        assert!(is_hook_liveness_stale(5, 1_000, 2_500));
+
+        // Hook refresh reconciliation while `Win` is STILL down and `KeyD` was already released
+        // (missed WM_KEYUP): drains `KeyD` release cleanly while keeping `MetaLeft` tracked so
+        // its eventual keyup is still swallowed 1-to-1.
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        assert_eq!(
+            f.process_key(0x44, 0x20, 0, 0, true, true),
+            (true, Some(("KeyD", false, MOD_LWIN)))
+        );
+        assert!(f.has_any_swallowed());
+        let releases = f.reconcile_on_hook_refresh(MOD_LWIN, |vk| vk == 0x5B);
+        assert_eq!(releases, vec![("KeyD", MOD_LWIN)]);
+        assert!(f.has_any_swallowed());
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("MetaLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // When no swallowed keys remain physically down, reconciliation drains everything cleanly.
+        assert_eq!(
+            f.process_key(0x5B, 0x5B, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("MetaLeft", false, MOD_LWIN)))
+        );
+        let releases2 = f.reconcile_on_hook_refresh(0, |_| false);
+        assert_eq!(releases2, vec![("MetaLeft", 0)]);
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
     }
 
     #[test]

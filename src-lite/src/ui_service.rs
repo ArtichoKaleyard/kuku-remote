@@ -113,7 +113,25 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             lang.pick("管理员提权", "Admin"),
                             if perm.is_elevated { "Yes" } else { "No" }
                         ));
+                        if let Some(ref stype) = perm.session_type {
+                            ui.badge(format!("Session: {stype}"));
+                        }
+                        if let Some(ref cap) = perm.capture_backend {
+                            ui.badge(format!("Capture: {cap}"));
+                        }
+                        if let Some(ref inp) = perm.input_backend {
+                            ui.badge(format!("Input: {inp}"));
+                        }
+                        if perm.wayland_restore_token_saved == Some(true) {
+                            ui.badge(lang.pick("RestoreToken: 已保存", "RestoreToken: Saved"))
+                                .success();
+                        }
                     });
+                    if perm.platform == "linux"
+                        && let Some(ref hint) = perm.permission_hint
+                    {
+                        ui.text(hint.clone()).text_sm().muted();
+                    }
                     ui.row().gap(8).flex_wrap().children(|ui| {
                         if !perm.screen_capture_granted
                             && ui
@@ -158,6 +176,37 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     ops::request_desktop_permission("admin".to_owned(), &b).await,
                                 )
                             });
+                        }
+                        if perm.platform == "linux"
+                            && (perm.session_type.as_deref() == Some("wayland")
+                                || perm.wayland_restore_token_saved == Some(true))
+                        {
+                            if ui
+                                .button(lang.pick("重置 Wayland 屏幕授权", "Reset Wayland Auth"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::reset_linux_wayland_portal_token(&b).await,
+                                    )
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("重新弹窗授权 Wayland Portal", "Re-authorize Wayland Portal"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission("all".to_owned(), &b).await,
+                                    )
+                                });
+                            }
                         }
                     });
                 }
@@ -258,6 +307,121 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     ops::uninstall_macos_prelogin_service().await,
                                 )
                             });
+                        }
+                    });
+                }
+
+                if let Some(ref ls) = state.linux_prelogin.clone()
+                    && ls.supported
+                {
+                    ui.separator();
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                            ui.column().w_fill().min_w(0).children(|ui| {
+                                ui.text(format!(
+                                    "{}: {}  ·  DRM CRTC: {}  ·  uinput: {}  ·  Helper: {}",
+                                    lang.pick("Linux DRM/KMS 登录前服务", "Linux Pre-Login DRM Service"),
+                                    if ls.service_installed {
+                                        if ls.service_running {
+                                            "Running"
+                                        } else {
+                                            "Installed (Stopped)"
+                                        }
+                                    } else {
+                                        "Not Installed"
+                                    },
+                                    ls.active_crtc_count,
+                                    if ls.uinput_ready { "OK" } else { "No" },
+                                    if ls.helper_connected { "Connected" } else { "Idle" },
+                                ))
+                                .text_sm()
+                                .truncate();
+                            });
+                            if !ls.service_installed {
+                                if ui
+                                    .button(lang.pick("安装 Linux 登录前服务", "Install Linux Service"))
+                                    .primary()
+                                    .small()
+                                    .disabled(ls.is_appimage)
+                                    .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::LinuxPrelogin(
+                                            ops::install_linux_prelogin_service(&b).await,
+                                        )
+                                    });
+                                }
+                            } else if ui
+                                .button(lang.pick("卸载 Linux 系统服务", "Uninstall Service"))
+                                .danger()
+                                .small()
+                                .clicked()
+                            {
+                                state.spawn_backend(async move {
+                                    LiteMsg::LinuxPrelogin(
+                                        ops::uninstall_linux_prelogin_service().await,
+                                    )
+                                });
+                            }
+                        });
+                        if ls.is_appimage {
+                            ui.text(lang.pick(
+                                "当前以 AppImage 临时路径运行，不支持安装开机系统服务；请改用 .deb 或系统包管理器安装后再启用。",
+                                "Running from an ephemeral AppImage path; install via .deb or your system package manager before enabling the pre-login systemd service.",
+                            ))
+                            .text_sm()
+                            .text_color(theme.warning);
+                        }
+                        if let Some(ref dm) = ls.active_display_manager {
+                            ui.text(format!("Display Manager: {dm}")).text_sm().muted();
+                        }
+                        if !ls.nvidia_modeset_ok {
+                            ui.text(lang.pick(
+                                "NVIDIA DRM KMS 未开启（nvidia_drm.modeset=1），请添加内核参数后重启以启用 DRM 采集。",
+                                "NVIDIA DRM KMS is disabled (nvidia_drm.modeset=1); enable it in kernel params for DRM capture.",
+                            ))
+                            .text_sm()
+                            .text_color(theme.warning);
+                        }
+                        let mut prefer_drm = ls.prefer_drm_capture;
+                        if ui
+                            .switch(
+                                &mut prefer_drm,
+                                lang.pick(
+                                    "已登录桌面优先使用 Root DRM/KMS 硬件采集（跳过 Wayland 弹窗）",
+                                    "Prefer Root DRM/KMS when logged in (skip Wayland prompt)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            if ls.service_installed {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::LinuxPrelogin(
+                                        ops::set_linux_prefer_drm_capture(prefer_drm, &b).await,
+                                    )
+                                });
+                            } else {
+                                state.toast(
+                                    lang.pick(
+                                        "请先安装上方的 Linux 登录前 DRM/KMS 系统服务，方可启用该策略。",
+                                        "Install the Linux Pre-Login DRM/KMS system service above before enabling this preference.",
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                        if !ls.service_installed {
+                            ui.text(lang.pick(
+                                "需先安装 Linux 登录前系统服务，方可开启 Root DRM/KMS 优先采集。",
+                                "Install the Linux Pre-Login service above to enable Prefer Root DRM/KMS.",
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                        if let Some(ref detail) = ls.detail {
+                            ui.text(detail.clone()).text_sm().muted();
                         }
                     });
                 }

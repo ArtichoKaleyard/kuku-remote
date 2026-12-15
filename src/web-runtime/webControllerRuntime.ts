@@ -30,8 +30,13 @@ import type {
   HotUiBootDescriptor,
   InputDomainEvent,
   KeymapProfile,
+  LinuxPreloginStatus,
   MacosPreloginStatus,
   MeshNodeSummary,
+  OAuthBindStartResult,
+  OAuthBindStatusResult,
+  OAuthIdentitiesSnapshot,
+  OAuthIdentityBinding,
   OfficialRelayNodeCert,
   PortMappingSyncSnapshot,
   PrivateCloudStatusView,
@@ -116,9 +121,36 @@ const webClipboardState = {
   initialized: false,
   listenersAttached: false,
   lastText: "",
+  lastImageSha256: "",
+  suppressedSeq: 0,
+  suppressedImageSha256: "",
+  suppressedHostId: "",
   seq: 0,
   updatedAtMs: 0,
 };
+
+async function sha256HexBytesWeb(bytes: Uint8Array): Promise<string | null> {
+  try {
+    if (typeof crypto === "undefined" || !crypto.subtle) return null;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest("SHA-256", copy);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
+function uint8ToBase64Web(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 function ensureWebClipboardListeners(): void {
   if (webClipboardState.listenersAttached || typeof window === "undefined") {
@@ -433,6 +465,14 @@ function normalizeCloudOrigin(cloudUrl?: string | null): string {
     return clean;
   }
   return loadWebAuthSession()?.cloud_base_url || DEFAULT_CONTROL_REMOTE_URL;
+}
+
+function resolveWebControlOrigin(cloudUrl?: string | null): string {
+  const base = normalizeCloudOrigin(cloudUrl);
+  if (isOfficialDefaultCloudOrigin(base) || base.toLowerCase() === "https://control.kukuvm.com") {
+    return DEFAULT_CONTROL_REMOTE_URL;
+  }
+  return base;
 }
 
 function httpToWsOrigin(httpOrigin: string): string {
@@ -1118,7 +1158,7 @@ async function openRelayConnectedSession(
     } catch (shErr) {
       const errMsg = shErr instanceof Error ? shErr.message : String(shErr);
       const isNonFallbackError =
-        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|target_hosting_disabled|target device is offline|target_offline|plan does not allow self-hosted relay|self_hosted_denied/i.test(
+        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|rate_limited|remote_control_disabled|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|manual_rejected|target_hosting_disabled|target device is offline|target_offline|plan does not allow self-hosted relay|self_hosted_denied/i.test(
           errMsg
         );
       if (isNonFallbackError) {
@@ -1232,7 +1272,7 @@ async function openRelayConnectedSession(
       }
       const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       const isAuthOrPolicyReject =
-        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|target_hosting_disabled|target_offline_signaling/i.test(
+        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|rate_limited|remote_control_disabled|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|manual_rejected|target_hosting_disabled|target_offline_signaling/i.test(
           errMsg
         );
       if (isAuthOrPolicyReject) {
@@ -1977,6 +2017,103 @@ export async function webInvoke<T>(
       } catch {
         // ignore
       }
+      return undefined as unknown as T;
+    }
+
+    case "list_my_oauth_identities": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
+      const raw = await cloudFetchJson<{
+        providers?: PublicOAuthProviderBrief[];
+        bindings?: Array<Record<string, unknown>>;
+        has_password?: boolean;
+        hasPassword?: boolean;
+      }>(
+        `${controlOrigin}/v1/auth/oauth/identities?product=kuku-remote`,
+        { credentials: "include" },
+        cur.access_token
+      );
+      const providers = Array.isArray(raw.providers) ? raw.providers : [];
+      const bindings: OAuthIdentityBinding[] = (Array.isArray(raw.bindings) ? raw.bindings : []).map(
+        (b) => {
+          const code = String(b.provider_code ?? b.providerCode ?? "");
+          const matchedProv = providers.find((p) => p.provider_code === code);
+          const rawName = b.provider_name ?? b.providerName;
+          const rawEmail = b.provider_email ?? b.providerEmail;
+          const rawUsername = b.provider_username ?? b.providerUsername;
+          const rawAvatar =
+            b.provider_avatar_url ?? b.providerAvatarUrl ?? b.provider_avatar ?? b.providerAvatar;
+          const cleanStr = (v: unknown): string | null => {
+            if (typeof v !== "string") return null;
+            const t = v.trim();
+            return t ? t : null;
+          };
+          return {
+            provider_code: code,
+            provider_name: cleanStr(rawName) ?? matchedProv?.display_name ?? undefined,
+            provider_subject: String(b.provider_subject ?? b.providerSubject ?? ""),
+            provider_email: cleanStr(rawEmail),
+            provider_username: cleanStr(rawUsername),
+            provider_avatar_url: cleanStr(rawAvatar),
+            bound_at_ms: Number(b.bound_at_ms ?? b.boundAtMs ?? 0),
+          };
+        }
+      );
+      return {
+        providers,
+        bindings,
+        has_password: Boolean(raw.has_password ?? raw.hasPassword),
+      } satisfies OAuthIdentitiesSnapshot as unknown as T;
+    }
+
+    case "start_oauth_bind_flow": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const provider = encodeURIComponent(
+        String(args.providerCode ?? "").trim().toLowerCase()
+      );
+      const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
+      return (await cloudFetchJson<OAuthBindStartResult>(
+        `${controlOrigin}/v1/auth/oauth/${provider}/bind/start`,
+        {
+          method: "POST",
+          credentials: "include",
+          body: JSON.stringify({ product: "kuku-remote" }),
+        },
+        cur.access_token
+      )) as unknown as T;
+    }
+
+    case "poll_oauth_bind_status": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const bindState = encodeURIComponent(
+        String(args.oauthState ?? args.state ?? "").trim()
+      );
+      const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
+      return (await cloudFetchJson<OAuthBindStatusResult>(
+        `${controlOrigin}/v1/auth/oauth/bind/${bindState}/status`,
+        { credentials: "include" },
+        cur.access_token
+      )) as unknown as T;
+    }
+
+    case "unbind_oauth_provider": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const provider = encodeURIComponent(
+        String(args.providerCode ?? "").trim().toLowerCase()
+      );
+      const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
+      await cloudFetchJson(
+        `${controlOrigin}/v1/auth/oauth/${provider}`,
+        {
+          method: "DELETE",
+          credentials: "include",
+        },
+        cur.access_token
+      );
       return undefined as unknown as T;
     }
 
@@ -2859,7 +2996,8 @@ export async function webInvoke<T>(
 
     case "set_remote_stream_quality": {
       const preset = (args.preset ?? "balanced") as Parameters<typeof resolveStreamQualityWire>[0];
-      const resolved = resolveStreamQualityWire(preset);
+      const yuv444 = typeof args.yuv444 === "boolean" ? args.yuv444 : null;
+      const resolved = resolveStreamQualityWire(preset, yuv444 !== null ? { yuv444 } : undefined);
       await callWorker("set_stream_quality", {
         hostId: args.hostId,
         targetId: args.targetId,
@@ -2868,6 +3006,7 @@ export async function webInvoke<T>(
         maxHeightPx: args.maxHeightPx ?? resolved.maxHeightPx,
         bitrateKbps: args.bitrateKbps ?? null,
         dynamicFps: args.dynamicFps ?? undefined,
+        yuv444,
       });
       return undefined as unknown as T;
     }
@@ -2907,6 +3046,11 @@ export async function webInvoke<T>(
 
     case "set_remote_clipboard": {
       await callWorker("set_clipboard", args);
+      return undefined as unknown as T;
+    }
+
+    case "set_remote_clipboard_image": {
+      await callWorker("set_clipboard_image", args);
       return undefined as unknown as T;
     }
 
@@ -3407,6 +3551,33 @@ export async function webInvoke<T>(
         sas_enabled: false,
       } satisfies WindowsPreloginStatus as unknown as T;
 
+    case "get_linux_prelogin_status":
+    case "install_linux_prelogin_service":
+    case "uninstall_linux_prelogin_service":
+    case "set_linux_prefer_drm_capture":
+      return {
+        supported: false,
+        service_installed: false,
+        service_running: false,
+        helper_connected: false,
+        drm_capable: false,
+        active_crtc_count: 0,
+        uinput_ready: false,
+        active_display_manager: null,
+        nvidia_modeset_ok: null,
+        prefer_drm_capture: Boolean(args.enabled),
+        is_appimage: false,
+        detail: null,
+      } satisfies LinuxPreloginStatus as unknown as T;
+
+    case "reset_linux_wayland_portal_token":
+      return {
+        supported: false,
+        platform: "web",
+        screen_capture_granted: false,
+        input_control_granted: false,
+      } as unknown as T;
+
     case "get_virtual_display_host_status":
       return {
         supported: false,
@@ -3556,12 +3727,46 @@ export async function webInvoke<T>(
 
     case "read_local_clipboard_bundle": {
       ensureWebClipboardListeners();
+      const suppressEcho = Boolean(args.suppressEcho);
+      const suppressHostId = String(args.suppressHostId ?? "").trim();
       let text = "";
       if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
         try {
           text = await navigator.clipboard.readText();
         } catch {
           text = "";
+        }
+      }
+      let imagePngBase64: string | null = null;
+      let imageSha256: string | null = null;
+      if (
+        !text &&
+        typeof navigator !== "undefined" &&
+        navigator.clipboard?.read
+      ) {
+        try {
+          const items = await navigator.clipboard.read();
+          for (const item of items) {
+            if (item.types.includes("image/png")) {
+              const blob = await item.getType("image/png");
+              if (blob.size > 0 && blob.size <= 4 * 1024 * 1024) {
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                if (
+                  bytes.length >= 8 &&
+                  bytes[0] === 0x89 &&
+                  bytes[1] === 0x50 &&
+                  bytes[2] === 0x4e &&
+                  bytes[3] === 0x47
+                ) {
+                  imagePngBase64 = uint8ToBase64Web(bytes);
+                  imageSha256 = await sha256HexBytesWeb(bytes);
+                }
+              }
+              break;
+            }
+          }
+        } catch {
+          imagePngBase64 = null;
         }
       }
       if (text && text !== webClipboardState.lastText) {
@@ -3573,24 +3778,115 @@ export async function webInvoke<T>(
           webClipboardState.seq = 1;
         }
         webClipboardState.lastText = text;
+        webClipboardState.lastImageSha256 = "";
+      } else if (
+        !text &&
+        imageSha256 &&
+        imageSha256 !== webClipboardState.lastImageSha256
+      ) {
+        if (webClipboardState.initialized) {
+          webClipboardState.seq += 1;
+          webClipboardState.updatedAtMs = Date.now();
+        } else {
+          webClipboardState.initialized = true;
+          webClipboardState.seq = 1;
+        }
+        webClipboardState.lastText = "";
+        webClipboardState.lastImageSha256 = imageSha256;
       } else if (!webClipboardState.initialized) {
         webClipboardState.initialized = true;
         webClipboardState.lastText = text;
+        webClipboardState.lastImageSha256 = imageSha256 ?? "";
       }
       const updatedAtMs = webClipboardState.updatedAtMs;
       const ageMs = updatedAtMs > 0 ? Math.max(0, Date.now() - updatedAtMs) : null;
+      const isEchoSuppressed =
+        suppressEcho &&
+        !text &&
+        Boolean(imagePngBase64) &&
+        webClipboardState.seq > 0 &&
+        webClipboardState.seq === webClipboardState.suppressedSeq &&
+        (!suppressHostId ||
+          !webClipboardState.suppressedHostId ||
+          suppressHostId === webClipboardState.suppressedHostId);
+      if (isEchoSuppressed) {
+        return {
+          kind: "empty",
+          text: "",
+          files: [],
+          seq: webClipboardState.seq,
+          updated_at_ms: updatedAtMs,
+          age_ms: ageMs,
+        } as unknown as T;
+      }
       return {
-        kind: text ? "text" : "empty",
+        kind: text ? "text" : imagePngBase64 ? "image" : "empty",
         text,
         files: [],
         seq: webClipboardState.seq,
         updated_at_ms: updatedAtMs,
         age_ms: ageMs,
+        image_png_base64: imagePngBase64,
+        image_sha256: imageSha256,
       } as unknown as T;
     }
 
     case "write_local_clipboard_files":
       return { written: 0, seq: 0 } as unknown as T;
+
+    case "write_local_clipboard_image": {
+      const b64 = String(args.imagePngBase64 ?? args.image_png_base64 ?? "")
+        .replace(/\s+/g, "");
+      const sourceHostId = String(args.sourceHostId ?? args.source_host_id ?? "").trim();
+      if (
+        !b64 ||
+        typeof navigator === "undefined" ||
+        !navigator.clipboard?.write ||
+        typeof ClipboardItem === "undefined"
+      ) {
+        return { written: 0, seq: webClipboardState.seq, image_sha256: null } as unknown as T;
+      }
+      try {
+        const bin = atob(b64);
+        if (bin.length === 0 || bin.length > 4 * 1024 * 1024) {
+          return { written: 0, seq: webClipboardState.seq, image_sha256: null } as unknown as T;
+        }
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const imageSha256 = await sha256HexBytesWeb(bytes);
+        if (
+          imageSha256 &&
+          webClipboardState.seq > 0 &&
+          webClipboardState.seq === webClipboardState.suppressedSeq &&
+          webClipboardState.suppressedImageSha256 === imageSha256
+        ) {
+          return {
+            written: 0,
+            seq: webClipboardState.seq,
+            image_sha256: imageSha256,
+          } as unknown as T;
+        }
+        const blob = new Blob([bytes], { type: "image/png" });
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        webClipboardState.initialized = true;
+        webClipboardState.lastText = "";
+        webClipboardState.lastImageSha256 = imageSha256 ?? "";
+        webClipboardState.seq += 1;
+        webClipboardState.updatedAtMs = Date.now();
+        webClipboardState.suppressedSeq = webClipboardState.seq;
+        webClipboardState.suppressedImageSha256 = imageSha256 ?? "";
+        webClipboardState.suppressedHostId = sourceHostId;
+        return {
+          written: 1,
+          seq: webClipboardState.seq,
+          image_sha256: imageSha256,
+        } as unknown as T;
+      } catch {
+        return { written: 0, seq: webClipboardState.seq, image_sha256: null } as unknown as T;
+      }
+    }
 
     case "get_remote_clipboard_bundle": {
       const hostId = String(args.hostId ?? "");

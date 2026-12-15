@@ -6,7 +6,7 @@ use cpui::{Color, IconName, Rect, Ui};
 use kuku_remote_backend::ops;
 use qrcode::QrCode;
 
-use crate::state::{LiteAppState, LiteMsg, Tab};
+use crate::state::{localize_lite_error, qr_status_label, LiteAppState, LiteMsg, Tab};
 use crate::ui_remote::{classify_mesh_device, render_grouped_mesh_devices, DeviceStatus};
 
 pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
@@ -15,21 +15,6 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let account = state.account.clone();
     let connecting = state.is_busy("remote_connect");
     let theme = ui.theme();
-
-    // Poll active QR login challenge periodically while pending
-    if let Some(ref qr) = state.qr_challenge
-        && qr.status == "pending"
-    {
-        let now = kuku_remote::now_epoch_ms();
-        if now.saturating_sub(state.last_qr_poll_at_ms) >= 1600 {
-            state.last_qr_poll_at_ms = now;
-            let qr_id = qr.qr_id.clone();
-            let b = Arc::clone(&backend);
-            state.spawn_backend(async move {
-                LiteMsg::QrChallenge(ops::poll_desktop_qr_login(qr_id, &b).await)
-            });
-        }
-    }
 
     ui.column().w_fill().gap(14).children(|ui| {
         if account.signed_in {
@@ -105,9 +90,13 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             });
                         });
                     if let Some(ref err) = account.cloud_error {
-                        ui.text(format!("{}: {err}", lang.pick("云端提示", "Cloud note")))
-                            .text_sm()
-                            .muted();
+                        let localized_err = localize_lite_error(lang, err);
+                        ui.text(format!(
+                            "{}: {localized_err}",
+                            lang.pick("云端提示", "Cloud note")
+                        ))
+                        .text_sm()
+                        .muted();
                     }
                 });
             });
@@ -214,6 +203,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         {
                             let cloud = state.cloud_url_input.clone();
                             let b = Arc::clone(&backend);
+                            state.stop_qr_poller();
                             state.spawn_backend(async move {
                                 LiteMsg::QrChallenge(
                                     ops::start_desktop_qr_login(Some(cloud), &b).await,
@@ -275,7 +265,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     ui.text(format!(
                                         "{}: {}",
                                         lang.pick("二维码状态", "QR Status"),
-                                        qr.status
+                                        qr_status_label(lang, &qr.status)
                                     ))
                                     .font_semibold();
                                     if qr.lan_only {
@@ -308,6 +298,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     {
                                         let cloud = state.cloud_url_input.clone();
                                         let b = Arc::clone(&backend);
+                                        state.stop_qr_poller();
                                         state.spawn_backend(async move {
                                             LiteMsg::QrChallenge(
                                                 ops::start_desktop_qr_login(Some(cloud), &b).await,
@@ -320,6 +311,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .small()
                                         .clicked()
                                     {
+                                        state.stop_qr_poller();
                                         state.qr_challenge = None;
                                     }
                                 });

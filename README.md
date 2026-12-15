@@ -198,11 +198,11 @@ Light / Dark / System appearance, accent palettes with a custom color picker, fi
   </tr>
   <tr>
     <th align="center">Service, updates & diagnostics</th>
-    <th align="center">Light theme</th>
+    <th align="center">Dark theme</th>
   </tr>
   <tr>
     <td><img src="./assets/readme/en/lite-service.png" alt="Lite service tab" /></td>
-    <td><img src="./assets/readme/en/lite-remote-light.png" alt="Lite light theme" /></td>
+    <td><img src="./assets/readme/en/lite-remote-dark.png" alt="Lite dark theme" /></td>
   </tr>
 </table>
 

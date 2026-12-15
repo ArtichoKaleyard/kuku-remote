@@ -22,7 +22,16 @@ import { resolveHostTransportSummary } from "../utils/lanTransport";
 import { terminalMouseAction } from "../utils/terminalMouse";
 import { terminalGridSize } from "../utils/terminalGrid";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
-import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Loader2, LockKeyhole, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Keyboard, Loader2, LockKeyhole, Maximize2, Menu, Minimize2, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import {
+  buildTermuxExtraKeyRows,
+  clampTerminalFontSize,
+  defaultTerminalFontSizePx,
+  loadTerminalFontSizePref,
+  saveTerminalFontSizePref,
+  shouldOpenTermuxDrawerSwipe,
+  terminalLineHeightPx,
+} from "../utils/terminalFullscreen";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardTitle } from "@/components/ui/card";
@@ -38,6 +47,10 @@ export interface RemoteTerminalViewProps {
   isMobile: boolean;
   host: ConnectedHostView;
   target: RemoteTargetSummary;
+  fullscreen?: boolean;
+  onToggleFullscreen?: (next: boolean) => void;
+  keyboardInsetPx?: number;
+  softKeyboardVisible?: boolean;
   onBack: () => void;
   onSwitchToDesktopStage?: () => void;
   onOpenFileTransfer?: () => void;
@@ -155,6 +168,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     isMobile,
     host,
     target,
+    fullscreen: fullscreenProp,
+    onToggleFullscreen,
+    keyboardInsetPx = 0,
     onBack,
     onSwitchToDesktopStage,
     onOpenFileTransfer,
@@ -205,7 +221,43 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const [skipMultilinePastePrompt, setSkipMultilinePastePrompt] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
   const [detectedListenPort, setDetectedListenPort] = useState<number | null>(null);
+  const [localFullscreen, setLocalFullscreen] = useState<boolean>(false);
+  const [termuxDrawerOpen, setTermuxDrawerOpen] = useState<boolean>(false);
+  const [termuxKeysHidden, setTermuxKeysHidden] = useState<boolean>(false);
+  const [termFontSizePx, setTermFontSizePx] = useState<number>(() =>
+    loadTerminalFontSizePref(isMobile)
+  );
   const [, setRenderTick] = useState(0);
+
+  const isFullscreen = fullscreenProp ?? localFullscreen;
+  const setFullscreen = useCallback(
+    (next: boolean) => {
+      if (onToggleFullscreen) {
+        onToggleFullscreen(next);
+      } else {
+        setLocalFullscreen(next);
+      }
+      if (!next) {
+        setTermuxDrawerOpen(false);
+      }
+    },
+    [onToggleFullscreen]
+  );
+  const adjustTermFontSize = useCallback(
+    (delta: number | null) => {
+      setTermFontSizePx((prev) => {
+        const next =
+          delta === null
+            ? defaultTerminalFontSizePx(isMobile)
+            : clampTerminalFontSize(prev + delta, isMobile);
+        saveTerminalFontSizePref(next);
+        return next;
+      });
+    },
+    [isMobile]
+  );
+  const lineHeightPx = terminalLineHeightPx(termFontSizePx);
+  const drawerSwipeRef = useRef<{ x: number; y: number } | null>(null);
 
   const runtimesRef = useRef<Map<string, AttachedPaneRuntime>>(new Map());
   const plainTailByTermRef = useRef<Map<string, string>>(new Map());
@@ -692,9 +744,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   // visible even when the grid cannot shrink any further.
   const followCompactCursor = useCallback((grid: HTMLDivElement, rt: AttachedPaneRuntime) => {
     if (rt.engine.rows !== 6 && !grid.scrollTop) return;
-    const lineHeight = isMobile ? 17 : 19;
-    grid.scrollTop = rt.scrollOffset ? 0 : Math.max(0, (rt.engine.cursorRow + 1) * lineHeight + 16 - grid.clientHeight);
-  }, [isMobile]);
+    grid.scrollTop = rt.scrollOffset ? 0 : Math.max(0, (rt.engine.cursorRow + 1) * lineHeightPx + 16 - grid.clientHeight);
+  }, [lineHeightPx]);
 
   useLayoutEffect(() => {
     for (const [tid, grid] of [[activeTermId, primaryGridRef.current], [splitTermId, splitGridRef.current]] as const) {
@@ -741,7 +792,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       if (debounce) window.clearTimeout(debounce);
       ro.disconnect();
     };
-  }, [lifecycleStage, activeTermId, splitTermId, measureGrid, host.host_id, isMobile, followCompactCursor]);
+  }, [lifecycleStage, activeTermId, splitTermId, measureGrid, host.host_id, isMobile, isFullscreen, termuxKeysHidden, termFontSizePx, keyboardInsetPx, followCompactCursor]);
 
   const sendTextToPane = useCallback(
     (pane: "primary" | "split", rawText: string) => {
@@ -1101,6 +1152,17 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       return;
     }
     const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "F11" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        setFullscreen(!isFullscreen);
+        return;
+      }
+      if (termuxDrawerOpen && ev.key === "Escape") {
+        ev.preventDefault();
+        setTermuxDrawerOpen(false);
+        focusTerminalInput(focusedPane, false);
+        return;
+      }
       if (ev.target === primaryInputRef.current || ev.target === splitInputRef.current) {
         return;
       }
@@ -1170,6 +1232,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     closePromptSession,
     renamingTermId,
     isMacDesktop,
+    isFullscreen,
+    termuxDrawerOpen,
+    setFullscreen,
     focusedPane,
     deliverPasteText,
     focusTerminalInput,
@@ -1285,11 +1350,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       if (!action) return;
 
       const rect = ev.currentTarget.getBoundingClientRect();
-      const charW = measureMonoCharWidth(isMobile ? 12.5 : 13.5);
-      const lineH = isMobile ? 17 : 19;
+      const charW = measureMonoCharWidth(termFontSizePx);
       const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
       const row =
-        Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
+        Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineHeightPx) + 1;
       const pressed = action !== "release";
       const seq = rt.engine.encodeMouseEvent(ev.button, col, row, pressed);
       if (!seq) return;
@@ -1329,15 +1393,18 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           display: "flex",
           flexDirection: "column",
           background: "#0b1120",
-          borderRadius: 8,
-          border: isFocused
+          borderRadius: effectiveFullscreen ? 0 : 8,
+          border: effectiveFullscreen
+            ? "none"
+            : isFocused
             ? "1px solid var(--foreground)"
             : "1px solid var(--border)",
           overflow: "hidden",
           position: "relative",
         }}
       >
-        {/* Compact pane header */}
+        {/* Compact pane header (hidden in Termux fullscreen) */}
+        {!effectiveFullscreen && (
         <div className="ku-session-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span
@@ -1469,6 +1536,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             ) : null}
           </div>
         </div>
+        )}
 
         {/* Hidden IME / hardware keyboard capture textarea (uncontrolled so React never resets mid-IME preedit) */}
         <textarea
@@ -1505,8 +1573,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             opacity: 0,
             width: 1,
             height: 1,
-            left: Math.max(8, 12 + (rt ? rt.engine.cursorCol * measureMonoCharWidth(isMobile ? 12.5 : 13.5) : 0)),
-            top: Math.max(36, 40 + (rt ? rt.engine.cursorRow * (isMobile ? 17 : 19) : 0)),
+            left: Math.max(8, 12 + (rt ? rt.engine.cursorCol * measureMonoCharWidth(termFontSizePx) : 0)),
+            top: Math.max(36, 40 + (rt ? rt.engine.cursorRow * lineHeightPx : 0)),
             pointerEvents: "none",
           }}
         />
@@ -1522,11 +1590,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             const rawLines = Math.max(1, Math.min(6, Math.round(Math.abs(ev.deltaY) / 36)));
             if (rt.engine.isMouseTrackingEnabled() && !ev.shiftKey && !ev.altKey) {
               const rect = ev.currentTarget.getBoundingClientRect();
-              const fontSizePx = isMobile ? 12.5 : 13.5;
-              const charW = measureMonoCharWidth(fontSizePx);
-              const lineH = isMobile ? 17 : 19;
+              const charW = measureMonoCharWidth(termFontSizePx);
               const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
-              const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineH) + 1;
+              const row = Math.floor((ev.clientY - rect.top + ev.currentTarget.scrollTop - 8) / lineHeightPx) + 1;
               const wheelDir = ev.deltaY < 0 ? "up" : "down";
               const seq = rt.engine.encodeMouseEvent(0, col, row, true, wheelDir);
               if (seq) {
@@ -1558,8 +1624,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             padding: "8px 12px",
             overflow: "hidden",
             fontFamily: TERM_FONT_STACK,
-            fontSize: isMobile ? 12.5 : 13.5,
-            lineHeight: isMobile ? "17px" : "19px",
+            fontSize: termFontSizePx,
+            lineHeight: `${lineHeightPx}px`,
             color: "#e2e8f0",
             WebkitUserSelect: "text",
             userSelect: "text",
@@ -1571,7 +1637,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               key={rIdx}
               style={{
                 whiteSpace: "pre",
-                height: isMobile ? 17 : 19,
+                height: lineHeightPx,
                 overflow: "hidden",
               }}
             >
@@ -1639,10 +1705,13 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   };
 
   const gateView = renderLifecycleGate();
+  const effectiveFullscreen = Boolean(isFullscreen && !gateView);
   const transport = resolveHostTransportSummary(t, host, { compact: false, includeRtt: false });
+  const termuxKeyRows = buildTermuxExtraKeyRows(Boolean(focusedRuntime?.engine.appCursorKeys));
 
   return (
-    <div className="ku-terminal">
+    <div className="ku-terminal" data-fullscreen={effectiveFullscreen ? "true" : undefined}>
+      {!effectiveFullscreen && (
       <div className="ku-terminal-toolbar">
         <div className="ku-terminal-id">
           <Button size="sm" variant="ghost" type="button"
@@ -1679,6 +1748,19 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             onClick={() => void handleOpenNewSession(undefined, false)}>
             <Plus />{t("terminal.newTab")}
           </Button>
+          {!gateView ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-pressed={effectiveFullscreen}
+              title={t("terminal.fullscreenEnter")}
+              onClick={() => setFullscreen(true)}
+            >
+              <Maximize2 />
+              {t("terminal.fullscreenEnter")}
+            </Button>
+          ) : null}
           {!isMobile && !gateView ? (
             <Button type="button" size="sm" variant="outline" aria-pressed={Boolean(splitTermId)} disabled={busyOpening}
               onClick={() => {
@@ -1717,6 +1799,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 <DropdownMenuItem disabled={coViewBusy} onSelect={() => void handleOpenLocalCoView()}
                   title={t("terminal.localCoViewHint")}><SquareTerminal />{t("terminal.localCoViewBtn")}</DropdownMenuItem>
               )}
+              <DropdownMenuItem onSelect={() => setFullscreen(true)}>
+                <Maximize2 />{t("terminal.fullscreenEnter")}
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => setOauthBridgeOpen((v) => !v)}>
                 <KeyRound />{t("terminal.oauthBridgeBtn")}
               </DropdownMenuItem>
@@ -1724,6 +1809,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           </DropdownMenu>
         </div>
       </div>
+      )}
       {lifecycleStage === "resume" && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2 text-sm text-foreground">
           <span>{t("terminal.stageResumingBanner")}</span>
@@ -1754,7 +1840,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         gateView
       ) : (
         <>
-          {/* Persistent Multi-Session Tab Strip */}
+          {/* Persistent Multi-Session Tab Strip (hidden in Termux fullscreen; accessible via slide-out drawer) */}
+          {!effectiveFullscreen && (
           <div className="ku-session-strip">
             {sessions.map((sess, idx) => {
               const isPrimary = sess.term_id === activeTermId;
@@ -1831,22 +1918,167 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               );
             })}
           </div>
+          )}
 
-          {/* Main Terminal Viewport (Single or Split) */}
+          {/* Termux floating top-right minimal control capsule */}
+          {effectiveFullscreen && (
+            <div className="ku-termux-fab" role="toolbar" aria-label={t("terminal.termuxDrawerTitle")}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t("terminal.termuxDrawerOpen")}
+                title={t("terminal.termuxDrawerOpen")}
+                onMouseDown={(ev) => ev.preventDefault()}
+                onClick={() => setTermuxDrawerOpen(true)}
+              >
+                <Menu className="size-4" />
+              </Button>
+              {termuxKeysHidden && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t("terminal.termuxShowKeys")}
+                  title={t("terminal.termuxShowKeys")}
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onClick={() => setTermuxKeysHidden(false)}
+                >
+                  <Keyboard className="size-4" />
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t("terminal.fullscreenExit")}
+                title={t("terminal.fullscreenExit")}
+                onMouseDown={(ev) => ev.preventDefault()}
+                onClick={() => setFullscreen(false)}
+              >
+                <Minimize2 className="size-4" />
+              </Button>
+            </div>
+          )}
+
+          {/* Main Terminal Viewport (Single or Split; edge-to-edge in Termux fullscreen) */}
           <div
-            style={{
-              flex: 1,
-              minHeight: 0,
-              display: "flex",
-              gap: 8,
-              padding: 8,
-            }}
+            className={effectiveFullscreen ? "ku-termux-viewport" : undefined}
+            onTouchStart={
+              effectiveFullscreen
+                ? (ev) => {
+                    const touch = ev.touches[0];
+                    if (touch) {
+                      drawerSwipeRef.current = { x: touch.clientX, y: touch.clientY };
+                    }
+                  }
+                : undefined
+            }
+            onTouchEnd={
+              effectiveFullscreen
+                ? (ev) => {
+                    const start = drawerSwipeRef.current;
+                    drawerSwipeRef.current = null;
+                    const touch = ev.changedTouches[0];
+                    if (!start || !touch) return;
+                    if (
+                      shouldOpenTermuxDrawerSwipe(
+                        start.x,
+                        touch.clientX - start.x,
+                        touch.clientY - start.y
+                      )
+                    ) {
+                      setTermuxDrawerOpen(true);
+                    }
+                  }
+                : undefined
+            }
+            style={
+              effectiveFullscreen
+                ? { flex: 1, minHeight: 0, display: "flex", gap: 0 }
+                : { flex: 1, minHeight: 0, display: "flex", gap: 8, padding: 8 }
+            }
           >
             {renderTerminalPane("primary", activeTermId, activeRuntime)}
             {splitTermId ? renderTerminalPane("split", splitTermId, splitRuntime) : null}
           </div>
 
-          {/* AI CLI Quick Action & Mobile Hotkey Bar */}
+          {/* Bottom Keys Dock: Termux compact 2-row dock in Fullscreen, or standard bar otherwise */}
+          {effectiveFullscreen ? (
+            !termuxKeysHidden ? (
+              <div
+                className="ku-termux-keys"
+                style={keyboardInsetPx > 0 ? { marginBottom: keyboardInsetPx } : undefined}
+              >
+                {termuxKeyRows.map((row, rowIdx) => (
+                  <div key={rowIdx} className="ku-termux-key-row">
+                    {row.map((item) => {
+                      const pressed =
+                        item.modifier === "ctrl"
+                          ? ctrlArmed
+                          : item.modifier === "alt"
+                          ? altArmed
+                          : false;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="ku-termux-key"
+                          data-mobile={isMobile}
+                          aria-pressed={item.modifier ? pressed : undefined}
+                          onMouseDown={(ev) => ev.preventDefault()}
+                          onClick={() => {
+                            if (item.modifier === "ctrl") {
+                              setCtrlArmed((v) => !v);
+                            } else if (item.modifier === "alt") {
+                              setAltArmed((v) => !v);
+                            } else if (item.seq) {
+                              sendTextToPane(focusedPane, item.seq);
+                            }
+                            focusTerminalInput(focusedPane);
+                          }}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                    {rowIdx === 0 ? (
+                      <button
+                        key="termux-ctrl-c"
+                        type="button"
+                        className="ku-termux-key ku-termux-key-util"
+                        data-mobile={isMobile}
+                        onMouseDown={(ev) => ev.preventDefault()}
+                        onClick={() => {
+                          if (focusedRuntime) {
+                            void remoteApi
+                              .signalRemoteTerminal(host.host_id, focusedRuntime.termNum, "sigint")
+                              .catch(() => sendTextToPane(focusedPane, "\x03"));
+                          }
+                          focusTerminalInput(focusedPane);
+                        }}
+                      >
+                        ^C
+                      </button>
+                    ) : (
+                      <button
+                        key="termux-hide-keys"
+                        type="button"
+                        className="ku-termux-key ku-termux-key-util"
+                        data-mobile={isMobile}
+                        aria-label={t("terminal.termuxHideKeys")}
+                        title={t("terminal.termuxHideKeys")}
+                        onMouseDown={(ev) => ev.preventDefault()}
+                        onClick={() => setTermuxKeysHidden(true)}
+                      >
+                        ▾
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null
+          ) : (
           <div className="ku-terminal-keys" data-mobile={isMobile}>
             <div className="flex gap-1.5">
               {[
@@ -1961,6 +2193,250 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               </Button>
             </div>
           </div>
+          )}
+
+          {/* Termux slide-out session & display drawer */}
+          {effectiveFullscreen && termuxDrawerOpen ? (
+            <div
+              className="ku-termux-drawer-backdrop"
+              role="presentation"
+              onClick={() => {
+                setTermuxDrawerOpen(false);
+                focusTerminalInput(focusedPane, false);
+              }}
+            >
+              <aside
+                className="ku-termux-drawer"
+                aria-label={t("terminal.termuxDrawerTitle")}
+                onClick={(ev) => ev.stopPropagation()}
+              >
+                <div className="flex items-start justify-between gap-2 border-b border-border pb-3">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold">{host.host_name}</div>
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      {transport.label} · {Math.max(1, host.rtt_ms)} ms
+                      {telemetry ? ` · CPU ${telemetry.cpu_usage_pct.toFixed(0)}%` : ""}
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={t("terminal.closeCancelBtn")}
+                    onClick={() => {
+                      setTermuxDrawerOpen(false);
+                      focusTerminalInput(focusedPane, false);
+                    }}
+                  >
+                    <X />
+                  </Button>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                    <span>{t("terminal.termuxActiveSessions")}</span>
+                    <span>{sessions.length}</span>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    {sessions.map((sess, idx) => {
+                      const isPrimary = sess.term_id === activeTermId;
+                      const label =
+                        sess.custom_title ||
+                        sess.osc_title ||
+                        `${sess.foreground_cmd || sess.shell} #${idx + 1}`;
+                      return (
+                        <div
+                          key={sess.term_id}
+                          className="ku-session-pill justify-between"
+                          data-active={isPrimary ? "primary" : undefined}
+                        >
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-8 min-w-0 flex-1 justify-start gap-2 px-2"
+                            type="button"
+                            onClick={() => {
+                              if (activeTermId && activeTermId !== sess.term_id && activeTermId !== splitTermId) {
+                                void remoteApi.detachRemoteTerminal(host.host_id, target.id, activeTermId).catch(() => {});
+                              }
+                              void handleAttachExisting(sess.term_id, false);
+                              setTermuxDrawerOpen(false);
+                            }}
+                          >
+                            <span className="truncate">{label}</span>
+                            {sess.state === "exited" ? (
+                              <span className="text-xs text-destructive">[{sess.exit_code ?? 0}]</span>
+                            ) : null}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`${t("terminal.closeSessionTitle")}: ${label}`}
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setTermuxDrawerOpen(false);
+                              if (sess.state === "exited") {
+                                void handleCloseSession(sess.term_id);
+                              } else {
+                                setClosePromptSession(sess);
+                              }
+                            }}
+                          >
+                            <X aria-hidden="true" />
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2 pt-1">
+                    <Select value={"shell:" + selectedShell} onValueChange={(value) => setSelectedShell(value.slice(6))}>
+                      <SelectTrigger size="sm" className="min-w-0 flex-1" aria-label={t("terminal.defaultShell")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="shell:">{t("terminal.defaultShell")}</SelectItem>
+                        {availableShells.map((sh) => (
+                          <SelectItem key={sh} value={"shell:" + sh}>{sh}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={busyOpening}
+                      onClick={() => {
+                        void handleOpenNewSession(undefined, false);
+                        setTermuxDrawerOpen(false);
+                      }}
+                    >
+                      <Plus />{t("terminal.newTab")}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 border-t border-border pt-3">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+                    <span>{t("terminal.termuxFontSizeLabel")}</span>
+                    <span className="font-mono text-foreground">{termFontSizePx}px</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <Button type="button" size="sm" variant="outline" onClick={() => adjustTermFontSize(-1)}>
+                      A-
+                    </Button>
+                    <Button type="button" size="sm" variant="outline" onClick={() => adjustTermFontSize(null)}>
+                      {defaultTerminalFontSizePx(isMobile)}px
+                    </Button>
+                    <Button type="button" size="sm" variant="outline" onClick={() => adjustTermFontSize(1)}>
+                      A+
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 border-t border-border pt-3">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setTermuxKeysHidden((v) => !v)}
+                  >
+                    <Keyboard />
+                    {termuxKeysHidden ? t("terminal.termuxShowKeys") : t("terminal.termuxHideKeys")}
+                  </Button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        const sel = window.getSelection()?.toString() ?? "";
+                        if (!sel) {
+                          onShowToast(t("terminal.copySelectFirstHint"));
+                          return;
+                        }
+                        void copyTextSafe(sel);
+                        onShowToast(t("terminal.copiedSelection"));
+                      }}
+                    >
+                      {t("terminal.copyBtn")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={async () => {
+                        if (!focusedRuntime) return;
+                        setTermuxDrawerOpen(false);
+                        try {
+                          const txt = await pasteTextSafe();
+                          if (txt) {
+                            deliverPasteText(focusedPane, txt);
+                          }
+                        } catch {
+                          // ignore permission error
+                        }
+                        focusTerminalInput(focusedPane);
+                      }}
+                    >
+                      <ClipboardPaste />{t("terminal.pasteBtn")}
+                    </Button>
+                  </div>
+                  {onOpenFileTransfer && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setTermuxDrawerOpen(false);
+                        onOpenFileTransfer();
+                      }}
+                    >
+                      <FolderOpen />{t("terminal.filesBtn")}
+                    </Button>
+                  )}
+                  {supportsScreenStage && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setTermuxDrawerOpen(false);
+                        onSwitchToDesktopStage?.();
+                      }}
+                    >
+                      <Monitor />{t("terminal.switchToDesktop")}
+                    </Button>
+                  )}
+                </div>
+
+                <div className="mt-auto flex flex-col gap-2 border-t border-border pt-3">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setFullscreen(false)}
+                  >
+                    <Minimize2 />{t("terminal.fullscreenExit")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setTermuxDrawerOpen(false);
+                      if (activeTermId) {
+                        void handleDetachBackground(activeTermId);
+                      } else {
+                        onBack();
+                      }
+                    }}
+                  >
+                    {t("terminal.backKeepAlive")}
+                  </Button>
+                </div>
+              </aside>
+            </div>
+          ) : null}
         </>
       )}
 

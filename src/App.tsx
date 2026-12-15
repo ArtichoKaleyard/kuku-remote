@@ -34,6 +34,7 @@ import {
 } from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
+  type DualYuv444Planes,
   HardwareH264StreamDecoder,
   type H264CodecSupport,
   LIVE_H264_PACKET_MAGIC,
@@ -112,6 +113,18 @@ import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
+import {
+  isHeadlessTarget,
+  pruneHostSessionScopes,
+  pruneHostThumbnails,
+  recordHostSessionChannel,
+  removeHostSessionScope,
+  resolveHostConnectChannel,
+  shouldPollHomeThumbnail,
+  type HostSessionChannel,
+  type HostSessionScopeMap,
+} from "./utils/hostSessionScope";
+import { loadTerminalFullscreenPref, saveTerminalFullscreenPref } from "./utils/terminalFullscreen";
 import { TransferToolsView } from "./components/TransferToolsView";
 import {
   isBossKeyRecordingActive,
@@ -281,9 +294,66 @@ import {
 } from "./types/remote";
 import {
   computeClipboardContentSignature,
+  decodedBase64ByteLength,
   evaluateSmartClipboardEntrySync,
   formatClipboardRelativeAge,
+  MAX_CLIPBOARD_IMAGE_PNG_BYTES,
 } from "./utils/smartClipboard";
+
+type ResolveStreamQualityOptionsWithYuv444 = ResolveStreamQualityOptions & {
+  yuv444?: boolean;
+};
+
+type SetRemoteStreamQualityWithYuv444 = (
+  hostId: string,
+  targetId: string,
+  preset: StreamQualityPreset,
+  maxFps?: number | null,
+  maxHeightPx?: number | null,
+  bitrateKbps?: number | null,
+  dynamicFps?: boolean | null,
+  yuv444?: boolean | null
+) => Promise<void>;
+
+function resolveStreamQualityWireWithYuv444(
+  preset: StreamQualityPreset,
+  options?: ResolveStreamQualityOptionsWithYuv444
+): {
+  wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
+  maxHeightPx: number | null;
+} {
+  return (
+    resolveStreamQualityWire as (
+      p: StreamQualityPreset,
+      opts?: ResolveStreamQualityOptionsWithYuv444
+    ) => {
+      wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
+      maxHeightPx: number | null;
+    }
+  )(preset, options);
+}
+
+function setRemoteStreamQualityWithYuv444(
+  hostId: string,
+  targetId: string,
+  preset: StreamQualityPreset,
+  maxFps?: number | null,
+  maxHeightPx?: number | null,
+  bitrateKbps?: number | null,
+  dynamicFps?: boolean | null,
+  yuv444?: boolean | null
+): Promise<void> {
+  return (remoteApi.setRemoteStreamQuality as SetRemoteStreamQualityWithYuv444)(
+    hostId,
+    targetId,
+    preset,
+    maxFps,
+    maxHeightPx,
+    bitrateKbps,
+    dynamicFps,
+    yuv444
+  );
+}
 
 function isSameJsonArray<T>(prev: readonly T[], next: readonly T[]): boolean {
   if (prev === next) return true;
@@ -336,6 +406,8 @@ const CURSOR_KIND_CSS_MAP: readonly string[] = [
   "not-allowed",
   "wait",
   "none",
+  "none",
+  "progress",
 ];
 
 function cursorShapeByteToCss(shape: number, visible: boolean): string {
@@ -854,6 +926,13 @@ export default function App() {
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
   const [pendingEnableHostAction, setPendingEnableHostAction] = useState<(() => void) | null>(null);
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
+  const [terminalFullscreen, setTerminalFullscreenState] = useState<boolean>(() =>
+    loadTerminalFullscreenPref()
+  );
+  const handleToggleTerminalFullscreen = useCallback((next: boolean) => {
+    setTerminalFullscreenState(next);
+    saveTerminalFullscreenPref(next);
+  }, []);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const stageTransformDomRef = useRef<HTMLDivElement | null>(null);
@@ -908,6 +987,8 @@ export default function App() {
   });
   const pendingMouseHoverRef = useRef<{ hostId: string; buttons: number; px: number; py: number } | null>(null);
   const mouseHoverRafRef = useRef<number>(0);
+  const lastMouseMoveSentAtRef = useRef<number>(0);
+  const frameWsCursorLiveRef = useRef<boolean>(false);
   const [desktopTouchMode, setDesktopTouchMode] = useState<DesktopTouchMode>(() =>
     loadDesktopTouchMode("touch")
   );
@@ -1007,6 +1088,10 @@ export default function App() {
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(
     () => initialStageDisplayPrefs.customBitrateMbps
   );
+  const [preferYuv444, setPreferYuv444] = useState<boolean>(
+    () => initialStageDisplayPrefs.preferYuv444
+  );
+  const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [viewerPhysScreen, setViewerPhysScreen] = useState<{ shortPx: number; longPx: number }>(
     () => measureViewerPhysicalScreen()
   );
@@ -1157,7 +1242,16 @@ export default function App() {
     }
   }, []);
   const [hosts, setHosts] = useState<ConnectedHostView[]>([]);
+  const hostsLatestRef = useRef(hosts);
+  hostsLatestRef.current = hosts;
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [hostSessionScopes, setHostSessionScopes] = useState<HostSessionScopeMap>({});
+  const markHostSessionChannel = useCallback(
+    (hostId: string, channel: HostSessionChannel) => {
+      setHostSessionScopes((prev) => recordHostSessionChannel(prev, hostId, channel));
+    },
+    []
+  );
   const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
   const autoConnectingIdsRef = useRef<Set<string>>(new Set());
   const knownConnectedRef = useRef<
@@ -1440,6 +1534,7 @@ export default function App() {
   const lastLocalSeqAtRemoteCopyRef = useRef<number>(0);
   const lastNativeDragHoverForwardAtRef = useRef<number>(0);
   const lastLocalClipboardTextRef = useRef<string>("");
+  const lastLocalClipboardImageShaRef = useRef<string>("");
   const lastPreSyncedClipFingerprintRef = useRef<string>("");
   const lastSmartReconciledSigRef = useRef<string>("");
   const smartReconcileInFlightRef = useRef<boolean>(false);
@@ -1511,8 +1606,17 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    const pollMcpStates = () => {
-      if (isStandaloneSession || (typeof document !== "undefined" && document.hidden)) return;
+    let lastUnfocusedMcpPollAt = 0;
+    const pollMcpStates = (isPeriodic = false) => {
+      if (isStandaloneSession) return;
+      if (typeof document !== "undefined") {
+        if (document.hidden) return;
+        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
+          const now = Date.now();
+          if (now - lastUnfocusedMcpPollAt < 15000) return;
+          lastUnfocusedMcpPollAt = now;
+        }
+      }
       void remoteApi
         .getMcpControlStates()
         .then((list) => {
@@ -1522,10 +1626,16 @@ export default function App() {
         })
         .catch(() => {});
     };
-    pollMcpStates();
-    const timer = isStandaloneSession ? null : window.setInterval(pollMcpStates, 2000);
-    const onMcpPauseChanged = () => pollMcpStates();
+    pollMcpStates(false);
+    const timer = isStandaloneSession ? null : window.setInterval(() => pollMcpStates(true), 2000);
+    const onMcpPauseChanged = () => pollMcpStates(false);
+    const onMcpFocus = () => pollMcpStates(false);
+    const onMcpVisibility = () => {
+      if (!document.hidden) pollMcpStates(false);
+    };
     window.addEventListener("kuku-mcp-pause-changed", onMcpPauseChanged);
+    window.addEventListener("focus", onMcpFocus);
+    document.addEventListener("visibilitychange", onMcpVisibility);
     const onEmergencyPauseKeyDown = (ev: KeyboardEvent) => {
       if (isBossKeyRecordingActive()) return;
       if (
@@ -1560,6 +1670,8 @@ export default function App() {
       cancelled = true;
       if (timer !== null) window.clearInterval(timer);
       window.removeEventListener("kuku-mcp-pause-changed", onMcpPauseChanged);
+      window.removeEventListener("focus", onMcpFocus);
+      document.removeEventListener("visibilitychange", onMcpVisibility);
       window.removeEventListener("keydown", onEmergencyPauseKeyDown, true);
     };
   }, [isStandaloneSession, windowView.kind]);
@@ -1578,7 +1690,11 @@ export default function App() {
           a.supported === b.supported &&
           a.platform === b.platform &&
           a.screen_capture_granted === b.screen_capture_granted &&
-          a.input_control_granted === b.input_control_granted
+          a.input_control_granted === b.input_control_granted &&
+          a.capture_backend === b.capture_backend &&
+          a.input_backend === b.input_backend &&
+          a.wayland_restore_token_saved === b.wayland_restore_token_saved &&
+          a.portal_session_active === b.portal_session_active
       );
 
     const refreshFull = () => {
@@ -2100,14 +2216,14 @@ export default function App() {
         setAccountManageOpen(false);
         setAddDeviceModalOpen(false);
         setSelfAccountAck(false);
-        if (pinPromptRef.current) {
+        if (pinPromptRef.current && !pinPromptSubmitting) {
           handleCancelPinPrompt();
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt, handleCancelPinPrompt]);
+  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt, pinPromptSubmitting, handleCancelPinPrompt]);
 
   const showStageHudToast = useCallback((msg: string, durationMs = 650) => {
     if (stageHudToastTimerRef.current) {
@@ -2247,7 +2363,19 @@ export default function App() {
 
   const isPinAuthError = useCallback((err: unknown): boolean => {
     const s = String(err ?? "");
-    if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a/i.test(s)) {
+    if (
+      /AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a/i.test(
+        s
+      )
+    ) {
+      return false;
+    }
+    if (
+      /\bunauthorized\b/i.test(s) &&
+      /no pending authentication handshake|sign in|login|account|token expired|session expired|http\s*401/i.test(
+        s
+      )
+    ) {
       return false;
     }
     return /pin_or_token_required|invalid_pin_or_token|unauthorized|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|\u8fde\u63a5\u5bc6\u7801|\u52a8\u6001\u53e3\u4ee4|security pin|security code/i.test(
@@ -2321,9 +2449,16 @@ export default function App() {
       const p = ev.payload;
       if (!p) return;
       const timeoutSecs = Math.max(5, Number(p.timeout_secs) || 60);
-      setPinPromptInput("");
-      setPinPromptError(null);
-      setPinPromptSubmitting(false);
+      const curLive = pinPromptRef.current?.livePending;
+      const sameAttempt =
+        Boolean(curLive) &&
+        curLive?.hostId === p.host_id &&
+        curLive?.attemptId === p.attempt_id;
+      if (!sameAttempt) {
+        setPinPromptInput("");
+        setPinPromptError(null);
+        setPinPromptSubmitting(false);
+      }
       setPinPrompt({
         label: p.host_name || p.host_id,
         livePending: {
@@ -2357,7 +2492,7 @@ export default function App() {
             .catch((e) => {
               void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-              showToast(String(e));
+              showToast(localizeRemoteError(e, t));
             });
         });
       } else if (ev.payload === "settings-announcements") {
@@ -2398,6 +2533,8 @@ export default function App() {
       applyCloudNodeSources({ official: [] }, { markLoaded: false });
       setOfficialNodes([]);
       setHosts([]);
+      setHostSessionScopes({});
+      setThumbnails({});
       setRetainedStage(null);
       setStageReconnectStatus(null);
       setSelectedHostId(null);
@@ -2709,6 +2846,18 @@ export default function App() {
         }
       }
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      const retainIds = new Set(liveIds);
+      for (const hid of pendingReconnectRef.current.keys()) {
+        retainIds.add(hid);
+      }
+      if (
+        handoffHoldRef.current &&
+        Date.now() < handoffHoldRef.current.expiresAt
+      ) {
+        retainIds.add(handoffHoldRef.current.hostId);
+      }
+      setHostSessionScopes((prev) => pruneHostSessionScopes(prev, retainIds));
+      setThumbnails((prev) => pruneHostThumbnails(prev, retainIds));
       if (queuedAny && !isStandaloneSessionRef.current) {
         void remoteApi
           .scanLanHosts(450)
@@ -3155,7 +3304,7 @@ export default function App() {
       const peers = await remoteApi.scanLanHosts(600);
       setDiscovered(peers);
     } catch (err) {
-      showToast(String(err));
+      showToast(localizeRemoteError(err, t));
     } finally {
       setScanning(false);
     }
@@ -3167,7 +3316,7 @@ export default function App() {
       void remoteApi
         .controlRemoteTarget(hostId, target.id, "start")
         .then(refreshHosts)
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     },
     [refreshHosts, showToast, t]
   );
@@ -3230,6 +3379,7 @@ export default function App() {
       setPinPrompt(null);
       setPinPromptError(null);
       setPinPromptSubmitting(false);
+      setPinInput("");
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
@@ -3250,6 +3400,7 @@ export default function App() {
         setSelectedTargetId(chosen.id);
         setRetainedStage({ host: view, target: chosen });
       }
+      markHostSessionChannel(view.host_id, resolveHostConnectChannel(dest, chosen));
       if (dest === "terminal") {
         // Optimistically upsert the newly connected host so `selectedHostObj` is populated immediately
         // without flashing `terminal.noActiveHost`, then sync the full list asynchronously.
@@ -3312,6 +3463,7 @@ export default function App() {
       setPinPrompt(null);
       setPinPromptError(null);
       setPinPromptSubmitting(false);
+      setPinInput("");
       void remoteApi.cancelPendingConnectAuth({
         attemptId: cur.livePending.attemptId,
         hostId: cur.livePending.hostId,
@@ -3405,10 +3557,37 @@ export default function App() {
       return;
     }
     const intervalMs = hasTransitioningTarget || hasPendingReconnect ? 1200 : 2500;
-    const timer = window.setInterval(() => {
+    let lastUnfocusedRefreshAt = 0;
+    const tickRefreshHosts = () => {
+      if (
+        !isStandaloneSession &&
+        hosts.length > 0 &&
+        !hasTransitioningTarget &&
+        !hasPendingReconnect &&
+        typeof document !== "undefined"
+      ) {
+        if (document.hidden) return;
+        if (!document.hasFocus()) {
+          const now = Date.now();
+          if (now - lastUnfocusedRefreshAt < 15000) return;
+          lastUnfocusedRefreshAt = now;
+        }
+      }
       void refreshHosts();
-    }, intervalMs);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tickRefreshHosts, intervalMs);
+    const onMainFocusRefresh = () => {
+      if (!isStandaloneSession && typeof document !== "undefined" && !document.hidden) {
+        void refreshHosts();
+      }
+    };
+    window.addEventListener("focus", onMainFocusRefresh);
+    document.addEventListener("visibilitychange", onMainFocusRefresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onMainFocusRefresh);
+      document.removeEventListener("visibilitychange", onMainFocusRefresh);
+    };
   }, [hosts.length, hasTransitioningTarget, hasPendingReconnect, isStandaloneSession, refreshHosts]);
 
   // Silently auto-reconnect dropped direct/LAN peers once the VM host comes back online (up to ~2 min).
@@ -3598,17 +3777,29 @@ export default function App() {
       return;
     }
 
-    void remoteApi
-      .getAgentHostStatus()
-      .then((next) => setAgentHostStatus((prev) => (isSameJsonValue(prev, next) ? prev : next)))
-      .catch(() => {});
-    const agentPoll = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    let lastUnfocusedAgentPollAt = 0;
+    const pollAgentHostStatus = (isPeriodic = false) => {
+      if (typeof document !== "undefined") {
+        if (document.hidden) return;
+        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
+          const now = Date.now();
+          if (now - lastUnfocusedAgentPollAt < 15000) return;
+          lastUnfocusedAgentPollAt = now;
+        }
+      }
       void remoteApi
         .getAgentHostStatus()
         .then((next) => setAgentHostStatus((prev) => (isSameJsonValue(prev, next) ? prev : next)))
         .catch(() => {});
-    }, 3000);
+    };
+    pollAgentHostStatus(false);
+    const agentPoll = window.setInterval(() => pollAgentHostStatus(true), 3000);
+    const onAgentFocus = () => pollAgentHostStatus(false);
+    const onAgentVisibility = () => {
+      if (!document.hidden) pollAgentHostStatus(false);
+    };
+    window.addEventListener("focus", onAgentFocus);
+    document.addEventListener("visibilitychange", onAgentVisibility);
     const mainBootSeq = cloudSyncSeqRef.current;
     void remoteApi
       .getPrivateCloudConfig()
@@ -3647,7 +3838,7 @@ export default function App() {
                 applyCloudNodeSources({ official: nodes });
               }
             })
-            .catch((e) => showToast(String(e)));
+            .catch((e) => showToast(localizeRemoteError(e, t)));
           void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
         } else if (mainBootSeq === cloudSyncSeqRef.current) {
           setCloudNodesLoaded(false);
@@ -3714,6 +3905,8 @@ export default function App() {
 
     return () => {
       window.clearInterval(agentPoll);
+      window.removeEventListener("focus", onAgentFocus);
+      document.removeEventListener("visibilitychange", onAgentVisibility);
       unlistenUri?.();
       unlistenPkg?.();
     };
@@ -3730,8 +3923,16 @@ export default function App() {
       applyCloudNodeSources({ official: [], private: [] }, { markLoaded: false });
       return;
     }
-    const syncCloud = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
+    let lastUnfocusedCloudSyncAt = 0;
+    const syncCloud = (isPeriodic = false) => {
+      if (typeof document !== "undefined") {
+        if (document.hidden) return;
+        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
+          const now = Date.now();
+          if (now - lastUnfocusedCloudSyncAt < 15000) return;
+          lastUnfocusedCloudSyncAt = now;
+        }
+      }
       if (cloudSyncInFlightRef.current) return;
       cloudSyncInFlightRef.current = true;
       const reqSeq = ++cloudSyncSeqRef.current;
@@ -3787,11 +3988,19 @@ export default function App() {
           cloudSyncInFlightRef.current = false;
         });
     };
-    const warmup = window.setTimeout(syncCloud, 120);
-    const timer = window.setInterval(syncCloud, 5000);
+    const warmup = window.setTimeout(() => syncCloud(false), 120);
+    const timer = window.setInterval(() => syncCloud(true), 5000);
+    const onCloudFocus = () => syncCloud(false);
+    const onCloudVisibility = () => {
+      if (!document.hidden) syncCloud(false);
+    };
+    window.addEventListener("focus", onCloudFocus);
+    document.addEventListener("visibilitychange", onCloudVisibility);
     return () => {
       window.clearTimeout(warmup);
       window.clearInterval(timer);
+      window.removeEventListener("focus", onCloudFocus);
+      document.removeEventListener("visibilitychange", onCloudVisibility);
       cloudSyncSeqRef.current += 1;
       cloudSyncInFlightRef.current = false;
     };
@@ -3888,11 +4097,11 @@ export default function App() {
       hosts
         .flatMap((h) =>
           h.targets
-            .filter((tg) => tg.status === "running" || tg.status === "online")
+            .filter((tg) => shouldPollHomeThumbnail(h.host_id, tg, hostSessionScopes))
             .map((tg) => `${h.host_id}::${tg.id}`)
         )
         .join("|"),
-    [hosts]
+    [hosts, hostSessionScopes]
   );
 
   // Refresh live screen thumbnails on Device Dashboard cards at least every 5 seconds.
@@ -3948,6 +4157,7 @@ export default function App() {
       .ensureRemoteAppReady(standaloneReq)
       .then(async (hostView) => {
         if (cancelled) return;
+        markHostSessionChannel(hostView.host_id, "desktop");
         await refreshHosts();
         setSelectedHostId(hostView.host_id);
         setSelectedTargetId(standaloneReq.target);
@@ -4093,8 +4303,6 @@ export default function App() {
   pinInputLatestRef.current = pinInput;
   const retainedStageLatestRef = useRef(retainedStage);
   retainedStageLatestRef.current = retainedStage;
-  const hostsLatestRef = useRef(hosts);
-  hostsLatestRef.current = hosts;
   const bookmarksLatestRef = useRef(bookmarks);
   bookmarksLatestRef.current = bookmarks;
   const stageContextActiveRef = useRef(stageContextActive);
@@ -4549,7 +4757,7 @@ export default function App() {
   const forceNative1To1Stream =
     desktopScaleForce1To1 || mobileZoomForce1To1 || stageStreamHint.forceNative1To1;
 
-  const latestQualityWireOptionsRef = useRef<ResolveStreamQualityOptions>({
+  const latestQualityWireOptionsRef = useRef<ResolveStreamQualityOptionsWithYuv444>({
     forceNative1To1: forceNative1To1Stream,
     isRelay: activeHostIsRelay,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
@@ -4557,6 +4765,7 @@ export default function App() {
     targetWidthPx: activeTargetNativeW,
     targetHeightPx: activeTargetNativeH,
     minAutoShortPx: stageStreamHint.minAutoShortPx,
+    yuv444: preferYuv444,
   });
   latestQualityWireOptionsRef.current = {
     forceNative1To1: forceNative1To1Stream,
@@ -4566,6 +4775,7 @@ export default function App() {
     targetWidthPx: activeTargetNativeW,
     targetHeightPx: activeTargetNativeH,
     minAutoShortPx: stageStreamHint.minAutoShortPx,
+    yuv444: preferYuv444,
   };
 
   const latestQualityConfigRef = useRef<{
@@ -4573,17 +4783,20 @@ export default function App() {
     customBitrateMbps: number | null;
     userStreamFps: number | null;
     targetStreamFps: number;
+    preferYuv444: boolean;
   }>({
     qualityPreset,
     customBitrateMbps,
     userStreamFps,
     targetStreamFps,
+    preferYuv444,
   });
   latestQualityConfigRef.current = {
     qualityPreset,
     customBitrateMbps,
     userStreamFps,
     targetStreamFps,
+    preferYuv444,
   };
   const activeHostIdRef = useRef<string | null>(activeHostId);
   activeHostIdRef.current = activeHostId;
@@ -4647,7 +4860,9 @@ export default function App() {
     lastPushedClipSeqRef.current = 0;
     lastSyncedRemoteClipSeqRef.current = 0;
     lastSyncedLocalClipSeqRef.current = 0;
+    lastLocalSeqAtRemoteCopyRef.current = 0;
     lastLocalClipboardTextRef.current = "";
+    lastLocalClipboardImageShaRef.current = "";
     remoteClipboardOwnedRef.current = false;
     lastStageBlurSnapshotRef.current = null;
     setPendingRemoteClipboardBanner(null);
@@ -5117,8 +5332,10 @@ export default function App() {
     (
       hostId: string,
       bundle: {
-        kind: "files" | "text" | "empty";
+        kind: "files" | "text" | "image" | "empty";
         text: string;
+        imagePngBase64?: string | null;
+        imageSha256?: string | null;
         files: Array<{ localPath: string; sizeBytes: number; isDir: boolean }>;
         seq: number;
       }
@@ -5128,6 +5345,22 @@ export default function App() {
           .map((f) => `${f.localPath}:${f.sizeBytes}:${f.isDir ? 1 : 0}`)
           .join("|");
         return `files::${hostId}::${bundle.seq}::${filesKey}`;
+      }
+      if (bundle.kind === "image") {
+        const sha = bundle.imageSha256 ?? "";
+        if (sha) {
+          return `image::${hostId}::${sha}`;
+        }
+        const b64 = bundle.imagePngBase64 ?? "";
+        if (b64) {
+          let h = 2166136261 >>> 0;
+          const step = Math.max(1, Math.floor(b64.length / 256));
+          for (let i = 0; i < b64.length; i += step) {
+            h ^= b64.charCodeAt(i);
+            h = Math.imul(h, 16777619) >>> 0;
+          }
+          return `image::${hostId}::${b64.length}::${h}`;
+        }
       }
       if (bundle.kind === "text" && bundle.text) {
         const txt = bundle.text;
@@ -5162,7 +5395,7 @@ export default function App() {
       const MAX_CONTEXT_MENU_CLIPBOARD_BYTES = 50 * 1024 * 1024; // 50 MiB
       preSyncClipInFlightRef.current = true;
       try {
-        const bundle = await remoteApi.readLocalClipboardBundle(true);
+        const bundle = await remoteApi.readLocalClipboardBundle(true, host.host_id);
         if (bundle.kind === "empty") return;
         if (
           remoteClipboardOwnedRef.current &&
@@ -5184,6 +5417,15 @@ export default function App() {
           lastPreSyncedClipFingerprintRef.current = fp;
           return;
         }
+        if (
+          bundle.kind === "image" &&
+          bundle.imageSha256 &&
+          bundle.imageSha256 === lastLocalClipboardImageShaRef.current &&
+          remoteClipboardOwnedRef.current
+        ) {
+          lastPreSyncedClipFingerprintRef.current = fp;
+          return;
+        }
 
         if (bundle.kind === "text" && bundle.text) {
           const textBytes = new TextEncoder().encode(bundle.text).byteLength;
@@ -5195,6 +5437,17 @@ export default function App() {
             }
             remoteClipboardOwnedRef.current = false;
             await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
+          }
+        } else if (bundle.kind === "image" && bundle.imagePngBase64) {
+          const pngBytes = decodedBase64ByteLength(bundle.imagePngBase64);
+          if (pngBytes > 0 && pngBytes <= MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+            await remoteApi.setRemoteClipboardImage(host.host_id, target.id, bundle.imagePngBase64);
+            lastPreSyncedClipFingerprintRef.current = fp;
+            lastLocalClipboardImageShaRef.current = bundle.imageSha256 ?? "";
+            if (bundle.seq > 0) {
+              lastSyncedLocalClipSeqRef.current = bundle.seq;
+            }
+            remoteClipboardOwnedRef.current = false;
           }
         }
       } catch {
@@ -5233,7 +5486,7 @@ export default function App() {
       smartReconcileInFlightRef.current = true;
       try {
         const [localRes, remoteRes] = await Promise.allSettled([
-          remoteApi.readLocalClipboardBundle(true),
+          remoteApi.readLocalClipboardBundle(true, host.host_id),
           remoteApi.getRemoteClipboardBundle(target.id, host.host_id),
         ]);
         if (activeHostIdRef.current && activeHostIdRef.current !== host.host_id) {
@@ -5275,12 +5528,106 @@ export default function App() {
             lastSmartReconciledSigRef.current = decision.signature;
             if (local.kind === "text" && local.text) {
               lastLocalClipboardTextRef.current = local.text;
+            } else if (local.kind === "image" && local.imageSha256) {
+              lastLocalClipboardImageShaRef.current = local.imageSha256;
             }
             if (local.seq > 0) {
               lastSyncedLocalClipSeqRef.current = local.seq;
             }
             if (remote.seq > 0) {
               lastSyncedRemoteClipSeqRef.current = remote.seq;
+            }
+          }
+          return;
+        }
+
+        if (decision.action === "push_local_image") {
+          if (!isDesktopTg) {
+            return;
+          }
+          const pngBytes = decodedBase64ByteLength(decision.imagePngBase64);
+          if (pngBytes <= 0 || pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+            return;
+          }
+          await remoteApi.setRemoteClipboardImage(
+            host.host_id,
+            target.id,
+            decision.imagePngBase64
+          );
+          const fp = computeLocalClipFingerprint(host.host_id, local);
+          if (fp) {
+            lastPreSyncedClipFingerprintRef.current = fp;
+          }
+          lastSmartReconciledSigRef.current = decision.signature;
+          lastLocalClipboardImageShaRef.current = decision.imageSha256 ?? "";
+          if (local.seq > 0) {
+            lastSyncedLocalClipSeqRef.current = local.seq;
+          }
+          remoteClipboardOwnedRef.current = false;
+          setPendingLocalClipboardBanner(null);
+          const ageLabel = formatClipboardRelativeAge(decision.ageMs, tFuncRef.current);
+          showToast(
+            ageLabel
+              ? tFuncRef.current("stage.smartClipPushedEntryAgeToast", { age: ageLabel })
+              : tFuncRef.current("stage.smartClipPushedEntryToast")
+          );
+          return;
+        }
+
+        if (decision.action === "pull_remote_image") {
+          if (isMobileClient()) {
+            return;
+          }
+          if (
+            remoteClipboardOwnedRef.current &&
+            local.kind === "empty" &&
+            local.seq > 0 &&
+            local.seq === lastLocalSeqAtRemoteCopyRef.current &&
+            remote.imageSha256 &&
+            remote.imageSha256 === lastLocalClipboardImageShaRef.current
+          ) {
+            lastSmartReconciledSigRef.current = decision.signature;
+            if (remote.seq > 0) {
+              lastSyncedRemoteClipSeqRef.current = remote.seq;
+            }
+            return;
+          }
+          setPendingRemoteClipboardBanner(null);
+          const res = await remoteApi.writeLocalClipboardImage(
+            decision.imagePngBase64,
+            host.host_id
+          );
+          if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+            lastSmartReconciledSigRef.current = decision.signature;
+            if (remote.seq > 0) {
+              lastSyncedRemoteClipSeqRef.current = remote.seq;
+            }
+            remoteClipboardOwnedRef.current = true;
+            if (res.seq > 0) {
+              lastLocalSeqAtRemoteCopyRef.current = res.seq;
+              lastSyncedLocalClipSeqRef.current = res.seq;
+            }
+            if (res.imageSha256) {
+              lastLocalClipboardImageShaRef.current = res.imageSha256;
+            }
+            const syncedFp = computeLocalClipFingerprint(host.host_id, {
+              kind: "image",
+              text: "",
+              files: [],
+              seq: res.seq,
+              imageSha256: res.imageSha256 ?? null,
+              imagePngBase64: decision.imagePngBase64,
+            });
+            if (syncedFp) {
+              lastPreSyncedClipFingerprintRef.current = syncedFp;
+            }
+            if (res.written > 0) {
+              const ageLabel = formatClipboardRelativeAge(decision.ageMs, tFuncRef.current);
+              showToast(
+                ageLabel
+                  ? tFuncRef.current("stage.smartClipPulledEntryAgeToast", { age: ageLabel })
+                  : tFuncRef.current("stage.smartClipPulledEntryToast")
+              );
             }
           }
           return;
@@ -5408,20 +5755,31 @@ export default function App() {
       );
       try {
         if (target.capabilities?.transfer?.clipboard_sync !== false) {
-          const bundle = await remoteApi.readLocalClipboardBundle(true);
+          const bundle = await remoteApi.readLocalClipboardBundle(true, host.host_id);
           const fp = computeLocalClipFingerprint(host.host_id, bundle);
           const alreadyPreSynced = Boolean(fp && fp === lastPreSyncedClipFingerprintRef.current);
+          const sameEchoImage = Boolean(
+            remoteClipboardOwnedRef.current &&
+              bundle.kind === "image" &&
+              bundle.imageSha256 &&
+              bundle.imageSha256 === lastLocalClipboardImageShaRef.current
+          );
           const hasFreshLocalCopy =
             !alreadyPreSynced &&
+            !sameEchoImage &&
             (bundle.seq > 0
               ? bundle.seq !== lastSyncedLocalClipSeqRef.current &&
                 !(
                   remoteClipboardOwnedRef.current &&
                   bundle.seq === lastLocalSeqAtRemoteCopyRef.current
                 )
-              : bundle.kind === "text" &&
-                Boolean(bundle.text) &&
-                bundle.text !== lastLocalClipboardTextRef.current);
+              : (bundle.kind === "text" &&
+                  Boolean(bundle.text) &&
+                  bundle.text !== lastLocalClipboardTextRef.current) ||
+                (bundle.kind === "image" &&
+                  Boolean(bundle.imagePngBase64) &&
+                  (!bundle.imageSha256 ||
+                    bundle.imageSha256 !== lastLocalClipboardImageShaRef.current)));
 
           if (isDesktopTg && hasFreshLocalCopy && bundle.kind === "files" && bundle.files.length > 0) {
             const rawLocalPaths = bundle.files.map((f) => f.localPath).filter(Boolean);
@@ -5446,6 +5804,26 @@ export default function App() {
                 remoteClipboardOwnedRef.current = false;
                 syncedFileCount = topLevelRemotePaths.length;
               }
+            }
+          } else if (
+            isDesktopTg &&
+            hasFreshLocalCopy &&
+            bundle.kind === "image" &&
+            bundle.imagePngBase64
+          ) {
+            const pngBytes = decodedBase64ByteLength(bundle.imagePngBase64);
+            if (pngBytes > 0 && pngBytes <= MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+              await remoteApi.setRemoteClipboardImage(
+                host.host_id,
+                target.id,
+                bundle.imagePngBase64
+              );
+              if (fp) lastPreSyncedClipFingerprintRef.current = fp;
+              lastLocalClipboardImageShaRef.current = bundle.imageSha256 ?? "";
+              if (bundle.seq > 0) {
+                lastSyncedLocalClipSeqRef.current = bundle.seq;
+              }
+              remoteClipboardOwnedRef.current = false;
             }
           } else if (
             hasFreshLocalCopy &&
@@ -5480,9 +5858,11 @@ export default function App() {
   const triggerRemoteClipboardPollAfterCopy = useCallback(
     (host: ConnectedHostView, target: RemoteTargetSummary) => {
       if (target.capabilities?.transfer?.clipboard_sync === false) return;
+      const seqBeforeCopy = lastSyncedRemoteClipSeqRef.current;
       const pollOnce = async (isRetry: boolean) => {
         try {
           if (activeHostIdRef.current !== host.host_id) return;
+          if (lastSyncedRemoteClipSeqRef.current > seqBeforeCopy) return;
           const rb = await remoteApi.getRemoteClipboardBundle(target.id, host.host_id);
           if (rb.seq > 0 && rb.seq <= lastSyncedRemoteClipSeqRef.current) {
             if (!isRetry) {
@@ -5516,6 +5896,39 @@ export default function App() {
                 hostId: host.host_id,
               });
             }
+          } else if (rb.kind === "image" && rb.imagePngBase64 && autoClipboardRef.current && !isMobileClient()) {
+            const res = await remoteApi.writeLocalClipboardImage(
+              rb.imagePngBase64,
+              host.host_id
+            );
+            if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+              remoteClipboardOwnedRef.current = true;
+              if (res.seq > 0) {
+                lastLocalSeqAtRemoteCopyRef.current = res.seq;
+                lastSyncedLocalClipSeqRef.current = res.seq;
+              }
+              if (res.imageSha256) {
+                lastLocalClipboardImageShaRef.current = res.imageSha256;
+              }
+              lastSmartReconciledSigRef.current = `R>${computeClipboardContentSignature({
+                kind: "image",
+                text: "",
+                files: [],
+                imagePngBase64: rb.imagePngBase64,
+                imageSha256: res.imageSha256 ?? rb.imageSha256 ?? null,
+              })}`;
+              const syncedFp = computeLocalClipFingerprint(host.host_id, {
+                kind: "image",
+                text: "",
+                files: [],
+                seq: res.seq,
+                imageSha256: res.imageSha256 ?? rb.imageSha256 ?? null,
+                imagePngBase64: rb.imagePngBase64,
+              });
+              if (syncedFp) {
+                lastPreSyncedClipFingerprintRef.current = syncedFp;
+              }
+            }
           } else if (rb.text && autoClipboardRef.current) {
             remoteClipboardOwnedRef.current = true;
             lastLocalClipboardTextRef.current = rb.text;
@@ -5536,7 +5949,7 @@ export default function App() {
       };
       window.setTimeout(() => void pollOnce(false), 160);
     },
-    [showToast]
+    [computeLocalClipFingerprint, showToast]
   );
 
   const completeRemoteFileDragToLocal = useCallback(
@@ -5936,28 +6349,28 @@ export default function App() {
                 )
                 .then(() => {
                   if (cancelled) return;
-                  const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+                  const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
                     qCfg.qualityPreset,
                     {
                       ...latestQualityWireOptionsRef.current,
                       isRelay: isRelayReconnect,
                       targetWidthPx: nextTarget.resolution[0] || 0,
                       targetHeightPx: nextTarget.resolution[1] || 0,
+                      yuv444: qCfg.preferYuv444,
                     }
                   );
-                  void remoteApi
-                    .setRemoteStreamQuality(
-                      reconnectedView.host_id,
-                      nextTarget.id,
-                      wirePreset,
-                      reqFps,
-                      maxHeightPx,
-                      qCfg.customBitrateMbps != null
-                        ? Math.round(qCfg.customBitrateMbps * 1000)
-                        : null,
-                      qCfg.userStreamFps == null
-                    )
-                    .catch(() => {});
+                  void setRemoteStreamQualityWithYuv444(
+                    reconnectedView.host_id,
+                    nextTarget.id,
+                    wirePreset,
+                    reqFps,
+                    maxHeightPx,
+                    qCfg.customBitrateMbps != null
+                      ? Math.round(qCfg.customBitrateMbps * 1000)
+                      : null,
+                    qCfg.userStreamFps == null,
+                    qCfg.preferYuv444
+                  ).catch(() => {});
                   if (relativeMouseLockedRef.current) {
                     void remoteApi
                       .setRemoteCursorCapture(reconnectedView.host_id, nextTarget.id, true)
@@ -6351,6 +6764,90 @@ export default function App() {
     };
     releaseAllHeldKeysRef.current = releaseAllHeldKeys;
 
+    const handleStageZoomShortcut = (
+      code: string,
+      key?: string,
+      metaKey = false,
+      nodeKind?: RemoteNodeKind
+    ): boolean => {
+      const metrics = stageMetricsRef.current;
+      if (!metrics) return false;
+      const markHybridMeta = () => {
+        if (metaKey && nodeKind && isHybridMetaActive(nodeKind)) {
+          hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
+        }
+      };
+      if (code === "Equal" || code === "NumpadAdd" || key === "+" || key === "=") {
+        markHybridMeta();
+        const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, 1);
+        const nextState = zoomStageAtAnchor({
+          prevMetrics: metrics,
+          nextPhysicalScale: nextScale,
+          anchorViewX: metrics.displayWidth * 0.5,
+          anchorViewY: metrics.displayHeight * 0.5,
+        });
+        stageViewportStateRef.current = nextState;
+        setStageViewportState(nextState);
+        saveStageDisplayPreferences(activeHostIdRef.current, {
+          scaleMode: "custom",
+          customPhysicalScale: nextState.customPhysicalScale,
+        });
+        requestScaleUpgradeKeyframe(120);
+        showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
+        return true;
+      }
+      if (code === "Minus" || code === "NumpadSubtract" || key === "-") {
+        markHybridMeta();
+        const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, -1);
+        const nextState = zoomStageAtAnchor({
+          prevMetrics: metrics,
+          nextPhysicalScale: nextScale,
+          anchorViewX: metrics.displayWidth * 0.5,
+          anchorViewY: metrics.displayHeight * 0.5,
+        });
+        stageViewportStateRef.current = nextState;
+        setStageViewportState(nextState);
+        saveStageDisplayPreferences(activeHostIdRef.current, {
+          scaleMode: "custom",
+          customPhysicalScale: nextState.customPhysicalScale,
+        });
+        showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
+        return true;
+      }
+      if (code === "Digit0" || code === "Numpad0") {
+        markHybridMeta();
+        const nextState: StageViewportState = {
+          ...stageViewportStateRef.current,
+          scaleMode: "actual_1_1",
+          panOffset: { x: 0, y: 0 },
+        };
+        stageViewportStateRef.current = nextState;
+        setStageViewportState(nextState);
+        saveStageDisplayPreferences(activeHostIdRef.current, {
+          scaleMode: "actual_1_1",
+        });
+        requestScaleUpgradeKeyframe(0);
+        showStageHudToast("1:1 (100%)", 650);
+        return true;
+      }
+      if (code === "Digit9" || code === "Numpad9") {
+        markHybridMeta();
+        const nextState: StageViewportState = {
+          ...stageViewportStateRef.current,
+          scaleMode: "adaptive",
+          panOffset: { x: 0, y: 0 },
+        };
+        stageViewportStateRef.current = nextState;
+        setStageViewportState(nextState);
+        saveStageDisplayPreferences(activeHostIdRef.current, {
+          scaleMode: "adaptive",
+        });
+        showStageHudToast(tFuncRef.current("stage.scaleAdaptiveBtn"), 650);
+        return true;
+      }
+      return false;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const hostNow = activeHostObjRef.current;
       const targetNow = activeTargetObjRef.current;
@@ -6529,91 +7026,11 @@ export default function App() {
           !relativeMouseLockedRef.current &&
           (e.ctrlKey || e.metaKey) &&
           !e.altKey &&
-          !cmdDirectToWinOrLinux
+          !cmdDirectToWinOrLinux &&
+          handleStageZoomShortcut(e.code, e.key, e.metaKey, targetNow.capabilities.node_kind)
         ) {
-          const metrics = stageMetricsRef.current;
-          if (metrics) {
-            if (e.code === "Equal" || e.code === "NumpadAdd" || e.key === "+" || e.key === "=") {
-              e.preventDefault();
-              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
-                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
-              }
-              const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, 1);
-              const nextState = zoomStageAtAnchor({
-                prevMetrics: metrics,
-                nextPhysicalScale: nextScale,
-                anchorViewX: metrics.displayWidth * 0.5,
-                anchorViewY: metrics.displayHeight * 0.5,
-              });
-              stageViewportStateRef.current = nextState;
-              setStageViewportState(nextState);
-              saveStageDisplayPreferences(activeHostIdRef.current, {
-                scaleMode: "custom",
-                customPhysicalScale: nextState.customPhysicalScale,
-              });
-              requestScaleUpgradeKeyframe(120);
-              showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
-              return;
-            }
-            if (e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-") {
-              e.preventDefault();
-              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
-                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
-              }
-              const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, -1);
-              const nextState = zoomStageAtAnchor({
-                prevMetrics: metrics,
-                nextPhysicalScale: nextScale,
-                anchorViewX: metrics.displayWidth * 0.5,
-                anchorViewY: metrics.displayHeight * 0.5,
-              });
-              stageViewportStateRef.current = nextState;
-              setStageViewportState(nextState);
-              saveStageDisplayPreferences(activeHostIdRef.current, {
-                scaleMode: "custom",
-                customPhysicalScale: nextState.customPhysicalScale,
-              });
-              showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
-              return;
-            }
-            if (e.code === "Digit0" || e.code === "Numpad0") {
-              e.preventDefault();
-              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
-                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
-              }
-              const nextState: StageViewportState = {
-                ...stageViewportStateRef.current,
-                scaleMode: "actual_1_1",
-                panOffset: { x: 0, y: 0 },
-              };
-              stageViewportStateRef.current = nextState;
-              setStageViewportState(nextState);
-              saveStageDisplayPreferences(activeHostIdRef.current, {
-                scaleMode: "actual_1_1",
-              });
-              requestScaleUpgradeKeyframe(0);
-              showStageHudToast("1:1 (100%)", 650);
-              return;
-            }
-            if (e.code === "Digit9" || e.code === "Numpad9") {
-              e.preventDefault();
-              if (e.metaKey && isHybridMetaActive(targetNow.capabilities.node_kind)) {
-                hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
-              }
-              const nextState: StageViewportState = {
-                ...stageViewportStateRef.current,
-                scaleMode: "adaptive",
-                panOffset: { x: 0, y: 0 },
-              };
-              stageViewportStateRef.current = nextState;
-              setStageViewportState(nextState);
-              saveStageDisplayPreferences(activeHostIdRef.current, {
-                scaleMode: "adaptive",
-              });
-              showStageHudToast(tNow("stage.scaleAdaptiveBtn"), 650);
-              return;
-            }
-          }
+          e.preventDefault();
+          return;
         }
 
         // 3. Spacebar Temporary Hand-Pan (`spacePanHeld`) when stage overflows viewport
@@ -6775,18 +7192,30 @@ export default function App() {
         if (!isLatchingLockKey) {
           heldHidUsagesRef.current.set(effCode, adapted.usage);
         }
-        // Self-heal Windows `WH_KEYBOARD_LL` if a Meta/Win key unexpectedly leaks into
-        // WebView2 DOM `keydown` while system-key capture is armed (e.g. silent Windows
-        // LowLevelHooksTimeout eviction or OEM/security hook-chain preemption).
+        // Self-heal Windows `WH_KEYBOARD_LL` if any intercepted system key (`Win`, `Alt`,
+        // `PrintScreen`, or `F1..F12`) unexpectedly leaks into WebView2 DOM `keydown` while
+        // system-key capture is armed (e.g. silent `LowLevelHooksTimeout` eviction, fullscreen
+        // HWND transition, or OEM/security hook-chain preemption).
+        const isLeakedWinSysKey =
+          effCode === "MetaLeft" ||
+          effCode === "MetaRight" ||
+          effCode === "AltLeft" ||
+          effCode === "AltRight" ||
+          effCode === "PrintScreen" ||
+          /^F(?:[1-9]|1[0-2])$/.test(effCode);
         if (
           activeIsDesktop &&
+          e.isTrusted &&
           !e.repeat &&
+          typeof document !== "undefined" &&
+          document.hasFocus() &&
+          !document.hidden &&
           isTauriRuntime() &&
           !isLocalMacClient() &&
           typeof navigator !== "undefined" &&
           /win/i.test(`${navigator.platform || ""} ${navigator.userAgent || ""}`) &&
           lastSentSystemKeyGrabRef.current === true &&
-          (effCode === "MetaLeft" || effCode === "MetaRight")
+          isLeakedWinSysKey
         ) {
           const nowRecover = performance.now();
           if (nowRecover - lastLeakedWinKeyRecoverAtRef.current >= 2000) {
@@ -7029,12 +7458,11 @@ export default function App() {
       const activeEl = document.activeElement as HTMLElement | null;
       const isEditableActive = isLocalEditableElement(activeEl);
       if (isEditableActive) {
-        if (!down) {
-          // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
-          if (!heldHidUsagesRef.current.has(code) && modifierBitForDomCode(code) === 0) {
-            return;
-          }
-        } else if (modifierBitForDomCode(code) !== 0 || (!ctrl && !alt && !meta)) {
+        if (down) {
+          return;
+        }
+        // Never drop key-up for a modifier or previously-held key even if focus moved to an input.
+        if (!heldHidUsagesRef.current.has(code) && modifierBitForDomCode(code) === 0) {
           return;
         }
       }
@@ -7113,6 +7541,16 @@ export default function App() {
             }
           }
         }
+      }
+      if (
+        down &&
+        !relativeMouseLockedRef.current &&
+        ctrl &&
+        !alt &&
+        !meta &&
+        handleStageZoomShortcut(code)
+      ) {
+        return;
       }
       if (viewOnlyModeRef.current) return;
       if (
@@ -7835,7 +8273,6 @@ export default function App() {
 
     const onWindowFocusForGrab = () => {
       windowBlurredForGrabRef.current = false;
-      lastSentSystemKeyGrabRef.current = null;
       lastSentTrackpadGrabRef.current = null;
       syncDesktopSystemKeyCapture();
     };
@@ -7849,7 +8286,6 @@ export default function App() {
         !document.hidden
       ) {
         windowBlurredForGrabRef.current = false;
-        lastSentSystemKeyGrabRef.current = null;
         lastSentTrackpadGrabRef.current = null;
         syncDesktopSystemKeyCapture();
         queueMicrotask(() => syncDesktopSystemKeyCapture());
@@ -7871,25 +8307,78 @@ export default function App() {
         windowBlurredForGrabRef.current = true;
       } else {
         windowBlurredForGrabRef.current = false;
-        lastSentSystemKeyGrabRef.current = null;
         lastSentTrackpadGrabRef.current = null;
       }
       syncDesktopSystemKeyCapture();
     };
+    let fullscreenRefreshTimer = 0;
+    let fullscreenSettlingTimer = 0;
+    let lastKnownFullscreen: boolean | null = null;
+    const refreshSystemKeyHookAfterFullscreen = () => {
+      if (fullscreenSettlingTimer) {
+        window.clearTimeout(fullscreenSettlingTimer);
+      }
+      windowBlurredForGrabRef.current = false;
+      lastSentTrackpadGrabRef.current = null;
+      syncDesktopSystemKeyCapture();
+      fullscreenSettlingTimer = window.setTimeout(() => {
+        fullscreenSettlingTimer = 0;
+        syncDesktopSystemKeyCapture();
+      }, 160);
+    };
+    const onFullscreenChangedForGrab = () => {
+      refreshSystemKeyHookAfterFullscreen();
+    };
+    const onResizeForGrab = () => {
+      if (!isTauriRuntime() || isLocalMacClient()) return;
+      if (fullscreenRefreshTimer) {
+        window.clearTimeout(fullscreenRefreshTimer);
+      }
+      fullscreenRefreshTimer = window.setTimeout(() => {
+        fullscreenRefreshTimer = 0;
+        void remoteApi
+          .getWindowFullscreen()
+          .then((fs) => {
+            if (lastKnownFullscreen !== null && lastKnownFullscreen !== fs) {
+              lastKnownFullscreen = fs;
+              refreshSystemKeyHookAfterFullscreen();
+            } else {
+              lastKnownFullscreen = fs;
+            }
+          })
+          .catch(() => {});
+      }, 140);
+    };
+    if (isTauriRuntime() && !isLocalMacClient()) {
+      void remoteApi
+        .getWindowFullscreen()
+        .then((fs) => {
+          lastKnownFullscreen = fs;
+        })
+        .catch(() => {});
+    }
 
     window.addEventListener("focus", onWindowFocusForGrab);
     window.addEventListener("blur", onWindowBlurForGrab);
     window.addEventListener("pointerdown", onPointerDownForGrab, { passive: true });
+    window.addEventListener("kuku-window-fullscreen-changed", onFullscreenChangedForGrab);
+    window.addEventListener("resize", onResizeForGrab, { passive: true });
     document.addEventListener("focusin", onFocusInForGrab);
     document.addEventListener("focusout", onFocusOutForGrab);
     document.addEventListener("visibilitychange", onVisibilityForGrab);
+    document.addEventListener("fullscreenchange", onFullscreenChangedForGrab);
     return () => {
+      if (fullscreenRefreshTimer) window.clearTimeout(fullscreenRefreshTimer);
+      if (fullscreenSettlingTimer) window.clearTimeout(fullscreenSettlingTimer);
       window.removeEventListener("focus", onWindowFocusForGrab);
       window.removeEventListener("blur", onWindowBlurForGrab);
       window.removeEventListener("pointerdown", onPointerDownForGrab);
+      window.removeEventListener("kuku-window-fullscreen-changed", onFullscreenChangedForGrab);
+      window.removeEventListener("resize", onResizeForGrab);
       document.removeEventListener("focusin", onFocusInForGrab);
       document.removeEventListener("focusout", onFocusOutForGrab);
       document.removeEventListener("visibilitychange", onVisibilityForGrab);
+      document.removeEventListener("fullscreenchange", onFullscreenChangedForGrab);
     };
   }, [
     activeKeymap,
@@ -8014,6 +8503,8 @@ export default function App() {
     (windowView.kind === "vm" ||
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
+  const streamShouldRunRef = useRef(false);
+  streamShouldRunRef.current = streamShouldRun;
 
   useEffect(() => {
     autoHideCursorRef.current = autoHideCursor;
@@ -8259,6 +8750,7 @@ export default function App() {
           customBitrateMbps: savedDisplayPrefs.customBitrateMbps,
           userStreamFps: isDynFps ? null : savedDisplayPrefs.userStreamFps,
           targetStreamFps: resolvedFps,
+          preferYuv444: savedDisplayPrefs.preferYuv444,
         };
         const savedForce1To1 =
           !isMobileClient() &&
@@ -8272,10 +8764,13 @@ export default function App() {
             liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
           ),
           minAutoShortPx: 0,
+          yuv444: savedDisplayPrefs.preferYuv444,
         };
         setQualityPreset(savedDisplayPrefs.qualityPreset);
         setTargetStreamFps(isDynFps ? null : savedDisplayPrefs.userStreamFps);
         setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
+        setPreferYuv444(savedDisplayPrefs.preferYuv444);
+        setLiveYuv444(false);
       }
       setStageStreamHint({ forceNative1To1: false, minAutoShortPx: 0 });
       setHandToolActive(false);
@@ -8341,6 +8836,7 @@ export default function App() {
     let wsWedgedRecoveryCount = 0;
     let pendingBuf: ArrayBuffer | null = null;
     let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
+    let pendingYuv444: { planes: DualYuv444Planes; w: number; h: number; seq: number } | null = null;
     let drawScheduled = false;
     let drawScheduledAt = 0;
     let lastWakeKeyframeReqAt = 0;
@@ -8552,6 +9048,29 @@ export default function App() {
       drawScheduledAt = 0;
       if (cancelled) return;
 
+      if (pendingYuv444) {
+        const nextYuv = pendingYuv444;
+        pendingYuv444 = null;
+        if (nextYuv.seq > lastSeqRef.current || (nextYuv.seq <= 4 && lastSeqRef.current > 16)) {
+          lastSeqRef.current = nextYuv.seq;
+        }
+        lastFrameAt = performance.now();
+        notifyFrameAlive();
+        const glRenderer = getRenderer();
+        if (glRenderer) {
+          const renderDual = (
+            glRenderer as CrispFrameRenderer & {
+              renderDualYuv444?: (planes: DualYuv444Planes, sharpen?: boolean) => void;
+            }
+          ).renderDualYuv444;
+          if (renderDual) {
+            renderDual.call(glRenderer, nextYuv.planes, true);
+          }
+        }
+        recordFrameDelivered(nextYuv.w, nextYuv.h);
+        return;
+      }
+
       if (pendingVideoFrame) {
         const nextVf = pendingVideoFrame;
         pendingVideoFrame = null;
@@ -8603,6 +9122,7 @@ export default function App() {
     const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
       if (!h264Decoder) {
         let lastReportedHevc: boolean | null = null;
+        let lastReportedYuv444: boolean | null = null;
         let slowHevcStreak = 0;
         let pendingAckSeq = 0;
         let pendingAckDecodeMs = 0;
@@ -8637,6 +9157,13 @@ export default function App() {
             if (lastReportedHevc !== pktIsHevc) {
               lastReportedHevc = pktIsHevc;
               setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 Zero-Delay");
+            }
+            const decoderLiveYuv444 = Boolean(
+              (h264Decoder as { isLiveYuv444?: () => boolean } | null)?.isLiveYuv444?.()
+            );
+            if (lastReportedYuv444 !== decoderLiveYuv444) {
+              lastReportedYuv444 = decoderLiveYuv444;
+              setLiveYuv444(decoderLiveYuv444);
             }
             if (pktIsHevc && !hevcRuntimeFailedRef.current) {
               if (decodeMs >= 34 && remainingBacklog === 0) {
@@ -8677,6 +9204,7 @@ export default function App() {
             if (pendingVideoFrame) {
               pendingVideoFrame.frame.close();
             }
+            pendingYuv444 = null;
             pendingVideoFrame = { frame, w, h, seq };
             const nowDraw = performance.now();
             if (drawScheduled && nowDraw - drawScheduledAt >= 90) {
@@ -8688,7 +9216,7 @@ export default function App() {
               drawScheduledAt = 0;
               drawLatest();
             } else if (!drawScheduled) {
-              if (nowDraw - lastFrameAt >= 18.0 || inSystemPipRef.current) {
+              if (nowDraw - lastFrameAt >= 10.0 || inSystemPipRef.current) {
                 drawLatest();
               } else {
                 drawScheduled = true;
@@ -8707,6 +9235,7 @@ export default function App() {
             h264RuntimeFailedRef.current = true;
             logDiag("error", "video.decoder", "H.264 WebCodecs fatal fallback to RGB565-Fast");
             setActiveCodecLabel("RGB565-Fast");
+            setLiveYuv444(false);
             const curTid = activeTargetIdRef.current;
             if (curTid) {
               void remoteApi
@@ -8748,6 +9277,66 @@ export default function App() {
             }
           }
         );
+        const decoderWithYuv444 = h264Decoder as HardwareH264StreamDecoder & {
+          onYuv444StateChange?: (active: boolean) => void;
+          onYuv444Frame?: (
+            planes: DualYuv444Planes,
+            w: number,
+            h: number,
+            seq: number,
+            decodeMs: number,
+            remainingBacklog: number
+          ) => void;
+        };
+        decoderWithYuv444.onYuv444StateChange = (active: boolean) => {
+          if (!cancelled && lastReportedYuv444 !== active) {
+            lastReportedYuv444 = active;
+            setLiveYuv444(active);
+          }
+        };
+        decoderWithYuv444.onYuv444Frame = (planes, w, h, seq, decodeMs, remainingBacklog) => {
+          if (cancelled) return;
+          const tel = liveTelemetryRef.current;
+          tel.decodeEmaMs =
+            tel.decodeEmaMs > 0
+              ? Math.round((tel.decodeEmaMs * 0.75 + decodeMs * 0.25) * 10) / 10
+              : Math.round(decodeMs * 10) / 10;
+          if (lastReportedHevc !== false) {
+            lastReportedHevc = false;
+            setActiveCodecLabel("H.264 Zero-Delay");
+          }
+          pendingAckSeq = seq;
+          pendingAckDecodeMs = decodeMs;
+          if (remainingBacklog === 0 && !ackFlushScheduled) {
+            flushCoalescedVideoAck();
+          } else if (!ackFlushScheduled) {
+            ackFlushScheduled = true;
+            queueMicrotask(flushCoalescedVideoAck);
+          }
+          if (pendingVideoFrame) {
+            pendingVideoFrame.frame.close();
+            pendingVideoFrame = null;
+          }
+          pendingYuv444 = { planes, w, h, seq };
+          const nowDraw = performance.now();
+          if (drawScheduled && nowDraw - drawScheduledAt >= 90) {
+            if (rafId) {
+              cancelAnimationFrame(rafId);
+              rafId = 0;
+            }
+            drawScheduled = false;
+            drawScheduledAt = 0;
+            drawLatest();
+          } else if (!drawScheduled) {
+            if (nowDraw - lastFrameAt >= 10.0 || inSystemPipRef.current) {
+              drawLatest();
+            } else {
+              drawScheduled = true;
+              drawScheduledAt = nowDraw;
+              rafId = requestAnimationFrame(drawLatest);
+            }
+          }
+        };
         activeH264DecoderRef.current = h264Decoder;
       }
       return h264Decoder;
@@ -8819,26 +9408,26 @@ export default function App() {
             latestAutoFps && (isWebControllerRuntime() || isRelayLatest)
               ? Math.min(latestRawFps, (curHostObj?.rtt_ms ?? 0) >= 150 ? 30 : 60)
               : latestRawFps;
-          const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+          const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
             latestQ.qualityPreset,
             {
               ...latestQualityWireOptionsRef.current,
               isRelay: isRelayLatest,
+              yuv444: latestQ.preferYuv444,
             }
           );
-          void remoteApi
-            .setRemoteStreamQuality(
-              activeHostId,
-              targetIdToSub,
-              wirePreset,
-              latestReqFps,
-              maxHeightPx,
-              latestQ.customBitrateMbps != null
-                ? Math.round(latestQ.customBitrateMbps * 1000)
-                : null,
-              latestAutoFps
-            )
-            .catch(() => {});
+          void setRemoteStreamQualityWithYuv444(
+            activeHostId,
+            targetIdToSub,
+            wirePreset,
+            latestReqFps,
+            maxHeightPx,
+            latestQ.customBitrateMbps != null
+              ? Math.round(latestQ.customBitrateMbps * 1000)
+              : null,
+            latestAutoFps,
+            latestQ.preferYuv444
+          ).catch(() => {});
           if (isHotMonitorSwitch) {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           }
@@ -8891,7 +9480,6 @@ export default function App() {
       }
     });
 
-    let lastTrafficUiSyncAt = 0;
     let bwWindowStart = performance.now();
     let bwWindowBytes = 0;
     let lastPktArriveAt = 0;
@@ -8924,22 +9512,20 @@ export default function App() {
         lastPktArriveAt = nowPerf;
       }
       const bwElapsed = nowPerf - bwWindowStart;
-      if (bwElapsed >= 950) {
+      if (bwElapsed >= 1000) {
         const curKbps = Math.round((bwWindowBytes * 8) / bwElapsed);
         liveTelemetryRef.current.rxKbps = curKbps;
         setLiveSpeedKbps((prev) => (Math.abs(prev - curKbps) < 4 && curKbps > 0 ? prev : curKbps));
-        bwWindowBytes = 0;
-        bwWindowStart = nowPerf;
-      }
-      if (nowPerf - lastTrafficUiSyncAt >= 1000) {
-        lastTrafficUiSyncAt = nowPerf;
         const nextBytes = remoteApi.getSessionTrafficBytes(activeHostId);
         setSessionTrafficBytes((prev) => (prev === nextBytes ? prev : nextBytes));
+        bwWindowBytes = 0;
+        bwWindowStart = nowPerf;
       }
       // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) pushed directly over frame_ws (< 1ms latency)
       if (buf.byteLength === 7) {
         const u8 = new Uint8Array(buf);
         if (u8[0] === 0x08) {
+          frameWsCursorLiveRef.current = true;
           const nextCss = cursorShapeByteToCss(u8[1], u8[2] !== 0);
           if (virtualCursorDomRef.current) {
             virtualCursorDomRef.current.style.visibility =
@@ -9242,6 +9828,7 @@ export default function App() {
         socket.onerror = () => {
           wsConnected = false;
           wsHealthySinceMs = 0;
+          frameWsCursorLiveRef.current = false;
           remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           scheduleFallbackPoll(8);
           scheduleWsReconnect();
@@ -9252,6 +9839,7 @@ export default function App() {
           if (ws === socket) {
             wsConnected = false;
             wsHealthySinceMs = 0;
+            frameWsCursorLiveRef.current = false;
             ws = null;
             if (!cancelled) {
               scheduleFallbackPoll(16);
@@ -9345,28 +9933,28 @@ export default function App() {
                   )
                   .then(() => {
                     if (cancelled) return;
-                    const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+                    const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
                       qCfg.qualityPreset,
                       {
                         ...latestQualityWireOptionsRef.current,
                         isRelay: isRelayTransportKind(
                           liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
                         ),
+                        yuv444: qCfg.preferYuv444,
                       }
                     );
-                    void remoteApi
-                      .setRemoteStreamQuality(
-                        activeHostId,
-                        curTid,
-                        wirePreset,
-                        resubFps,
-                        maxHeightPx,
-                        qCfg.customBitrateMbps != null
-                          ? Math.round(qCfg.customBitrateMbps * 1000)
-                          : null,
-                        qCfg.userStreamFps == null
-                      )
-                      .catch(() => {});
+                    void setRemoteStreamQualityWithYuv444(
+                      activeHostId,
+                      curTid,
+                      wirePreset,
+                      resubFps,
+                      maxHeightPx,
+                      qCfg.customBitrateMbps != null
+                        ? Math.round(qCfg.customBitrateMbps * 1000)
+                        : null,
+                      qCfg.userStreamFps == null,
+                      qCfg.preferYuv444
+                    ).catch(() => {});
                     void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
                   })
                   .catch(() => {});
@@ -9412,7 +10000,7 @@ export default function App() {
       if (renderer && renderer.needsCanvasRemount()) {
         getRenderer();
       }
-      if (pendingVideoFrame || pendingBuf) {
+      if (pendingYuv444 || pendingVideoFrame || pendingBuf) {
         if (rafId) {
           cancelAnimationFrame(rafId);
           rafId = 0;
@@ -9456,26 +10044,26 @@ export default function App() {
           )
           .then(() => {
             if (cancelled) return;
-            const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+            const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
               qCfg.qualityPreset,
               {
                 ...latestQualityWireOptionsRef.current,
                 isRelay: isRelayTransportKind(
                   liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
                 ),
+                yuv444: qCfg.preferYuv444,
               }
             );
-            void remoteApi
-              .setRemoteStreamQuality(
-                activeHostId,
-                curTid,
-                wirePreset,
-                resubFps,
-                maxHeightPx,
-                qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
-                qCfg.userStreamFps == null
-              )
-              .catch(() => {});
+            void setRemoteStreamQualityWithYuv444(
+              activeHostId,
+              curTid,
+              wirePreset,
+              resubFps,
+              maxHeightPx,
+              qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
+              qCfg.userStreamFps == null,
+              qCfg.preferYuv444
+            ).catch(() => {});
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           })
           .catch(() => {});
@@ -9526,6 +10114,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      frameWsCursorLiveRef.current = false;
       if (streamHotSwitchRef.current?.hostId === activeHostId) {
         streamHotSwitchRef.current = null;
       }
@@ -9565,6 +10154,7 @@ export default function App() {
         pendingVideoFrame.frame.close();
         pendingVideoFrame = null;
       }
+      pendingYuv444 = null;
       rebindCanvasBridgeRef.current = null;
       if (activeAudioPlayerRef.current === audioPlayer) {
         activeAudioPlayerRef.current = null;
@@ -9887,6 +10477,7 @@ export default function App() {
           }
           const surface: MouseSurface = {
             mode: desktopTouchMode,
+            longPressAction: stageShortcutPrefs.mobileLongPressAction,
             mainButton: rightClickModeHeldRef.current ? 2 : 1,
             shortSide: Math.min(effWrapW, effWrapH),
             readOnly: viewOnlyModeRef.current,
@@ -10161,14 +10752,19 @@ export default function App() {
           };
         }
 
-        const flushPendingMouseMove = () => {
+        const settlePendingMouseMove = (nextButtons: number, isClickOrRelease: boolean) => {
           if (mouseHoverRafRef.current) {
             cancelAnimationFrame(mouseHoverRafRef.current);
             mouseHoverRafRef.current = 0;
           }
           const pending = pendingMouseHoverRef.current;
-          if (pending) {
-            pendingMouseHoverRef.current = null;
+          pendingMouseHoverRef.current = null;
+          if (!pending) return;
+          if (isClickOrRelease && pending.buttons === heldMouseButtonsRef.current) {
+            return;
+          }
+          if (pending.buttons !== nextButtons || !isClickOrRelease) {
+            lastMouseMoveSentAtRef.current = performance.now();
             void remoteApi.sendRemotePointer(
               pending.hostId,
               false,
@@ -10181,8 +10777,8 @@ export default function App() {
 
         if (phase === "down") {
           capturePointerSafe(e.currentTarget, e.pointerId);
-          flushPendingMouseMove();
           const buttons = mouseButtonMask(e, true);
+          settlePendingMouseMove(buttons, true);
           heldMouseButtonsRef.current = buttons;
           if ((buttons & 0x02) !== 0) {
             void preSyncLocalClipboardForContextMenu(activeHost, activeTarget);
@@ -10270,30 +10866,36 @@ export default function App() {
             }
           }
           if (pendingMouseHoverRef.current && pendingMouseHoverRef.current.buttons !== buttons) {
-            flushPendingMouseMove();
+            settlePendingMouseMove(buttons, false);
           }
-          // Coalesce both hover and active window-drag moves at native display refresh rate
-          // (60/120/144Hz) so 500–1000Hz mice never flood Windows WM_MOVING!
-          pendingMouseHoverRef.current = { hostId: activeHost.host_id, buttons, px, py };
-          if (!mouseHoverRafRef.current) {
-            mouseHoverRafRef.current = requestAnimationFrame(() => {
-              mouseHoverRafRef.current = 0;
-              const pending = pendingMouseHoverRef.current;
-              if (pending) {
-                pendingMouseHoverRef.current = null;
-                void remoteApi.sendRemotePointer(
-                  pending.hostId,
-                  false,
-                  pending.buttons,
-                  pending.px,
-                  pending.py
-                );
-              }
-            });
+          // Leading-edge dispatch for immediate hover responsiveness after >= 6ms idle, while
+          // coalescing 500–1000Hz sweeps via rAF so high-polling mice never flood Windows WM_MOVING.
+          if (!mouseHoverRafRef.current && nowMs - lastMouseMoveSentAtRef.current >= 6) {
+            lastMouseMoveSentAtRef.current = nowMs;
+            void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
+          } else {
+            pendingMouseHoverRef.current = { hostId: activeHost.host_id, buttons, px, py };
+            if (!mouseHoverRafRef.current) {
+              mouseHoverRafRef.current = requestAnimationFrame(() => {
+                mouseHoverRafRef.current = 0;
+                const pending = pendingMouseHoverRef.current;
+                if (pending) {
+                  pendingMouseHoverRef.current = null;
+                  lastMouseMoveSentAtRef.current = performance.now();
+                  void remoteApi.sendRemotePointer(
+                    pending.hostId,
+                    false,
+                    pending.buttons,
+                    pending.px,
+                    pending.py
+                  );
+                }
+              });
+            }
           }
         } else {
-          flushPendingMouseMove();
           const buttons = isExternalTrackpadTouchClick ? 0 : e.buttons & 0x1f;
+          settlePendingMouseMove(buttons, true);
           heldMouseButtonsRef.current = buttons;
           remoteDragProbeRef.current.active = false;
           const curDrag = activeRemoteFileDragRef.current;
@@ -11035,7 +11637,7 @@ export default function App() {
               );
             }
             const tid = resolvedTarget?.id ?? activeTargetIdRef.current;
-            if (tid) {
+            if (tid && streamShouldRunRef.current) {
               const qCfg = latestQualityConfigRef.current;
               const rawFps = Math.max(
                 15,
@@ -11076,8 +11678,10 @@ export default function App() {
                 )
                 .catch(() => {});
             }
-            setStreamStale(false);
-            setStreamReconnectNonce((n) => n + 1);
+            if (streamShouldRunRef.current) {
+              setStreamStale(false);
+              setStreamReconnectNonce((n) => n + 1);
+            }
             if (nextMode !== "force_relay" && nextView.transport_kind !== "direct_p2p") {
               setSilentUpgradeEpoch((n) => n + 1);
             }
@@ -11291,7 +11895,7 @@ export default function App() {
           ) {
             void refreshHosts();
           }
-          if (typeof meta.cursor_css === "string") {
+          if (!frameWsCursorLiveRef.current && typeof meta.cursor_css === "string") {
             const fallbackCss =
               meta.cursor_css === "none"
                 ? meta.cursor_visible !== false || relativeMouseLockedRef.current
@@ -11483,7 +12087,8 @@ export default function App() {
       isDynamicFps && (isWebControllerRuntime() || activeHostIsRelay)
         ? Math.min(rawFps, 60)
         : rawFps;
-    const { wirePreset, maxHeightPx } = resolveStreamQualityWire("auto", {
+    const currentYuv444 = latestQualityConfigRef.current.preferYuv444;
+    const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444("auto", {
       forceNative1To1: forceNative1To1Stream,
       isRelay: activeHostIsRelay,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
@@ -11491,17 +12096,18 @@ export default function App() {
       targetWidthPx: latestQualityWireOptionsRef.current.targetWidthPx,
       targetHeightPx: latestQualityWireOptionsRef.current.targetHeightPx,
       minAutoShortPx: stageStreamHint.minAutoShortPx,
+      yuv444: currentYuv444,
     });
-    void remoteApi
-      .setRemoteStreamQuality(
-        activeHostId,
-        activeTargetId,
-        wirePreset,
-        reqFps,
-        maxHeightPx,
-        null,
-        isDynamicFps
-      )
+    void setRemoteStreamQualityWithYuv444(
+      activeHostId,
+      activeTargetId,
+      wirePreset,
+      reqFps,
+      maxHeightPx,
+      null,
+      isDynamicFps,
+      currentYuv444
+    )
       .then(() => {
         if (forceNative1To1Stream && !activeHostIsRelay) {
           void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
@@ -11798,7 +12404,7 @@ export default function App() {
     (text: string) => {
       if (!activeHost || !text || viewOnlyModeRef.current) return;
       lastStageUserInputAtRef.current = performance.now();
-      void remoteApi.sendRemoteText(activeHost.host_id, text).catch((err) => showToast(String(err)));
+      void remoteApi.sendRemoteText(activeHost.host_id, text).catch((err) => showToast(localizeRemoteError(err, t)));
     },
     [activeHost, showToast]
   );
@@ -11944,7 +12550,12 @@ export default function App() {
   }, [applyMobileStageOrientation]);
 
   const handleApplyStreamQuality = useCallback(
-    (preset: StreamQualityPreset, customMbps: number | null, nextFps?: number | null) => {
+    (
+      preset: StreamQualityPreset,
+      customMbps: number | null,
+      nextFps?: number | null,
+      nextYuv444?: boolean
+    ) => {
       const nextUserFps = nextFps === undefined ? userStreamFps : nextFps;
       const isDynamicFps = nextUserFps == null || nextUserFps <= 0;
       const autoCeilingFps = Math.min(144, Math.max(60, activeTargetRefresh));
@@ -11957,41 +12568,64 @@ export default function App() {
           ? Math.min(rawFpsVal, 60)
           : rawFpsVal;
       const resolvedUserFps = nextFps === undefined ? userStreamFps : isDynamicFps ? null : nextFps;
+      const resolvedYuv444 = nextYuv444 !== undefined ? nextYuv444 : preferYuv444;
       latestQualityConfigRef.current = {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
         userStreamFps: resolvedUserFps,
         targetStreamFps: rawFpsVal,
+        preferYuv444: resolvedYuv444,
+      };
+      latestQualityWireOptionsRef.current = {
+        ...latestQualityWireOptionsRef.current,
+        yuv444: resolvedYuv444,
       };
       setQualityPreset(preset);
       setCustomBitrateMbps(customMbps);
       if (nextFps !== undefined) {
         setTargetStreamFps(isDynamicFps ? null : nextFps);
       }
+      if (nextYuv444 !== undefined) {
+        setPreferYuv444(resolvedYuv444);
+        if (!resolvedYuv444) {
+          setLiveYuv444(false);
+        }
+      }
       saveStageDisplayPreferences(activeHost?.host_id ?? activeHostIdRef.current, {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
         userStreamFps: resolvedUserFps,
+        preferYuv444: resolvedYuv444,
       });
       if (!activeHost || !activeTarget) return;
-      const { wirePreset, maxHeightPx } = resolveStreamQualityWire(preset, {
+      const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(preset, {
         ...latestQualityWireOptionsRef.current,
         isRelay: isRelayPath,
+        yuv444: resolvedYuv444,
       });
-      void remoteApi
-        .setRemoteStreamQuality(
-          activeHost.host_id,
-          activeTarget.id,
-          wirePreset,
-          fpsVal,
-          maxHeightPx,
-          customMbps != null ? Math.round(customMbps * 1000) : null,
-          isDynamicFps
-        )
-        .catch((err) => showToast(String(err)));
+      void setRemoteStreamQualityWithYuv444(
+        activeHost.host_id,
+        activeTarget.id,
+        wirePreset,
+        fpsVal,
+        maxHeightPx,
+        customMbps != null ? Math.round(customMbps * 1000) : null,
+        isDynamicFps,
+        resolvedYuv444
+      )
+        .then(() => {
+          if (nextYuv444 !== undefined) {
+            void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+          }
+        })
+        .catch((err) => showToast(localizeRemoteError(err, t)));
     },
-    [activeHost, activeTarget, activeTargetRefresh, userStreamFps, showToast]
+    [activeHost, activeTarget, activeTargetRefresh, userStreamFps, preferYuv444, showToast, t]
   );
+
+  const handleTogglePreferYuv444 = useCallback(() => {
+    handleApplyStreamQuality(qualityPreset, customBitrateMbps, undefined, !preferYuv444);
+  }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, preferYuv444]);
 
   const handleToggleRelativeMouse = useCallback(() => {
     if (!activeIsDesktop) return;
@@ -12012,7 +12646,7 @@ export default function App() {
     if (!activeHost) return;
     void remoteApi
       .setRemoteAutoClipboard(activeHost.host_id, next)
-      .catch((err) => showToast(String(err)));
+      .catch((err) => showToast(localizeRemoteError(err, t)));
   }, [activeHost, showToast]);
 
   const handleSendKeyCombo = useCallback(
@@ -12033,7 +12667,7 @@ export default function App() {
       }
       void remoteApi
         .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, combo)
-        .catch((err) => showToast(String(err)));
+        .catch((err) => showToast(localizeRemoteError(err, t)));
     },
     [
       activeHost,
@@ -12060,7 +12694,7 @@ export default function App() {
       const list = await remoteApi.listRemoteApps(activeHost.host_id, activeTarget.id);
       setApps(list);
     } catch (err) {
-      showToast(String(err));
+      showToast(localizeRemoteError(err, t));
     } finally {
       setLoadingApps(false);
     }
@@ -12087,7 +12721,7 @@ export default function App() {
         });
         showToast(t("drawer.pinSuccess", { path: artifact.path }));
       } catch (err) {
-        showToast(String(err));
+        showToast(localizeRemoteError(err, t));
       }
     },
     [activeHost, activeTarget, showToast, t]
@@ -12120,7 +12754,7 @@ export default function App() {
         a.click();
         URL.revokeObjectURL(url);
       } catch (err) {
-        showToast(String(err));
+        showToast(localizeRemoteError(err, t));
       }
     },
     [activeHost, activeTarget, showToast]
@@ -12132,7 +12766,7 @@ export default function App() {
       const preview = await remoteApi.inspectLocalPackage(apkPathInput.trim());
       setApkPreview(preview);
     } catch (err) {
-      showToast(String(err));
+      showToast(localizeRemoteError(err, t));
     }
   }, [apkPathInput, showToast]);
 
@@ -12155,7 +12789,7 @@ export default function App() {
             })
       );
     } catch (err) {
-      showToast(String(err));
+      showToast(localizeRemoteError(err, t));
     } finally {
       setInstallingApk(false);
     }
@@ -12172,7 +12806,7 @@ export default function App() {
       );
       showToast(t("drawer.fileSentToast", { detail: outcome.detail }));
     } catch (err) {
-      showToast(String(err));
+      showToast(localizeRemoteError(err, t));
     } finally {
       setSendingFile(false);
     }
@@ -12210,7 +12844,7 @@ export default function App() {
       }
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     } catch (e) {
-      showToast(String(e));
+      showToast(localizeRemoteError(e, t));
     } finally {
       setAuthBusy(false);
     }
@@ -12232,7 +12866,7 @@ export default function App() {
       setResetCooldownSecs(cd || 60);
       showToast(t("app.resetCodeSentToast"));
     } catch (e) {
-      showToast(String(e));
+      showToast(localizeRemoteError(e, t));
     } finally {
       setResetBusy(false);
     }
@@ -12257,7 +12891,7 @@ export default function App() {
       setAuthMode("login");
       showToast(t("app.passwordResetSuccessToast"));
     } catch (e) {
-      showToast(String(e));
+      showToast(localizeRemoteError(e, t));
     } finally {
       setResetBusy(false);
     }
@@ -12280,7 +12914,7 @@ export default function App() {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       showToast(t("hosts.privateCloudSavedToast"));
     } catch (e) {
-      showToast(String(e));
+      showToast(localizeRemoteError(e, t));
     } finally {
       setPrivateBusy(false);
     }
@@ -12298,7 +12932,7 @@ export default function App() {
       );
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     } catch (e) {
-      showToast(String(e));
+      showToast(localizeRemoteError(e, t));
     } finally {
       setPrivateBusy(false);
     }
@@ -12353,7 +12987,7 @@ export default function App() {
           .syncUiPreferences({ relaySyncEnabled: false })
           .catch(() => {});
         await pushCloudPrefsNow({ syncEnabled: false }).catch((err) =>
-          showToast(String(err))
+          showToast(localizeRemoteError(err, t))
         );
         setHasCloudRelaySyncEnvelope(false);
         showToast(t("relaySync.cloudCopyWipedToast"));
@@ -12470,7 +13104,7 @@ export default function App() {
         syncEnabled: true,
         includeKeys: nextIncludeKeys,
         passphrase: nextPass,
-      }).catch((err) => showToast(String(err)));
+      }).catch((err) => showToast(localizeRemoteError(err, t)));
     },
     [pushCloudPrefsNow, showToast, t]
   );
@@ -12661,6 +13295,7 @@ export default function App() {
     target: RemoteTargetSummary,
     viewOnly = false
   ) => {
+    markHostSessionChannel(hostId, isHeadlessTarget(target) ? "terminal" : "desktop");
     setSelectedHostId(hostId);
     setSelectedTargetId(target.id);
     setMiniPipOpen(false);
@@ -12723,6 +13358,16 @@ export default function App() {
       }
       remoteApi.resetSessionTraffic(hostId);
       setSessionTrafficBytes(0);
+      setHostSessionScopes((prev) => removeHostSessionScope(prev, hostId));
+      setThumbnails((prev) => {
+        const prefix = `${hostId}:`;
+        if (!Object.keys(prev).some((k) => k.startsWith(prefix))) return prev;
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(prefix)) next[k] = v;
+        }
+        return next;
+      });
       setMiniPipOpen(false);
       setCssRotated90(0);
       setStageReconnectStatus(null);
@@ -12824,6 +13469,8 @@ export default function App() {
           setQualityPreset(hostDisplayPrefs.qualityPreset);
           setTargetStreamFps(hostDisplayPrefs.userStreamFps);
           setCustomBitrateMbps(hostDisplayPrefs.customBitrateMbps);
+          setPreferYuv444(hostDisplayPrefs.preferYuv444);
+          setLiveYuv444(false);
           void refreshHostsRef.current?.();
         } else {
           handleResetViewport();
@@ -13199,7 +13846,7 @@ export default function App() {
           }
           showToast(t(toastKey, { name: displayName }));
         })
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     },
     [applyCloudNodeSources, disconnectHostCleanly, showToast, t]
   );
@@ -13245,15 +13892,21 @@ export default function App() {
     setSelectedHostId(host.host_id);
     setSelectedTargetId(target.id);
     if (dest === "stage") {
-      if (target.capabilities.node_kind === "linux_server" || target.resolution[0] === 0) {
+      if (isHeadlessTarget(target)) {
+        markHostSessionChannel(host.host_id, "terminal");
         setActiveSection("terminal");
         return;
       }
+      markHostSessionChannel(host.host_id, "desktop");
       if (windowView.kind === "main" && !isNativeMobilePlatform()) {
         handleEnterVmControl(host.host_id, target, viewOnly);
         return;
       }
       setViewOnlyMode(viewOnly);
+    } else if (dest === "terminal") {
+      markHostSessionChannel(host.host_id, "terminal");
+    } else if (dest === "transfer") {
+      markHostSessionChannel(host.host_id, "transfer");
     }
     setActiveSection(dest);
   };
@@ -13343,12 +13996,13 @@ export default function App() {
           });
           return;
         }
+        const hadLivePending = Boolean(pinPromptRef.current?.livePending);
         if (isPinAuthError(e) || isRateLimitedAuthError(e)) {
           setPinInput("");
         }
         if (isPinAuthError(e)) {
           setPinPromptInput("");
-          setPinPromptError(null);
+          setPinPromptError(hadLivePending ? formatConnectError(e) : null);
           setPinPrompt({
             label: node.display_name,
             meshNode: node,
@@ -13357,7 +14011,7 @@ export default function App() {
           });
           return;
         }
-        if (pinPromptRef.current?.livePending) {
+        if (hadLivePending) {
           setPinPrompt(null);
           setPinPromptError(null);
           setPinPromptSubmitting(false);
@@ -13437,6 +14091,7 @@ export default function App() {
         if (!primaryTarget) {
           throw new Error("Host has no desktop target");
         }
+        markHostSessionChannel(hostView.host_id, "desktop");
         await refreshHosts();
         setWirelessSecondDisplayOpen(false);
         if (windowView.kind === "main" && !isNativeMobilePlatform()) {
@@ -13513,6 +14168,7 @@ export default function App() {
           const primaryTarget =
             hostView.targets.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
             hostView.targets[0];
+          markHostSessionChannel(hostView.host_id, "desktop");
           await refreshHosts();
           if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
           setWirelessSecondDisplayOpen(false);
@@ -13582,6 +14238,7 @@ export default function App() {
             }
           }
         }
+        markHostSessionChannel(hostView.host_id, "desktop");
         await refreshHosts();
         if (reqSeq !== secondDisplayProvisionSeqRef.current) return;
         broadcastSecondDisplayProvisioning(null);
@@ -13738,6 +14395,7 @@ export default function App() {
       setActiveRemoteFileDrag(null);
     }
     if (!isConnected) {
+      lastSyncedRemoteClipSeqRef.current = 0;
       return;
     }
     let unlistenDrop: (() => void) | undefined;
@@ -13877,6 +14535,8 @@ export default function App() {
       targetId?: string;
       kind?: string;
       text?: string;
+      image_png_base64?: string | null;
+      imagePngBase64?: string | null;
       seq?: number;
       files?: Array<{
         name?: string;
@@ -13888,6 +14548,7 @@ export default function App() {
         is_dir?: boolean;
       }>;
     }>("remote-clipboard-updated", (ev) => {
+      if (!inStage) return;
       const p = ev.payload;
       if (!p) return;
       const eventHostId = p.hostId ?? p.host_id;
@@ -13895,8 +14556,6 @@ export default function App() {
         return;
       }
       const seq = Number(p.seq ?? 0) || 0;
-      if (seq > 0 && seq <= lastSyncedRemoteClipSeqRef.current) return;
-      if (seq > 0) lastSyncedRemoteClipSeqRef.current = seq;
       const files: RemoteClipboardFileItem[] = Array.isArray(p.files)
         ? p.files
             .map((f) => ({
@@ -13907,6 +14566,18 @@ export default function App() {
             }))
             .filter((f) => Boolean(f.remotePath))
         : [];
+      const textPayload = typeof p.text === "string" ? p.text : "";
+      const rawImg = String(p.imagePngBase64 ?? p.image_png_base64 ?? "").trim();
+      const isImageEvent =
+        autoClipboardRef.current &&
+        !isMobileUi &&
+        Boolean(rawImg) &&
+        (p.kind === "image" || !textPayload);
+      if (files.length === 0 && !isImageEvent) {
+        return;
+      }
+      if (seq > 0 && seq <= lastSyncedRemoteClipSeqRef.current) return;
+      if (seq > 0) lastSyncedRemoteClipSeqRef.current = seq;
       const targetId = p.targetId ?? p.target_id ?? activeTargetIdRef.current ?? undefined;
       const effectiveHostId = eventHostId ?? activeHostIdRef.current ?? undefined;
       if (files.length > 0) {
@@ -13945,6 +14616,45 @@ export default function App() {
             hostId: effectiveHostId,
           });
         }
+      } else if (isImageEvent) {
+        void remoteApi
+          .writeLocalClipboardImage(rawImg, effectiveHostId ?? null)
+          .then((res) => {
+            if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+              remoteClipboardOwnedRef.current = true;
+              if (res.seq > 0) {
+                lastSyncedLocalClipSeqRef.current = res.seq;
+                lastLocalSeqAtRemoteCopyRef.current = res.seq;
+              }
+              if (res.imageSha256) {
+                lastLocalClipboardImageShaRef.current = res.imageSha256;
+              }
+              lastSmartReconciledSigRef.current = `R>${computeClipboardContentSignature({
+                kind: "image",
+                text: "",
+                files: [],
+                imagePngBase64: rawImg,
+                imageSha256: res.imageSha256 ?? null,
+              })}`;
+              if (effectiveHostId) {
+                const syncedFp = computeLocalClipFingerprint(effectiveHostId, {
+                  kind: "image",
+                  text: "",
+                  files: [],
+                  seq: res.seq,
+                  imageSha256: res.imageSha256 ?? null,
+                  imagePngBase64: rawImg,
+                });
+                if (syncedFp) {
+                  lastPreSyncedClipFingerprintRef.current = syncedFp;
+                }
+              }
+              if (res.written > 0) {
+                showToast(tFuncRef.current("stage.autoClipSyncedToast"));
+              }
+            }
+          })
+          .catch(() => {});
       }
     }).then((fn) => {
       unlistenClip = fn;
@@ -13955,20 +14665,23 @@ export default function App() {
       unlistenClip?.();
       unlistenDragDlProgress?.();
     };
-  }, [activeHost?.connected, activeSection, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
+  }, [activeHost?.connected, activeSection, computeLocalClipFingerprint, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
 
   useEffect(() => {
     if (!isMobileUi) return;
     const inActiveStage = Boolean(
       (activeSection === "stage" || Boolean(standaloneReq)) && activeHost?.connected
     );
+    const inTerminalFullscreen = Boolean(
+      activeSection === "terminal" && terminalFullscreen
+    );
     const keepAwake = Boolean(
       (activeSection === "stage" || activeSection === "terminal" || Boolean(standaloneReq)) &&
         activeHost?.connected
     );
     void remoteApi.setMobileKeepScreenAwake(keepAwake).catch(() => {});
-    void remoteApi.setMobileImmersiveSystemBars(inActiveStage).catch(() => {});
-  }, [isMobileUi, activeSection, standaloneReq, activeHost?.connected]);
+    void remoteApi.setMobileImmersiveSystemBars(inActiveStage || inTerminalFullscreen).catch(() => {});
+  }, [isMobileUi, activeSection, standaloneReq, activeHost?.connected, terminalFullscreen]);
 
   useEffect(() => {
     if (!isMobileUi || typeof window === "undefined") return;
@@ -14138,7 +14851,7 @@ export default function App() {
               setActiveKeymap(prof);
               showToast(t("drawer.keymapActivated", { name: p.name }));
             })
-            .catch((e) => showToast(String(e)));
+            .catch((e) => showToast(localizeRemoteError(e, t)));
         }
       }}
       onSelectPreset={(p) => {
@@ -14148,7 +14861,7 @@ export default function App() {
             setActiveKeymap(prof);
             showToast(t("drawer.keymapActivated", { name: p.name }));
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       keyboardInsetPx={keyboardInsetPx}
       softKeyboardVisible={softKeyboardVisible}
@@ -14244,6 +14957,9 @@ export default function App() {
       onChangeTargetFps={(fps) => handleApplyStreamQuality(qualityPreset, customBitrateMbps, fps)}
       customBitrateMbps={customBitrateMbps}
       onApplyStreamQuality={(preset, mbps) => handleApplyStreamQuality(preset, mbps)}
+      preferYuv444={preferYuv444}
+      liveYuv444={liveYuv444}
+      onTogglePreferYuv444={handleTogglePreferYuv444}
       sessionTrafficBytes={sessionTrafficBytes}
       liveRttMs={liveRttMs || activeHost?.rtt_ms || 0}
       udpFastActive={udpFastActive}
@@ -14348,7 +15064,7 @@ export default function App() {
         setHostMuted(next);
         void remoteApi
           .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, next ? "host_mute_on" : "host_mute_off")
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       restoreSoundOnExit={restoreSoundOnExit}
       onToggleRestoreSoundOnExit={() => setRestoreSoundOnExit((v) => !v)}
@@ -14375,7 +15091,7 @@ export default function App() {
                   if (selectedHostIdRef.current === activeHost.host_id) {
                     setBlackoutEnabled(!next);
                   }
-                  showToast(String(e));
+                  showToast(localizeRemoteError(e, t));
                 });
             }
           : undefined
@@ -14408,7 +15124,7 @@ export default function App() {
           .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, "wake_screen")
           .then(() => new Promise((r) => window.setTimeout(r, 180)))
           .then(() => remoteApi.sendRemoteText(activeHost.host_id, `${pwd}\n`))
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       forceSafeRelay={activeHostForceRelay}
       onToggleForceSafeRelay={() => {
@@ -14632,7 +15348,37 @@ export default function App() {
       onPushClipboard={() => {
         if (!activeHost) return;
         const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
-        const sendText = async () => {
+        const sendClipboard = async () => {
+          if (!isMobileClient() && activeIsDesktop) {
+            const bundle = await remoteApi.readLocalClipboardBundle(false);
+            if (bundle.kind === "image" && bundle.imagePngBase64) {
+              const pngBytes = decodedBase64ByteLength(bundle.imagePngBase64);
+              if (pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+                showToast(
+                  localizeRemoteError("CLIPBOARD_IMAGE_TOO_LARGE", t)
+                );
+                return;
+              }
+              if (pngBytes > 0) {
+                await remoteApi.setRemoteClipboardImage(
+                  activeHost.host_id,
+                  tid,
+                  bundle.imagePngBase64
+                );
+                lastLocalClipboardImageShaRef.current = bundle.imageSha256 ?? "";
+                if (bundle.seq > 0) {
+                  lastSyncedLocalClipSeqRef.current = bundle.seq;
+                }
+                const fp = computeLocalClipFingerprint(activeHost.host_id, bundle);
+                if (fp) {
+                  lastPreSyncedClipFingerprintRef.current = fp;
+                }
+                remoteClipboardOwnedRef.current = false;
+                showToast(t("stage.clipPushed"));
+                return;
+              }
+            }
+          }
           let txt = await pasteTextSafe();
           if (!txt) {
             txt = quickTextInput;
@@ -14646,14 +15392,51 @@ export default function App() {
           await remoteApi.setRemoteClipboard(activeHost.host_id, tid, txt);
           showToast(t("stage.clipPushed"));
         };
-        void sendText().catch((err) => showToast(localizeRemoteError(err, t)));
+        void sendClipboard().catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onPullClipboard={() => {
         if (!activeHost) return;
         const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
         void remoteApi
-          .getRemoteClipboard(activeHost.host_id, tid)
-          .then((txt) => {
+          .getRemoteClipboardBundle(tid, activeHost.host_id)
+          .then(async (bundle) => {
+            if (bundle.kind === "image" && bundle.imagePngBase64 && !isMobileClient()) {
+              const res = await remoteApi.writeLocalClipboardImage(
+                bundle.imagePngBase64,
+                activeHost.host_id
+              );
+              if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+                remoteClipboardOwnedRef.current = true;
+                if (res.seq > 0) {
+                  lastSyncedLocalClipSeqRef.current = res.seq;
+                  lastLocalSeqAtRemoteCopyRef.current = res.seq;
+                }
+                if (res.imageSha256) {
+                  lastLocalClipboardImageShaRef.current = res.imageSha256;
+                }
+                lastSmartReconciledSigRef.current = `R>${computeClipboardContentSignature({
+                  kind: "image",
+                  text: "",
+                  files: [],
+                  imagePngBase64: bundle.imagePngBase64,
+                  imageSha256: res.imageSha256 ?? bundle.imageSha256 ?? null,
+                })}`;
+                const syncedFp = computeLocalClipFingerprint(activeHost.host_id, {
+                  kind: "image",
+                  text: "",
+                  files: [],
+                  seq: res.seq,
+                  imageSha256: res.imageSha256 ?? bundle.imageSha256 ?? null,
+                  imagePngBase64: bundle.imagePngBase64,
+                });
+                if (syncedFp) {
+                  lastPreSyncedClipFingerprintRef.current = syncedFp;
+                }
+                showToast(t("stage.autoClipSyncedToast"));
+              }
+              return;
+            }
+            const txt = bundle.text;
             if (!txt) {
               showToast(t("stage.clipEmpty"));
               return;
@@ -14727,7 +15510,7 @@ export default function App() {
             scaleMode: mode,
           });
         }
-        if (mode === "actual_1_1" || mode === "stretch") {
+        if (mode === "actual_1_1" || mode === "stretch" || mode === "cover") {
           requestScaleUpgradeKeyframe(0);
         }
       }}
@@ -14898,6 +15681,14 @@ export default function App() {
         .requestDesktopPermission("screen")
         .then((perms) => {
           setDesktopPermissions(perms);
+          if (perms.platform === "linux" && !perms.screen_capture_granted) {
+            showToast(
+              perms.permission_hint ||
+                (perms.session_type === "wayland"
+                  ? t("agentShield.linuxWaylandScreenToast")
+                  : t("agentShield.linuxX11ScreenToast"))
+            );
+          }
           void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           for (const delay of [500, 1200, 2200]) {
             window.setTimeout(() => {
@@ -14906,7 +15697,7 @@ export default function App() {
             }, delay);
           }
         })
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     } else if (isMobileClient()) {
       void remoteApi
         .requestAndroidCapturePermission()
@@ -14918,7 +15709,7 @@ export default function App() {
             }, delay);
           }
         })
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     } else {
       showToast(
         t("terminal.readyForLinuxHint", {
@@ -14935,6 +15726,9 @@ export default function App() {
         .requestDesktopPermission("accessibility")
         .then((perms) => {
           setDesktopPermissions(perms);
+          if (perms.platform === "linux" && !perms.input_control_granted) {
+            showToast(t("agentShield.linuxInputMissingToast"));
+          }
           void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           for (const delay of [500, 1200, 2200]) {
             window.setTimeout(() => {
@@ -14943,12 +15737,12 @@ export default function App() {
             }, delay);
           }
         })
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     } else {
       void remoteApi
         .openAndroidPermissionWizard("accessibility")
         .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
-        .catch((e) => showToast(String(e)));
+        .catch((e) => showToast(localizeRemoteError(e, t)));
     }
   };
 
@@ -15012,7 +15806,7 @@ export default function App() {
             }
             showToast(t("kuku.deviceNameSavedToast", { name: st.host_name ?? "" }));
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRefreshMyDevices={() => {
         void refreshHosts();
@@ -15020,7 +15814,7 @@ export default function App() {
           void remoteApi
             .listCloudMeshNodes()
             .then((nodes) => applyCloudNodeSources({ official: nodes }))
-            .catch((e) => showToast(String(e)));
+            .catch((e) => showToast(localizeRemoteError(e, t)));
         }
       }}
       onRemoteSignOutDevice={(deviceId, lanAddrs, displayName) =>
@@ -15076,7 +15870,7 @@ export default function App() {
             setSelectedTargetId(null);
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onEmergencyStopAgent={() =>
         void remoteApi
@@ -15085,7 +15879,7 @@ export default function App() {
             setAgentHostStatus(st);
             showToast(t("agentShield.stoppedToast"));
           })
-          .catch((e) => showToast(String(e)))
+          .catch((e) => showToast(localizeRemoteError(e, t)))
       }
       onDisconnectActiveAgent={() =>
         void remoteApi
@@ -15094,7 +15888,7 @@ export default function App() {
             setAgentHostStatus(st);
             showToast(t("kuku.guardDisconnectedToast"));
           })
-          .catch((e) => showToast(String(e)))
+          .catch((e) => showToast(localizeRemoteError(e, t)))
       }
       onResumeAgentHost={() =>
         setPendingEnableHostAction(() => () => {
@@ -15107,7 +15901,7 @@ export default function App() {
             .catch((e) => {
               void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-              showToast(String(e));
+              showToast(localizeRemoteError(e, t));
             });
         })
       }
@@ -15115,20 +15909,20 @@ export default function App() {
         void remoteApi
           .setAgentHostPreferences(opts)
           .then(setAgentHostStatus)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdatePortMappingOptions={(opts) => {
         void remoteApi
           .setAgentPortMappingOptions(opts)
           .then(setAgentHostStatus)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onOpenMobileAutostartWizard={() => {
         void remoteApi.openAndroidPermissionWizard("battery").catch(() => {});
         void remoteApi
           .openAndroidPermissionWizard("autostart")
           .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRequestCapturePerm={handleRequestCapturePermAction}
       onOpenA11yWizard={handleOpenA11yWizardAction}
@@ -15136,13 +15930,13 @@ export default function App() {
         void remoteApi
           .openAndroidPermissionWizard("restricted_settings")
           .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onOpenHarmonyPureMode={() => {
         void remoteApi
           .openAndroidPermissionWizard("harmony_pure_mode")
           .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRequestWindowsFirewall={() => {
         void remoteApi
@@ -15153,13 +15947,13 @@ export default function App() {
               showToast(t("kuku.winFirewallSuccessToast"));
             }
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRequestWindowsAdmin={() => {
         void remoteApi
           .requestDesktopPermission("admin")
           .then(setDesktopPermissions)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onSaveAgentPin={(pin) => {
         const cleaned = (pin ?? "").trim();
@@ -15170,25 +15964,25 @@ export default function App() {
             setAgentPinDraft("");
             showToast(t(cleaned ? "agentShield.pinUpdatedToast" : "agentShield.pinClearedToast"));
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdateSecurityOptions={(opts) => {
         void remoteApi
           .setAgentSecurityOptions(opts)
           .then(setAgentHostStatus)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdateTerminalAndMcpOptions={(opts) => {
         void remoteApi
           .setAgentTerminalAndMcpOptions(opts)
           .then(setAgentHostStatus)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRotateDynamicToken={() => {
         void remoteApi
           .rotateAgentDynamicToken()
           .then(setAgentHostStatus)
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onCopyDynamicToken={(token) => {
         void navigator.clipboard
@@ -15198,6 +15992,7 @@ export default function App() {
       }}
       onRefreshAgentStatus={() => {
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
       }}
       onRemoveSelfHostedRelay={(id) => {
         recordRelayTombstone(id);
@@ -15213,7 +16008,7 @@ export default function App() {
             }
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdateSelfHostedRelayLinkMode={(id, linkMode) => {
         void remoteApi
@@ -15224,7 +16019,7 @@ export default function App() {
               scheduleCloudPrefsUpload(undefined, undefined, next);
             }
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdateSelfHostedRelay={(patch) => {
         void remoteApi
@@ -15236,7 +16031,7 @@ export default function App() {
             }
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onAddSelfHostedRelay={async ({
         name,
@@ -15355,13 +16150,13 @@ export default function App() {
             void remoteApi
               .listCloudMeshNodes()
               .then((nodes) => applyCloudNodeSources({ official: nodes }))
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }
           if (privateCloud?.enabled) {
             void remoteApi
               .listPrivateCloudPeers()
               .then((nodes) => applyCloudNodeSources({ private: nodes }))
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }
         }}
         peerIdInput={peerIdInput}
@@ -15469,7 +16264,7 @@ export default function App() {
               setShLinkModeInput("auto");
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
             })
-            .catch((e) => showToast(String(e)));
+            .catch((e) => showToast(localizeRemoteError(e, t)));
         }}
         onConnectSelfHostedRoom={() => {
           const picked = selfHostedNodes.find(
@@ -15496,7 +16291,7 @@ export default function App() {
                     retryWithPin: attemptRoom,
                   });
                 }
-                showToast(String(e));
+                showToast(localizeRemoteError(e, t));
               })
               .finally(() => setConnecting(false));
           };
@@ -15868,7 +16663,7 @@ export default function App() {
                     setNewPwdInput("");
                     showToast(t("app.passwordChangedToast"));
                   })
-                  .catch((err) => showToast(String(err)))
+                  .catch((err) => showToast(localizeRemoteError(err, t)))
                   .finally(() => setAuthBusy(false));
               }}
             >
@@ -16252,7 +17047,12 @@ export default function App() {
                   }
                   if (isPinAuthError(err)) {
                     setPinPromptInput("");
+                    setPinPromptError(formatConnectError(err));
                     setPinPrompt(target);
+                  } else if (pinPromptRef.current?.livePending) {
+                    setPinPrompt(null);
+                    setPinPromptError(null);
+                    setPinPromptSubmitting(false);
                   }
                   showToast(formatConnectError(err));
                 })
@@ -16325,7 +17125,7 @@ export default function App() {
           )
             .then(() => remoteApi.controlRemoteTarget(cur.host.host_id, cur.target.id, "start"))
             .then(refreshHosts)
-            .catch((e) => showToast(String(e)));
+            .catch((e) => showToast(localizeRemoteError(e, t)));
         }}
         onStartAnyway={() => {
           const cur = vmSwitchPrompt;
@@ -16694,6 +17494,8 @@ export default function App() {
     activeSection === "stage" &&
       ((activeHost != null && activeTarget != null) || pendingStageConnect != null)
   );
+  const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
+  const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
   const renderTransferTools = () => (
     <TransferToolsView
@@ -16801,13 +17603,13 @@ export default function App() {
             setApkPathInput(staged);
             setApkPreview(await remoteApi.inspectLocalPackage(staged));
           })
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onPickGenericFile={(file) => {
         void remoteApi
           .stageLocalPackageFile(file)
           .then((staged) => setGenericFilePath(staged))
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onInspectApk={() => void handleInspectApk()}
       onInstallApk={() => void handleInstallApk()}
@@ -16824,7 +17626,7 @@ export default function App() {
             setActiveKeymap(prof);
             showToast(t("drawer.keymapActivated", { name: p.name }));
           })
-          .catch((e) => showToast(String(e)));
+          .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onDisableKeymap={() => setActiveKeymap(null)}
       onShowToast={showToast}
@@ -16884,6 +17686,10 @@ export default function App() {
         isMobile={isMobileUi}
         host={termHost}
         target={termTarget}
+        fullscreen={terminalFullscreen}
+        onToggleFullscreen={handleToggleTerminalFullscreen}
+        keyboardInsetPx={keyboardInsetPx}
+        softKeyboardVisible={softKeyboardVisible}
         onBack={() => setActiveSection("devices")}
         onSwitchToDesktopStage={() =>
           handleEnterVmControl(termHost.host_id, termTarget, false)
@@ -17069,7 +17875,7 @@ export default function App() {
                             showToast(t("agentShield.resumedToast"));
                           })
                           .catch((e) => {
-                            showToast(String(e));
+                            showToast(localizeRemoteError(e, t));
                             openSettings();
                           });
                       });
@@ -17080,7 +17886,7 @@ export default function App() {
                           setAgentHostStatus(st);
                           showToast(t("agentShield.stoppedToast"));
                         })
-                        .catch((e) => showToast(String(e)));
+                        .catch((e) => showToast(localizeRemoteError(e, t)));
                     }
                   }}
                 >
@@ -17115,11 +17921,13 @@ export default function App() {
       }
       onConnectWallTile={handleConnectWallTile}
       onOpenTerminal={(hostId, targetId) => {
+        markHostSessionChannel(hostId, "terminal");
         setSelectedHostId(hostId);
         setSelectedTargetId(targetId);
         setActiveSection("terminal");
       }}
       onOpenTransfer={(hostId, targetId) => {
+        markHostSessionChannel(hostId, "transfer");
         setSelectedHostId(hostId);
         setSelectedTargetId(targetId);
         setActiveSection("transfer");
@@ -17220,6 +18028,7 @@ export default function App() {
           discovered={discovered}
           bookmarks={bookmarks}
           thumbnails={thumbnails}
+          hostSessionScopes={hostSessionScopes}
           agentHostStatus={agentHostStatus}
           desktopPermissions={desktopPermissions}
           onRequestCapturePerm={handleRequestCapturePermAction}
@@ -17238,13 +18047,13 @@ export default function App() {
               void remoteApi
                 .listCloudMeshNodes()
                 .then((nodes) => applyCloudNodeSources({ official: nodes }))
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }
             if (privateCloud?.enabled) {
               void remoteApi
                 .listPrivateCloudPeers()
                 .then((nodes) => applyCloudNodeSources({ private: nodes }))
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }
           }}
           onOpenAddModal={() => {
@@ -17274,7 +18083,7 @@ export default function App() {
                 }
                 showToast(t("kuku.deviceNameSavedToast", { name: st.host_name ?? "" }));
               })
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
           onSignOut={() => {
             void remoteApi
@@ -17286,11 +18095,13 @@ export default function App() {
                 applyCloudNodeSources({ official: [] }, { markLoaded: false });
                 setOfficialNodes([]);
                 setHosts([]);
+                setHostSessionScopes({});
+                setThumbnails({});
                 setSelectedHostId(null);
                 setSelectedTargetId(null);
                 void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
               })
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
           onEnterVmControl={(hostId, target, viewOnly) =>
             handleEnterVmControl(hostId, target, viewOnly)
@@ -17300,11 +18111,13 @@ export default function App() {
           }
           onToggleWallPin={handleToggleWallPin}
           onOpenTransferForTarget={(hostId, targetId) => {
+            markHostSessionChannel(hostId, "transfer");
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
             setActiveSection("transfer");
           }}
           onOpenTerminalForTarget={(hostId, targetId) => {
+            markHostSessionChannel(hostId, "terminal");
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
             setActiveSection("terminal");
@@ -17314,7 +18127,7 @@ export default function App() {
           }
           onConnectAddr={(label, addr, requiresPin, savedPin) => {
             void requiresPin;
-            void handleConnect(addr, savedPin || pinInput.trim() || null, label);
+            void handleConnect(addr, savedPin?.trim() ? savedPin.trim() : null, label);
           }}
           onConnectAssistInput={(partnerIdOrAddr, verifyCode) =>
             triggerConnectAssistInput(partnerIdOrAddr, verifyCode)
@@ -17332,7 +18145,7 @@ export default function App() {
               .controlRemoteTarget(hostId, targetId, action)
               .then(refreshHosts)
               .catch((e) => {
-                showToast(String(e));
+                showToast(localizeRemoteError(e, t));
                 void refreshHosts();
               });
           }}
@@ -17344,7 +18157,7 @@ export default function App() {
                 return refreshHosts();
               })
               .catch((e) => {
-                showToast(String(e));
+                showToast(localizeRemoteError(e, t));
                 void refreshHosts();
               });
           }}
@@ -17359,7 +18172,7 @@ export default function App() {
                     showToast(t("agentShield.resumedToast"));
                   })
                   .catch((e) => {
-                    showToast(String(e));
+                    showToast(localizeRemoteError(e, t));
                     openSettings("security");
                   });
               });
@@ -17370,7 +18183,7 @@ export default function App() {
                   setAgentHostStatus(st);
                   showToast(t("agentShield.stoppedToast"));
                 })
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }
           }}
           onDisconnectAllControllers={() => {
@@ -17380,13 +18193,13 @@ export default function App() {
                 setAgentHostStatus(st);
                 showToast(t("kuku.guardDisconnectedToast"));
               })
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
           onUpdateHostPreferences={(opts) => {
             void remoteApi
               .setAgentHostPreferences(opts)
               .then(setAgentHostStatus)
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
           onShowToast={showToast}
           pendingConnect={pendingStageConnect}
@@ -17398,7 +18211,7 @@ export default function App() {
                 applyBookmarks(next);
                 showToast(t("hosts.deviceRemovedToast", { name: label }));
               })
-              .catch((e) => showToast(String(e)));
+              .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
           onRemoveCloudDevice={(deviceId, lanAddrs, displayName) =>
             handleRemoveCloudDevice(deviceId, lanAddrs, displayName, "hosts.deviceRemovedToast")
@@ -17427,6 +18240,8 @@ export default function App() {
       data-mac-overlay={macOverlay || undefined}
       className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}${
         isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""
+      }${isMobileTerminalActive ? " kr-mobile-terminal-active" : ""}${
+        isMobileTerminalFullscreen ? " kr-mobile-terminal-fullscreen" : ""
       }`}
     >
       {/* Main Content Column */}
@@ -17561,6 +18376,7 @@ export default function App() {
             discovered={discovered}
             bookmarks={bookmarks}
             thumbnails={thumbnails}
+            hostSessionScopes={hostSessionScopes}
             agentHostStatus={agentHostStatus}
             deviceFilter={deviceFilter}
             setDeviceFilter={setDeviceFilter}
@@ -17580,13 +18396,13 @@ export default function App() {
                 void remoteApi
                   .listCloudMeshNodes()
                   .then((nodes) => applyCloudNodeSources({ official: nodes }))
-                  .catch((e) => showToast(String(e)));
+                  .catch((e) => showToast(localizeRemoteError(e, t)));
               }
               if (privateCloud?.enabled) {
                 void remoteApi
                   .listPrivateCloudPeers()
                   .then((nodes) => applyCloudNodeSources({ private: nodes }))
-                  .catch((e) => showToast(String(e)));
+                  .catch((e) => showToast(localizeRemoteError(e, t)));
               }
             }}
             onOpenAddModal={() => {
@@ -17612,10 +18428,10 @@ export default function App() {
             }
             onConnectAddr={(label, addr, requiresPin, savedPin) => {
               void requiresPin;
-              void handleConnect(addr, savedPin || pinInput.trim() || null, label);
+              void handleConnect(addr, savedPin?.trim() ? savedPin.trim() : null, label);
             }}
             onConnectPeerId={(peerCode, savedPin) => {
-              triggerConnectAssistInput(peerCode, savedPin || pinInput.trim() || "");
+              triggerConnectAssistInput(peerCode, savedPin?.trim() ?? "");
             }}
             onPromptPasswordConnect={({ label, meshNode, addr }) => {
               setPinPromptInput("");
@@ -17643,7 +18459,7 @@ export default function App() {
                 .controlRemoteTarget(hostId, targetId, action)
                 .then(refreshHosts)
                 .catch((e) => {
-                  showToast(String(e));
+                  showToast(localizeRemoteError(e, t));
                   void refreshHosts();
                 });
             }}
@@ -17652,7 +18468,7 @@ export default function App() {
                 .refreshHostTargets(hostId)
                 .then(refreshHosts)
                 .catch((e) => {
-                  showToast(String(e));
+                  showToast(localizeRemoteError(e, t));
                   void refreshHosts();
                 });
             }}
@@ -17669,7 +18485,7 @@ export default function App() {
                   applyBookmarks(next);
                   showToast(t("hosts.deviceRemovedToast", { name: label }));
                 })
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }}
             onShowToast={showToast}
             hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}

@@ -67,6 +67,8 @@ const CURSOR_KIND_CSS_MAP: readonly string[] = [
   "not-allowed",
   "wait",
   "none",
+  "none",
+  "progress",
 ];
 
 function cursorShapeToCss(shape: number, visible: boolean): string {
@@ -184,7 +186,9 @@ interface PendingAuthSession {
   wasmSid: number;
   transcriptId: Uint8Array;
   ws: KrpWireSocket;
-  submit: (pin: string, trustDevice: boolean) => void;
+  submit: (pin: string, trustDevice: boolean) => Promise<void>;
+  onWelcome?: () => void;
+  onError?: (err: Error, fatal: boolean) => void;
   cancel: () => void;
 }
 
@@ -588,10 +592,11 @@ function handleDecryptedBinaryPacket(
     if (plain.byteLength < 24 + payloadLen) return;
     const body = plain.subarray(24, 24 + payloadLen);
 
-    if (codec === 3 || codec === 4) {
-      // H264AnnexB (3) or HevcAnnexB (4) -> wrap 20B LIVE_H264_PACKET_MAGIC
+    if (codec === 3 || codec === 4 || codec === 8) {
+      // H264AnnexB (3), HevcAnnexB (4), or H264Yuv444Dual (8) -> wrap 20B LIVE_H264_PACKET_MAGIC
       const isHevc = codec === 4;
-      const pktFlags = (keyframe ? 1 : 0) | (isHevc ? 2 : 0);
+      const isYuv444 = (flags & 0x02) !== 0 || codec === 8;
+      const pktFlags = (keyframe ? 1 : 0) | (isHevc ? 2 : 0) | (isYuv444 ? 4 : 0);
       const outBuf = new ArrayBuffer(20 + body.byteLength);
       const outDv = new DataView(outBuf);
       outDv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
@@ -779,9 +784,41 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
       });
     }
     return;
-  } else if (ev === "clipboard_data" && typeof data.text === "string") {
-    sess.clipboardSeq += 1;
-    sess.clipboardText = data.text;
+  } else if (ev === "clipboard_data") {
+    const text = typeof data.text === "string" ? data.text : "";
+    const files = Array.isArray(data.files) ? data.files : [];
+    const rawImg =
+      typeof data.image_png_base64 === "string" ? data.image_png_base64.trim() : "";
+    const imagePngBase64 =
+      rawImg.length > 0 && rawImg.length <= 5_592_408 ? rawImg : null;
+    if (respId === null) {
+      if (text.length > 0) {
+        sess.clipboardSeq += 1;
+        sess.clipboardText = text;
+      }
+      if (text.length > 0 || files.length > 0 || imagePngBase64 !== null) {
+        postWorkerEvent("remote-clipboard-updated", {
+          host_id: sess.hostId,
+          target_id: typeof data.target_id === "string" ? data.target_id : "",
+          kind:
+            typeof data.kind === "string" && data.kind
+              ? data.kind
+              : files.length > 0
+              ? "files"
+              : text
+              ? "text"
+              : imagePngBase64
+              ? "image"
+              : "empty",
+          text,
+          files,
+          seq: Number(data.seq ?? 0) || 0,
+          updated_at_ms: Number(data.updated_at_ms ?? 0) || 0,
+          age_ms: typeof data.age_ms === "number" ? data.age_ms : null,
+          image_png_base64: imagePngBase64,
+        });
+      }
+    }
   } else if (ev === "terminal_exited") {
     const termNum = Number(data.term_num ?? 0);
     const ring = sess.terminals.get(termNum);
@@ -1029,6 +1066,8 @@ async function connectKrpSessionOverWire(
         clearTimeout(wssUpgradeProbeTimer);
         wssUpgradeProbeTimer = null;
       }
+      const pendingEntry = pendingAuthByAttempt.get(opts.attemptId);
+      pendingEntry?.onError?.(new Error(message), true);
       pendingAuthByAttempt.delete(opts.attemptId);
       ws.onmessage = null;
       ws.onerror = null;
@@ -1194,6 +1233,16 @@ async function connectKrpSessionOverWire(
         if (evName === "error") {
           const code = typeof d.code === "string" ? d.code : "auth_failed";
           const message = typeof d.message === "string" ? d.message : "unauthorized";
+          const pendingEntry = pendingAuthByAttempt.get(opts.attemptId);
+          const isRetryablePinError =
+            code === "invalid_pin_or_token" &&
+            Boolean(pendingEntry) &&
+            !message.includes("关闭") &&
+            !message.toLowerCase().includes("closed");
+          if (isRetryablePinError) {
+            pendingEntry?.onError?.(new Error(`${code}: ${message}`), false);
+            return;
+          }
           failHandshake(`${code}: ${message}`);
           return;
         }
@@ -1213,7 +1262,28 @@ async function connectKrpSessionOverWire(
           }
           const timeoutSecs = Number(d.timeout_secs ?? 60);
           clearTimeout(hsTimer);
+          hsTimer = setTimeout(() => {
+            if (stage !== "established") {
+              failHandshake("manual_rejected: host approval timed out");
+            }
+          }, (Math.max(30, timeoutSecs) + 5) * 1000);
           const tidRef = transcriptId!;
+          let pendingSubmitReply: {
+            resolve: () => void;
+            reject: (err: Error) => void;
+            timer: ReturnType<typeof setTimeout>;
+          } | null = null;
+          const settlePendingSubmit = (err: Error | null) => {
+            if (!pendingSubmitReply) return;
+            const cur = pendingSubmitReply;
+            pendingSubmitReply = null;
+            clearTimeout(cur.timer);
+            if (err) {
+              cur.reject(err);
+            } else {
+              cur.resolve();
+            }
+          };
           pendingAuthByAttempt.set(opts.attemptId, {
             attemptId: opts.attemptId,
             hostId: pendingHostId,
@@ -1222,20 +1292,37 @@ async function connectKrpSessionOverWire(
             transcriptId: tidRef,
             ws,
             submit: (pin: string, trustDevice: boolean) => {
-              const boundPin = wasm.computePinBinding(tidRef, pin.trim());
-              sendSealedJson(
-                wasm,
-                { wasmSid: sid, ws },
-                {
-                  method: "submit_auth",
-                  params: {
-                    pin_channel_binding_hex: boundPin,
-                    trust_this_device: trustDevice,
-                  },
+              settlePendingSubmit(new Error("Superseded by newer auth submit"));
+              return new Promise<void>((resolveSubmit, rejectSubmit) => {
+                const timer = setTimeout(() => {
+                  if (pendingSubmitReply?.timer === timer) {
+                    pendingSubmitReply = null;
+                  }
+                  rejectSubmit(new Error("REMOTE_RPC_TIMED_OUT: auth reply timed out"));
+                }, 12_000);
+                pendingSubmitReply = { resolve: resolveSubmit, reject: rejectSubmit, timer };
+                try {
+                  const boundPin = wasm.computePinBinding(tidRef, pin.trim());
+                  sendSealedJson(
+                    wasm,
+                    { wasmSid: sid, ws },
+                    {
+                      method: "submit_auth",
+                      params: {
+                        pin_channel_binding_hex: boundPin,
+                        trust_this_device: trustDevice,
+                      },
+                    }
+                  );
+                } catch (err) {
+                  settlePendingSubmit(err instanceof Error ? err : new Error(String(err)));
                 }
-              );
+              });
             },
+            onWelcome: () => settlePendingSubmit(null),
+            onError: (err) => settlePendingSubmit(err),
             cancel: () => {
+              settlePendingSubmit(new Error("connection_cancelled: auth cancelled"));
               failHandshake("auth_cancelled");
             },
           });
@@ -1253,6 +1340,7 @@ async function connectKrpSessionOverWire(
 
         if (evName === "welcome") {
           clearTimeout(hsTimer);
+          pendingAuthByAttempt.get(opts.attemptId)?.onWelcome?.();
           pendingAuthByAttempt.delete(opts.attemptId);
           const hostId = String(d.host_id ?? "");
           const hostName = String(d.host_name ?? "Remote Host");
@@ -1472,7 +1560,7 @@ async function dispatchWorkerRpc(
       if (!entry) {
         throw new Error("PIN_OR_TOKEN_REQUIRED: auth session expired");
       }
-      entry.submit(pin, trustDevice);
+      await entry.submit(pin, trustDevice);
       return null;
     }
 
@@ -1620,7 +1708,9 @@ async function dispatchWorkerRpc(
       const preferHevc = Boolean(params.preferHevc);
       const acceptedCodecs: string[] = [];
       if (preferHevc) acceptedCodecs.push("HevcAnnexB");
-      if (preferH264) acceptedCodecs.push("H264AnnexB");
+      if (preferH264) {
+        acceptedCodecs.push("H264AnnexB", "H264Yuv444Dual");
+      }
       acceptedCodecs.push("ZlibRgb565Delta", "ZlibRgb565", "ZlibRgba", "RawRgba");
       sess.streamSubscribed = true;
       // Pre-tune fallback HTTP long-poll or severely degraded relay links BEFORE `subscribe_stream`
@@ -1712,6 +1802,7 @@ async function dispatchWorkerRpc(
         params.bitrateKbps != null ? Number(params.bitrateKbps) : null;
       let effDynamicFps =
         typeof params.dynamicFps === "boolean" ? params.dynamicFps : undefined;
+      const yuv444 = typeof params.yuv444 === "boolean" ? params.yuv444 : null;
       const requestedHiRes =
         userLockedHigh ||
         (effMaxHeight != null && (effMaxHeight >= 1440 || effMaxHeight === 0));
@@ -1719,7 +1810,7 @@ async function dispatchWorkerRpc(
         sess.qosSessionState === "degraded" &&
         (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120);
 
-      if (sess.viaRelay && !userLockedHigh && effBitrate == null) {
+      if (sess.viaRelay && !userLockedHigh && yuv444 !== true && effBitrate == null) {
         if (sess.wireTransportMode === "http_poll") {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
           effMaxHeight =
@@ -1765,6 +1856,7 @@ async function dispatchWorkerRpc(
           max_height_px: effMaxHeight,
           bitrate_kbps: effBitrate,
           ...(typeof effDynamicFps === "boolean" ? { dynamic_fps: effDynamicFps } : {}),
+          ...(typeof yuv444 === "boolean" ? { yuv444 } : {}),
         },
       });
       return null;
@@ -1929,6 +2021,10 @@ async function dispatchWorkerRpc(
       );
       const text = typeof d.text === "string" ? d.text : "";
       const files = Array.isArray(d.files) ? d.files : [];
+      const rawImg =
+        typeof d.image_png_base64 === "string" ? d.image_png_base64.trim() : "";
+      const imagePngBase64 =
+        rawImg.length > 0 && rawImg.length <= 5_592_408 ? rawImg : null;
       return {
         kind:
           typeof d.kind === "string" && d.kind
@@ -1937,24 +2033,55 @@ async function dispatchWorkerRpc(
             ? "files"
             : text
             ? "text"
+            : imagePngBase64
+            ? "image"
             : "empty",
         text,
         files,
         seq: Number(d.seq ?? 0) || 0,
         updated_at_ms: Number(d.updated_at_ms ?? 0) || 0,
         age_ms: typeof d.age_ms === "number" ? d.age_ms : null,
+        image_png_base64: imagePngBase64,
       };
     }
 
     case "set_clipboard": {
       const sess = requireSession(String(params.hostId ?? ""));
-      sendSealedJson(wasm, sess, {
-        method: "set_clipboard",
-        params: {
-          target_id: String(params.targetId ?? ""),
-          text: String(params.text ?? ""),
+      await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_clipboard",
+          params: {
+            target_id: String(params.targetId ?? ""),
+            text: String(params.text ?? ""),
+          },
         },
-      });
+        (ev) => ev === "action_ok",
+        8_000
+      );
+      return null;
+    }
+
+    case "set_clipboard_image": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const b64 = String(params.imagePngBase64 ?? "").trim();
+      if (!b64 || b64.length > 5_592_408) {
+        throw new Error("CLIPBOARD_IMAGE_TOO_LARGE");
+      }
+      await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_clipboard_image",
+          params: {
+            target_id: String(params.targetId ?? ""),
+            image_png_base64: b64,
+          },
+        },
+        (ev) => ev === "action_ok",
+        12_000
+      );
       return null;
     }
 
