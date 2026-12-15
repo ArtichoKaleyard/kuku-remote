@@ -2,7 +2,9 @@
 //! `dlopen("libpcsclite.so.1")`) + software-emulated `MockPivCard` for unit testing (`docs/22` §7).
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(not(target_os = "windows"))]
+use std::ffi::CStr;
+use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -177,7 +179,7 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
     }
 
     let handle = unsafe { LoadLibraryA(c"winscard.dll".as_ptr()) };
@@ -190,14 +192,14 @@ unsafe fn load_pcsc_api_inner() -> Result<Arc<PcscApi>, String> {
             if sym.is_null() {
                 return Err(format!("winscard.dll 缺少符号 {:?}", $name));
             }
-            unsafe { std::mem::transmute::<*mut c_void, $ty>(sym) }
+            unsafe { std::mem::transmute::<*const c_void, $ty>(sym) }
         }};
     }
     let cancel_sym = unsafe { GetProcAddress(handle, c"SCardCancel".as_ptr()) };
     let cancel = if cancel_sym.is_null() {
         None
     } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, FnCancel>(cancel_sym) })
+        Some(unsafe { std::mem::transmute::<*const c_void, FnCancel>(cancel_sym) })
     };
     Ok(Arc::new(PcscApi {
         establish_context: load_sym!(c"SCardEstablishContext", FnEstablishContext),
