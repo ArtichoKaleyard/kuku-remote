@@ -10,10 +10,11 @@ import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
   FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
   MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
-  SquareTerminal, Star, Trash2, Unplug, Upload, Video,
+  SquareTerminal, Star, Trash2, Unplug, Upload, Video, Webhook,
 } from "lucide-react";
 import { DevicePicture } from "./DevicePicture";
 import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
+import { PowerWebhookModal } from "./PowerWebhookModal";
 import { markerForDevice, markerCaption, isBrowserMarker, isHandheldMarker } from "../utils/deviceMarker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -488,10 +489,16 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [maskIp, setMaskIp] = useState(false);
   const [wolBusy, setWolBusy] = useState(false);
   const [webhookActive, setWebhookActive] = useState(() => hasActiveDevicePowerWebhook(routeDeviceId));
+  const [, setWebhookRev] = useState(0);
+  const [webhookModalTarget, setWebhookModalTarget] = useState<{
+    deviceId: string;
+    displayName: string;
+  } | null>(null);
 
   useEffect(() => {
     setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId));
     const handler = (ev: Event) => {
+      setWebhookRev((n) => n + 1);
       const detail = (ev as CustomEvent<{ deviceId?: string }>).detail;
       if (!detail?.deviceId || detail.deviceId === routeDeviceId) {
         setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId));
@@ -1032,6 +1039,24 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 if (!navigator.clipboard) return onShowToast(t("desk.copyFailed"));
                 void navigator.clipboard.writeText(rawIpAddr).then(() => onShowToast(t("desk.copied")), () => onShowToast(t("desk.copyFailed")));
               }}><Copy />{t("bento.copyDeviceAddr")}</DropdownMenuItem>}
+              {!isVm && Boolean(selectedItem.deviceId) && (
+                <DropdownMenuItem
+                  onSelect={() =>
+                    setWebhookModalTarget({
+                      deviceId: selectedItem.deviceId,
+                      displayName: selectedItem.displayTitle,
+                    })
+                  }
+                >
+                  <Webhook />
+                  <span className="flex-1 truncate">{t("powerWebhook.entryBtn")}</span>
+                  {(webhookActive || hasActiveDevicePowerWebhook(selectedItem.deviceId)) && (
+                    <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
+                      {t("powerWebhook.enabledBadge")}
+                    </Badge>
+                  )}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => setGuideModalOpen(true)}><BookOpen />{t("desk.helpFirst")}</DropdownMenuItem>
               <DropdownMenuItem title={changelogSubText} onSelect={onOpenChangelogModal}><History />{t("bento.changelogCardTitle")}</DropdownMenuItem>
@@ -1334,6 +1359,20 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
+      <PowerWebhookModal
+        open={Boolean(webhookModalTarget)}
+        onOpenChange={(open) => {
+          if (!open) setWebhookModalTarget(null);
+        }}
+        deviceId={webhookModalTarget?.deviceId ?? ""}
+        deviceName={webhookModalTarget?.displayName ?? ""}
+        onShowToast={onShowToast}
+        onSaved={() => {
+          setWebhookActive(hasActiveDevicePowerWebhook(routeDeviceId));
+          setWebhookRev((n) => n + 1);
+        }}
+        t={t}
+      />
     </div>
   );
 }
@@ -1355,6 +1394,7 @@ export function WorkbenchDeviceManagerView({
   onRequestDeleteDevice,
   onWakeDevice,
   wakingDeviceId = null,
+  onShowToast,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
@@ -1372,11 +1412,16 @@ export function WorkbenchDeviceManagerView({
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
   onWakeDevice?: (item: WorkbenchDeviceItem) => void;
   wakingDeviceId?: string | null;
+  onShowToast?: (msg: string) => void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
 }) {
   const [filter, setFilter] = useState("all");
   const [, setWebhookTick] = useState(0);
+  const [webhookModalTarget, setWebhookModalTarget] = useState<{
+    deviceId: string;
+    displayName: string;
+  } | null>(null);
   useEffect(() => {
     const handler = () => setWebhookTick((v) => v + 1);
     window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
@@ -1455,11 +1500,29 @@ export function WorkbenchDeviceManagerView({
         <DropdownMenuTrigger asChild>
           <Button size="icon-sm" variant="ghost" aria-label={t("desk.hiddenMenu",{device:item.displayTitle})}><Ellipsis /></Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-48">
+        <DropdownMenuContent align="end" className="w-56">
           <DropdownMenuItem onSelect={()=>onSelectAndGoHome(item.key)}><Monitor />{t("desk.deviceHelp")}</DropdownMenuItem>
           {itemCanWake && onWakeDevice && (
             <DropdownMenuItem disabled={isItemWaking} onSelect={() => onWakeDevice(item)}>
               <Power />{t("bento.wolWakeBtn")}
+            </DropdownMenuItem>
+          )}
+          {item.platformKind !== "vm" && Boolean(item.deviceId) && (
+            <DropdownMenuItem
+              onSelect={() =>
+                setWebhookModalTarget({
+                  deviceId: item.deviceId,
+                  displayName: item.displayTitle,
+                })
+              }
+            >
+              <Webhook />
+              <span className="flex-1 truncate">{t("powerWebhook.entryBtn")}</span>
+              {hasActiveDevicePowerWebhook(item.deviceId) && (
+                <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
+                  {t("powerWebhook.enabledBadge")}
+                </Badge>
+              )}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem onSelect={()=>onSetRemark(item.deviceId,item.remark??"",item.rawTitle)}>
@@ -1552,6 +1615,17 @@ export function WorkbenchDeviceManagerView({
             </Table>}
         </TabsContent>
       </Tabs>
+      <PowerWebhookModal
+        open={Boolean(webhookModalTarget)}
+        onOpenChange={(open) => {
+          if (!open) setWebhookModalTarget(null);
+        }}
+        deviceId={webhookModalTarget?.deviceId ?? ""}
+        deviceName={webhookModalTarget?.displayName ?? ""}
+        onShowToast={onShowToast}
+        onSaved={() => setWebhookTick((v) => v + 1)}
+        t={t}
+      />
     </section>
   );
 }

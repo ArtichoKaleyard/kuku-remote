@@ -11414,6 +11414,7 @@ pub fn sync_ui_preferences(
             direct_encryption_mode: direct_encryption_mode.as_deref(),
             allow_wan_p2p_unencrypted,
             host_min_direct_encryption_mode: host_min_direct_encryption_mode.as_deref(),
+            ..Default::default()
         },
         &state,
     );

@@ -2378,6 +2378,8 @@ pub struct UiPreferencesView {
     pub allow_wan_p2p_unencrypted: bool,
     #[serde(default = "ui_pref_default_host_min_direct_encryption_mode")]
     pub host_min_direct_encryption_mode: String,
+    #[serde(default)]
+    pub lite_hide_to_tray: bool,
 }
 
 impl Default for UiPreferencesView {
@@ -2402,6 +2404,7 @@ impl Default for UiPreferencesView {
             direct_encryption_mode: ui_pref_default_direct_encryption_mode(),
             allow_wan_p2p_unencrypted: false,
             host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
+            lite_hide_to_tray: false,
         }
     }
 }
@@ -2427,6 +2430,7 @@ pub struct UiPreferencesPatch<'a> {
     pub direct_encryption_mode: Option<&'a str>,
     pub allow_wan_p2p_unencrypted: Option<bool>,
     pub host_min_direct_encryption_mode: Option<&'a str>,
+    pub lite_hide_to_tray: Option<bool>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2586,6 +2590,9 @@ pub fn apply_prefs_v2_to_ui_prefs(
             .as_str()
             .to_owned();
     }
+    if let Some(v) = f.get("lite_hide_to_tray").and_then(|x| x.value.as_bool()) {
+        prefs.lite_hide_to_tray = v;
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2669,6 +2676,9 @@ pub fn apply_ui_preferences_patch(
             kuku_proto::DirectCipherMode::parse_min_floor(host_floor)
                 .as_str()
                 .to_owned();
+    }
+    if let Some(hide_to_tray) = patch.lite_hide_to_tray {
+        prefs.lite_hide_to_tray = hide_to_tray;
     }
     apply_ui_preferences_runtime(prefs);
 }
@@ -2971,6 +2981,17 @@ mod tests {
             .expect("write legacy ui_preferences.json");
         let loaded_legacy = load_ui_preferences(&dir);
         assert_eq!(loaded_legacy.preferred_official_relay_id, None);
+        assert!(!loaded_legacy.lite_hide_to_tray);
+
+        let saved_tray = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                lite_hide_to_tray: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_tray.lite_hide_to_tray);
+        assert!(load_ui_preferences(&dir).lite_hide_to_tray);
 
         // Save specific official relay node ID
         let saved = save_ui_preferences_patch(

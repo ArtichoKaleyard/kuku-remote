@@ -4373,6 +4373,13 @@ fn sync_ui_patch_to_prefs_v2_ram(
             serde_json::json!(saved.host_min_direct_encryption_mode),
         );
     }
+    if patch.lite_hide_to_tray.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "lite_hide_to_tray",
+            serde_json::json!(saved.lite_hide_to_tray),
+        );
+    }
 }
 
 pub fn sync_ui_preferences_patch(

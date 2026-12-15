@@ -232,21 +232,55 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   return tauriInvoke<T>(cmd, args);
 }
 
+const SYSTEM_KEY_REASON_PRIORITY: Record<string, number> = {
+  focus: 1,
+  fullscreen: 2,
+  watchdog: 3,
+  leak: 4,
+};
+
+function pickHigherPriorityReason(
+  prev: string | undefined,
+  next: string | undefined
+): string | undefined {
+  const cleanNext = next?.trim();
+  if (!cleanNext) {
+    return prev;
+  }
+  if (!prev) {
+    return cleanNext;
+  }
+  const prevRank = SYSTEM_KEY_REASON_PRIORITY[prev.toLowerCase()] ?? 1;
+  const nextRank = SYSTEM_KEY_REASON_PRIORITY[cleanNext.toLowerCase()] ?? 1;
+  return nextRank >= prevRank ? cleanNext : prev;
+}
+
 /**
  * Latest-wins sequential IPC coalescer for native hook toggle commands (`set_native_system_key_capture` /
  * `set_native_trackpad_capture`) so back-to-back `false -> true` calls never race out-of-order over WebView2 IPC.
  */
 function createCoalescedBooleanToggleInvoker(
   command: string,
-  warnPrefix: string
-): (enabled: boolean) => Promise<boolean> {
+  warnPrefix: string,
+  includeReason = false
+): (enabled: boolean, reason?: string) => Promise<boolean> {
   let desiredState: boolean | null = null;
+  let desiredReason: string | undefined = undefined;
   let inFlightPromise: Promise<boolean> | null = null;
   let hasWarnedFailure = false;
 
-  return (enabled: boolean): Promise<boolean> => {
+  return (enabled: boolean, reason?: string): Promise<boolean> => {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
+    }
+    if (!enabled) {
+      desiredReason = undefined;
+    } else if (includeReason) {
+      const cleanReason = reason?.trim() || undefined;
+      desiredReason =
+        desiredState === true
+          ? pickHigherPriorityReason(desiredReason, cleanReason)
+          : cleanReason;
     }
     desiredState = enabled;
     if (inFlightPromise) {
@@ -258,9 +292,14 @@ function createCoalescedBooleanToggleInvoker(
       try {
         while (desiredState !== null) {
           const target = desiredState;
+          const targetReason = desiredReason;
           desiredState = null;
+          desiredReason = undefined;
           try {
-            const ok = await invoke<boolean>(command, { enabled: target });
+            const args = includeReason
+              ? { enabled: target, reason: targetReason ?? null }
+              : { enabled: target };
+            const ok = await invoke<boolean>(command, args);
             lastApplied = Boolean(ok);
           } catch (err) {
             if (!hasWarnedFailure) {
@@ -285,7 +324,8 @@ function createCoalescedBooleanToggleInvoker(
 
 const invokeCoalescedSystemKeyCapture = createCoalescedBooleanToggleInvoker(
   "set_native_system_key_capture",
-  "[input.keyhook]"
+  "[input.keyhook]",
+  true
 );
 const invokeCoalescedTrackpadCapture = createCoalescedBooleanToggleInvoker(
   "set_native_trackpad_capture",
@@ -1127,8 +1167,8 @@ export const remoteApi = {
       .catch(() => false);
   },
 
-  setNativeSystemKeyCapture(enabled: boolean): Promise<boolean> {
-    return invokeCoalescedSystemKeyCapture(enabled);
+  setNativeSystemKeyCapture(enabled: boolean, reason?: string): Promise<boolean> {
+    return invokeCoalescedSystemKeyCapture(enabled, reason);
   },
 
   setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {

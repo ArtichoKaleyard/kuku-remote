@@ -2508,6 +2508,61 @@ pub(crate) fn build_windows_relaunch_elevated_args(
     parts.join(" ")
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WinClonedTopologySnapshot {
+    pub attached_total: usize,
+    pub attached_real_physical: usize,
+    pub attached_basic_display: usize,
+    pub attached_virtual: usize,
+    pub attached_kuku_managed_virtual: usize,
+    pub headless_virtual_display_enabled: bool,
+    pub ccd_cloned_with_virtual_target: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_uncollapse_cloned_win_virtual_display(
+    enum_monitor_count: usize,
+    snap: WinClonedTopologySnapshot,
+) -> bool {
+    if enum_monitor_count != 1 {
+        return false;
+    }
+    let has_kuku_managed_virtual_attached = snap.attached_kuku_managed_virtual > 0;
+    let is_headless_basic_plus_virtual = snap.headless_virtual_display_enabled
+        && snap.attached_basic_display > 0
+        && snap.attached_real_physical == 0
+        && snap.attached_virtual > 0;
+    if !has_kuku_managed_virtual_attached && !is_headless_basic_plus_virtual {
+        return false;
+    }
+    snap.attached_total >= 2 || snap.ccd_cloned_with_virtual_target
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ccd_paths_share_source_with_virtual_target(paths: &[(u32, i32, u32, u32)]) -> bool {
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED: u32 = 16;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL: u32 = 17;
+
+    let mut groups: std::collections::HashMap<(u32, i32, u32), (usize, bool)> =
+        std::collections::HashMap::with_capacity(paths.len());
+    for &(adapter_low, adapter_high, source_id, output_technology) in paths {
+        let is_virtual_target = matches!(
+            output_technology,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+        );
+        let entry = groups
+            .entry((adapter_low, adapter_high, source_id))
+            .or_insert((0, false));
+        entry.0 += 1;
+        entry.1 |= is_virtual_target;
+    }
+    groups
+        .into_values()
+        .any(|(count, has_virtual_target)| count >= 2 && has_virtual_target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3546,5 +3601,94 @@ mod tests {
         assert!(is_valid_png_bytes(&bomb_png));
         let err = png_to_dib_bytes(&bomb_png).unwrap_err();
         assert!(err.contains("CLIPBOARD_IMAGE_TOO_MANY_PIXELS"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn windows_cloned_topology_preserves_duplicated_physical_monitors() {
+        // 1. Dual physical monitors in Duplicate mode with zero attached virtual displays -> never touch.
+        assert!(!should_uncollapse_cloned_win_virtual_display(
+            1,
+            WinClonedTopologySnapshot {
+                attached_total: 2,
+                attached_real_physical: 2,
+                attached_basic_display: 0,
+                attached_virtual: 0,
+                attached_kuku_managed_virtual: 0,
+                headless_virtual_display_enabled: true,
+                ccd_cloned_with_virtual_target: false,
+            }
+        ));
+
+        // 2. Dual physical monitors in Duplicate mode + pre-existing third-party virtual display -> never touch.
+        assert!(!should_uncollapse_cloned_win_virtual_display(
+            1,
+            WinClonedTopologySnapshot {
+                attached_total: 3,
+                attached_real_physical: 2,
+                attached_basic_display: 0,
+                attached_virtual: 1,
+                attached_kuku_managed_virtual: 0,
+                headless_virtual_display_enabled: true,
+                ccd_cloned_with_virtual_target: true,
+            }
+        ));
+
+        // 3. Headless Microsoft Basic Display + attached virtual display obeys headless preference.
+        let headless_snap = WinClonedTopologySnapshot {
+            attached_total: 2,
+            attached_real_physical: 0,
+            attached_basic_display: 1,
+            attached_virtual: 1,
+            attached_kuku_managed_virtual: 0,
+            headless_virtual_display_enabled: true,
+            ccd_cloned_with_virtual_target: false,
+        };
+        assert!(should_uncollapse_cloned_win_virtual_display(1, headless_snap));
+        assert!(!should_uncollapse_cloned_win_virtual_display(
+            1,
+            WinClonedTopologySnapshot {
+                headless_virtual_display_enabled: false,
+                ..headless_snap
+            }
+        ));
+
+        // 4. KuKu-managed virtual display attached & collapsed -> uncollapse to Extend.
+        assert!(should_uncollapse_cloned_win_virtual_display(
+            1,
+            WinClonedTopologySnapshot {
+                attached_total: 2,
+                attached_real_physical: 1,
+                attached_basic_display: 0,
+                attached_virtual: 1,
+                attached_kuku_managed_virtual: 1,
+                headless_virtual_display_enabled: false,
+                ccd_cloned_with_virtual_target: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn ccd_clone_detection_requires_same_adapter_source_and_virtual_target() {
+        // Two physical outputs (HDMI=5, DP=10) duplicated on the same adapter+source -> false.
+        assert!(!ccd_paths_share_source_with_virtual_target(&[
+            (1, 0, 0, 5),
+            (1, 0, 0, 10),
+        ]));
+
+        // Two distinct adapters both using source_id=0 (one physical, one indirect virtual=17) -> false.
+        assert!(!ccd_paths_share_source_with_virtual_target(&[
+            (1, 0, 0, 5),
+            (2, 0, 0, 17),
+        ]));
+
+        // Same (adapter_low, adapter_high, source_id) cloning physical (5) + indirect virtual (17 or 16) -> true.
+        assert!(ccd_paths_share_source_with_virtual_target(&[
+            (1, 0, 0, 5),
+            (1, 0, 0, 17),
+        ]));
+        assert!(ccd_paths_share_source_with_virtual_target(&[
+            (1, 0, 2, 5),
+            (1, 0, 2, 16),
+        ]));
     }
 }

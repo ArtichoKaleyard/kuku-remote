@@ -42,15 +42,19 @@ const SIDEBAR_WIDTH: f32 = 224.0;
 struct KuKuLiteApp {
     state: LiteAppState,
     rx: UnboundedReceiver<LiteMsg>,
-    instance: SingleInstance,
+    instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_retry_attempts: u8,
+    tray_retry_wake_scheduled: bool,
     last_tray_attempt_ms: u64,
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
     pending_reopen_main: bool,
-    pure_wayland_shell: bool,
+    pending_focus_ticks: u8,
+    wayland_compositor_session: bool,
+    started_hidden: bool,
+    user_closed_main_to_quit: bool,
     pending_quit: bool,
     allow_quit: bool,
     initial_refresh_started: bool,
@@ -72,7 +76,8 @@ impl KuKuLiteApp {
     fn new(
         state: LiteAppState,
         rx: UnboundedReceiver<LiteMsg>,
-        instance: SingleInstance,
+        instance: Option<SingleInstance>,
+        started_hidden: bool,
     ) -> Self {
         let initial_tab = state.tab;
         let now_ms = kuku_remote::now_epoch_ms();
@@ -82,12 +87,16 @@ impl KuKuLiteApp {
             instance,
             tray: None,
             tray_retry_attempts: 0,
+            tray_retry_wake_scheduled: false,
             last_tray_attempt_ms: 0,
             last_tray_listening: None,
             pending_hide_main: false,
             pending_reveal_main: false,
             pending_reopen_main: false,
-            pure_wayland_shell: is_pure_wayland_shell(),
+            pending_focus_ticks: 0,
+            wayland_compositor_session: is_wayland_compositor_session(),
+            started_hidden,
+            user_closed_main_to_quit: false,
             pending_quit: false,
             allow_quit: false,
             initial_refresh_started: false,
@@ -115,6 +124,7 @@ impl KuKuLiteApp {
         self.state.direct_encryption_mode = ui_prefs.direct_encryption_mode.clone();
         self.state.allow_wan_p2p_unencrypted_toggle = ui_prefs.allow_wan_p2p_unencrypted;
         self.state.host_min_direct_encryption_mode = ui_prefs.host_min_direct_encryption_mode.clone();
+        self.state.lite_hide_to_tray = ui_prefs.lite_hide_to_tray;
         self.state.sync_relay_prefs_from_ui_prefs(&ui_prefs);
     }
 
@@ -688,6 +698,7 @@ impl KuKuLiteApp {
             if self.tray_retry_attempts == 0
                 || now_ms.saturating_sub(self.last_tray_attempt_ms) >= 3_000
             {
+                self.tray_retry_wake_scheduled = false;
                 self.last_tray_attempt_ms = now_ms;
                 match Tray::new("com.kukuvm.remote.lite", &build_tray_icon()) {
                     Ok(tray) => {
@@ -699,6 +710,20 @@ impl KuKuLiteApp {
                         self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
                     }
                 }
+            }
+            if self.started_hidden
+                && self.tray.is_none()
+                && self.tray_retry_attempts > 0
+                && self.tray_retry_attempts < 6
+                && app.windows().is_empty()
+                && !self.tray_retry_wake_scheduled
+            {
+                self.tray_retry_wake_scheduled = true;
+                let w = app.waker();
+                self.state.rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+                    w.wake();
+                });
             }
         }
         let listening = self.state.host_status.listening && !self.state.host_status.shield_paused;
@@ -1398,6 +1423,7 @@ impl App for KuKuLiteApp {
         if let Some(prev) = self.state.active_remote.take() {
             prev.shutdown();
         }
+        self.user_closed_main_to_quit = true;
         self.cleanup_before_quit();
         true
     }
@@ -1412,20 +1438,37 @@ impl App for KuKuLiteApp {
             self.initial_refresh_started = true;
             self.state.refresh_all_async();
         }
-        self.instance.wake_with(app.waker());
-        if app.reopened() || self.instance.activations().count() > 0 || self.pending_reveal_main {
-            self.pending_reveal_main = false;
-            self.reveal_main_window(app);
+        if let Some(ref instance) = self.instance {
+            instance.wake_with(app.waker());
         }
         if self.pending_hide_main {
             self.pending_hide_main = false;
-            if self.pure_wayland_shell {
+            self.pending_focus_ticks = 0;
+            if self.wayland_compositor_session {
                 self.state.ui_port.set_window_visibility(false, false);
                 app.close_window(Window::MAIN);
             } else {
                 self.state.ui_port.set_window_visibility(true, false);
                 app.hide_window(Window::MAIN);
             }
+        }
+        if self.pending_focus_ticks > 0
+            && !self.pending_reopen_main
+            && app.windows().contains(&Window::MAIN)
+        {
+            self.pending_focus_ticks -= 1;
+            app.focus_window(Window::MAIN);
+            if self.pending_focus_ticks > 0 {
+                app.waker().wake();
+            }
+        }
+        let instance_activated = self
+            .instance
+            .as_ref()
+            .is_some_and(|inst| inst.activations().count() > 0);
+        if app.reopened() || instance_activated || self.pending_reveal_main {
+            self.pending_reveal_main = false;
+            self.reveal_main_window(app);
         }
         self.drain_messages(Some(app));
         if self.pending_quit {
@@ -1442,13 +1485,39 @@ impl App for KuKuLiteApp {
                 Window::MAIN,
                 main_window_options(self.state.dark_mode, self.state.lang),
             );
+            self.pending_focus_ticks = 2;
+            app.waker().wake();
         }
 
-        if self.allow_quit
-            || (!self.state.lite_hide_to_tray
-                && !self.pending_reopen_main
-                && app.windows().is_empty())
+        if self.started_hidden
+            && self.tray.is_none()
+            && self.tray_retry_attempts >= 6
+            && app.windows().is_empty()
+            && !self.pending_quit
+            && !self.allow_quit
         {
+            self.started_hidden = false;
+            self.pending_reopen_main = false;
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "lite.tray",
+                "tray unavailable during hidden boot after retries; opening main window",
+            );
+            self.state.ui_port.set_window_visibility(true, true);
+            app.open_window(
+                Window::MAIN,
+                main_window_options(self.state.dark_mode, self.state.lang),
+            );
+            self.pending_focus_ticks = 2;
+            app.waker().wake();
+        }
+
+        if should_quit_when_windowless(
+            self.allow_quit,
+            self.user_closed_main_to_quit,
+            self.pending_reopen_main,
+            app.windows().is_empty(),
+        ) {
             if !self.allow_quit {
                 self.cleanup_before_quit();
             }
@@ -1517,13 +1586,16 @@ impl App for KuKuLiteApp {
 
 impl KuKuLiteApp {
     fn reveal_main_window(&mut self, app: &mut AppControl<'_>) {
+        self.started_hidden = false;
         self.state.ui_port.set_window_visibility(true, true);
         if app.windows().contains(&Window::MAIN) {
-            if self.pure_wayland_shell {
+            if self.wayland_compositor_session {
                 self.pending_reopen_main = true;
                 app.close_window(Window::MAIN);
             } else {
                 app.focus_window(Window::MAIN);
+                self.pending_focus_ticks = 2;
+                app.waker().wake();
             }
         } else {
             self.pending_reopen_main = false;
@@ -1531,8 +1603,19 @@ impl KuKuLiteApp {
                 Window::MAIN,
                 main_window_options(self.state.dark_mode, self.state.lang),
             );
+            self.pending_focus_ticks = 2;
+            app.waker().wake();
         }
     }
+}
+
+fn should_quit_when_windowless(
+    allow_quit: bool,
+    user_closed_main_to_quit: bool,
+    pending_reopen_main: bool,
+    windows_empty: bool,
+) -> bool {
+    allow_quit || (user_closed_main_to_quit && !pending_reopen_main && windows_empty)
 }
 
 fn compute_main_scroll_boost(
@@ -1689,13 +1772,37 @@ fn configure_linux_desktop_env() {
 #[cfg(not(target_os = "linux"))]
 fn configure_linux_desktop_env() {}
 
+#[cfg(any(target_os = "linux", test))]
+fn is_wayland_compositor_session_from_env(
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+    orig_wayland_display: Option<&str>,
+    orig_wayland_socket: Option<&str>,
+    xdg_session_type: Option<&str>,
+) -> bool {
+    let has_non_empty = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
+    has_non_empty(wayland_display)
+        || has_non_empty(wayland_socket)
+        || has_non_empty(orig_wayland_display)
+        || has_non_empty(orig_wayland_socket)
+        || xdg_session_type
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
 #[cfg(target_os = "linux")]
-fn is_pure_wayland_shell() -> bool {
-    non_empty_env("WAYLAND_DISPLAY").is_some() || non_empty_env("WAYLAND_SOCKET").is_some()
+fn is_wayland_compositor_session() -> bool {
+    is_wayland_compositor_session_from_env(
+        non_empty_env("WAYLAND_DISPLAY").as_deref(),
+        non_empty_env("WAYLAND_SOCKET").as_deref(),
+        non_empty_env("KUKU_ORIG_WAYLAND_DISPLAY").as_deref(),
+        non_empty_env("KUKU_ORIG_WAYLAND_SOCKET").as_deref(),
+        non_empty_env("XDG_SESSION_TYPE").as_deref(),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_pure_wayland_shell() -> bool {
+fn is_wayland_compositor_session() -> bool {
     false
 }
 
@@ -1838,14 +1945,20 @@ fn build_tray_icon() -> Bitmap {
         .unwrap_or_else(|| Bitmap::from_rgba(1, 1, vec![37, 99, 235, 255]).expect("1x1 bitmap"))
 }
 
-fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> Option<SingleInstance> {
+enum SingleInstanceOutcome {
+    Held(SingleInstance),
+    Forwarded,
+    Unavailable(String),
+}
+
+fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> SingleInstanceOutcome {
     if is_relaunch {
         // Give the exiting previous instance (e.g. `request_desktop_permission("admin")` 80ms wait)
         // time to exit and drop its single-instance pipe/socket before we probe.
         std::thread::sleep(std::time::Duration::from_millis(180));
         for attempt in 0..25 {
             match SingleInstance::acquire("com.kukuvm.remote.lite") {
-                Ok(Acquired::Held(inst)) => return Some(inst),
+                Ok(Acquired::Held(inst)) => return SingleInstanceOutcome::Held(inst),
                 Ok(Acquired::Forwarded) | Err(_) => {
                     if attempt + 1 < 25 {
                         std::thread::sleep(std::time::Duration::from_millis(80));
@@ -1855,12 +1968,9 @@ fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> Option<Sing
         }
     }
     match SingleInstance::acquire("com.kukuvm.remote.lite") {
-        Ok(Acquired::Held(inst)) => Some(inst),
-        Ok(Acquired::Forwarded) => None,
-        Err(err) => {
-            eprintln!("WARN: SingleInstance acquire failed: {err}");
-            None
-        }
+        Ok(Acquired::Held(inst)) => SingleInstanceOutcome::Held(inst),
+        Ok(Acquired::Forwarded) => SingleInstanceOutcome::Forwarded,
+        Err(err) => SingleInstanceOutcome::Unavailable(err.to_string()),
     }
 }
 
@@ -1905,9 +2015,15 @@ fn main() -> Result<(), cpui::Error> {
 
     let is_relaunch = std::env::args()
         .any(|a| a == "--relaunch-elevated" || a == "--ota-relaunch" || a == "--handoff");
-    let Some(instance) = acquire_single_instance_with_relaunch_retry(is_relaunch) else {
-        return Ok(());
-    };
+    let (instance, single_instance_warn) =
+        match acquire_single_instance_with_relaunch_retry(is_relaunch) {
+            SingleInstanceOutcome::Held(inst) => (Some(inst), None),
+            SingleInstanceOutcome::Forwarded => return Ok(()),
+            SingleInstanceOutcome::Unavailable(err) => {
+                eprintln!("WARN: SingleInstance acquire failed: {err}");
+                (None, Some(err))
+            }
+        };
 
     let (cli_portable, cli_data_dir) = parse_portable_cli_args();
     let portable_resolved = kuku_remote::portable::init_portable_runtime(
@@ -1980,6 +2096,13 @@ fn main() -> Result<(), cpui::Error> {
     }
     let disp_ver = kuku_proto::app_display_version();
     kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+    if let Some(ref err) = single_instance_warn {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "app.single_instance",
+            &format!("SingleInstance unavailable, continuing without single-instance lock: {err}"),
+        );
+    }
     let crash_dir = kuku_proto::init_in_process_crash_hooks("kuku-remote-lite", &disp_ver, &data_dir);
     kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
 
@@ -2055,18 +2178,92 @@ fn main() -> Result<(), cpui::Error> {
         .ui_port
         .set_window_visibility(!hidden_boot, !hidden_boot);
     let options = main_window_options(lite_state.dark_mode, lite_state.lang);
-    let app = KuKuLiteApp::new(lite_state, rx, instance);
-    if hidden_boot {
+    let app = KuKuLiteApp::new(lite_state, rx, instance, hidden_boot);
+    let run_res = if hidden_boot {
         cpui::run_in_background(options, app)
     } else {
         cpui::run(options, app)
+    };
+    if let Err(ref err) = run_res {
+        let msg = format!("cpui event loop failed (hidden_boot={hidden_boot}): {err}");
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "app.boot", &msg);
+        eprintln!("ERROR: {msg}");
     }
+    run_res
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_main_scroll_boost, infer_xmodifiers_value, parse_x11_display_number};
+    use super::{
+        compute_main_scroll_boost, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
+        parse_x11_display_number, should_quit_when_windowless,
+    };
     use kuku_remote_backend::ops;
+
+    #[test]
+    fn is_wayland_compositor_session_from_env_checks_wayland_and_xwayland_vars() {
+        assert!(is_wayland_compositor_session_from_env(
+            Some("wayland-0"),
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(is_wayland_compositor_session_from_env(
+            None,
+            Some("4"),
+            None,
+            None,
+            None,
+        ));
+        // Kylin ukui-kwin XWayland mode: WAYLAND_DISPLAY moved to KUKU_ORIG_WAYLAND_DISPLAY
+        assert!(is_wayland_compositor_session_from_env(
+            None,
+            None,
+            Some("wayland-0"),
+            None,
+            Some("x11"),
+        ));
+        assert!(is_wayland_compositor_session_from_env(
+            None,
+            None,
+            None,
+            Some("5"),
+            None,
+        ));
+        assert!(is_wayland_compositor_session_from_env(
+            None,
+            None,
+            None,
+            None,
+            Some("Wayland"),
+        ));
+        assert!(!is_wayland_compositor_session_from_env(
+            Some("  "),
+            None,
+            Some(""),
+            None,
+            Some("x11"),
+        ));
+        assert!(!is_wayland_compositor_session_from_env(
+            None, None, None, None, None,
+        ));
+    }
+
+    #[test]
+    fn should_quit_when_windowless_respects_hidden_boot_and_reopen() {
+        // Hidden boot tick 1 with no windows must NOT exit even if lite_hide_to_tray is false
+        assert!(!should_quit_when_windowless(false, false, false, true));
+        // Pending reopen while window is transiently absent must NOT exit
+        assert!(!should_quit_when_windowless(false, true, true, true));
+        // User explicitly closed the last window to quit -> quit when windowless
+        assert!(should_quit_when_windowless(false, true, false, true));
+        // Still has an open window -> do not quit via windowless check
+        assert!(!should_quit_when_windowless(false, true, false, false));
+        // Explicit quit always wins
+        assert!(should_quit_when_windowless(true, false, false, true));
+        assert!(should_quit_when_windowless(true, false, false, false));
+    }
 
     #[test]
     fn parse_x11_display_number_handles_standard_and_screen_forms() {

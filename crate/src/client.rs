@@ -4165,6 +4165,11 @@ impl KrpRemoteClient {
                                 if !logged_lan_udp_inactive
                                     && !cli_probe.via_relay
                                     && cli_probe.is_lan_endpoint
+                                    && cli_probe.udp_activated_at_ms.load(Ordering::Relaxed) == 0
+                                    && cli_probe
+                                        .udp_video_demoted_until_ms
+                                        .load(Ordering::Relaxed)
+                                        == 0
                                 {
                                     logged_lan_udp_inactive = true;
                                     kuku_proto::record_diag(

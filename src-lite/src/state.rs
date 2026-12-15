@@ -608,7 +608,7 @@ impl LiteAppState {
 
             launch_at_login_toggle: host_status.launch_at_login,
             close_to_tray_toggle: host_status.close_to_tray,
-            lite_hide_to_tray: false,
+            lite_hide_to_tray: ui_prefs.lite_hide_to_tray,
             silent_autostart_toggle: host_status.silent_autostart,
             remember_hosting_toggle: host_status.remember_hosting_state,
             diag_warn_only: false,

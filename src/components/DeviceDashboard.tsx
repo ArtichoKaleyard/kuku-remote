@@ -1,6 +1,7 @@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -49,6 +50,7 @@ import {
   markerForDevice,
 } from "../utils/deviceMarker";
 import { dispatchWakeOnLanWithFeedback } from "./BentoDeviceWorkbench";
+import { PowerWebhookModal } from "./PowerWebhookModal";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
@@ -343,6 +345,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   >({});
   const [wolNowMs, setWolNowMs] = useState<number>(() => Date.now());
   const [, setWebhookRefreshTick] = useState(0);
+  const [webhookModalTarget, setWebhookModalTarget] = useState<{
+    deviceId: string;
+    displayName: string;
+  } | null>(null);
 
   useEffect(() => {
     const handler = () => setWebhookRefreshTick((n) => n + 1);
@@ -366,6 +372,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
+      if (webhookModalTarget) {
+        setWebhookModalTarget(null);
+        return true;
+      }
       if (groupModalOpen) {
         setGroupModalOpen(false);
         return true;
@@ -383,7 +393,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, groupModalOpen, mobileDetail, sheetDeleteConfirm]);
+  }, [backHandlerRef, groupModalOpen, mobileDetail, sheetDeleteConfirm, webhookModalTarget]);
   const {
     groups: customGroups,
     createGroup,
@@ -2077,6 +2087,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               : d.bookmark.host_name;
           const displayTitle = resolveDisplayName(devId, originalName);
           const isDesktop = d.kind === "bookmark" ? true : d.isDesktop;
+          const isVmDevice =
+            markerForDevice(d) === "vm" ||
+            (d.kind === "connected" &&
+              (d.target.capabilities.node_kind === "kuku_vm_instance" ||
+                Boolean(d.target.capabilities.android?.supports_vm_lifecycle) ||
+                isVmHostNode([d.target], d.host.host_platform, d.target.capabilities.node_kind))) ||
+            (d.kind === "cloud" &&
+              (d.node.node_kind === "kuku_vm_instance" ||
+                isVmHostNode(d.node.targets, d.node.os_platform, d.node.node_kind)));
           const isOnline =
             d.kind === "connected"
               ? true
@@ -2308,6 +2327,29 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </Button>
                         </div>
                       )}
+                      {!isVmDevice && Boolean(devId) && (
+                        <Button
+                          variant="outline"
+                          size="default"
+                          type="button"
+                          onClick={() => {
+                            setMobileDetail(null);
+                            setSheetDeleteConfirm(false);
+                            setWebhookModalTarget({
+                              deviceId: devId,
+                              displayName: displayTitle,
+                            });
+                          }}
+                        >
+                          <Webhook aria-hidden="true" />
+                          <span>{t("powerWebhook.entryBtn")}</span>
+                          {hasActiveDevicePowerWebhook(devId) && (
+                            <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
+                              {t("powerWebhook.enabledBadge")}
+                            </Badge>
+                          )}
+                        </Button>
+                      )}
                       <Collapsible className="border-t pt-2">
                         <CollapsibleTrigger asChild>
                           <Button type="button" variant="ghost" className="group w-full justify-between px-1">
@@ -2512,6 +2554,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onRenameGroup={renameGroup}
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
+        />
+        <PowerWebhookModal
+          open={Boolean(webhookModalTarget)}
+          onOpenChange={(open) => {
+            if (!open) setWebhookModalTarget(null);
+          }}
+          deviceId={webhookModalTarget?.deviceId ?? ""}
+          deviceName={webhookModalTarget?.displayName ?? ""}
+          onShowToast={onShowToast}
+          onSaved={() => setWebhookRefreshTick((n) => n + 1)}
+          t={t}
         />
       </section>
     </div>

@@ -7264,7 +7264,7 @@ export default function App() {
           const nowRecover = performance.now();
           if (nowRecover - lastLeakedWinKeyRecoverAtRef.current >= 2000) {
             lastLeakedWinKeyRecoverAtRef.current = nowRecover;
-            void remoteApi.setNativeSystemKeyCapture(true);
+            void remoteApi.setNativeSystemKeyCapture(true, "leak");
           }
         }
         void remoteApi.sendRemoteHidKey(
@@ -8264,7 +8264,10 @@ export default function App() {
         stageVisible
     );
 
-    const syncDesktopSystemKeyCapture = (overrideActiveEl?: Element | null) => {
+    const syncDesktopSystemKeyCapture = (
+      overrideActiveEl?: Element | null,
+      options?: { forceReason?: string }
+    ) => {
       const activeEl =
         overrideActiveEl !== undefined
           ? overrideActiveEl
@@ -8298,9 +8301,16 @@ export default function App() {
             stageShortcutPrefs.captureSystemShortcuts &&
             !isEditableElement(activeEl))
       );
-      if (lastSentSystemKeyGrabRef.current !== allowDesktopGrab) {
+      const forceReason = options?.forceReason;
+      if (
+        lastSentSystemKeyGrabRef.current !== allowDesktopGrab ||
+        (allowDesktopGrab && Boolean(forceReason))
+      ) {
         lastSentSystemKeyGrabRef.current = allowDesktopGrab;
-        void remoteApi.setNativeSystemKeyCapture(allowDesktopGrab);
+        void remoteApi.setNativeSystemKeyCapture(
+          allowDesktopGrab,
+          allowDesktopGrab ? forceReason : undefined
+        );
       }
 
       const allowTrackpadGrab = Boolean(
@@ -8364,10 +8374,10 @@ export default function App() {
       }
       windowBlurredForGrabRef.current = false;
       lastSentTrackpadGrabRef.current = null;
-      syncDesktopSystemKeyCapture();
+      syncDesktopSystemKeyCapture(undefined, { forceReason: "fullscreen" });
       fullscreenSettlingTimer = window.setTimeout(() => {
         fullscreenSettlingTimer = 0;
-        syncDesktopSystemKeyCapture();
+        syncDesktopSystemKeyCapture(undefined, { forceReason: "fullscreen" });
       }, 160);
     };
     const onFullscreenChangedForGrab = () => {

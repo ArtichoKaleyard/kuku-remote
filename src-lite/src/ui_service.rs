@@ -31,13 +31,25 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     .rounded_md()
                     .items_center()
                     .children(|ui| {
-                        ui.switch(
-                            &mut state.lite_hide_to_tray,
-                            lang.pick(
-                                "关闭主窗口时最小化到托盘（关闭此项则点右上角关闭按钮直接退出）",
-                                "Minimize to tray on window close (off = exit on close)",
-                            ),
-                        );
+                        if ui
+                            .switch(
+                                &mut state.lite_hide_to_tray,
+                                lang.pick(
+                                    "关闭主窗口时最小化到托盘（关闭此项则点右上角关闭按钮直接退出）",
+                                    "Minimize to tray on window close (off = exit on close)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            let hide_to_tray = state.lite_hide_to_tray;
+                            ops::sync_ui_preferences_patch(
+                                kuku_remote_backend::UiPreferencesPatch {
+                                    lite_hide_to_tray: Some(hide_to_tray),
+                                    ..Default::default()
+                                },
+                                &backend,
+                            );
+                        }
                     });
 
                 let mut changed = false;

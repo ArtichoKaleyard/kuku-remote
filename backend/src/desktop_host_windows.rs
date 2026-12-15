@@ -3362,9 +3362,10 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
     LAST_CLONE_SCAN_EPOCH.store(cur_epoch, Ordering::Release);
 
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
-    let mut attached_count = 0usize;
-    let mut any_attached_virtual = false;
-    let mut any_present_virtual = list.iter().any(|m| m.is_virtual);
+    let mut snap = super::WinClonedTopologySnapshot {
+        headless_virtual_display_enabled: super::is_headless_virtual_display_enabled(),
+        ..Default::default()
+    };
     unsafe {
         for idx in 0..32u32 {
             let mut dd = DISPLAY_DEVICEW {
@@ -3374,7 +3375,9 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
             if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), idx, &mut dd, 0).as_bool() {
                 break;
             }
-            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0
+                || (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0
+            {
                 continue;
             }
             let end = dd
@@ -3392,21 +3395,30 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
                 .position(|&c| c == 0)
                 .unwrap_or(dd.DeviceString.len());
             let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
-            let is_virt = is_win_output_virtual(&dev_name)
-                || (!dev_str.contains("basic display")
-                    && !dev_str.contains("basic render")
-                    && is_indirect_or_virtual_adapter_name(&dev_str));
-            any_present_virtual |= is_virt;
-            if (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0 {
-                attached_count += 1;
-                any_attached_virtual |= is_virt;
+            let is_basic = dev_str.contains("basic display") || dev_str.contains("basic render");
+            let is_virt = !is_basic
+                && (is_win_output_virtual(&dev_name)
+                    || is_indirect_or_virtual_adapter_name(&dev_str));
+            snap.attached_total += 1;
+            if is_basic {
+                snap.attached_basic_display += 1;
+            } else if is_virt {
+                snap.attached_virtual += 1;
+                if is_win_device_kuku_managed_virtual(&dev_name) {
+                    snap.attached_kuku_managed_virtual += 1;
+                }
+            } else {
+                snap.attached_real_physical += 1;
             }
         }
     }
 
-    let gdi_cloned_virtual = attached_count >= 2 && any_attached_virtual;
-    let mut ccd_shared_source_virtual = false;
-    if !gdi_cloned_virtual && any_present_virtual {
+    let eligible = snap.attached_kuku_managed_virtual > 0
+        || (snap.headless_virtual_display_enabled
+            && snap.attached_basic_display > 0
+            && snap.attached_real_physical == 0
+            && snap.attached_virtual > 0);
+    if eligible && snap.attached_total < 2 {
         unsafe {
             let mut num_paths = 0u32;
             let mut num_modes = 0u32;
@@ -3426,19 +3438,25 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
                 ) == 0
                 {
                     paths.truncate(num_paths as usize);
-                    let mut seen_source_ids = std::collections::HashSet::with_capacity(paths.len());
-                    let shares_source_id = paths
+                    let tuples: Vec<(u32, i32, u32, u32)> = paths
                         .iter()
-                        .any(|p| !seen_source_ids.insert(p.source_info.id));
-                    if shares_source_id {
-                        ccd_shared_source_virtual = true;
-                    }
+                        .map(|p| {
+                            (
+                                p.source_info.adapter_low,
+                                p.source_info.adapter_high,
+                                p.source_info.id,
+                                p.target_info.output_technology,
+                            )
+                        })
+                        .collect();
+                    snap.ccd_cloned_with_virtual_target =
+                        super::ccd_paths_share_source_with_virtual_target(&tuples);
                 }
             }
         }
     }
 
-    if !gdi_cloned_virtual && !ccd_shared_source_virtual {
+    if !super::should_uncollapse_cloned_win_virtual_display(list.len(), snap) {
         return false;
     }
 
@@ -3467,7 +3485,14 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "video.virtual_display",
-        "auto-switched cloned virtual display topology to extend",
+        &format!(
+            "auto-switched cloned virtual display topology to extend (attached_total={}, kuku_managed_virtual={}, basic_display={}, virtual={}, ccd_cloned_virtual={})",
+            snap.attached_total,
+            snap.attached_kuku_managed_virtual,
+            snap.attached_basic_display,
+            snap.attached_virtual,
+            snap.ccd_cloned_with_virtual_target,
+        ),
     );
     let _ = rc;
     std::thread::sleep(std::time::Duration::from_millis(60));

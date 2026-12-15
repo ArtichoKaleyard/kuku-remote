@@ -626,6 +626,7 @@ mod imp {
     const WM_APP_REFRESH_HOOK: u32 = 0x804C;
     const PM_NOREMOVE: u32 = 0x0000;
     const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const MAX_ARMED_WINDOWS: usize = 16;
 
     type HookProc = unsafe extern "system" fn(n_code: i32, w_param: usize, l_param: isize) -> isize;
@@ -695,6 +696,18 @@ mod imp {
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     struct HookEmitEvent {
@@ -718,6 +731,8 @@ mod imp {
             matched_hwnd: isize,
             armed_count: usize,
             cb_count: u64,
+            is_down: bool,
+            since_swallowed_win_ms: i64,
         },
         DiagRearm {
             reason_code: usize,
@@ -726,6 +741,7 @@ mod imp {
             last_cb_age_ms: u64,
             raw_fg: isize,
             armed_count: usize,
+            since_swallowed_win_ms: i64,
         },
         DiagHookInstallFailed {
             err: u32,
@@ -767,7 +783,9 @@ mod imp {
     static LAST_HOOK_INSTALL_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SWALLOWED_WIN_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WIN_ORPHAN_UP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WATCHDOG_REARM_MS: AtomicU64 = AtomicU64::new(0);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
@@ -790,6 +808,48 @@ mod imp {
             }
         };
         (cls, pid)
+    }
+
+    fn query_pid_image_basename(pid: u32) -> String {
+        if pid == 0 {
+            return String::from("<none>");
+        }
+        unsafe {
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if hproc.is_null() {
+                let err = GetLastError();
+                return if err == 5 {
+                    String::from("<denied>")
+                } else {
+                    String::from("<unknown>")
+                };
+            }
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut size);
+            let _ = CloseHandle(hproc);
+            if ok != 0 && size > 0 {
+                let full = String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]);
+                let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+                if !base.is_empty() {
+                    return base.to_owned();
+                }
+            }
+            String::from("<unknown>")
+        }
+    }
+
+    fn compute_since_swallowed_win_ms(now_ms: u64) -> i64 {
+        let last = LAST_SWALLOWED_WIN_MS.load(Ordering::Relaxed);
+        if last == 0 {
+            return -1;
+        }
+        let delta = now_ms.max(1).saturating_sub(last);
+        if delta <= 5_000 {
+            delta as i64
+        } else {
+            -1
+        }
     }
 
     fn format_armed_hwnds_hex() -> String {
@@ -1130,6 +1190,10 @@ mod imp {
             )
         };
 
+        if swallow && is_down && matches!(canon_vk, 0x5B | 0x5C) {
+            LAST_SWALLOWED_WIN_MS.store(now_ms.max(1), Ordering::Relaxed);
+        }
+
         if let Some((code, repeat, mods)) = emit_opt {
             let target_hwnd = fg_hwnd.unwrap_or_else(|| LAST_ACTIVE_TOP_HWND.load(Ordering::Acquire));
             if target_hwnd != 0
@@ -1147,23 +1211,33 @@ mod imp {
                     num_lock,
                 }));
             }
-        } else if !swallow && is_down && matches!(canon_vk, 0x5B | 0x5C) {
+        } else if !swallow && matches!(canon_vk, 0x5B | 0x5C) {
             let armed_count = ARMED_COUNT.load(Ordering::Acquire);
-            if armed_count > 0
-                && try_claim_diag_window(&LAST_WIN_PASS_DIAG_MS, now_ms, 2_000)
-                && let Some(tx) = EMIT_TX.get()
-            {
-                let raw_fg = unsafe { GetForegroundWindow() } as isize;
-                let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
-                    vk: kb.vk_code,
-                    scan: kb.scan_code,
-                    flags: kb.flags,
-                    extra_info: kb.dw_extra_info,
-                    fg_hwnd: raw_fg,
-                    matched_hwnd: fg_hwnd.unwrap_or(0),
-                    armed_count,
-                    cb_count,
-                });
+            let is_orphan_up = !is_down && fg_hwnd.is_none();
+            if armed_count > 0 && (is_down || is_orphan_up) {
+                let diag_slot = if is_down {
+                    &LAST_WIN_PASS_DIAG_MS
+                } else {
+                    &LAST_WIN_ORPHAN_UP_DIAG_MS
+                };
+                if try_claim_diag_window(diag_slot, now_ms, 2_000)
+                    && let Some(tx) = EMIT_TX.get()
+                {
+                    let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                    let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
+                    let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                        vk: kb.vk_code,
+                        scan: kb.scan_code,
+                        flags: kb.flags,
+                        extra_info: kb.dw_extra_info,
+                        fg_hwnd: raw_fg,
+                        matched_hwnd: fg_hwnd.unwrap_or(0),
+                        armed_count,
+                        cb_count,
+                        is_down,
+                        since_swallowed_win_ms,
+                    });
+                }
             }
         }
 
@@ -1231,17 +1305,21 @@ mod imp {
                                 matched_hwnd,
                                 armed_count,
                                 cb_count,
+                                is_down,
+                                since_swallowed_win_ms,
                             } => {
                                 let (fg_class, fg_pid) = query_hwnd_class_and_pid(fg_hwnd);
+                                let fg_exe = query_pid_image_basename(fg_pid);
                                 let self_pid = std::process::id();
                                 // Cached once via OnceLock<bool> over OpenProcessToken + GetTokenInformation(TokenElevation).
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
+                                let phase = if is_down { "down" } else { "orphan_up" };
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL Win key passed through unswallowed vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count}",
+                                        "WH_KEYBOARD_LL Win key passed through unswallowed phase={phase} vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count} since_swallowed_win_ms={since_swallowed_win_ms}",
                                         fg_hwnd as usize, matched_hwnd as usize
                                     ),
                                 );
@@ -1253,6 +1331,7 @@ mod imp {
                                 last_cb_age_ms,
                                 raw_fg,
                                 armed_count,
+                                since_swallowed_win_ms,
                             } => {
                                 let reason_str = match reason_code {
                                     4 => "leak",
@@ -1261,11 +1340,12 @@ mod imp {
                                     _ => "focus",
                                 };
                                 let (fg_class, fg_pid) = query_hwnd_class_and_pid(raw_fg);
+                                let fg_exe = query_pid_image_basename(fg_pid);
                                 let self_pid = std::process::id();
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
                                 let msg = format!(
-                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}]",
+                                    "WH_KEYBOARD_LL refresh requested (reason={reason_str}) hook_active={hook_active} cb_count={cb_count} last_cb_age_ms={} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} armed={armed_count} armed_hwnds=[{armed_hwnds}] since_swallowed_win_ms={since_swallowed_win_ms}",
                                     if last_cb_age_ms == u64::MAX { -1i64 } else { last_cb_age_ms as i64 },
                                     raw_fg as usize,
                                 );
@@ -1376,6 +1456,7 @@ mod imp {
                                     now_ms.saturating_sub(last_cb_ms)
                                 };
                                 let raw_fg = GetForegroundWindow() as isize;
+                                let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
                                 let _ = tx.try_send(HookWorkerMsg::DiagRearm {
                                     reason_code,
                                     hook_active: !active_hook.is_null(),
@@ -1383,6 +1464,7 @@ mod imp {
                                     last_cb_age_ms,
                                     raw_fg,
                                     armed_count: ARMED_COUNT.load(Ordering::Acquire),
+                                    since_swallowed_win_ms,
                                 });
                             }
                             if active_hook.is_null() {
