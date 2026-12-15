@@ -11,11 +11,14 @@ import {
   capturePointerSafe,
   copyTextSafe,
   emitHostEvent,
+  flushPendingRollbackFeedback,
   getCurrentWindowLabel,
+  getOtaRollbackStatus,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent as listen,
   pasteTextSafe,
+  persistRollbackFeedbackTicketReceipt,
   remoteApi,
   triggerHapticSafe,
 } from "./api/remote";
@@ -104,6 +107,8 @@ import {
 } from "./utils/screenWallEngine";
 import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
 import { CrashReportDialog } from "./components/CrashReportDialog";
+import { PanelErrorBoundary } from "./components/ErrorBoundary";
+import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
@@ -267,8 +272,11 @@ import type {
   UiPreferencesView,
 } from "./types/remote";
 import {
+  dedupeBookmarks,
+  isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
   resolveStreamQualityWire,
+  supportsCaptureExcludedPrivacyBlackout,
 } from "./types/remote";
 import {
   computeClipboardContentSignature,
@@ -1174,6 +1182,17 @@ export default function App() {
 
   const [discovered, setDiscovered] = useState<DiscoveredPeer[]>([]);
   const [bookmarks, setBookmarks] = useState<SavedHostBookmark[]>([]);
+  const applyBookmarks = useCallback((next: SavedHostBookmark[]) => {
+    setBookmarks(dedupeBookmarks(next));
+  }, []);
+  const refreshSavedBookmarks = useCallback(async () => {
+    try {
+      const bms = await remoteApi.listSavedBookmarks();
+      setBookmarks(dedupeBookmarks(bms));
+    } catch {
+      // ignore bookmark load errors
+    }
+  }, []);
   const [hosts, setHosts] = useState<ConnectedHostView[]>([]);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
@@ -1480,6 +1499,9 @@ export default function App() {
   const [pendingCrashReport, setPendingCrashReport] = useState<LocalCrashPendingReport | null>(
     null
   );
+  const [autoRollbackNotice, setAutoRollbackNotice] = useState<
+    import("./types/remote").AutoRollbackNotice | null
+  >(null);
 
   useEffect(() => {
     if (isStandaloneSession || windowView.kind !== "main") return;
@@ -1488,6 +1510,21 @@ export default function App() {
       .getPendingCrashReport()
       .then((rep) => {
         if (rep) setPendingCrashReport(rep);
+      })
+      .catch(() => {});
+    void getOtaRollbackStatus()
+      .then((rb) => {
+        if (rb.autoRollbackNotice) {
+          setAutoRollbackNotice(rb.autoRollbackNotice);
+        }
+      })
+      .catch(() => {});
+    void flushPendingRollbackFeedback()
+      .then((resp) => {
+        if (resp?.feedback_id) {
+          persistRollbackFeedbackTicketReceipt(resp);
+          showToast(t("otaRollback.feedbackSubmittedToast", { id: resp.feedback_id }));
+        }
       })
       .catch(() => {});
     void listen<LocalCrashPendingReport>("kuku-crash-detected", (ev) => {
@@ -2494,10 +2531,12 @@ export default function App() {
           })
         );
         setBookmarks((prev) =>
-          prev.map((b) => {
-            const nextName = nameMap.get(b.host_id);
-            return nextName && nextName !== b.host_name ? { ...b, host_name: nextName } : b;
-          })
+          dedupeBookmarks(
+            prev.map((b) => {
+              const nextName = nameMap.get(b.host_id);
+              return nextName && nextName !== b.host_name ? { ...b, host_name: nextName } : b;
+            })
+          )
         );
         setRetainedStage((prev) => {
           if (!prev) return prev;
@@ -2525,7 +2564,7 @@ export default function App() {
           });
         })
         .catch(() => {});
-      void remoteApi.listSavedBookmarks().then(setBookmarks).catch(() => {});
+      void refreshSavedBookmarks();
     }).then((fn) => {
       unlistenConnectedHosts = fn;
     });
@@ -3341,7 +3380,12 @@ export default function App() {
         setActiveSection("stage");
       }
       try {
-        const view = await remoteApi.connectRemoteHost(cleanAddr, pin ?? null, true);
+        const view = cleanAddr.startsWith("peer:")
+          ? await remoteApi.connectPrivateCloudPeerId(
+              cleanAddr.slice(5).trim(),
+              pin ?? null
+            )
+          : await remoteApi.connectRemoteHost(cleanAddr, pin ?? null, true);
         if (mySeq !== connectSeqRef.current) {
           void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
           return;
@@ -3351,8 +3395,7 @@ export default function App() {
         setHasPendingReconnect(pendingReconnectRef.current.size > 0);
         setPendingStageConnect(null);
         await activateConnectedHost(view, undefined, "window");
-        const bms = await remoteApi.listSavedBookmarks();
-        setBookmarks(bms);
+        await refreshSavedBookmarks();
       } catch (err) {
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
@@ -3667,7 +3710,7 @@ export default function App() {
       .then((pass) => setRelaySyncPassphraseState(pass))
       .catch(() => {});
     void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
-    void remoteApi.listSavedBookmarks().then(setBookmarks).catch(() => {});
+    void refreshSavedBookmarks();
     void remoteApi.listBuiltinKeymapPresets().then(setPresets).catch(() => {});
     void handleScanLan();
 
@@ -4432,6 +4475,12 @@ export default function App() {
 
   const activeHostId = activeHost?.host_id ?? null;
   const activeHostConnected = activeHost?.connected ?? false;
+  const activeHostTransport = activeHost?.transport_kind ?? null;
+  const activeHostIsRelay = isRelayTransportKind(activeHostTransport);
+  const liveTransportKindRef = useRef<string | null>(activeHostTransport);
+  useEffect(() => {
+    liveTransportKindRef.current = activeHostTransport;
+  }, [activeHostId, activeHostTransport]);
   const activeTargetId = activeTarget?.id ?? null;
   const activeTargetStatus = activeTarget?.status ?? null;
   const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
@@ -4449,13 +4498,17 @@ export default function App() {
     ]
   );
   const lockHostOnExit = activeHostPrivacy.lockHostOnExit;
+  const activeSupportsPrivacyBlackout = supportsCaptureExcludedPrivacyBlackout(
+    activeTarget,
+    activeHost
+  );
 
   useEffect(() => {
     if (!activeHostId) {
       setBlackoutEnabled(false);
       return;
     }
-    if (!activeHostConnected) {
+    if (!activeHostConnected || !activeSupportsPrivacyBlackout) {
       blackoutActiveByHostRef.current[activeHostId] = false;
       delete blackoutAutoAppliedKeyRef.current[activeHostId];
       setBlackoutEnabled(false);
@@ -4490,6 +4543,7 @@ export default function App() {
   }, [
     activeHostId,
     activeHostConnected,
+    activeSupportsPrivacyBlackout,
     activeTargetId,
     activeTarget?.capabilities.node_kind,
     activeTargetNativeW,
@@ -4534,6 +4588,7 @@ export default function App() {
 
   const latestQualityWireOptionsRef = useRef<ResolveStreamQualityOptions>({
     forceNative1To1: forceNative1To1Stream,
+    isRelay: activeHostIsRelay,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
     targetWidthPx: activeTargetNativeW,
@@ -4542,6 +4597,7 @@ export default function App() {
   });
   latestQualityWireOptionsRef.current = {
     forceNative1To1: forceNative1To1Stream,
+    isRelay: activeHostIsRelay,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
     targetWidthPx: activeTargetNativeW,
@@ -5885,10 +5941,15 @@ export default function App() {
 
             if (nextTarget) {
               const qCfg = latestQualityConfigRef.current;
-              const reqFps = Math.max(
+              const isRelayReconnect = isRelayTransportKind(reconnectedView.transport_kind);
+              const rawFps = Math.max(
                 15,
                 qCfg.targetStreamFps || nextTarget.refresh_rate || 60
               );
+              const reqFps =
+                qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayReconnect)
+                  ? Math.min(rawFps, (reconnectedView.rtt_ms ?? 0) >= 150 ? 30 : 60)
+                  : rawFps;
               const isAndroidOrWin =
                 typeof navigator !== "undefined" &&
                 /(?:Android|Windows)/i.test(navigator.userAgent);
@@ -5916,6 +5977,7 @@ export default function App() {
                     qCfg.qualityPreset,
                     {
                       ...latestQualityWireOptionsRef.current,
+                      isRelay: isRelayReconnect,
                       targetWidthPx: nextTarget.resolution[0] || 0,
                       targetHeightPx: nextTarget.resolution[1] || 0,
                     }
@@ -8237,6 +8299,9 @@ export default function App() {
         latestQualityWireOptionsRef.current = {
           ...latestQualityWireOptionsRef.current,
           forceNative1To1: savedForce1To1,
+          isRelay: isRelayTransportKind(
+            liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+          ),
           minAutoShortPx: 0,
         };
         setQualityPreset(savedDisplayPrefs.qualityPreset);
@@ -8738,9 +8803,9 @@ export default function App() {
         qCfg.targetStreamFps || targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
       );
       const autoFpsActive = qCfg.userStreamFps == null;
-      const isRelayPath =
-        hostObj?.transport_kind === "official_relay" ||
-        hostObj?.transport_kind === "self_hosted_relay";
+      const isRelayPath = isRelayTransportKind(
+        liveTransportKindRef.current ?? hostObj?.transport_kind
+      );
       const reqFps =
         autoFpsActive && (isWebControllerRuntime() || isRelayPath)
           ? Math.min(rawDesiredFps, (hostObj?.rtt_ms ?? 0) >= 150 ? 30 : 60)
@@ -8757,10 +8822,6 @@ export default function App() {
         setStreamStale((prev) => (prev ? false : prev));
         h264Decoder?.resetForResubscribe();
       }
-      const { wirePreset: initWirePreset, maxHeightPx: initMaxHeightPx } =
-        resolveStreamQualityWire(qCfg.qualityPreset, latestQualityWireOptionsRef.current);
-      const initCustomBitrateKbps =
-        qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null;
       void remoteApi
         .subscribeRemoteStream(
           activeHostId,
@@ -8776,21 +8837,37 @@ export default function App() {
             armFirstFrameWatchdog(280);
           }
           const latestQ = latestQualityConfigRef.current;
+          const curHostObj = activeHostObjRef.current;
+          const isRelayLatest = isRelayTransportKind(
+            liveTransportKindRef.current ?? curHostObj?.transport_kind
+          );
+          const latestAutoFps = latestQ.userStreamFps == null;
+          const latestRawFps = Math.max(
+            15,
+            latestQ.targetStreamFps || targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
+          );
+          const latestReqFps =
+            latestAutoFps && (isWebControllerRuntime() || isRelayLatest)
+              ? Math.min(latestRawFps, (curHostObj?.rtt_ms ?? 0) >= 150 ? 30 : 60)
+              : latestRawFps;
           const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
             latestQ.qualityPreset,
-            latestQualityWireOptionsRef.current
+            {
+              ...latestQualityWireOptionsRef.current,
+              isRelay: isRelayLatest,
+            }
           );
           void remoteApi
             .setRemoteStreamQuality(
               activeHostId,
               targetIdToSub,
               wirePreset,
-              reqFps,
+              latestReqFps,
               maxHeightPx,
               latestQ.customBitrateMbps != null
                 ? Math.round(latestQ.customBitrateMbps * 1000)
                 : null,
-              latestQ.userStreamFps == null
+              latestAutoFps
             )
             .catch(() => {});
           if (isHotMonitorSwitch) {
@@ -8802,17 +8879,6 @@ export default function App() {
               .catch(() => {});
           }
         })
-        .catch(() => {});
-      void remoteApi
-        .setRemoteStreamQuality(
-          activeHostId,
-          targetIdToSub,
-          initWirePreset,
-          reqFps,
-          initMaxHeightPx,
-          initCustomBitrateKbps,
-          autoFpsActive
-        )
         .catch(() => {});
     };
 
@@ -9284,7 +9350,17 @@ export default function App() {
                   `mid-session stall auto-recovery streak=${midSessionStallStreak} pkts=${recentPacketsWithoutRender} input=${recentInputWithoutRender}`
                 );
                 const qCfg = latestQualityConfigRef.current;
-                const resubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+                const isRelayPath = isRelayTransportKind(
+                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+                );
+                const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+                const resubFps =
+                  qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayPath)
+                    ? Math.min(
+                        rawResubFps,
+                        (activeHostObjRef.current?.rtt_ms ?? 0) >= 150 ? 30 : 60
+                      )
+                    : rawResubFps;
                 subscribedHostInWindowRef.current = activeHostId;
                 activeStreamTargetIdInSessionRef.current = curTid;
                 lastSeqRef.current = 0;
@@ -9302,7 +9378,12 @@ export default function App() {
                     if (cancelled) return;
                     const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
                       qCfg.qualityPreset,
-                      latestQualityWireOptionsRef.current
+                      {
+                        ...latestQualityWireOptionsRef.current,
+                        isRelay: isRelayTransportKind(
+                          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+                        ),
+                      }
                     );
                     void remoteApi
                       .setRemoteStreamQuality(
@@ -9380,7 +9461,17 @@ export default function App() {
         lastMidSessionResubAt = nowResume;
         lastWakeKeyframeReqAt = nowResume;
         const qCfg = latestQualityConfigRef.current;
-        const resubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+        const isRelayPath = isRelayTransportKind(
+          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+        );
+        const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+        const resubFps =
+          qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayPath)
+            ? Math.min(
+                rawResubFps,
+                (activeHostObjRef.current?.rtt_ms ?? 0) >= 150 ? 30 : 60
+              )
+            : rawResubFps;
         subscribedHostInWindowRef.current = activeHostId;
         activeStreamTargetIdInSessionRef.current = curTid;
         lastSeqRef.current = 0;
@@ -9398,7 +9489,12 @@ export default function App() {
             if (cancelled) return;
             const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
               qCfg.qualityPreset,
-              latestQualityWireOptionsRef.current
+              {
+                ...latestQualityWireOptionsRef.current,
+                isRelay: isRelayTransportKind(
+                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+                ),
+              }
             );
             void remoteApi
               .setRemoteStreamQuality(
@@ -10986,14 +11082,10 @@ export default function App() {
     viewOnlyMode,
   ]);
 
-  const activeHostTransport = activeHost?.transport_kind ?? null;
   const activeHostAddr = activeHost?.addr ?? "";
   const activeHostLan = activeHost?.is_lan;
   const activeDirectNetwork = activeHost?.direct_network;
-  const liveTransportKindRef = useRef<string | null>(activeHostTransport);
-  useEffect(() => {
-    liveTransportKindRef.current = activeHostTransport;
-  }, [activeHostId, activeHostTransport]);
+  const activeEffectiveEncryptionMode = activeHost?.effective_encryption_mode;
 
   useEffect(() => {
     if (
@@ -11580,7 +11672,9 @@ export default function App() {
             (meta.transport_kind && meta.transport_kind !== activeHostTransport) ||
             (meta.addr && activeHostAddr && meta.addr !== activeHostAddr) ||
             (typeof meta.is_lan === "boolean" && meta.is_lan !== activeHostLan) ||
-            (meta.direct_network !== undefined && meta.direct_network !== activeDirectNetwork)
+            (meta.direct_network !== undefined && meta.direct_network !== activeDirectNetwork) ||
+            (meta.effective_encryption_mode !== undefined &&
+              meta.effective_encryption_mode !== activeEffectiveEncryptionMode)
           ) {
             void refreshHosts();
           }
@@ -11696,6 +11790,7 @@ export default function App() {
     activeHostAddr,
     activeHostLan,
     activeDirectNetwork,
+    activeEffectiveEncryptionMode,
     autoClipboard,
     refreshHosts,
     showToast,
@@ -11713,6 +11808,7 @@ export default function App() {
     activeHostId: string | null;
     activeTargetId: string | null;
     activeHostConnected: boolean;
+    activeHostIsRelay: boolean;
     qualityPreset: StreamQualityPreset;
     customBitrateMbps: number | null;
     targetStreamFps: number | null;
@@ -11728,6 +11824,7 @@ export default function App() {
       activeHostId,
       activeTargetId,
       activeHostConnected,
+      activeHostIsRelay,
       qualityPreset,
       customBitrateMbps,
       targetStreamFps,
@@ -11755,6 +11852,7 @@ export default function App() {
       prevTrigger.activeHostId === nextTrigger.activeHostId &&
       prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
       prevTrigger.activeHostConnected === nextTrigger.activeHostConnected &&
+      prevTrigger.activeHostIsRelay === nextTrigger.activeHostIsRelay &&
       prevTrigger.qualityPreset === nextTrigger.qualityPreset &&
       prevTrigger.customBitrateMbps === nextTrigger.customBitrateMbps &&
       prevTrigger.targetStreamFps === nextTrigger.targetStreamFps &&
@@ -11766,9 +11864,15 @@ export default function App() {
     if (onlyMinAutoChanged && Date.now() - lastDisplayResAppliedAtRef.current < 3000) {
       return;
     }
-    const reqFps = Math.max(15, targetStreamFps || 60);
+    const rawFps = Math.max(15, targetStreamFps || 60);
+    const isDynamicFps = userStreamFps == null;
+    const reqFps =
+      isDynamicFps && (isWebControllerRuntime() || activeHostIsRelay)
+        ? Math.min(rawFps, 60)
+        : rawFps;
     const { wirePreset, maxHeightPx } = resolveStreamQualityWire("auto", {
       forceNative1To1: forceNative1To1Stream,
+      isRelay: activeHostIsRelay,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
       viewerPhysicalLongPx: viewerPhysScreen.longPx,
       targetWidthPx: latestQualityWireOptionsRef.current.targetWidthPx,
@@ -11783,10 +11887,10 @@ export default function App() {
         reqFps,
         maxHeightPx,
         null,
-        userStreamFps == null
+        isDynamicFps
       )
       .then(() => {
-        if (forceNative1To1Stream) {
+        if (forceNative1To1Stream && !activeHostIsRelay) {
           void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
         }
       })
@@ -11796,6 +11900,7 @@ export default function App() {
     activeHostId,
     activeTargetId,
     activeHostConnected,
+    activeHostIsRelay,
     qualityPreset,
     customBitrateMbps,
     targetStreamFps,
@@ -12231,13 +12336,20 @@ export default function App() {
       const nextUserFps = nextFps === undefined ? userStreamFps : nextFps;
       const isDynamicFps = nextUserFps == null || nextUserFps <= 0;
       const autoCeilingFps = Math.min(144, Math.max(60, activeTargetRefresh));
-      const fpsVal = isDynamicFps ? autoCeilingFps : nextUserFps;
+      const isRelayPath = isRelayTransportKind(
+        liveTransportKindRef.current ?? activeHost?.transport_kind
+      );
+      const rawFpsVal = isDynamicFps ? autoCeilingFps : nextUserFps;
+      const fpsVal =
+        isDynamicFps && (isWebControllerRuntime() || isRelayPath)
+          ? Math.min(rawFpsVal, 60)
+          : rawFpsVal;
       const resolvedUserFps = nextFps === undefined ? userStreamFps : isDynamicFps ? null : nextFps;
       latestQualityConfigRef.current = {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
         userStreamFps: resolvedUserFps,
-        targetStreamFps: fpsVal,
+        targetStreamFps: rawFpsVal,
       };
       setQualityPreset(preset);
       setCustomBitrateMbps(customMbps);
@@ -12250,10 +12362,10 @@ export default function App() {
         userStreamFps: resolvedUserFps,
       });
       if (!activeHost || !activeTarget) return;
-      const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
-        preset,
-        latestQualityWireOptionsRef.current
-      );
+      const { wirePreset, maxHeightPx } = resolveStreamQualityWire(preset, {
+        ...latestQualityWireOptionsRef.current,
+        isRelay: isRelayPath,
+      });
       void remoteApi
         .setRemoteStreamQuality(
           activeHost.host_id,
@@ -12883,8 +12995,7 @@ export default function App() {
           setPinPromptError(null);
           setPinPromptSubmitting(false);
           await activateConnectedHost(view, tile.item.targetId, "wall");
-          const bms = await remoteApi.listSavedBookmarks();
-          setBookmarks(bms);
+          await refreshSavedBookmarks();
         } catch (err) {
           const fb = parseFallbackConsentError(err);
           if (fb && !allowFallback) {
@@ -12974,9 +13085,13 @@ export default function App() {
   const disconnectHostCleanly = useCallback(
     async (hostId: string): Promise<void> => {
       const hostObj = hosts.find((h) => h.host_id === hostId);
-      const tid = hostObj?.targets[0]?.id ?? "display-0";
+      const primaryTarget = hostObj?.targets[0];
+      const tid = primaryTarget?.id ?? "display-0";
+      const isAndroidTarget =
+        primaryTarget?.capabilities.node_kind === "android_device" ||
+        (hostObj?.host_platform ?? "").toLowerCase().includes("android");
       const hostPrivacy = resolveHostPrivacyPreferences(hostId, stageShortcutPrefsRef.current);
-      if (hostPrivacy.lockHostOnExit) {
+      if (hostPrivacy.lockHostOnExit && !isAndroidTarget) {
         void remoteApi.sendRemoteKeyCombo(hostId, tid, "lock_screen").catch(() => {});
       }
       if (restoreSoundOnExit && hostMuted) {
@@ -13150,11 +13265,17 @@ export default function App() {
             (w) => w.windowLabel !== myLabel && w.tabs.some((tb) => tb.hostId === entry.hostId)
           );
         if (!openElsewhere && entry.hostId === selectedHostIdRef.current) {
+          const entryHost = hosts.find((h) => h.host_id === entry.hostId);
+          const entryTarget =
+            entryHost?.targets.find((tg) => tg.id === entry.targetId) ?? entryHost?.targets[0];
+          const isAndroidTarget =
+            entryTarget?.capabilities.node_kind === "android_device" ||
+            (entryHost?.host_platform ?? "").toLowerCase().includes("android");
           const hostPrivacy = resolveHostPrivacyPreferences(
             entry.hostId,
             stageShortcutPrefsRef.current
           );
-          if (hostPrivacy.lockHostOnExit) {
+          if (hostPrivacy.lockHostOnExit && !isAndroidTarget) {
             void remoteApi
               .sendRemoteKeyCombo(entry.hostId, entry.targetId, "lock_screen")
               .catch(() => {});
@@ -13199,6 +13320,7 @@ export default function App() {
       disconnectHostCleanly,
       flushInputForTabSwitch,
       hostMuted,
+      hosts,
       lockHostOnExit,
       refreshHosts,
       restoreSoundOnExit,
@@ -14606,30 +14728,34 @@ export default function App() {
       }}
       restoreSoundOnExit={restoreSoundOnExit}
       onToggleRestoreSoundOnExit={() => setRestoreSoundOnExit((v) => !v)}
-      blackoutEnabled={blackoutEnabled}
-      onToggleBlackout={() => {
-        if (!activeHost || !activeTarget) return;
-        const next = !blackoutEnabled;
-        saveHostPrivacyPreference(activeHost.host_id, { blackoutEnabled: next });
-        setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
-        blackoutActiveByHostRef.current[activeHost.host_id] = next;
-        blackoutAutoAppliedKeyRef.current[activeHost.host_id] = `${activeHost.host_id}:${activeTarget.id}`;
-        if (next) {
-          blackoutCursorUncloakedRef.current = false;
-          setBlackoutCursorUncloaked(false);
-        }
-        setBlackoutEnabled(next);
-        void remoteApi
-          .controlRemoteTarget(activeHost.host_id, activeTarget.id, next ? "blackout_on" : "blackout_off")
-          .then(refreshHosts)
-          .catch((e) => {
-            blackoutActiveByHostRef.current[activeHost.host_id] = !next;
-            if (selectedHostIdRef.current === activeHost.host_id) {
-              setBlackoutEnabled(!next);
+      blackoutEnabled={activeSupportsPrivacyBlackout ? blackoutEnabled : false}
+      onToggleBlackout={
+        activeSupportsPrivacyBlackout
+          ? () => {
+              if (!activeHost || !activeTarget) return;
+              const next = !blackoutEnabled;
+              saveHostPrivacyPreference(activeHost.host_id, { blackoutEnabled: next });
+              setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
+              blackoutActiveByHostRef.current[activeHost.host_id] = next;
+              blackoutAutoAppliedKeyRef.current[activeHost.host_id] = `${activeHost.host_id}:${activeTarget.id}`;
+              if (next) {
+                blackoutCursorUncloakedRef.current = false;
+                setBlackoutCursorUncloaked(false);
+              }
+              setBlackoutEnabled(next);
+              void remoteApi
+                .controlRemoteTarget(activeHost.host_id, activeTarget.id, next ? "blackout_on" : "blackout_off")
+                .then(refreshHosts)
+                .catch((e) => {
+                  blackoutActiveByHostRef.current[activeHost.host_id] = !next;
+                  if (selectedHostIdRef.current === activeHost.host_id) {
+                    setBlackoutEnabled(!next);
+                  }
+                  showToast(String(e));
+                });
             }
-            showToast(String(e));
-          });
-      }}
+          : undefined
+      }
       lockHostOnExit={lockHostOnExit}
       onToggleLockHostOnExit={() => {
         if (!activeHost) return;
@@ -15675,6 +15801,7 @@ export default function App() {
               }
               const view = await remoteApi.connectPrivateCloudPeerId(targetPeer, pinVal);
               void activateConnectedHost(view, undefined, "window");
+              void refreshSavedBookmarks();
             } catch (e) {
               if (isPinAuthError(e)) {
                 setPinPromptInput("");
@@ -15733,7 +15860,10 @@ export default function App() {
             setConnecting(true);
             void remoteApi
               .connectSelfHostedRoom(wsUrl, roomVal, tok, pinVal)
-              .then((view) => activateConnectedHost(view, undefined, "window"))
+              .then((view) => {
+                void refreshSavedBookmarks();
+                return activateConnectedHost(view, undefined, "window");
+              })
               .catch((e) => {
                 if (isPinAuthError(e)) {
                   setPinPromptInput("");
@@ -16206,7 +16336,10 @@ export default function App() {
             setConnecting(true);
             void remoteApi
               .connectPrivateCloudPeerId(digitsOnly, pinVal ?? null)
-              .then((view) => activateConnectedHost(view, undefined, "window"))
+              .then((view) => {
+                void refreshSavedBookmarks();
+                return activateConnectedHost(view, undefined, "window");
+              })
               .catch((e) => showToast(localizeRemoteError(e, t)))
               .finally(() => setConnecting(false));
             return;
@@ -16270,19 +16403,21 @@ export default function App() {
         />
       )}
 
-      <AboutAndFeedbackModal
-        open={aboutModalOpen}
-        initialTab={aboutInitialTab}
-        initialCategory={aboutInitialCategory}
-        onClose={() => setAboutModalOpen(false)}
-        t={t}
-        language={language}
-        flavorInfo={flavorInfo}
-        accountEmail={account?.email}
-        isSignedIn={Boolean(account?.signed_in)}
-        onShowToast={showToast}
-        hasActiveRemoteSession={hosts.some((h) => h.connected)}
-      />
+      <PanelErrorBoundary onReset={() => setAboutModalOpen(false)}>
+        <AboutAndFeedbackModal
+          open={aboutModalOpen}
+          initialTab={aboutInitialTab}
+          initialCategory={aboutInitialCategory}
+          onClose={() => setAboutModalOpen(false)}
+          t={t}
+          language={language}
+          flavorInfo={flavorInfo}
+          accountEmail={account?.email}
+          isSignedIn={Boolean(account?.signed_in)}
+          onShowToast={showToast}
+          hasActiveRemoteSession={hosts.some((h) => h.connected)}
+        />
+      </PanelErrorBoundary>
 
       <AppLockSetupModal
         open={appLockSetupOpen}
@@ -16542,7 +16677,7 @@ export default function App() {
           void remoteApi
             .resetHostTrust(cur.hostId)
             .then(async () => {
-              setBookmarks(await remoteApi.listSavedBookmarks());
+              await refreshSavedBookmarks();
               setHostKeyChangedPrompt(null);
               showToast(t("errors.hostKeyRetrustedToast"));
             })
@@ -17170,6 +17305,7 @@ export default function App() {
         .then((view) => {
           if (mySeq !== connectSeqRef.current) return;
           setPendingStageConnect(null);
+          void refreshSavedBookmarks();
           return activateConnectedHost(view, undefined, "window");
         })
         .catch((e) => {
@@ -17185,7 +17321,10 @@ export default function App() {
               retryWithPin: (nextPin) => {
                 void remoteApi
                   .connectPrivateCloudPeerId(digitsOnly, nextPin)
-                  .then((v) => activateConnectedHost(v, undefined, "window"))
+                  .then((v) => {
+                    void refreshSavedBookmarks();
+                    return activateConnectedHost(v, undefined, "window");
+                  })
                   .catch((err) => showToast(localizeRemoteError(err, t)));
               },
             });
@@ -17632,7 +17771,7 @@ export default function App() {
             void remoteApi
               .removeSavedBookmark(hostId, addr)
               .then((next) => {
-                setBookmarks(next);
+                applyBookmarks(next);
                 showToast(t("hosts.deviceRemovedToast", { name: label }));
               })
               .catch((e) => showToast(String(e)));
@@ -17851,6 +17990,9 @@ export default function App() {
               void requiresPin;
               void handleConnect(addr, savedPin || pinInput.trim() || null, label);
             }}
+            onConnectPeerId={(peerCode, savedPin) => {
+              triggerConnectAssistInput(peerCode, savedPin || pinInput.trim() || "");
+            }}
             onPromptPasswordConnect={({ label, meshNode, addr }) => {
               setPinPromptInput("");
               if (meshNode) {
@@ -17900,7 +18042,7 @@ export default function App() {
               void remoteApi
                 .removeSavedBookmark(hostId, addr)
                 .then((next) => {
-                  setBookmarks(next);
+                  applyBookmarks(next);
                   showToast(t("hosts.deviceRemovedToast", { name: label }));
                 })
                 .catch((e) => showToast(String(e)));
@@ -18085,6 +18227,14 @@ export default function App() {
       </div>
 
       {sharedModals}
+      {autoRollbackNotice && (
+        <AutoRollbackRecoveryDialog
+          notice={autoRollbackNotice}
+          onResolved={() => setAutoRollbackNotice(null)}
+          onShowToast={showToast}
+          t={t}
+        />
+      )}
       {pendingCrashReport && (
         <CrashReportDialog
           t={t}
