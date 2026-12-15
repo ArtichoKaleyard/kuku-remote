@@ -1,3 +1,4 @@
+import { touchMetrics, type GestureFeedback } from "../utils/mobileMouseGestures";
 import { panelNavigation } from "./stagePanelKeys";
 import { ArrowLeft, Check, Circle, Loader2, X } from "lucide-react";
 import { Card } from "@/components/ui/card";
@@ -157,6 +158,7 @@ interface RemoteStageViewProps {
   stageBoxRef?: RefObject<HTMLDivElement | null>;
   stageWrapRef?: RefObject<HTMLDivElement | null>;
   stageTransformDomRef?: RefObject<HTMLDivElement | null>;
+  mouseFeedback?: GestureFeedback;
   onCanvasPointer: (
     phase: "down" | "move" | "up",
     e: ReactPointerEvent<HTMLElement>
@@ -358,7 +360,7 @@ interface RemoteStageViewProps {
   onPasteLocalBundleToRemote?: () => void;
 }
 
-const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
+const GUIDE_SEEN_KEY = "kuku-remote-guide-v3-seen";
 const MOUSE_BTN_POS_KEY = "kuku.remote.mouseBtnPos.v1";
 const SHOW_HUD_STATS_KEY = "kuku.remote.showHudStats.v1";
 
@@ -679,6 +681,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageWrapRef,
     stageTransformDomRef,
     onCanvasPointer,
+    mouseFeedback,
     onCanvasWheel,
     onFloatingMouseButton,
     onFloatingWheelDelta,
@@ -1308,32 +1311,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     loadSavedMouseBtnLayout()
   );
   const [draggingMouseBtn, setDraggingMouseBtn] = useState<"left" | "right" | null>(null);
-  const mouseBtnGestureRef = useRef<{
-    which: "left" | "right" | null;
-    pointerId: number;
-    downAt: number;
-    startClientX: number;
-    startClientY: number;
-    startXPct: number;
-    startYPct: number;
-    repositioning: boolean;
-  }>({
-    which: null,
-    pointerId: -1,
-    downAt: 0,
-    startClientX: 0,
-    startClientY: 0,
-    startXPct: 0,
-    startYPct: 0,
-    repositioning: false,
-  });
+  const buttonContacts = useRef(new Map<number, {
+    pointerId: number; downAt: number; startClientX: number; startClientY: number;
+    startXPct: number; startYPct: number; repositioning: boolean; controlHold: number; slop: number;
+  }>());
+  const middleContact = useRef<number | null>(null);
   const floatingLayerRef = useRef<HTMLDivElement | null>(null);
   const [wheelThumbOffsetPx, setWheelThumbOffsetPx] = useState(0);
-  const wheelDragRef = useRef<{ active: boolean; lastY: number; startY: number }>({
-    active: false,
-    lastY: 0,
-    startY: 0,
+  const wheelDragRef = useRef<{ id: number | null; lastY: number; startY: number }>({
+    id: null, lastY: 0, startY: 0,
   });
+  const floatingMouseCallback = useRef(onFloatingMouseButton);
+  floatingMouseCallback.current = onFloatingMouseButton;
+  useLayoutEffect(() => {
+    const oldCallback = floatingMouseCallback.current;
+    const resetButtons = () => {
+      for (const [mask, contact] of buttonContacts.current) {
+        if (!contact.repositioning) oldCallback?.(mask, false);
+      }
+      if (middleContact.current !== null) oldCallback?.(4, false);
+      buttonContacts.current.clear();
+      middleContact.current = null;
+      wheelDragRef.current.id = null;
+      setLeftBtnHeld(false);
+      setRightBtnHeld(false);
+      setMidBtnHeld(false);
+      setDraggingMouseBtn(null);
+      setWheelThumbOffsetPx(0);
+    };
+    const onHidden = () => { if (document.hidden) resetButtons(); };
+    window.addEventListener("blur", resetButtons);
+    window.addEventListener("pagehide", resetButtons);
+    window.addEventListener("kuku-system-pip", resetButtons);
+    document.addEventListener("visibilitychange", onHidden);
+    return () => {
+      window.removeEventListener("blur", resetButtons);
+      window.removeEventListener("pagehide", resetButtons);
+      window.removeEventListener("kuku-system-pip", resetButtons);
+      document.removeEventListener("visibilitychange", onHidden);
+      resetButtons();
+    };
+  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id, activeTarget?.status,
+    desktopTouchMode, floatingMouseVisible, streamReconnectNonce, hasFirstFrame,
+    mobileKeyboardOpen, viewOnlyMode, cssRotated90]);
 
   useEffect(() => {
     let settleRaf = 0;
@@ -2605,12 +2625,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     effFitH,
   ]);
 
+  const revealedKeyboardRef = useRef("");
   // Automatically reveal the active cursor / tapped text input box in the clear strip above the
   // landscape soft keyboard when the IME opens or resizes, and restore 1x pan when it closes.
   useEffect(() => {
     if (!isMobile || !isDesktopTarget || !onApplyMobileViewportPan) return;
     const curVp = viewportLiveRef?.current ?? localViewportFallbackRef.current;
     if (useLandscapeOverlayIme && normalizedBottomObstaclePx > 12) {
+      // Only reposition on actual IME geometry changes. Otherwise a HUD re-render
+      // while holding a drag would pull the view back to the last click.
+      const geometry = [activeHost?.host_id, activeTarget?.id, desktopTouchMode, effFitW, effFitH,
+        effMobileWrapW, effMobileWrapH, normalizedBottomObstaclePx, normalizedRightObstaclePx].join("/");
+      if (revealedKeyboardRef.current === geometry) return;
+      revealedKeyboardRef.current = geometry;
       wasMobileKeyboardOccludingRef.current = true;
       const liveVc = virtualCursorLiveRef?.current ?? virtualCursor;
       const focusNorm =
@@ -2640,6 +2667,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
       return;
     }
+    revealedKeyboardRef.current = "";
     if (!isMobileKeyboardOccluding && wasMobileKeyboardOccludingRef.current) {
       wasMobileKeyboardOccludingRef.current = false;
       if (curVp.zoom <= 1.005) {
@@ -2676,6 +2704,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     effMobileWrapW,
     effMobileWrapH,
     desktopTouchMode,
+    activeHost?.host_id,
+    activeTarget?.id,
     virtualCursor,
     virtualCursorLiveRef,
     lastDesktopFocusNormRef,
@@ -3582,6 +3612,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   if (handPanActive) return;
                   onCanvasPointer("up", e);
                 }}
+                onLostPointerCapture={(e) => {
+                  if (isDesktopTarget && e.pointerType === "touch" && e.target === e.currentTarget) {
+                    onCanvasPointer("up", e);
+                  }
+                }}
                 onWheel={(e) => onCanvasWheel?.(e)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -4378,6 +4413,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   onRightClickModeHold &&
                   onModifierHold && (
                     <LandscapeEdgeTriggers
+                      key={JSON.stringify([activeHost.host_id, activeTarget.id, cssRotDeg, desktopTouchMode, streamReconnectNonce])}
                       t={t}
                       visible={true}
                       isMacTarget={isMacTarget}
@@ -5361,23 +5397,34 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   />
                 )}
 
-                {/* KuKu-Remote Screen-Touch Virtual Mouse (Fig. 2–8: Silent FAB -> Split-Wing Mouse -> 4-Way Wheel Cross) */}
+                {isMobile && isDesktopTarget && hasFirstFrame && !isStopped && !viewOnlyMode &&
+                  (mouseFeedback || rightClickModeHeld) && (
+                    <div className="kr-mouse-status" role="status">
+                      {t(mouseFeedback === "drag" ? "kuku.mouseDragging" :
+                        mouseFeedback === "scroll" ? "kuku.mouseScrolling" : "kuku.edgeRightClick")}
+                    </div>
+                  )}
+
+                {/* Floating mouse for direct touch */}
                 {isMobile &&
                   isDesktopTarget &&
                   hasFirstFrame &&
+                  activeHost.connected &&
                   !isStopped &&
                   !viewOnlyMode &&
                   desktopTouchMode === "touch" &&
                   touchVirtualMouseEnabled &&
+                  (!effectiveObstaclePx || effMobileWrapH - effectiveObstaclePx >= 132) &&
                   stageWrapRef &&
                   stageBoxRef && (
                     <TouchVirtualMouseOverlay
+                      key={JSON.stringify([activeHost.host_id, activeTarget.id, cssRotDeg, streamReconnectNonce])}
                       t={t}
                       visible={true}
                       isLandscapeStage={isLandscapeStage}
                       cssRotated90={cssRotated90}
                       pointerSpeed={pointerSpeed}
-                      bottomObstaclePx={useLandscapeOverlayIme ? effectiveObstaclePx : 0}
+                      bottomObstaclePx={effectiveObstaclePx}
                       stageWrapRef={stageWrapRef}
                       stageBoxRef={stageBoxRef}
                       viewportLiveRef={viewportLiveRef ?? localViewportFallbackRef}
@@ -5396,6 +5443,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 {isMobile &&
                   isDesktopTarget &&
                   hasFirstFrame &&
+                  activeHost.connected &&
                   !isStopped &&
                   !viewOnlyMode &&
                   desktopTouchMode === "trackpad" &&
@@ -5403,6 +5451,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   !mobileKeyboardOpen && (() => {
                     const orientKey = isLandscapeStage ? "landscape" : "portrait";
                     const curPos = mouseBtnLayout[orientKey];
+                    const endMiddle = (e: ReactPointerEvent<HTMLButtonElement>) => {
+                      e.stopPropagation();
+                      if (middleContact.current !== e.pointerId) return;
+                      middleContact.current = null;
+                      setMidBtnHeld(false);
+                      onFloatingMouseButton?.(4, false);
+                    };
+                    const endWheel = (e: ReactPointerEvent<HTMLDivElement>) => {
+                      e.stopPropagation();
+                      if (wheelDragRef.current.id !== e.pointerId) return;
+                      wheelDragRef.current.id = null;
+                      setWheelThumbOffsetPx(0);
+                    };
 
                     const handleMouseBtnDown = (
                       which: "left" | "right",
@@ -5411,9 +5472,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     ) => {
                       e.stopPropagation();
                       capturePointerSafe(e.currentTarget, e.pointerId);
+                      if (buttonContacts.current.has(mask)) return;
                       const pt = curPos[which];
-                      mouseBtnGestureRef.current = {
-                        which,
+                      buttonContacts.current.set(mask, {
+                        ...touchMetrics(),
                         pointerId: e.pointerId,
                         downAt: performance.now(),
                         startClientX: e.clientX,
@@ -5421,7 +5483,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         startXPct: pt.xPct,
                         startYPct: pt.yPct,
                         repositioning: false,
-                      };
+                      });
                       if (which === "left") setLeftBtnHeld(true);
                       else setRightBtnHeld(true);
                       navigator.vibrate?.(8);
@@ -5434,15 +5496,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       e: ReactPointerEvent<HTMLButtonElement>
                     ) => {
                       e.stopPropagation();
-                      const g = mouseBtnGestureRef.current;
-                      if (g.which !== which || g.pointerId !== e.pointerId) return;
+                      const g = buttonContacts.current.get(mask);
+                      if (!g || g.pointerId !== e.pointerId) return;
                       const rawDx = e.clientX - g.startClientX;
                       const rawDy = e.clientY - g.startClientY;
                       const dist = Math.hypot(rawDx, rawDy);
                       if (!g.repositioning) {
-                        // Hold >= 260ms + drag the button > 10px enters free reposition mode!
-                        // Holding still keeps normal mouse-button-down for trackpad window drag.
-                        if (performance.now() - g.downAt >= 260 && dist >= 10) {
+                        // Staying down holds the remote button. Moving after the
+                        // system long-press threshold starts local repositioning.
+                        if (performance.now() - g.downAt >= g.controlHold && dist > g.slop) {
                           g.repositioning = true;
                           setDraggingMouseBtn(which);
                           if (which === "left") setLeftBtnHeld(false);
@@ -5490,12 +5552,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       e: ReactPointerEvent<HTMLButtonElement>
                     ) => {
                       e.stopPropagation();
-                      const g = mouseBtnGestureRef.current;
-                      const wasRepositioning = g.which === which && g.repositioning;
-                      if (g.which === which) {
-                        g.which = null;
-                        g.repositioning = false;
-                      }
+                      const g = buttonContacts.current.get(mask);
+                      if (!g || g.pointerId !== e.pointerId) return;
+                      const wasRepositioning = g.repositioning;
+                      buttonContacts.current.delete(mask);
                       setDraggingMouseBtn(null);
                       if (which === "left") setLeftBtnHeld(false);
                       else setRightBtnHeld(false);
@@ -5527,23 +5587,18 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             type="button"
                             aria-label={t("desk.mouseMiddle")}
                             className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${midBtnHeld ? "pressed" : ""}`}
-                            style={{ width: 42, height: 42, background: "rgba(24, 26, 34, 0.36)" }}
+                            style={{ width: 48, height: 48, background: "rgba(24, 26, 34, 0.36)" }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
                               capturePointerSafe(e.currentTarget, e.pointerId);
+                              if (middleContact.current !== null) return;
+                              middleContact.current = e.pointerId;
                               setMidBtnHeld(true);
                               onFloatingMouseButton?.(0x04, true);
                             }}
-                            onPointerUp={(e) => {
-                              e.stopPropagation();
-                              setMidBtnHeld(false);
-                              onFloatingMouseButton?.(0x04, false);
-                            }}
-                            onPointerCancel={(e) => {
-                              e.stopPropagation();
-                              setMidBtnHeld(false);
-                              onFloatingMouseButton?.(0x04, false);
-                            }}
+                            onPointerUp={endMiddle}
+                            onPointerCancel={endMiddle}
+                            onLostPointerCapture={endMiddle}
                           >
                             <KukuMouseIcon highlight="middle" />
                           </Button>
@@ -5564,41 +5619,30 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                   ? e.clientX
                                   : e.clientY;
                               wheelDragRef.current = {
-                                active: true,
+                                id: e.pointerId,
                                 lastY: coord,
                                 startY: coord,
                               };
                             }}
                             onPointerMove={(e) => {
                               e.stopPropagation();
-                              if (!wheelDragRef.current.active) return;
+                              if (wheelDragRef.current.id !== e.pointerId) return;
                               const coord =
                                 cssRotDeg === 90
                                   ? -e.clientX
                                   : cssRotDeg === -90
                                   ? e.clientX
                                   : e.clientY;
-                              const dy = coord - wheelDragRef.current.lastY;
-                              wheelDragRef.current.lastY = coord;
-                              const offset = Math.max(
-                                -28,
-                                Math.min(28, coord - wheelDragRef.current.startY)
-                              );
-                              setWheelThumbOffsetPx(offset);
-                              if (Math.abs(dy) >= 0.5) {
-                                onFloatingWheelDelta?.(-dy * 2.4);
+                              const dy = (coord - wheelDragRef.current.lastY) * (window.devicePixelRatio || 1);
+                              setWheelThumbOffsetPx(Math.max(-28, Math.min(28, coord - wheelDragRef.current.startY)));
+                              if (Math.abs(dy) >= 5) {
+                                wheelDragRef.current.lastY = coord;
+                                onFloatingWheelDelta?.(-Math.round(Math.trunc(dy) * 2.2));
                               }
                             }}
-                            onPointerUp={(e) => {
-                              e.stopPropagation();
-                              wheelDragRef.current.active = false;
-                              setWheelThumbOffsetPx(0);
-                            }}
-                            onPointerCancel={(e) => {
-                              e.stopPropagation();
-                              wheelDragRef.current.active = false;
-                              setWheelThumbOffsetPx(0);
-                            }}
+                            onPointerUp={endWheel}
+                            onPointerCancel={endWheel}
+                            onLostPointerCapture={endWheel}
                           >
                             <div
                               className="kr-kuku-wheel-thumb"
@@ -5644,6 +5688,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onPointerMove={(e) => handleMouseBtnMove("left", 0x01, e)}
                           onPointerUp={(e) => handleMouseBtnUp("left", 0x01, e)}
                           onPointerCancel={(e) => handleMouseBtnUp("left", 0x01, e)}
+                          onLostPointerCapture={(e) => handleMouseBtnUp("left", 0x01, e)}
                         >
                           <KukuMouseIcon highlight="left" />
                         </Button>
@@ -5670,6 +5715,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           onPointerMove={(e) => handleMouseBtnMove("right", 0x02, e)}
                           onPointerUp={(e) => handleMouseBtnUp("right", 0x02, e)}
                           onPointerCancel={(e) => handleMouseBtnUp("right", 0x02, e)}
+                          onLostPointerCapture={(e) => handleMouseBtnUp("right", 0x02, e)}
                         >
                           <KukuMouseIcon highlight="right" />
                         </Button>
