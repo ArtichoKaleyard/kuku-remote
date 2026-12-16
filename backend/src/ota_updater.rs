@@ -4771,7 +4771,7 @@ mod tests {
         assert!(!is_hot_ui_version_blacklisted(&dir, ""));
 
         let root = dir.join("hot_ui");
-        let st = HotUiPersistedState {
+        let mut st = HotUiPersistedState {
             active_version: Some("0.1.9.123".into()),
             previous_good_version: None,
             pending_boot_attempts: 1,
@@ -4781,8 +4781,17 @@ mod tests {
         save_hot_ui_state(&root, &st).unwrap();
         assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
 
-        // Report boot failure -> blacklists `0.1.9.123` in state.json
-        report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+        if split_ota_enabled() {
+            // Official non-Lite builds: report boot failure blacklists `0.1.9.123` in state.json
+            report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+        } else {
+            // Community / Lite builds: `report_hot_ui_boot_failure_inner` is intentionally a no-op;
+            // verify `is_hot_ui_version_blacklisted` still detects persisted `state.json` blacklist entries.
+            report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+            assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+            st.blacklisted_versions.push("0.1.9.123".into());
+            save_hot_ui_state(&root, &st).unwrap();
+        }
         assert!(is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
         assert!(is_hot_ui_version_blacklisted(&dir, "v0.1.9.123"));
         assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.124"));
