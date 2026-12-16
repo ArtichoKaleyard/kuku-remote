@@ -39,6 +39,19 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static GLOBAL_BACKEND_RT_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static FALLBACK_BACKEND_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether explicit clipboard file-URL synchronization is enabled (default `false` so
+/// macOS never triggers Desktop/Documents/Downloads TCC prompts unless the user opts in).
+pub fn is_clipboard_file_sync_enabled() -> bool {
+    CLIPBOARD_FILE_SYNC_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the process-wide opt-in toggle for clipboard file-URL synchronization.
+pub fn set_clipboard_file_sync_enabled(enabled: bool) {
+    CLIPBOARD_FILE_SYNC_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Registers the host application's Tokio runtime handle (Tauri async runtime or `cpui` runtime)
 /// so synchronous or main-thread callbacks in `kuku-remote-backend` can spawn async tasks safely.
@@ -395,6 +408,8 @@ pub struct AgentHostStatusView {
     pub wol_verified_os_ready: bool,
     #[serde(default)]
     pub require_piv_hardware_controller: bool,
+    #[serde(default)]
+    pub agent_only_mode_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2382,6 +2397,8 @@ pub struct UiPreferencesView {
     pub lite_hide_to_tray: bool,
     #[serde(default)]
     pub hide_dock_when_in_tray: bool,
+    #[serde(default)]
+    pub clipboard_file_sync_enabled: bool,
 }
 
 impl Default for UiPreferencesView {
@@ -2408,6 +2425,7 @@ impl Default for UiPreferencesView {
             host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
             lite_hide_to_tray: false,
             hide_dock_when_in_tray: false,
+            clipboard_file_sync_enabled: false,
         }
     }
 }
@@ -2435,6 +2453,7 @@ pub struct UiPreferencesPatch<'a> {
     pub host_min_direct_encryption_mode: Option<&'a str>,
     pub lite_hide_to_tray: Option<bool>,
     pub hide_dock_when_in_tray: Option<bool>,
+    pub clipboard_file_sync_enabled: Option<bool>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2495,7 +2514,43 @@ pub fn persist_portable_public_ui_prefs(data_dir: &Path, prefs: &UiPreferencesVi
     }
 }
 
+#[cfg(test)]
+static UI_PREF_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static HOLDING_UI_PREF_RUNTIME_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct UiPrefRuntimeTestGuard {
+    guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl Drop for UiPrefRuntimeTestGuard {
+    fn drop(&mut self) {
+        HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.set(false));
+        drop(self.guard.take());
+    }
+}
+
+#[cfg(test)]
+fn lock_ui_pref_runtime_for_test() -> UiPrefRuntimeTestGuard {
+    let g = UI_PREF_RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.set(true));
+    UiPrefRuntimeTestGuard { guard: Some(g) }
+}
+
 pub fn apply_ui_preferences_runtime(prefs: &UiPreferencesView) {
+    #[cfg(test)]
+    let _test_guard = (!HOLDING_UI_PREF_RUNTIME_TEST_LOCK.with(|c| c.get())).then(|| {
+        UI_PREF_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
     kuku_remote::set_prefer_official_relay_only(prefs.prefer_official_relay_only);
     kuku_remote::p2p_config::apply_transport_prefs(
         Some(&prefs.connection_route_mode),
@@ -2507,6 +2562,7 @@ pub fn apply_ui_preferences_runtime(prefs: &UiPreferencesView) {
         Some(prefs.allow_wan_p2p_unencrypted),
         Some(&prefs.host_min_direct_encryption_mode),
     );
+    set_clipboard_file_sync_enabled(prefs.clipboard_file_sync_enabled);
 }
 
 pub fn apply_prefs_v2_to_ui_prefs(
@@ -2600,6 +2656,12 @@ pub fn apply_prefs_v2_to_ui_prefs(
     if let Some(v) = f.get("hide_dock_when_in_tray").and_then(|x| x.value.as_bool()) {
         prefs.hide_dock_when_in_tray = v;
     }
+    if let Some(v) = f
+        .get("clipboard_file_sync_enabled")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.clipboard_file_sync_enabled = v;
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2689,6 +2751,9 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(hide_dock) = patch.hide_dock_when_in_tray {
         prefs.hide_dock_when_in_tray = hide_dock;
+    }
+    if let Some(clip_files) = patch.clipboard_file_sync_enabled {
+        prefs.clipboard_file_sync_enabled = clip_files;
     }
     apply_ui_preferences_runtime(prefs);
 }
@@ -2975,6 +3040,7 @@ mod tests {
 
     #[test]
     fn preferred_official_relay_id_persists_clears_and_deserializes_legacy_json() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
         let dir = std::env::temp_dir().join(format!(
             "kuku-backend-official-relay-pref-{}",
             uuid::Uuid::new_v4().simple()
@@ -3051,6 +3117,7 @@ mod tests {
 
     #[test]
     fn hide_dock_when_in_tray_defaults_false_and_round_trips_via_patch_and_prefs_v2() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
         let dir = std::env::temp_dir().join(format!(
             "kuku-backend-hide-dock-pref-{}",
             uuid::Uuid::new_v4().simple()
@@ -3103,6 +3170,54 @@ mod tests {
         let mut from_v2 = UiPreferencesView::default();
         apply_prefs_v2_to_ui_prefs(&mut from_v2, &prefs_v2);
         assert!(from_v2.hide_dock_when_in_tray);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_file_sync_enabled_defaults_false_and_toggles_runtime_flag() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-clip-file-sync-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let default_prefs = UiPreferencesView::default();
+        assert!(!default_prefs.clipboard_file_sync_enabled);
+        apply_ui_preferences_runtime(&default_prefs);
+        assert!(!is_clipboard_file_sync_enabled());
+
+        // Legacy JSON omitting `clipboard_file_sync_enabled` defaults to `false`
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "en" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.clipboard_file_sync_enabled);
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                clipboard_file_sync_enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.clipboard_file_sync_enabled);
+        assert!(load_ui_preferences(&dir).clipboard_file_sync_enabled);
+        assert!(is_clipboard_file_sync_enabled());
+
+        let saved_off = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                clipboard_file_sync_enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!saved_off.clipboard_file_sync_enabled);
+        assert!(!load_ui_preferences(&dir).clipboard_file_sync_enabled);
+        assert!(!is_clipboard_file_sync_enabled());
 
         let _ = fs::remove_dir_all(&dir);
     }

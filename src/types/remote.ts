@@ -224,6 +224,7 @@ export interface UiPreferencesView {
   direct_encryption_mode?: DirectCipherMode | string;
   allow_wan_p2p_unencrypted?: boolean;
   host_min_direct_encryption_mode?: DirectCipherMode | string;
+  clipboard_file_sync_enabled?: boolean;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -1050,6 +1051,7 @@ export interface AgentHostStatusView {
   dynamic_token_expires_at_ms?: number;
   manual_approval_enabled?: boolean;
   require_verify_for_same_account?: boolean;
+  agent_only_mode_enabled?: boolean;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   pending_approvals?: PendingControlApprovalView[];

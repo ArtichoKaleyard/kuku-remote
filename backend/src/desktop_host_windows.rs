@@ -501,6 +501,8 @@ unsafe extern "system" {
     fn GetParent(hwnd: *mut c_void) -> *mut c_void;
     fn GetWindow(hwnd: *mut c_void, u_cmd: u32) -> *mut c_void;
     fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+    fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
+    fn GetClipCursor(lp_rect: *mut RECT) -> i32;
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
@@ -1060,18 +1062,53 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f_bits)
 }
 
-fn scrgb_f16_to_srgb_lut() -> &'static [u8; 65536] {
-    static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+#[inline]
+fn linear_to_srgb_unit(lin: f32) -> u8 {
+    let c = lin.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+fn rebuild_scrgb_f16_to_srgb_lut(lut: &mut Vec<u8>, sdr_white_milli: u32) {
+    let sdr_scale = (sdr_white_milli.clamp(500, 20_000) as f32) / 1000.0;
+    lut.resize(65536, 0);
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let lin = (f16_bits_to_f32(i as u16) / sdr_scale).clamp(0.0, 1.0);
+        *slot = linear_to_srgb_unit(lin);
+    }
+}
+
+fn pq_10bit_to_nits_lut() -> &'static [f32; 1024] {
+    static LUT: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
     LUT.get_or_init(|| {
-        let mut table = Box::new([0u8; 65536]);
-        for i in 0..65536usize {
-            let lin = f16_bits_to_f32(i as u16).clamp(0.0, 1.0);
-            let srgb = if lin <= 0.003_130_8 {
-                lin * 12.92
-            } else {
-                1.055 * lin.powf(1.0 / 2.4) - 0.055
-            };
-            table[i] = (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        const M1: f64 = 2610.0 / 16384.0;
+        const M2: f64 = (2523.0 / 4096.0) * 128.0;
+        const C1: f64 = 3424.0 / 4096.0;
+        const C2: f64 = (2413.0 / 4096.0) * 32.0;
+        const C3: f64 = (2392.0 / 4096.0) * 32.0;
+        let mut table = [0.0f32; 1024];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = (i as f64) / 1023.0;
+            let vp = v.powf(1.0 / M2);
+            let num = (vp - C1).max(0.0);
+            let den = (C2 - C3 * vp).max(1e-12);
+            let lin = (num / den).powf(1.0 / M1) * 10_000.0;
+            *slot = lin as f32;
+        }
+        table
+    })
+}
+
+fn linear_unit_to_srgb_lut_4096() -> &'static [u8; 4096] {
+    static LUT: std::sync::OnceLock<[u8; 4096]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 4096];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = linear_to_srgb_unit((i as f32) / 4095.0);
         }
         table
     })
@@ -1170,6 +1207,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
     src_h: u32,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     max_h: u32,
+    hdr: WinHdrTonemapParams,
 ) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -1255,17 +1293,27 @@ unsafe fn read_d3d11_mapped_to_rgba(
     struct ReadbackScratch {
         row_copy_buf: Vec<u8>,
         scaler: kuku_remote::h264_vt::RgbaBilinearRowScaler,
+        scrgb_lut: Vec<u8>,
+        scrgb_lut_white_milli: u32,
     }
     thread_local! {
         static TLS_READBACK_SCRATCH: std::cell::RefCell<ReadbackScratch> = const {
             std::cell::RefCell::new(ReadbackScratch {
                 row_copy_buf: Vec::new(),
                 scaler: kuku_remote::h264_vt::RgbaBilinearRowScaler::new(),
+                scrgb_lut: Vec::new(),
+                scrgb_lut_white_milli: 0,
             })
         };
     }
-    let lut = if is_fp16 {
-        Some(scrgb_f16_to_srgb_lut())
+    let white_milli = hdr.sdr_white_milli.clamp(500, 20_000);
+    let pq_hdr_luts = if is_rgb10 && hdr.is_hdr10_pq {
+        let sdr_white_nits = 80.0 * ((white_milli as f32) / 1000.0);
+        Some((
+            pq_10bit_to_nits_lut(),
+            linear_unit_to_srgb_lut_4096(),
+            1.0 / sdr_white_nits,
+        ))
     } else {
         None
     };
@@ -1275,10 +1323,21 @@ unsafe fn read_d3d11_mapped_to_rgba(
         if sc.row_copy_buf.len() < src_row_bytes {
             sc.row_copy_buf.resize(src_row_bytes, 0);
         }
+        if is_fp16 && (sc.scrgb_lut.len() != 65536 || sc.scrgb_lut_white_milli != white_milli) {
+            rebuild_scrgb_f16_to_srgb_lut(&mut sc.scrgb_lut, white_milli);
+            sc.scrgb_lut_white_milli = white_milli;
+        }
         let ReadbackScratch {
             ref mut row_copy_buf,
             ref mut scaler,
+            ref scrgb_lut,
+            ..
         } = *sc;
+        let lut_slice: Option<&[u8]> = if is_fp16 {
+            Some(scrgb_lut.as_slice())
+        } else {
+            None
+        };
         let raw_buf = &mut row_copy_buf[..src_row_bytes];
 
         scaler.scale_rows_into(
@@ -1323,19 +1382,86 @@ unsafe fn read_d3d11_mapped_to_rgba(
                 }
 
                 if is_rgb10 {
-                    for (src_px, dst_px) in raw_buf
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(out_rgba_row.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        let px = u32::from_le_bytes(*src_px);
-                        dst_px[0] = ((px & 0x3ff) >> 2) as u8;
-                        dst_px[1] = (((px >> 10) & 0x3ff) >> 2) as u8;
-                        dst_px[2] = (((px >> 20) & 0x3ff) >> 2) as u8;
-                        dst_px[3] = 255;
+                    if let Some((pq_lut, srgb_lut, inv_sdr_white)) = pq_hdr_luts {
+                        const M_BT2020_TO_709: [[f32; 3]; 3] = [
+                            [
+                                1.660_491_0_f64 as f32,
+                                -0.587_641_1_f64 as f32,
+                                -0.072_849_9_f64 as f32,
+                            ],
+                            [
+                                -0.124_550_5_f64 as f32,
+                                1.132_899_9_f64 as f32,
+                                -0.008_349_4_f64 as f32,
+                            ],
+                            [
+                                -0.018_150_8_f64 as f32,
+                                -0.100_578_9_f64 as f32,
+                                1.118_729_7_f64 as f32,
+                            ],
+                        ];
+                        for (src_px, dst_px) in raw_buf
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(out_rgba_row.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            let px = u32::from_le_bytes(*src_px);
+                            let r2020 = pq_lut[(px & 0x3ff) as usize];
+                            let g2020 = pq_lut[((px >> 10) & 0x3ff) as usize];
+                            let b2020 = pq_lut[((px >> 20) & 0x3ff) as usize];
+                            let r709 = ((M_BT2020_TO_709[0][0] * r2020
+                                + M_BT2020_TO_709[0][1] * g2020
+                                + M_BT2020_TO_709[0][2] * b2020)
+                                * inv_sdr_white)
+                                .max(0.0);
+                            let g709 = ((M_BT2020_TO_709[1][0] * r2020
+                                + M_BT2020_TO_709[1][1] * g2020
+                                + M_BT2020_TO_709[1][2] * b2020)
+                                * inv_sdr_white)
+                                .max(0.0);
+                            let b709 = ((M_BT2020_TO_709[2][0] * r2020
+                                + M_BT2020_TO_709[2][1] * g2020
+                                + M_BT2020_TO_709[2][2] * b2020)
+                                * inv_sdr_white)
+                                .max(0.0);
+                            let luma = 0.2126 * r709 + 0.7152 * g709 + 0.0722 * b709;
+                            let (r, g, b) = if luma > 0.85 {
+                                let over = luma - 0.85;
+                                let mapped_luma = 0.85 + 0.15 * (over / (0.15 + over));
+                                let scale = mapped_luma / luma;
+                                (
+                                    (r709 * scale).clamp(0.0, 1.0),
+                                    (g709 * scale).clamp(0.0, 1.0),
+                                    (b709 * scale).clamp(0.0, 1.0),
+                                )
+                            } else {
+                                (
+                                    r709.clamp(0.0, 1.0),
+                                    g709.clamp(0.0, 1.0),
+                                    b709.clamp(0.0, 1.0),
+                                )
+                            };
+                            dst_px[0] = srgb_lut[((r * 4095.0 + 0.5) as usize).min(4095)];
+                            dst_px[1] = srgb_lut[((g * 4095.0 + 0.5) as usize).min(4095)];
+                            dst_px[2] = srgb_lut[((b * 4095.0 + 0.5) as usize).min(4095)];
+                            dst_px[3] = 255;
+                        }
+                    } else {
+                        for (src_px, dst_px) in raw_buf
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(out_rgba_row.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            let px = u32::from_le_bytes(*src_px);
+                            dst_px[0] = ((px & 0x3ff) >> 2) as u8;
+                            dst_px[1] = (((px >> 10) & 0x3ff) >> 2) as u8;
+                            dst_px[2] = (((px >> 20) & 0x3ff) >> 2) as u8;
+                            dst_px[3] = 255;
+                        }
                     }
-                } else if let Some(table) = lut {
+                } else if let Some(table) = lut_slice {
                     for (src_px, dst_px) in raw_buf
                         .as_chunks::<8>()
                         .0
@@ -1841,8 +1967,13 @@ struct WinDxgiDuplicator {
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
     staging_w: u32,
     staging_h: u32,
+    staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     last_row_pitch: usize,
     last_fmt_raw: i32,
+    hdr_params: WinHdrTonemapParams,
+    ccd_target: Option<(u32, i32, u32)>,
+    output_color_space_raw: i32,
+    last_hdr_refresh_ms: u64,
     hw_pointer_visible: bool,
     saw_hw_pointer: bool,
     last_want_cursor: bool,
@@ -1957,6 +2088,24 @@ impl WinDxgiDuplicator {
             }
             let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
             let output1: IDXGIOutput1 = output.cast().ok()?;
+            let out_dev_name = output.GetDesc().ok().and_then(|d| {
+                let end = d
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.DeviceName.len());
+                let s = String::from_utf16_lossy(&d.DeviceName[..end]);
+                if s.is_empty() { None } else { Some(s) }
+            });
+            let hdr_dev_key = target_dev_name.as_deref().or(out_dev_name.as_deref());
+            let (hdr_params, ccd_target) =
+                query_windows_monitor_hdr_info(hdr_dev_key, Some(&output));
+            let output_color_space_raw = output
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIOutput6>()
+                .ok()
+                .and_then(|out6| out6.GetDesc1().ok())
+                .map(|d| d.ColorSpace.0)
+                .unwrap_or(-1);
 
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
@@ -1977,12 +2126,21 @@ impl WinDxgiDuplicator {
                 .ok()?;
                 let device = device_opt?;
                 let context = context_opt?;
-                let dup_formats = [
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
-                ];
+                let dup_formats = if hdr_params.is_hdr {
+                    [
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ]
+                } else {
+                    [
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM,
+                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ]
+                };
                 let duplication = output
                     .cast::<windows::Win32::Graphics::Dxgi::IDXGIOutput5>()
                     .ok()
@@ -2076,8 +2234,13 @@ impl WinDxgiDuplicator {
                 staging: None,
                 staging_w: 0,
                 staging_h: 0,
+                staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT::default(),
                 last_row_pitch: 0,
                 last_fmt_raw: 0,
+                hdr_params,
+                ccd_target,
+                output_color_space_raw,
+                last_hdr_refresh_ms: win_monotonic_ms(),
                 hw_pointer_visible: init_hw_pointer,
                 saw_hw_pointer: false,
                 last_want_cursor: init_want_cursor,
@@ -2097,6 +2260,7 @@ impl WinDxgiDuplicator {
     }
 
     fn has_topology_or_bounds_changed(&self) -> bool {
+        use windows::core::Interface;
         unsafe {
             if !self.factory.IsCurrent().as_bool() {
                 return true;
@@ -2105,6 +2269,14 @@ impl WinDxgiDuplicator {
                 return true;
             };
             if !desc.AttachedToDesktop.as_bool() {
+                return true;
+            }
+            if let Ok(out6) = self
+                .output
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIOutput6>()
+                && let Ok(desc1) = out6.GetDesc1()
+                && desc1.ColorSpace.0 != self.output_color_space_raw
+            {
                 return true;
             }
             let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32;
@@ -2155,6 +2327,7 @@ impl WinDxgiDuplicator {
                     st_desc.Height,
                     st_desc.Format,
                     max_h,
+                    self.hdr_params,
                 )
             };
             let (out_w, out_h, mut rgba) = re_frame?;
@@ -2186,6 +2359,16 @@ impl WinDxgiDuplicator {
             DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
             DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIResource,
         };
+
+        if let Some(target) = self.ccd_target {
+            let now_ms = win_monotonic_ms();
+            if now_ms.saturating_sub(self.last_hdr_refresh_ms) >= 1500 {
+                self.last_hdr_refresh_ms = now_ms;
+                if let Some(white_milli) = refresh_windows_sdr_white_level(target) {
+                    self.hdr_params.sdr_white_milli = white_milli;
+                }
+            }
+        }
 
         let eff_wait_ms = if force_seed {
             0
@@ -2306,6 +2489,7 @@ impl WinDxgiDuplicator {
                             st_desc.Height,
                             st_desc.Format,
                             max_h,
+                            self.hdr_params,
                         )
                         // `_map_guard` drops HERE -> `Unmap(staging, 0)` strictly precedes `ReleaseFrame()`!
                     } else {
@@ -2346,7 +2530,11 @@ impl WinDxgiDuplicator {
                 if w == 0 || h == 0 {
                     return None;
                 }
-                if self.staging.is_none() || self.staging_w != w || self.staging_h != h {
+                if self.staging.is_none()
+                    || self.staging_w != w
+                    || self.staging_h != h
+                    || self.staging_fmt != desc.Format
+                {
                     let staging_desc = D3D11_TEXTURE2D_DESC {
                         Width: w,
                         Height: h,
@@ -2369,6 +2557,7 @@ impl WinDxgiDuplicator {
                     self.staging = st_opt;
                     self.staging_w = w;
                     self.staging_h = h;
+                    self.staging_fmt = desc.Format;
                 }
                 let staging = self.staging.as_ref()?;
                 self.context.CopyResource(staging, &src_tex);
@@ -2394,6 +2583,7 @@ impl WinDxgiDuplicator {
                         h,
                         desc.Format,
                         max_h,
+                        self.hdr_params,
                     )
                     .map(|(ow, oh, buf)| (ow, oh, buf, desc.Format.0, row_pitch))
                     // `_map_guard` drops HERE -> `Unmap(staging, 0)` strictly precedes `ReleaseFrame()`!
@@ -2415,8 +2605,14 @@ impl WinDxgiDuplicator {
                         last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} pitch={row_pitch} fmt={fmt_raw} sw_cursor={cursor_baked_in_tex}",
-                            monitor.id, self.adapter_name, self.staging_w, self.staging_h
+                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} pitch={row_pitch} fmt={fmt_raw} hdr={} white={} max_nits={} sw_cursor={cursor_baked_in_tex}",
+                            monitor.id,
+                            self.adapter_name,
+                            self.staging_w,
+                            self.staging_h,
+                            self.hdr_params.is_hdr,
+                            self.hdr_params.sdr_white_milli,
+                            self.hdr_params.max_luminance_nits
                         ),
                     );
                     let tenths =
@@ -2488,6 +2684,12 @@ struct WinWgcCapturer {
     pool_h: i32,
     staging_w: u32,
     staging_h: u32,
+    staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    hdr_params: WinHdrTonemapParams,
+    ccd_target: Option<(u32, i32, u32)>,
+    dev_key: Option<String>,
+    pool_is_fp16: bool,
+    last_hdr_refresh_ms: u64,
     cursor_capture_supported: bool,
     last_cursor_enabled: bool,
     created_ms: u64,
@@ -2585,13 +2787,42 @@ impl WinWgcCapturer {
             if size.Width <= 0 || size.Height <= 0 {
                 return None;
             }
-            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &d3d_winrt_dev,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
-                size,
-            )
-            .ok()?;
+            let dev_key = resolve_win_monitor_device(monitor)
+                .map(|(_, k)| k)
+                .filter(|s| !s.is_empty());
+            let (hdr_params, ccd_target) =
+                query_windows_monitor_hdr_info(dev_key.as_deref(), None);
+            let (frame_pool, pool_is_fp16) = if hdr_params.is_hdr {
+                match Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &d3d_winrt_dev,
+                    DirectXPixelFormat::R16G16B16A16Float,
+                    3,
+                    size,
+                ) {
+                    Ok(pool) => (pool, true),
+                    Err(_) => (
+                        Direct3D11CaptureFramePool::CreateFreeThreaded(
+                            &d3d_winrt_dev,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            3,
+                            size,
+                        )
+                        .ok()?,
+                        false,
+                    ),
+                }
+            } else {
+                (
+                    Direct3D11CaptureFramePool::CreateFreeThreaded(
+                        &d3d_winrt_dev,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        3,
+                        size,
+                    )
+                    .ok()?,
+                    false,
+                )
+            };
             // Subscribe a live `FrameArrived` handler that wakes our VBlank worker thread
             // immediately whenever DWM composites a new frame into `CreateFreeThreaded`!
             let arrived_handler = TypedEventHandler::<
@@ -2627,6 +2858,12 @@ impl WinWgcCapturer {
                 staging: None,
                 staging_w: 0,
                 staging_h: 0,
+                staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT::default(),
+                hdr_params,
+                ccd_target,
+                dev_key,
+                pool_is_fp16,
+                last_hdr_refresh_ms: now_ms,
                 cursor_capture_supported,
                 last_cursor_enabled: want_cursor,
                 created_ms: now_ms,
@@ -2662,6 +2899,66 @@ impl WinWgcCapturer {
             }
             self.last_cursor_enabled = want_cursor;
             self.has_hash = false;
+        }
+
+        let now_ms_pre = win_monotonic_ms();
+        if now_ms_pre.saturating_sub(self.last_hdr_refresh_ms) >= 1500 {
+            self.last_hdr_refresh_ms = now_ms_pre;
+            let new_hdr = if let Some(target) = self.ccd_target
+                && let Some((is_hdr, white_milli)) = query_windows_ccd_hdr_by_target(target)
+            {
+                let mut updated = self.hdr_params;
+                updated.is_hdr = is_hdr;
+                updated.sdr_white_milli = white_milli;
+                updated
+            } else {
+                let (queried, new_target) =
+                    query_windows_monitor_hdr_info(self.dev_key.as_deref(), None);
+                if new_target.is_some() {
+                    self.ccd_target = new_target;
+                }
+                queried
+            };
+            if new_hdr != self.hdr_params {
+                self.hdr_params = new_hdr;
+                self.has_hash = false;
+            }
+            if new_hdr.is_hdr != self.pool_is_fp16 && self.pool_w > 0 && self.pool_h > 0 {
+                let pool_size = windows::Graphics::SizeInt32 {
+                    Width: self.pool_w,
+                    Height: self.pool_h,
+                };
+                if new_hdr.is_hdr {
+                    if self
+                        .frame_pool
+                        .Recreate(
+                            &self.d3d_winrt_dev,
+                            DirectXPixelFormat::R16G16B16A16Float,
+                            3,
+                            pool_size,
+                        )
+                        .is_ok()
+                    {
+                        self.pool_is_fp16 = true;
+                    } else {
+                        let _ = self.frame_pool.Recreate(
+                            &self.d3d_winrt_dev,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            3,
+                            pool_size,
+                        );
+                        self.pool_is_fp16 = false;
+                    }
+                } else {
+                    let _ = self.frame_pool.Recreate(
+                        &self.d3d_winrt_dev,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        3,
+                        pool_size,
+                    );
+                    self.pool_is_fp16 = false;
+                }
+            }
         }
 
         let mut latest = self.frame_pool.TryGetNextFrame().ok();
@@ -2723,12 +3020,25 @@ impl WinWgcCapturer {
             && csz.Height > 16
             && (csz.Width != self.pool_w || csz.Height != self.pool_h)
         {
-            let _ = self.frame_pool.Recreate(
-                &self.d3d_winrt_dev,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
-                csz,
-            );
+            let fmt = if self.pool_is_fp16 {
+                DirectXPixelFormat::R16G16B16A16Float
+            } else {
+                DirectXPixelFormat::B8G8R8A8UIntNormalized
+            };
+            if self
+                .frame_pool
+                .Recreate(&self.d3d_winrt_dev, fmt, 3, csz)
+                .is_err()
+                && self.pool_is_fp16
+            {
+                let _ = self.frame_pool.Recreate(
+                    &self.d3d_winrt_dev,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    3,
+                    csz,
+                );
+                self.pool_is_fp16 = false;
+            }
             self.pool_w = csz.Width;
             self.pool_h = csz.Height;
         }
@@ -2744,7 +3054,11 @@ impl WinWgcCapturer {
                     if w < 16 || h < 16 {
                         return None;
                     }
-                    if self.staging.is_none() || self.staging_w != w || self.staging_h != h {
+                    if self.staging.is_none()
+                        || self.staging_w != w
+                        || self.staging_h != h
+                        || self.staging_fmt != desc.Format
+                    {
                         let staging_desc = D3D11_TEXTURE2D_DESC {
                             Width: w,
                             Height: h,
@@ -2767,6 +3081,7 @@ impl WinWgcCapturer {
                         self.staging = st_opt;
                         self.staging_w = w;
                         self.staging_h = h;
+                        self.staging_fmt = desc.Format;
                     }
                     let staging = self.staging.as_ref()?;
                     self.context.CopyResource(staging, &src_tex);
@@ -2783,6 +3098,7 @@ impl WinWgcCapturer {
                         h,
                         desc.Format,
                         max_h,
+                        self.hdr_params,
                     );
                     self.context.Unmap(staging, 0);
                     res
@@ -2982,11 +3298,42 @@ static WIN_VDD_MISSING_WARNED_MS: std::sync::atomic::AtomicU64 =
 
 const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
     windows::core::GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
-const GUID_SYSTEM_AWAYMODE: windows::core::GUID =
-    windows::core::GUID::from_u128(0x98A7F580_01F7_48AA_9C0F_44352C29E5C0);
-const GUID_LOW_POWER_EPOCH: windows::core::GUID =
-    windows::core::GUID::from_u128(0x02731015_4510_4526_99E6_E5A17EBD1AEA);
+// Intentionally do NOT subscribe to `GUID_MONITOR_POWER_ON` (`02731015-4510-4526-99E6-E5A17EBD1AEA`,
+// previously misnamed `GUID_LOW_POWER_EPOCH`) or `GUID_SYSTEM_AWAYMODE` (`98A7F580-...`) for suspend
+// detection: monitor-on (1) / away-mode events falsely trigger `on_win_host_power_suspending()` on
+// active hosts. `RegisterSuspendResumeNotification` (`PBT_APMSUSPEND` / `PBT_APMRESUMESUSPEND` /
+// `PBT_APMRESUMEAUTOMATIC`) handles both S3 sleep and S0ix Modern Standby cleanly.
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const AUTO_VIRTUAL_DISPLAY_MARKER: &str = "auto_virtual_display.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinPowerBroadcastAction {
+    Suspend,
+    Resume,
+    ConsoleDisplayState(u32),
+    Ignored,
+}
+
+fn classify_win_power_broadcast(
+    wparam: usize,
+    power_setting: Option<(windows::core::GUID, u32)>,
+) -> WinPowerBroadcastAction {
+    if wparam == PBT_APMSUSPEND {
+        WinPowerBroadcastAction::Suspend
+    } else if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+        WinPowerBroadcastAction::Resume
+    } else if wparam == PBT_POWERSETTINGCHANGE
+        && let Some((setting_guid, state)) = power_setting
+        && setting_guid == GUID_CONSOLE_DISPLAY_STATE
+    {
+        WinPowerBroadcastAction::ConsoleDisplayState(state)
+    } else {
+        WinPowerBroadcastAction::Ignored
+    }
+}
 
 static WIN_HOST_POWER_SUSPENDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -3070,68 +3417,68 @@ extern "system" fn topology_watch_wnd_proc(
     const WM_DPICHANGED: u32 = 0x02E0;
     const SPI_SETWORKAREA: usize = 0x002F;
     const DBT_DEVNODES_CHANGED: usize = 0x0007;
-    const PBT_APMSUSPEND: usize = 0x0004;
-    const PBT_APMRESUMESUSPEND: usize = 0x0007;
-    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
-    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
     if msg == WM_POWERBROADCAST {
-        if wparam == PBT_APMSUSPEND {
-            on_win_host_power_suspending();
-            return 1;
-        } else if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
-            on_win_host_power_resumed(true);
-            return 1;
-        } else if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+        let power_setting = if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
             let p = lparam as *const u8;
             unsafe {
                 let setting_guid = std::ptr::read_unaligned(p.cast::<windows::core::GUID>());
                 let data_len = u32::from_le_bytes(std::ptr::read_unaligned(
                     p.add(16).cast::<[u8; 4]>(),
                 ));
-                if setting_guid == GUID_CONSOLE_DISPLAY_STATE && data_len >= 4 {
+                if data_len >= 4 {
                     let state = u32::from_le_bytes(std::ptr::read_unaligned(
                         p.add(20).cast::<[u8; 4]>(),
                     ));
-                    if state == 0 {
-                        WIN_DISPLAY_POWER_OFF.store(true, Ordering::Release);
-                        WIN_DISPLAY_POWER_OFF_AT_MS
-                            .store(win_monotonic_ms().max(1), Ordering::Release);
-                        on_win_display_topology_changed();
-                        if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
-                            spawn_screen_off_virtual_display_takeover_debounced();
-                        }
-                    } else {
-                        WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
-                        WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
-                        WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
-                        if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
-                            std::thread::Builder::new()
-                                .name("kuku-win-vdrestore".into())
-                                .spawn(|| {
-                                    restore_auto_virtual_display_if_active();
-                                    on_win_display_topology_changed();
-                                })
-                                .ok();
-                        } else {
-                            on_win_display_topology_changed();
-                        }
-                    }
-                } else if (setting_guid == GUID_SYSTEM_AWAYMODE
-                    || setting_guid == GUID_LOW_POWER_EPOCH)
-                    && data_len >= 4
-                {
-                    let state = u32::from_le_bytes(std::ptr::read_unaligned(
-                        p.add(20).cast::<[u8; 4]>(),
-                    ));
-                    if state != 0 {
-                        on_win_host_power_suspending();
-                    } else {
-                        on_win_host_power_resumed(false);
-                    }
+                    Some((setting_guid, state))
+                } else {
+                    None
                 }
             }
-            return 1;
+        } else {
+            None
+        };
+        match classify_win_power_broadcast(wparam, power_setting) {
+            WinPowerBroadcastAction::Suspend => {
+                on_win_host_power_suspending();
+                return 1;
+            }
+            WinPowerBroadcastAction::Resume => {
+                on_win_host_power_resumed(true);
+                return 1;
+            }
+            WinPowerBroadcastAction::ConsoleDisplayState(state) => {
+                if state == 0 {
+                    WIN_DISPLAY_POWER_OFF.store(true, Ordering::Release);
+                    WIN_DISPLAY_POWER_OFF_AT_MS
+                        .store(win_monotonic_ms().max(1), Ordering::Release);
+                    on_win_display_topology_changed();
+                    if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+                        spawn_screen_off_virtual_display_takeover_debounced();
+                    }
+                } else {
+                    WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
+                    WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
+                    WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+                    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+                        std::thread::Builder::new()
+                            .name("kuku-win-vdrestore".into())
+                            .spawn(|| {
+                                restore_auto_virtual_display_if_active();
+                                on_win_display_topology_changed();
+                            })
+                            .ok();
+                    } else {
+                        on_win_display_topology_changed();
+                    }
+                }
+                return 1;
+            }
+            WinPowerBroadcastAction::Ignored => {
+                if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                    return 1;
+                }
+            }
         }
     } else if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
         WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
@@ -3242,16 +3589,8 @@ fn ensure_win_display_topology_watcher() {
                     &GUID_CONSOLE_DISPLAY_STATE,
                     0, // DEVICE_NOTIFY_WINDOW_HANDLE
                 );
-                let away_notify = RegisterPowerSettingNotification(
-                    hwnd,
-                    &GUID_SYSTEM_AWAYMODE,
-                    0,
-                );
-                let low_pwr_notify = RegisterPowerSettingNotification(
-                    hwnd,
-                    &GUID_LOW_POWER_EPOCH,
-                    0,
-                );
+                // Do NOT register `GUID_MONITOR_POWER_ON` or `GUID_SYSTEM_AWAYMODE`; S3 and S0ix
+                // Modern Standby suspend/resume are handled by `RegisterSuspendResumeNotification`.
                 // Dynamic lookup keeps Windows 7 SP1 Lite binaries compatible while receiving
                 // Modern Standby S0ix suspend/resume broadcasts on Windows 8/10/11.
                 type RegSuspendResumeFn =
@@ -3292,12 +3631,6 @@ fn ensure_win_display_topology_watcher() {
                     && let Some(unreg_fn) = unreg_susp_fn
                 {
                     let _ = unreg_fn(susp_notify);
-                }
-                if !low_pwr_notify.is_null() {
-                    let _ = UnregisterPowerSettingNotification(low_pwr_notify);
-                }
-                if !away_notify.is_null() {
-                    let _ = UnregisterPowerSettingNotification(away_notify);
                 }
                 if !pwr_notify.is_null() {
                     let _ = UnregisterPowerSettingNotification(pwr_notify);
@@ -5559,6 +5892,220 @@ struct WinCcdDpiScaleSet {
     scale_rel: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdAdvancedColorInfo {
+    header: WinCcdDeviceInfoHeader,
+    flags: u32,
+    color_encoding: u32,
+    bits_per_color_channel: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinCcdSdrWhiteLevel {
+    header: WinCcdDeviceInfoHeader,
+    sdr_white_level: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WinHdrTonemapParams {
+    sdr_white_milli: u32,
+    max_luminance_nits: u32,
+    is_hdr10_pq: bool,
+    is_hdr: bool,
+}
+
+impl WinHdrTonemapParams {
+    const fn sdr_default() -> Self {
+        Self {
+            sdr_white_milli: 1000,
+            max_luminance_nits: 0,
+            is_hdr10_pq: false,
+            is_hdr: false,
+        }
+    }
+}
+
+fn refresh_windows_sdr_white_level(target: (u32, i32, u32)) -> Option<u32> {
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL: i32 = 11;
+    let mut white = WinCcdSdrWhiteLevel {
+        header: WinCcdDeviceInfoHeader {
+            info_type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: size_of::<WinCcdSdrWhiteLevel>() as u32,
+            adapter_low: target.0,
+            adapter_high: target.1,
+            id: target.2,
+        },
+        sdr_white_level: 0,
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo((&mut white as *mut WinCcdSdrWhiteLevel).cast()) };
+    if rc == 0 && white.sdr_white_level > 0 {
+        Some(white.sdr_white_level.clamp(500, 20_000))
+    } else {
+        None
+    }
+}
+
+fn query_windows_ccd_hdr_by_target(target: (u32, i32, u32)) -> Option<(bool, u32)> {
+    const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO: i32 = 9;
+    let mut adv = WinCcdAdvancedColorInfo {
+        header: WinCcdDeviceInfoHeader {
+            info_type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            size: size_of::<WinCcdAdvancedColorInfo>() as u32,
+            adapter_low: target.0,
+            adapter_high: target.1,
+            id: target.2,
+        },
+        ..Default::default()
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo((&mut adv as *mut WinCcdAdvancedColorInfo).cast()) };
+    if rc != 0 {
+        return None;
+    }
+    let adv_supported = (adv.flags & 0x01) != 0;
+    let adv_enabled = (adv.flags & 0x02) != 0;
+    let wide_color_enforced = (adv.flags & 0x04) != 0;
+    let is_hdr = adv_supported && adv_enabled && !wide_color_enforced;
+    let white_milli = refresh_windows_sdr_white_level(target).unwrap_or(1000);
+    Some((is_hdr, white_milli))
+}
+
+fn query_windows_monitor_hdr_info(
+    dev_key: Option<&str>,
+    dxgi_output: Option<&windows::Win32::Graphics::Dxgi::IDXGIOutput>,
+) -> (WinHdrTonemapParams, Option<(u32, i32, u32)>) {
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: i32 = 1;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO: i32 = 9;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL: i32 = 11;
+
+    let mut params = WinHdrTonemapParams::sdr_default();
+    let mut ccd_target: Option<(u32, i32, u32)> = None;
+
+    if let Some(key) = dev_key.filter(|s| !s.is_empty()) {
+        unsafe {
+            let mut num_paths = 0u32;
+            let mut num_modes = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+                == 0
+                && num_paths > 0
+            {
+                let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
+                let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
+                if QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut num_paths,
+                    paths.as_mut_ptr().cast(),
+                    &mut num_modes,
+                    modes.as_mut_ptr().cast(),
+                    ptr::null_mut(),
+                ) == 0
+                {
+                    paths.truncate(num_paths as usize);
+                    for p in &paths {
+                        let mut src_name = WinCcdSourceDeviceName {
+                            header: WinCcdDeviceInfoHeader {
+                                info_type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                                size: size_of::<WinCcdSourceDeviceName>() as u32,
+                                adapter_low: p.source_info.adapter_low,
+                                adapter_high: p.source_info.adapter_high,
+                                id: p.source_info.id,
+                            },
+                            view_gdi_device_name: [0u16; 32],
+                        };
+                        if DisplayConfigGetDeviceInfo(
+                            (&mut src_name as *mut WinCcdSourceDeviceName).cast(),
+                        ) != 0
+                        {
+                            continue;
+                        }
+                        let len = src_name
+                            .view_gdi_device_name
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(src_name.view_gdi_device_name.len());
+                        let name = String::from_utf16_lossy(&src_name.view_gdi_device_name[..len]);
+                        if !name.eq_ignore_ascii_case(key) {
+                            continue;
+                        }
+                        let target = (
+                            p.target_info.adapter_low,
+                            p.target_info.adapter_high,
+                            p.target_info.id,
+                        );
+                        ccd_target = Some(target);
+                        let mut adv = WinCcdAdvancedColorInfo {
+                            header: WinCcdDeviceInfoHeader {
+                                info_type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                                size: size_of::<WinCcdAdvancedColorInfo>() as u32,
+                                adapter_low: target.0,
+                                adapter_high: target.1,
+                                id: target.2,
+                            },
+                            ..Default::default()
+                        };
+                        if DisplayConfigGetDeviceInfo(
+                            (&mut adv as *mut WinCcdAdvancedColorInfo).cast(),
+                        ) == 0
+                        {
+                            let adv_supported = (adv.flags & 0x01) != 0;
+                            let adv_enabled = (adv.flags & 0x02) != 0;
+                            let wide_color_enforced = (adv.flags & 0x04) != 0;
+                            if adv_supported && adv_enabled && !wide_color_enforced {
+                                params.is_hdr = true;
+                            }
+                        }
+                        let mut white = WinCcdSdrWhiteLevel {
+                            header: WinCcdDeviceInfoHeader {
+                                info_type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                                size: size_of::<WinCcdSdrWhiteLevel>() as u32,
+                                adapter_low: target.0,
+                                adapter_high: target.1,
+                                id: target.2,
+                            },
+                            sdr_white_level: 0,
+                        };
+                        if DisplayConfigGetDeviceInfo(
+                            (&mut white as *mut WinCcdSdrWhiteLevel).cast(),
+                        ) == 0
+                            && white.sdr_white_level > 0
+                        {
+                            params.sdr_white_milli = white.sdr_white_level.clamp(500, 20_000);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(out) = dxgi_output {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIOutput6;
+        if let Ok(out6) = out.cast::<IDXGIOutput6>()
+            && let Ok(desc1) = unsafe { out6.GetDesc1() }
+        {
+            if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                params.is_hdr = true;
+                params.is_hdr10_pq = true;
+            } else if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 {
+                params.is_hdr = true;
+                params.is_hdr10_pq = false;
+            }
+            if desc1.MaxLuminance.is_finite() && desc1.MaxLuminance >= 80.0 {
+                params.max_luminance_nits = (desc1.MaxLuminance.round() as u32).clamp(80, 10_000);
+            }
+        }
+    }
+
+    (params, ccd_target)
+}
+
 struct WinCcdMonitorDpiInfo {
     cur_percent: u32,
     min_rel: i32,
@@ -7398,6 +7945,7 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         } else {
             let _ = std::fs::remove_file(flag_path);
         }
+        crate::win_service::notify_uac_helper_active_session(has_ctrl);
     }
     if active_controllers == 0 && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
         std::thread::spawn(|| {
@@ -8397,6 +8945,7 @@ impl UacBoundCaptureState {
                         h as u32,
                         windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
                         max_h,
+                        WinHdrTonemapParams::sdr_default(),
                     ) {
                         return UacHelperCaptureOutcome::Frame(out_w, out_h, rgba);
                     }
@@ -9469,6 +10018,7 @@ impl WinThreadLocalCaptureEngine {
                 h as u32,
                 windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
                 max_h,
+                WinHdrTonemapParams::sdr_default(),
             ) {
                 scaled
             } else {
@@ -11513,6 +12063,20 @@ pub fn dispatch_input(
                 ensure_headless_virtual_mouse_present(true);
             }
             LAST_REMOTE_POINTER_INJECT_MS.store(kuku_remote::now_epoch_ms(), Ordering::Release);
+            let is_move = if *relative {
+                *x_or_dx != 0 || *y_or_dy != 0
+            } else {
+                let moved = !state.seeded_abs
+                    || (f64::from(*x_or_dx) - state.last_abs_x).abs() > 0.5
+                    || (f64::from(*y_or_dy) - state.last_abs_y).abs() > 0.5;
+                state.last_abs_x = f64::from(*x_or_dx);
+                state.last_abs_y = f64::from(*y_or_dy);
+                state.seeded_abs = true;
+                moved
+            };
+            if is_move {
+                WIN_LAST_REMOTE_MOUSE_MOVE_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+            }
             let mut flags = 0u32;
             let ((dx, dy), (inject_sx, inject_sy)) = if *relative {
                 flags |= MOUSEEVENTF_MOVE;
@@ -12647,6 +13211,11 @@ static WIN_CURSOR_CLOAKED_FLAG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WIN_BUSY_CURSOR_STATE: std::sync::OnceLock<std::sync::Mutex<(u64, CursorShapeKind)>> =
     std::sync::OnceLock::new();
+static WIN_LAST_REMOTE_MOUSE_MOVE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_SMART_RELATIVE_DETECTOR: std::sync::OnceLock<
+    std::sync::Mutex<super::WinSmartRelativeCursorDetector>,
+> = std::sync::OnceLock::new();
 type WinCursorPointInferCache = (i32, i32, u64, Option<CursorShapeKind>);
 static WIN_CURSOR_POINT_INFER_CACHE: std::sync::OnceLock<
     std::sync::Mutex<WinCursorPointInferCache>,
@@ -13617,18 +14186,76 @@ unsafe fn infer_cursor_shape_from_point_uncached_win32(pt: POINT) -> Option<Curs
     None
 }
 
+fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
+    unsafe {
+        let mouse_present = GetSystemMetrics(SM_MOUSEPRESENT) != 0;
+        let cursor_suppressed = (ci.flags & 0x0000_0002) != 0;
+        let cursor_showing = (ci.flags & 0x0000_0001) != 0;
+        let has_hcursor = !ci.h_cursor.is_null();
+
+        let mut clip_rc: RECT = zeroed();
+        let (is_tight_clip, is_sub_monitor_clip) = if GetClipCursor(&mut clip_rc) != 0 {
+            let clip_w = (clip_rc.right - clip_rc.left).max(0);
+            let clip_h = (clip_rc.bottom - clip_rc.top).max(0);
+            let tight = clip_w > 0 && clip_h > 0 && clip_w <= 64 && clip_h <= 64;
+
+            const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
+            let hmon = MonitorFromPoint(ci.pt_screen_pos, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFOEXW = zeroed();
+            mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+            let (mon_w, mon_h) = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                (
+                    (mi.rc_monitor.right - mi.rc_monitor.left).max(0),
+                    (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0),
+                )
+            } else {
+                (
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(0),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(0),
+                )
+            };
+            let sub_mon = clip_w > 0
+                && clip_h > 0
+                && mon_w > 0
+                && mon_h > 0
+                && (clip_w + 4 < mon_w || clip_h + 4 < mon_h);
+            (tight, sub_mon)
+        } else {
+            (false, false)
+        };
+
+        let sample = super::WinSmartRelativeCursorSample {
+            now_ms: win_monotonic_ms(),
+            mouse_present,
+            cursor_suppressed,
+            cursor_showing,
+            has_hcursor,
+            is_tight_clip,
+            is_sub_monitor_clip,
+            last_remote_move_ms: WIN_LAST_REMOTE_MOUSE_MOVE_MS.load(Ordering::Relaxed),
+        };
+        let detector = WIN_SMART_RELATIVE_DETECTOR
+            .get_or_init(|| std::sync::Mutex::new(super::WinSmartRelativeCursorDetector::default()));
+        detector
+            .lock()
+            .map(|mut guard| guard.update(sample))
+            .unwrap_or(false)
+    }
+}
+
 pub fn current_cursor_shape() -> CursorShapeSync {
     let want_video_cursor = super::is_cursor_capture_enabled();
-    if want_video_cursor {
-        return CursorShapeSync {
-            shape: CursorShapeKind::EmbeddedInVideo,
-            visible: true,
-            hot_x: 0,
-            hot_y: 0,
-        };
-    }
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
-        return CursorShapeSync::default();
+        return if want_video_cursor {
+            CursorShapeSync {
+                shape: CursorShapeKind::EmbeddedInVideo,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            }
+        } else {
+            CursorShapeSync::default()
+        };
     }
     enter_per_monitor_dpi_v2_thread();
     let host_cloaked = WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire);
@@ -13691,7 +14318,7 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 let _ = sync_calling_thread_to_input_desktop();
             }
             if GetCursorInfo(&mut ci) == 0 {
-                if capture_embedded && !host_cloaked {
+                if want_video_cursor || (capture_embedded && !host_cloaked) {
                     return CursorShapeSync {
                         shape: CursorShapeKind::EmbeddedInVideo,
                         visible: true,
@@ -13701,6 +14328,16 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 }
                 return CursorShapeSync::default();
             }
+        }
+        let relative_hint = detect_win_smart_relative_cursor(&ci);
+        if want_video_cursor {
+            return CursorShapeSync {
+                shape: CursorShapeKind::EmbeddedInVideo,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            }
+            .with_relative_mode_hint(relative_hint);
         }
         match super::resolve_win_cursor_poll_action(
             ci.flags,
@@ -13715,7 +14352,8 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                     visible: true,
                     hot_x: 0,
                     hot_y: 0,
-                };
+                }
+                .with_relative_mode_hint(relative_hint);
             }
             super::WinCursorPollAction::Hidden => {
                 // Distinguish headless no-mouse (`SM_MOUSEPRESENT == 0`) or touch/VDD suppression
@@ -13732,14 +14370,16 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                         visible: true,
                         hot_x: 0,
                         hot_y: 0,
-                    });
+                    })
+                    .with_relative_mode_hint(relative_hint);
                 }
                 return finalize_shape(CursorShapeSync {
                     shape: CursorShapeKind::Hidden,
                     visible: false,
                     hot_x: 0,
                     hot_y: 0,
-                });
+                })
+                .with_relative_mode_hint(relative_hint);
             }
             super::WinCursorPollAction::ClassifyHandle => {}
         }
@@ -13763,7 +14403,7 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 base_sync.visible = inferred != CursorShapeKind::Hidden;
             }
         }
-        finalize_shape(base_sync)
+        finalize_shape(base_sync).with_relative_mode_hint(relative_hint)
     }
 }
 
@@ -14356,7 +14996,7 @@ struct WIN_DROPFILES {
 }
 
 static WIN_CLIPBOARD_BUNDLE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(u64, super::LocalClipboardBundle)>>,
+    std::sync::Mutex<Option<(u64, bool, super::LocalClipboardBundle)>>,
 > = std::sync::OnceLock::new();
 
 unsafe fn read_win_clipboard_global_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
@@ -14406,10 +15046,12 @@ unsafe fn alloc_win_clipboard_hglobal(bytes: &[u8]) -> Result<*mut c_void, Strin
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
-pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+pub fn read_local_clipboard_bundle_ex(
+    include_files: bool,
+) -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
     {
-        return super::test_clipboard_get_bundle();
+        return super::test_clipboard_get_bundle_ex(include_files);
     }
     unsafe {
         let seq = u64::from(GetClipboardSequenceNumber());
@@ -14418,8 +15060,9 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         let cache = WIN_CLIPBOARD_BUNDLE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         if seq != 0
             && let Ok(guard) = cache.lock()
-            && let Some((cached_seq, ref cached_bundle)) = *guard
+            && let Some((cached_seq, cached_include_files, ref cached_bundle)) = *guard
             && cached_seq == seq
+            && cached_include_files == include_files
         {
             let mut out = cached_bundle.clone();
             out.updated_at_ms = updated_at_ms;
@@ -14434,7 +15077,7 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         }
 
         let mut raw_paths: Vec<String> = Vec::new();
-        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        if include_files && IsClipboardFormatAvailable(CF_HDROP) != 0 {
             let mut is_move_only = false;
             let drop_eff_name = wide_z("Preferred DropEffect");
             let cf_drop_eff = RegisterClipboardFormatW(drop_eff_name.as_ptr());
@@ -14581,10 +15224,18 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         if seq != 0
             && let Ok(mut guard) = cache.lock()
         {
-            *guard = Some((seq, bundle.clone()));
+            *guard = Some((seq, include_files, bundle.clone()));
         }
         Ok(bundle)
     }
+}
+
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    read_local_clipboard_bundle_ex(crate::is_clipboard_file_sync_enabled())
+}
+
+pub fn open_files_and_folders_privacy_settings() -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -16700,7 +17351,15 @@ mod win_unit_tests {
             ] {
                 let dims = (w as u32, h as u32);
                 let (dw, dh, actual) = unsafe {
-                    read_d3d11_mapped_to_rgba(src.as_ptr(), pitch, dims.0, dims.1, format, 160)
+                    read_d3d11_mapped_to_rgba(
+                        src.as_ptr(),
+                        pitch,
+                        dims.0,
+                        dims.1,
+                        format,
+                        160,
+                        WinHdrTonemapParams::sdr_default(),
+                    )
                 }
                 .unwrap();
                 assert_eq!((dw, dh), (162, 160));
@@ -16747,6 +17406,7 @@ mod win_unit_tests {
                     SRC_H as u32,
                     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
                     max_h,
+                    WinHdrTonemapParams::sdr_default(),
                 )
             }
             .expect("read_d3d11_mapped_to_rgba must succeed");
@@ -16934,5 +17594,255 @@ mod win_unit_tests {
         // Storing absolute `175u32` and resolving AFTER restoring 4K yields `rel = 1` (175%).
         let (restored_rel, restored_pct) = compute_target_ccd_rel_and_expected_percent(-2, 5, 175);
         assert_eq!((restored_rel, restored_pct), (1, 175));
+    }
+
+    #[test]
+    fn ccd_hdr_struct_sizes_match_win32_abi() {
+        assert_eq!(size_of::<WinCcdDeviceInfoHeader>(), 20);
+        assert_eq!(size_of::<WinCcdAdvancedColorInfo>(), 32);
+        assert_eq!(size_of::<WinCcdSdrWhiteLevel>(), 24);
+        assert_eq!(
+            WinHdrTonemapParams::sdr_default(),
+            WinHdrTonemapParams {
+                sdr_white_milli: 1000,
+                max_luminance_nits: 0,
+                is_hdr10_pq: false,
+                is_hdr: false,
+            }
+        );
+    }
+
+    #[test]
+    fn scrgb_fp16_hdr_sdr_white_level_reconstructs_exact_srgb() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+        let make_fp16_frame = |r: u16, g: u16, b: u16, a: u16| -> Vec<u8> {
+            let mut px = [0u8; 8];
+            px[0..2].copy_from_slice(&r.to_le_bytes());
+            px[2..4].copy_from_slice(&g.to_le_bytes());
+            px[4..6].copy_from_slice(&b.to_le_bytes());
+            px[6..8].copy_from_slice(&a.to_le_bytes());
+            let mut buf = Vec::with_capacity(16 * 16 * 8);
+            for _ in 0..(16 * 16) {
+                buf.extend_from_slice(&px);
+            }
+            buf
+        };
+
+        // `sdr_white_milli = 2000` (160 nits => sdr_scale = 2.0): scRGB (2.0, 1.0, 0.5) -> sRGB (255, 188, 137)
+        let f_2000 = make_fp16_frame(0x4000, 0x3C00, 0x3800, 0x3C00);
+        let hdr_2000 = WinHdrTonemapParams {
+            sdr_white_milli: 2000,
+            max_luminance_nits: 1000,
+            is_hdr10_pq: false,
+            is_hdr: true,
+        };
+        let (w, h, rgba) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_2000.as_ptr(),
+                16 * 8,
+                16,
+                16,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                16,
+                hdr_2000,
+            )
+        }
+        .expect("scRGB FP16 readback must succeed");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(&rgba[0..4], &[255, 188, 137, 255]);
+
+        // Re-running on the same thread with `sdr_white_milli = 4000` (320 nits => sdr_scale = 4.0)
+        // must rebuild the thread-local LUT in-place: scRGB (4.0, 2.0, 1.0) -> sRGB (255, 188, 137)
+        let f_4000 = make_fp16_frame(0x4400, 0x4000, 0x3C00, 0x3C00);
+        let hdr_4000 = WinHdrTonemapParams {
+            sdr_white_milli: 4000,
+            ..hdr_2000
+        };
+        let (_, _, rgba_4000) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_4000.as_ptr(),
+                16 * 8,
+                16,
+                16,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                16,
+                hdr_4000,
+            )
+        }
+        .expect("scRGB FP16 readback at 4000 must succeed");
+        assert_eq!(&rgba_4000[0..4], &[255, 188, 137, 255]);
+
+        // Negative scRGB values clamp cleanly to 0 under SDR default (1000).
+        let f_neg = make_fp16_frame(0xBC00, 0x3800, 0x0000, 0x3C00);
+        let (_, _, rgba_neg) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_neg.as_ptr(),
+                16 * 8,
+                16,
+                16,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                16,
+                WinHdrTonemapParams::sdr_default(),
+            )
+        }
+        .expect("scRGB FP16 negative clamp readback must succeed");
+        assert_eq!(&rgba_neg[0..4], &[0, 188, 0, 255]);
+    }
+
+    #[test]
+    fn rgb10_hdr10_pq_bt2020_vs_sdr_10bit_conversion() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+
+        let make_rgb10_frame = |r10: u32, g10: u32, b10: u32| -> Vec<u8> {
+            let px = (r10 & 0x3ff) | ((g10 & 0x3ff) << 10) | ((b10 & 0x3ff) << 20) | (3 << 30);
+            let bytes = px.to_le_bytes();
+            let mut buf = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..(16 * 16) {
+                buf.extend_from_slice(&bytes);
+            }
+            buf
+        };
+
+        // 1. SDR 10-bit (`is_hdr10_pq = false`) keeps fast `>> 2` path unchanged.
+        let sdr_frame = make_rgb10_frame(800, 400, 200);
+        let (_, _, sdr_rgba) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                sdr_frame.as_ptr(),
+                16 * 4,
+                16,
+                16,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                16,
+                WinHdrTonemapParams::sdr_default(),
+            )
+        }
+        .expect("SDR RGB10 readback must succeed");
+        assert_eq!(&sdr_rgba[0..4], &[200, 100, 50, 255]);
+
+        // 2. HDR10 PQ BT.2020 (`is_hdr10_pq = true`, `sdr_white_milli = 2000` => 160 nits SDR white):
+        //    - 80 nits (PQ code 497) => 0.5 * SDR white => sRGB ~188 (vs SDR `>> 2` = 124).
+        //    - 160 nits (PQ code 569) => 1.0 * SDR white => shoulder C1 maps 1.0 -> 0.925 => sRGB ~246.
+        //    - 1000 nits (PQ code 769) => highlight shoulder compresses near 254..=255 without clipping SDR white.
+        let hdr_pq = WinHdrTonemapParams {
+            sdr_white_milli: 2000,
+            max_luminance_nits: 1000,
+            is_hdr10_pq: true,
+            is_hdr: true,
+        };
+        let f_80 = make_rgb10_frame(497, 497, 497);
+        let (_, _, rgba_80) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_80.as_ptr(),
+                16 * 4,
+                16,
+                16,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                16,
+                hdr_pq,
+            )
+        }
+        .expect("HDR10 PQ 80-nit readback must succeed");
+        assert!((rgba_80[0] as i32 - 188).abs() <= 1, "got {}", rgba_80[0]);
+        assert_eq!(rgba_80[0], rgba_80[1]);
+        assert_eq!(rgba_80[1], rgba_80[2]);
+        assert_eq!(rgba_80[3], 255);
+
+        let f_160 = make_rgb10_frame(569, 569, 569);
+        let (_, _, rgba_160) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_160.as_ptr(),
+                16 * 4,
+                16,
+                16,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                16,
+                hdr_pq,
+            )
+        }
+        .expect("HDR10 PQ 160-nit readback must succeed");
+        assert!((rgba_160[0] as i32 - 246).abs() <= 1, "got {}", rgba_160[0]);
+
+        let f_1000 = make_rgb10_frame(769, 769, 769);
+        let (_, _, rgba_1000) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_1000.as_ptr(),
+                16 * 4,
+                16,
+                16,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                16,
+                hdr_pq,
+            )
+        }
+        .expect("HDR10 PQ 1000-nit readback must succeed");
+        assert!(rgba_1000[0] > rgba_160[0] && rgba_1000[0] >= 254);
+
+        // Pure BT.2020 red clamps negative BT.709 G/B matrix components to 0 without wraparound.
+        let f_red = make_rgb10_frame(569, 0, 0);
+        let (_, _, rgba_red) = unsafe {
+            read_d3d11_mapped_to_rgba(
+                f_red.as_ptr(),
+                16 * 4,
+                16,
+                16,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                16,
+                hdr_pq,
+            )
+        }
+        .expect("HDR10 PQ pure red readback must succeed");
+        assert!(rgba_red[0] >= 250 && rgba_red[1] == 0 && rgba_red[2] == 0 && rgba_red[3] == 255);
+    }
+
+    #[test]
+    fn power_broadcast_ignores_monitor_power_on_and_away_mode_guids() {
+        const GUID_MONITOR_POWER_ON: windows::core::GUID =
+            windows::core::GUID::from_u128(0x02731015_4510_4526_99E6_E5A17EBD1AEA);
+        const GUID_SYSTEM_AWAYMODE: windows::core::GUID =
+            windows::core::GUID::from_u128(0x98A7F580_01F7_48AA_9C0F_44352C29E5C0);
+
+        assert_ne!(GUID_CONSOLE_DISPLAY_STATE, GUID_MONITOR_POWER_ON);
+        assert_ne!(GUID_CONSOLE_DISPLAY_STATE, GUID_SYSTEM_AWAYMODE);
+
+        // Only `PBT_APMSUSPEND` / `PBT_APMRESUMESUSPEND` / `PBT_APMRESUMEAUTOMATIC` map to suspend/resume.
+        assert_eq!(
+            classify_win_power_broadcast(PBT_APMSUSPEND, None),
+            WinPowerBroadcastAction::Suspend
+        );
+        assert_eq!(
+            classify_win_power_broadcast(PBT_APMRESUMESUSPEND, None),
+            WinPowerBroadcastAction::Resume
+        );
+        assert_eq!(
+            classify_win_power_broadcast(PBT_APMRESUMEAUTOMATIC, None),
+            WinPowerBroadcastAction::Resume
+        );
+
+        // `GUID_CONSOLE_DISPLAY_STATE` controls display-off state, never host suspend.
+        assert_eq!(
+            classify_win_power_broadcast(
+                PBT_POWERSETTINGCHANGE,
+                Some((GUID_CONSOLE_DISPLAY_STATE, 0)),
+            ),
+            WinPowerBroadcastAction::ConsoleDisplayState(0)
+        );
+        assert_eq!(
+            classify_win_power_broadcast(
+                PBT_POWERSETTINGCHANGE,
+                Some((GUID_CONSOLE_DISPLAY_STATE, 1)),
+            ),
+            WinPowerBroadcastAction::ConsoleDisplayState(1)
+        );
+
+        // `GUID_MONITOR_POWER_ON` and `GUID_SYSTEM_AWAYMODE` must never map to `Suspend` or `Resume`.
+        for guid in [GUID_MONITOR_POWER_ON, GUID_SYSTEM_AWAYMODE] {
+            for state in [0_u32, 1_u32] {
+                assert_eq!(
+                    classify_win_power_broadcast(PBT_POWERSETTINGCHANGE, Some((guid, state))),
+                    WinPowerBroadcastAction::Ignored
+                );
+            }
+        }
     }
 }

@@ -124,6 +124,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         wol_verified_macs: Vec::new(),
         wol_verified_os_ready: false,
         require_piv_hardware_controller: false,
+        agent_only_mode_enabled: false,
     }
 }
 

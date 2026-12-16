@@ -491,6 +491,11 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
         let _ = save_hot_ui_state(&root, &st);
         kuku_proto::set_active_ota_ui_version(st.active_version.clone());
         drop(_guard);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "ota.ui_rollback",
+            &format!("rolled back broken hot_ui v{clean_v}: {reason}"),
+        );
         if let Some(restored_v) = rolled_back_to
             && prev_active_for_notice.as_deref() == Some(clean_v.as_str())
         {
@@ -501,11 +506,6 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
                 reason,
             );
         }
-        kuku_proto::record_diag(
-            kuku_proto::DiagLevel::Warn,
-            "ota.ui_rollback",
-            &format!("rolled back broken hot_ui v{clean_v}: {reason}"),
-        );
     }
 }
 
@@ -814,6 +814,102 @@ pub fn emit_app_update_progress(
         "app-update-progress",
         serde_json::to_value(&payload).unwrap_or_default(),
     );
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn html_references_script_src(html: &str, clean_js: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_start) = lower[search_from..].find("<script") {
+        let tag_start = search_from + rel_start;
+        let Some(rel_end) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        let tag_orig = &html[tag_start..=tag_end];
+        let tag_lower = &lower[tag_start..=tag_end];
+        let mut attr_search = 0usize;
+        while let Some(src_rel) = tag_lower[attr_search..].find("src") {
+            let src_idx = attr_search + src_rel;
+            let prev_ok =
+                src_idx == 0 || tag_lower.as_bytes()[src_idx - 1].is_ascii_whitespace();
+            let mut cursor = src_idx + 3;
+            while cursor < tag_lower.len() && tag_lower.as_bytes()[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if prev_ok && tag_lower.as_bytes().get(cursor) == Some(&b'=') {
+                cursor += 1;
+                while cursor < tag_lower.len()
+                    && tag_lower.as_bytes()[cursor].is_ascii_whitespace()
+                {
+                    cursor += 1;
+                }
+                if let Some(&quote) = tag_orig.as_bytes().get(cursor)
+                    && (quote == b'"' || quote == b'\'')
+                {
+                    let val_start = cursor + 1;
+                    if let Some(val_rel_end) = tag_orig[val_start..].find(quote as char) {
+                        let raw_val = &tag_orig[val_start..val_start + val_rel_end];
+                        let stripped = raw_val
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches("./")
+                            .trim_start_matches('/');
+                        if stripped == clean_js {
+                            return true;
+                        }
+                    }
+                }
+            }
+            attr_search = src_idx + 3;
+        }
+        search_from = tag_end + 1;
+    }
+    false
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn validate_staged_ui_entry_script(staging_dir: &Path, clean_js: &str) -> Result<(), String> {
+    if clean_js.is_empty() {
+        return Err("前端热更包入口脚本缺失".into());
+    }
+    if clean_js.starts_with('/') || clean_js.contains("..") {
+        return Err("前端热更包入口脚本路径非法".into());
+    }
+    let script_path = staging_dir.join(clean_js);
+    if !script_path.is_file() {
+        return Err("前端热更包入口脚本缺失".into());
+    }
+    let index_html_path = staging_dir.join("index.html");
+    if index_html_path.is_file()
+        && let Ok(index_html) = fs::read_to_string(&index_html_path)
+        && html_references_script_src(&index_html, clean_js)
+    {
+        return Err("前端热更包入口清单错指 index.html 引导脚本".into());
+    }
+    let bytes =
+        fs::read(&script_path).map_err(|e| format!("读取前端热更包入口脚本失败: {e}"))?;
+    let script_text = String::from_utf8_lossy(&bytes);
+    if script_text.contains("get_hot_ui_boot_descriptor") {
+        return Err(
+            "前端热更包入口脚本包含引导死循环标记 (get_hot_ui_boot_descriptor)".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Pure-Rust safe `.tar.gz` extractor for `UI OTA` bundles (zero external `tar` dependency, strict
@@ -1213,12 +1309,19 @@ async fn download_ota_parallel_ranges(
     url: &str,
     total_bytes: u64,
     tmp_path: &Path,
+    fast_failover: bool,
     on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
 ) -> Result<(), String> {
     const RANGE_CHUNK_BYTES: u64 = 1_572_864; // 1.5 MiB dynamic work-queue chunks
     const MAX_RANGE_WORKERS: u64 = 6;
-    const MAX_CHUNK_ATTEMPTS: u32 = 3;
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+    const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
+    let max_chunk_attempts: u32 = if fast_failover { 2 } else { 3 };
+    let chunk_req_timeout = if fast_failover {
+        std::time::Duration::from_secs(10)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
 
     let tmp_init = tmp_path.to_path_buf();
     let shared_file =
@@ -1273,7 +1376,7 @@ async fn download_ota_parallel_ranges(
 
                 let mut last_err = String::new();
                 let mut chunk_ok = false;
-                for attempt in 0..MAX_CHUNK_ATTEMPTS {
+                for attempt in 0..max_chunk_attempts {
                     if attempt > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             250 * u64::from(attempt),
@@ -1288,7 +1391,7 @@ async fn download_ota_parallel_ranges(
                     let mut attempt_added = 0u64;
                     let attempt_res: Result<(), String> = async {
                         let mut resp = tokio::time::timeout(
-                            std::time::Duration::from_secs(20),
+                            chunk_req_timeout,
                             active_cli
                                 .get(&target_url)
                                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
@@ -1331,6 +1434,16 @@ async fn download_ota_parallel_ranges(
                                 .max(cur_dl);
 
                             let elapsed_ms = started.elapsed().as_millis() as u64;
+                            if fast_failover
+                                && elapsed_ms >= 5_000
+                                && total_bytes > 256 * 1024
+                                && reported < total_bytes
+                            {
+                                let avg_bps = reported.saturating_mul(1000) / elapsed_ms.max(1);
+                                if avg_bps < FAST_FAILOVER_MIN_BPS {
+                                    return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+                                }
+                            }
                             let prev_ms = emit_ref.load(std::sync::atomic::Ordering::Relaxed);
                             if elapsed_ms.saturating_sub(prev_ms) >= 80
                                 && emit_ref
@@ -1461,12 +1574,14 @@ async fn stream_ota_single_response_to_file(
     mut resp: reqwest::Response,
     tmp_path: &Path,
     expected_sha256: &str,
+    fast_failover: bool,
     on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::Write as _;
 
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+    const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
     let total_bytes = resp.content_length().unwrap_or(0);
     let tmp_init = tmp_path.to_path_buf();
     let writer = tokio::task::spawn_blocking(
@@ -1503,6 +1618,12 @@ async fn stream_ota_single_response_to_file(
         buf.extend_from_slice(&chunk);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        if fast_failover && elapsed_ms >= 5_000 && total_bytes > 256 * 1024 {
+            let avg_bps = downloaded.saturating_mul(1000) / elapsed_ms.max(1);
+            if avg_bps < FAST_FAILOVER_MIN_BPS {
+                return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+            }
+        }
         if elapsed_ms.saturating_sub(last_emit_ms) >= 80 {
             last_emit_ms = elapsed_ms;
             let speed_bps = downloaded
@@ -1578,15 +1699,121 @@ pub async fn download_verified_ota_artifact_with_progress<F>(
 where
     F: Fn(u64, u64, u64) + Send + Sync + 'static,
 {
-    let progress_cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync> =
-        std::sync::Arc::new(on_progress);
-    Box::pin(download_verified_ota_artifact_unboxed(
+    download_verified_ota_artifact_candidates_with_progress(
+        &[],
         download_url,
         expected_sha256,
         dest_path,
-        progress_cb,
-    ))
+        on_progress,
+    )
     .await
+}
+
+/// Multi-mirror failover downloader (`GitHub Releases -> Cloudflare R2 -> Signaling Server`).
+/// Non-final mirrors use fast failover timeouts (`2.8s` probe, `8s` GET, `< 48 KB/s` early abort)
+/// and silently fall through to the next verified mirror on timeout, HTTP error, or checksum mismatch.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+pub async fn download_verified_ota_artifact_candidates_with_progress<F>(
+    candidate_urls: &[String],
+    fallback_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    on_progress: F,
+) -> Result<std::path::PathBuf, String>
+where
+    F: Fn(u64, u64, u64) + Send + Sync + 'static,
+{
+    let progress_cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync> =
+        std::sync::Arc::new(on_progress);
+    let mut ordered: Vec<String> = Vec::new();
+    for raw in candidate_urls
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(fallback_url))
+    {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !ordered.iter().any(|u| u == clean) {
+            ordered.push(clean.to_owned());
+        }
+    }
+    if ordered.is_empty() {
+        return Err("更新安装包缺少可用的 HTTPS 下载地址".into());
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if dest_path.is_file() && expected.len() == 64 {
+        let existing_path = dest_path.to_path_buf();
+        if let Ok(Ok((hex, size))) =
+            tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&existing_path)).await
+            && hex == expected
+            && size >= 128
+        {
+            progress_cb(size, size, 0);
+            return Ok(dest_path.to_path_buf());
+        }
+    }
+    let mut last_err = String::new();
+    let total_candidates = ordered.len();
+    for (idx, url) in ordered.into_iter().enumerate() {
+        let fast_failover = idx + 1 < total_candidates;
+        match Box::pin(download_verified_ota_artifact_unboxed(
+            &url,
+            &expected,
+            dest_path,
+            fast_failover,
+            std::sync::Arc::clone(&progress_cb),
+        ))
+        .await
+        {
+            Ok(p) => return Ok(p),
+            Err(err) => {
+                if fast_failover {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "ota.mirror_failover",
+                        &format!(
+                            "mirror #{idx} failed ({err}), switching to candidate #{}",
+                            idx + 1
+                        ),
+                    );
+                }
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn prefer_single_stream_full_get_for_cdn(url: &str) -> bool {
+    let clean = url.trim();
+    let Some(rest) = clean.strip_prefix("https://") else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !(host.is_empty()
+        || host == "downloads.kukuvm.com"
+        || host == "github.com"
+        || host.ends_with(".githubusercontent.com"))
 }
 
 #[cfg(any(
@@ -1600,6 +1827,7 @@ async fn download_verified_ota_artifact_unboxed(
     download_url: &str,
     expected_sha256: &str,
     dest_path: &Path,
+    fast_failover: bool,
     on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
 ) -> Result<std::path::PathBuf, String> {
     const PARALLEL_RANGE_MIN_BYTES: u64 = 2 * 1024 * 1024;
@@ -1630,132 +1858,191 @@ async fn download_verified_ota_artifact_unboxed(
     let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
     on_progress(0, 0, 0);
     let primary_client = build_ota_http_client(false)?;
-
-    // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs, fails, or returns 5xx (`500/502/503`),
-    // transparently retry `no_proxy()` (`direct`).
-    let (dl_client, probe_resp_opt) = match tokio::time::timeout(
-        std::time::Duration::from_millis(4_500),
-        primary_client
-            .get(clean_url)
-            .header(reqwest::header::RANGE, "bytes=0-0")
-            .send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) if !r.status().is_server_error() => (primary_client, Some(r)),
-        _ => {
-            let direct = build_ota_http_client(true)?;
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(6_000),
-                direct
-                    .get(clean_url)
-                    .header(reqwest::header::RANGE, "bytes=0-0")
-                    .send(),
-            )
-            .await
-            {
-                Ok(Ok(r)) => (direct, Some(r)),
-                _ => (direct, None),
-            }
-        }
+    let probe_proxy_timeout = if fast_failover {
+        std::time::Duration::from_millis(2_800)
+    } else {
+        std::time::Duration::from_millis(4_500)
+    };
+    let probe_direct_timeout = if fast_failover {
+        std::time::Duration::from_millis(2_800)
+    } else {
+        std::time::Duration::from_millis(6_000)
+    };
+    let single_primary_timeout = if fast_failover {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::from_secs(20)
+    };
+    let single_direct_timeout = if fast_failover {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::from_secs(25)
     };
 
     let mut resolved_url = clean_url.to_owned();
     let mut reusable_full_200: Option<reqwest::Response> = None;
     let mut parallel_total_opt: Option<u64> = None;
 
-    if let Some(probe_resp) = probe_resp_opt {
-        resolved_url = probe_resp.url().as_str().to_owned();
-        let status = probe_resp.status();
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
-            let total_opt = probe_resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total_len);
-            if accept_ranges_ok {
-                parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
-            }
-            // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
-            drop(probe_resp);
-        } else if status == reqwest::StatusCode::OK {
-            // CDN/proxy ignored `Range: bytes=0-0` and returned `200 OK` with full body: stream it directly!
-            reusable_full_200 = Some(probe_resp);
-        } else if status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::UNAUTHORIZED
-        {
-            return Err(format!("下载更新包返回 HTTP {status}"));
-        }
-        // Any other status (e.g. 400 / 416 / 501 from a proxy rejecting `Range`) falls back to clean single-stream GET!
-    }
-
-    if let Some(total_bytes) = parallel_total_opt {
-        match download_ota_parallel_ranges(
-            &dl_client,
-            &resolved_url,
-            total_bytes,
-            &tmp_path,
-            std::sync::Arc::clone(&on_progress),
+    if prefer_single_stream_full_get_for_cdn(clean_url) {
+        // Custom CDN / R2 edges cache full objects on free plans and charge per Class B op;
+        // use 1 single full-stream GET instead of 1 + 25 Range requests.
+        let single_resp = match tokio::time::timeout(
+            probe_proxy_timeout,
+            primary_client.get(clean_url).send(),
         )
         .await
         {
-            Ok(()) => {
-                let verify_path = tmp_path.clone();
-                let (actual_hex, written_len) =
-                    tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
-                        .await
-                        .map_err(|e| format!("校验线程异常: {e}"))??;
-                if written_len >= 128 && (expected.len() != 64 || actual_hex == expected) {
-                    if dest_path.exists() {
-                        let _ = std::fs::remove_file(dest_path);
-                    }
-                    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        format!("保存更新包失败: {e}")
-                    })?;
-                    return Ok(dest_path.to_path_buf());
+            Ok(Ok(r)) if !r.status().is_server_error() => Some(r),
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                match tokio::time::timeout(probe_direct_timeout, direct.get(clean_url).send()).await {
+                    Ok(Ok(r)) => Some(r),
+                    _ => None,
                 }
-                let _ = std::fs::remove_file(&tmp_path);
             }
-            Err(_) => {
-                // Gracefully fall back to single-stream download if a CDN edge returned 200 OK or dropped a sub-range!
-                let _ = std::fs::remove_file(&tmp_path);
+        };
+        if let Some(resp) = single_resp {
+            resolved_url = resp.url().as_str().to_owned();
+            let st = resp.status();
+            if st.is_success() {
+                reusable_full_200 = Some(resp);
+            } else if st == reqwest::StatusCode::NOT_FOUND
+                || st == reqwest::StatusCode::FORBIDDEN
+                || st == reqwest::StatusCode::UNAUTHORIZED
+            {
+                return Err(format!("下载更新包返回 HTTP {st}"));
+            }
+        }
+    } else {
+        // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs, fails, or returns 5xx (`500/502/503`),
+        // transparently retry `no_proxy()` (`direct`).
+        let (dl_client, probe_resp_opt) = match tokio::time::timeout(
+            probe_proxy_timeout,
+            primary_client
+                .get(clean_url)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if !r.status().is_server_error() => (primary_client, Some(r)),
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                match tokio::time::timeout(
+                    probe_direct_timeout,
+                    direct
+                        .get(clean_url)
+                        .header(reqwest::header::RANGE, "bytes=0-0")
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => (direct, Some(r)),
+                    _ => (direct, None),
+                }
+            }
+        };
+
+        if let Some(probe_resp) = probe_resp_opt {
+            resolved_url = probe_resp.url().as_str().to_owned();
+            let has_cf_ray = probe_resp.headers().contains_key("cf-ray");
+            let status = probe_resp.status();
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
+                let total_opt = probe_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total_len);
+                if accept_ranges_ok && (!has_cf_ray || resolved_url.contains("downloads.kukuvm.com")) {
+                    parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
+                }
+                // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
+                drop(probe_resp);
+            } else if status == reqwest::StatusCode::OK {
+                // CDN/proxy ignored `Range: bytes=0-0` and returned `200 OK` with full body: stream it directly!
+                reusable_full_200 = Some(probe_resp);
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::UNAUTHORIZED
+            {
+                return Err(format!("下载更新包返回 HTTP {status}"));
+            }
+            // Any other status (e.g. 400 / 416 / 501 from a proxy rejecting `Range`) falls back to clean single-stream GET!
+        }
+
+        if let Some(total_bytes) = parallel_total_opt {
+            match download_ota_parallel_ranges(
+                &dl_client,
+                &resolved_url,
+                total_bytes,
+                &tmp_path,
+                fast_failover,
+                std::sync::Arc::clone(&on_progress),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let verify_path = tmp_path.clone();
+                    let (actual_hex, written_len) =
+                        tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
+                            .await
+                            .map_err(|e| format!("校验线程异常: {e}"))??;
+                    if written_len >= 128 && (expected.len() != 64 || actual_hex == expected) {
+                        if dest_path.exists() {
+                            let _ = std::fs::remove_file(dest_path);
+                        }
+                        std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            format!("保存更新包失败: {e}")
+                        })?;
+                        return Ok(dest_path.to_path_buf());
+                    }
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if fast_failover {
+                        return Err("分片下载校验失败".into());
+                    }
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if fast_failover {
+                        return Err(err);
+                    }
+                    // Gracefully fall back to single-stream download on final fallback mirror
+                }
             }
         }
     }
 
     let single_resp = match reusable_full_200 {
         Some(r) => r,
-        None => match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            dl_client.get(&resolved_url).send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) if r.status().is_success() => r,
-            _ => {
-                let direct = build_ota_http_client(true)?;
-                let r2 = tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    direct.get(clean_url).send(),
-                )
-                .await
-                .map_err(|_| "下载更新包请求超时".to_owned())?
-                .map_err(|e| format!("下载更新包失败: {e}"))?;
-                if !r2.status().is_success() {
-                    return Err(format!("下载更新包返回 HTTP {}", r2.status()));
+        None => {
+            let cli = build_ota_http_client(false)?;
+            match tokio::time::timeout(single_primary_timeout, cli.get(&resolved_url).send()).await {
+                Ok(Ok(r)) if r.status().is_success() => r,
+                _ => {
+                    let direct = build_ota_http_client(true)?;
+                    let r2 = tokio::time::timeout(
+                        single_direct_timeout,
+                        direct.get(clean_url).send(),
+                    )
+                    .await
+                    .map_err(|_| "下载更新包请求超时".to_owned())?
+                    .map_err(|e| format!("下载更新包失败: {e}"))?;
+                    if !r2.status().is_success() {
+                        return Err(format!("下载更新包返回 HTTP {}", r2.status()));
+                    }
+                    r2
                 }
-                r2
             }
-        },
+        }
     };
 
     if let Err(err) = stream_ota_single_response_to_file(
         single_resp,
         &tmp_path,
         &expected,
+        fast_failover,
         std::sync::Arc::clone(&on_progress),
     )
     .await
@@ -1844,6 +2131,13 @@ async fn download_and_stage_ui_bundle_unboxed(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    if is_hot_ui_version_blacklisted(data_dir, &clean_ver) {
+        let msg = format!(
+            "UI_HOT_BLACKLISTED: 版本 {clean_ver} 此前热更启动异常已被跳过，将回退至完整或核心更新"
+        );
+        emit_app_update_progress(ui_ref, "error", &clean_ver, 0, 0, 0, &msg);
+        return Err(msg);
+    }
     let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
     let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
     artifact
@@ -1870,9 +2164,11 @@ async fn download_and_stage_ui_bundle_unboxed(
     let archive_dest = data_dir
         .join("updates")
         .join(format!("ui-bundle-{clean_ver}.tar.gz"));
+    let candidates = artifact.effective_download_candidates(allow_loop);
     let ui_for_prog = ui.cloned();
     let ver_for_prog = clean_ver.clone();
-    let saved_archive = download_verified_ota_artifact_with_progress(
+    let saved_archive = download_verified_ota_artifact_candidates_with_progress(
+        &candidates,
         &artifact.download_url,
         &artifact.sha256_hex,
         &archive_dest,
@@ -1940,9 +2236,9 @@ async fn download_and_stage_ui_bundle_unboxed(
             format!("解析 kuku-ui-entry.json 失败: {e}")
         })?;
         let clean_js = entry.entry_js.trim().trim_start_matches('/');
-        if clean_js.is_empty() || !staging_dir.join(clean_js).is_file() {
+        if let Err(err) = validate_staged_ui_entry_script(&staging_dir, clean_js) {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err("前端热更包入口脚本缺失".into());
+            return Err(err);
         }
 
         let meta = InstalledUiMetaFile {
@@ -2024,7 +2320,7 @@ async fn download_and_stage_ui_bundle_unboxed(
         archive_len,
         archive_len,
         0,
-        "热更新完成",
+        "热更包已就绪，正在重载验证…",
     );
     Ok(clean_ver)
 }
@@ -2087,9 +2383,11 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     let patch_dest = data_dir
         .join("updates")
         .join(format!("core-patch-{}-{clean_ver}.pkg", artifact.platform));
+    let candidates = artifact.effective_download_candidates(allow_loop);
     let ui_for_prog = std::sync::Arc::clone(ui);
     let ver_for_prog = clean_ver.clone();
-    let saved_patch = download_verified_ota_artifact_with_progress(
+    let saved_patch = download_verified_ota_artifact_candidates_with_progress(
+        &candidates,
         &artifact.download_url,
         &artifact.sha256_hex,
         &patch_dest,
@@ -3358,7 +3656,7 @@ pub fn spawn_background_ui_ota_prefetch(
             };
             if info.update_mode == "ui_hot"
                 && let Some(ref bundle) = info.ota_ui_bundle
-                && !crate::ota_rollback::is_version_suppressed(&data_dir, &bundle.version)
+                && !is_hot_ui_version_blacklisted(&data_dir, &bundle.version)
             {
                 let _ = download_and_stage_ui_bundle(
                     None,
@@ -3425,8 +3723,40 @@ fn format_remote_update_changelog(
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 3.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Returns `true` when a `hot_ui` version was previously blacklisted by boot-guard / rollback
+/// (either in `hot_ui/state.json` or in `ota_rollback` suppression state).
+pub fn is_hot_ui_version_blacklisted(data_dir: &Path, version: &str) -> bool {
+    #[cfg(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))]
+    {
+        let _ = (data_dir, version);
+        false
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    {
+        let clean_v = version.trim().trim_start_matches(['v', 'V']);
+        if clean_v.is_empty() {
+            return false;
+        }
+        if crate::ota_rollback::is_version_suppressed(data_dir, clean_v) {
+            return true;
+        }
+        let _guard = HOT_UI_LOCK.lock().ok();
+        let state_path = data_dir.join("hot_ui").join("state.json");
+        fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
+            .is_some_and(|st| st.blacklisted_versions.iter().any(|b| b == clean_v))
+    }
+}
+
+/// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 2/3.
 pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     err.contains("OTA_DOWNGRADE_BLOCKED")
@@ -3761,7 +4091,8 @@ pub async fn remote_trigger_host_self_update(
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = clean_latest.clone();
         let ui_for_prog = ui.clone();
-        let saved = download_verified_ota_artifact_with_progress(
+        let saved = download_verified_ota_artifact_candidates_with_progress(
+            &info.download_mirrors,
             &info.download_url,
             &info.sha256,
             &dest,
@@ -4196,6 +4527,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn multi_mirror_failover_skips_unreachable_and_corrupted_primary_to_healthy_secondary() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let good_payload: Vec<u8> = (0..16_384usize)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex_lower_32(&Sha256::digest(&good_payload));
+        let bad_payload = vec![0x55u8; 4096];
+
+        // 1. Unreachable local port (immediate connection refused)
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        // 2. Corrupted mirror returning wrong bytes (triggers SHA-256 mismatch)
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = bad_listener.accept().await else {
+                    break;
+                };
+                let body = bad_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        // 3. Healthy fallback mirror returning verified bytes
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good_listener.local_addr().unwrap().port();
+        let good_shared = std::sync::Arc::new(good_payload.clone());
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = good_listener.accept().await else {
+                    break;
+                };
+                let body = std::sync::Arc::clone(&good_shared);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("kuku-ota-failover-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("bundle.tar.gz");
+        let candidates = vec![
+            format!("http://127.0.0.1:{dead_port}/dead.tar.gz"),
+            format!("http://127.0.0.1:{bad_port}/corrupted.tar.gz"),
+        ];
+        let fallback = format!("http://127.0.0.1:{good_port}/healthy.tar.gz");
+        let saved = download_verified_ota_artifact_candidates_with_progress(
+            &candidates,
+            &fallback,
+            &expected_sha,
+            &dest,
+            |_, _, _| {},
+        )
+        .await
+        .expect("failover to healthy tertiary mirror must succeed");
+        let got = std::fs::read(&saved).unwrap();
+        assert_eq!(got, good_payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ota_http_client_builds_with_pure_rust_webpki_tls_without_platform_verifier() {
         let _c_default = build_ota_http_client(false)
@@ -4281,5 +4694,99 @@ mod tests {
         assert_eq!(bin_args[4], "_");
         assert_eq!(bin_args[5], staged.as_os_str());
         assert_eq!(bin_args[6], target.as_os_str());
+    }
+
+    #[test]
+    fn validate_staged_ui_entry_script_blocks_boot_loop_and_index_script() {
+        let tmp =
+            std::env::temp_dir().join(format!("kuku-ui-entry-validate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+        std::fs::write(
+            tmp.join("index.html"),
+            r#"<!doctype html><html><head><script type="module" crossorigin src="./assets/index-123.js"></script></head><body><div id="root"></div></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/index-123.js"),
+            "console.log('boot entry');",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/boot-loop.js"),
+            "export async function x(){ return invoke('get_hot_ui_boot_descriptor'); }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/main-abc.js"),
+            "import React from 'react'; invoke('confirm_hot_ui_healthy');",
+        )
+        .unwrap();
+
+        let err_boot = validate_staged_ui_entry_script(&tmp, "assets/boot-loop.js")
+            .expect_err("must reject script containing get_hot_ui_boot_descriptor");
+        assert!(err_boot.contains("get_hot_ui_boot_descriptor"));
+
+        let err_index = validate_staged_ui_entry_script(&tmp, "assets/index-123.js")
+            .expect_err("must reject script matching index.html module script");
+        assert!(err_index.contains("index.html"));
+
+        assert!(validate_staged_ui_entry_script(&tmp, "").is_err());
+        assert!(validate_staged_ui_entry_script(&tmp, "/assets/main-abc.js").is_err());
+        assert!(validate_staged_ui_entry_script(&tmp, "../assets/main-abc.js").is_err());
+
+        validate_staged_ui_entry_script(&tmp, "assets/main-abc.js")
+            .expect("valid React main-abc.js must pass");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r2_custom_cdn_prefers_single_stream_while_github_and_origin_keep_parallel_ranges() {
+        assert!(prefer_single_stream_full_get_for_cdn(
+            "https://r2-dl.kukuvm.com/remote/v0.1.9.008/KuKu-Remote-windows-x64-setup.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://github.com/kukuvm/kuku-remote/releases/download/v0.1.9.008/app.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/app.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "https://downloads.kukuvm.com/remote/v0.1.9.008/KuKu-Remote-windows-x64-setup.exe"
+        ));
+        assert!(!prefer_single_stream_full_get_for_cdn(
+            "http://127.0.0.1:9999/test.bin"
+        ));
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    #[test]
+    fn is_hot_ui_version_blacklisted_detects_state_and_rollback_suppression() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-ui-blacklist-{}", uuid::Uuid::new_v4()));
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+        assert!(!is_hot_ui_version_blacklisted(&dir, ""));
+
+        let root = dir.join("hot_ui");
+        let st = HotUiPersistedState {
+            active_version: Some("0.1.9.123".into()),
+            previous_good_version: None,
+            pending_boot_attempts: 1,
+            healthy_confirmed: false,
+            blacklisted_versions: Vec::new(),
+        };
+        save_hot_ui_state(&root, &st).unwrap();
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+
+        // Report boot failure -> blacklists `0.1.9.123` in state.json
+        report_hot_ui_boot_failure_inner(&dir, "v0.1.9.123", "watchdog_8s_timeout");
+        assert!(is_hot_ui_version_blacklisted(&dir, "0.1.9.123"));
+        assert!(is_hot_ui_version_blacklisted(&dir, "v0.1.9.123"));
+        assert!(!is_hot_ui_version_blacklisted(&dir, "0.1.9.124"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

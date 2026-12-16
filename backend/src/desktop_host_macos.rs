@@ -230,7 +230,8 @@ unsafe extern "C" {
     ) -> *mut u8;
     fn kuku_macos_set_host_cursor_hidden(hidden: i32) -> i32;
     fn kuku_macos_clipboard_change_count() -> u64;
-    fn kuku_macos_read_clipboard_bundle_json() -> *mut u8;
+    fn kuku_macos_read_clipboard_bundle_json(include_files: i32) -> *mut u8;
+    fn kuku_macos_open_files_and_folders_privacy_settings() -> i32;
     fn kuku_macos_write_clipboard_files(
         paths: *const *const std::ffi::c_char,
         count: usize,
@@ -250,6 +251,9 @@ unsafe extern "C" {
         count: usize,
     ) -> i32;
     fn kuku_macos_activate_app();
+    fn kuku_macos_clear_local_event_suppression();
+    fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64)) -> i32;
+    fn kuku_macos_stop_relative_mouse_monitor();
 
     // From CoreGraphics & CoreFoundation
     fn CGGetActiveDisplayList(
@@ -1860,6 +1864,31 @@ pub fn activate_app_foreground() {
     }
     unsafe {
         kuku_macos_activate_app();
+    }
+}
+
+pub fn clear_local_event_suppression() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_clear_local_event_suppression();
+    }
+}
+
+pub fn start_relative_mouse_monitor(cb: extern "C" fn(f64, f64)) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe { kuku_macos_start_relative_mouse_monitor(cb) != 0 }
+}
+
+pub fn stop_relative_mouse_monitor() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_stop_relative_mouse_monitor();
     }
 }
 
@@ -4238,12 +4267,14 @@ struct MacClipboardBundleJson {
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
-pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+pub fn read_local_clipboard_bundle_ex(
+    include_files: bool,
+) -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
     {
-        return super::test_clipboard_get_bundle();
+        return super::test_clipboard_get_bundle_ex(include_files);
     }
-    let ptr = unsafe { kuku_macos_read_clipboard_bundle_json() };
+    let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(i32::from(include_files)) };
     if ptr.is_null() {
         return Err("MACOS_CLIPBOARD_READ_FAILED: NSPasteboard returned null".into());
     }
@@ -4257,7 +4288,11 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         .map_err(|e| format!("MACOS_CLIPBOARD_PARSE_FAILED: {e}"))?;
     let updated_at_ms = super::observe_clipboard_seq(parsed.seq);
     let age_ms = super::clipboard_age_ms(updated_at_ms);
-    let files = super::build_clipboard_file_entries(&parsed.paths, 64);
+    let files = if include_files {
+        super::build_clipboard_file_entries(&parsed.paths, 64)
+    } else {
+        Vec::new()
+    };
     if !files.is_empty() {
         return Ok(super::LocalClipboardBundle {
             kind: "files".into(),
@@ -4308,6 +4343,14 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
         image_png_base64: None,
         image_sha256: None,
     })
+}
+
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    read_local_clipboard_bundle_ex(crate::is_clipboard_file_sync_enabled())
+}
+
+pub fn open_files_and_folders_privacy_settings() -> Result<bool, String> {
+    Ok(unsafe { kuku_macos_open_files_and_folders_privacy_settings() != 0 })
 }
 
 #[cfg_attr(test, allow(unreachable_code))]

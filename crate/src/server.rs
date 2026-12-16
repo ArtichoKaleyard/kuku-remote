@@ -562,6 +562,14 @@ fn verify_host_reconnect_ticket(
     crate::e2ee::verify_exact_pin_channel_binding(tid, bound_proof, base_ticket)
 }
 
+/// Result of verifying an E2EE transcript-bound credential proof (`Hello` / `SubmitAuth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinAuthVerification {
+    Rejected,
+    PermanentPassword,
+    TemporaryDynamicToken,
+}
+
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
 pub trait RemoteHostBackend: Send + Sync + 'static {
@@ -794,6 +802,15 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
                 updated_at_ms,
             })
     }
+    /// Queries full unified clipboard snapshot while explicitly controlling whether local file URLs
+    /// are enumerated (`include_files = false` prevents OS file-permission prompts during passive polling).
+    fn get_clipboard_bundle_full_ex(
+        &self,
+        target_id: &str,
+        _include_files: bool,
+    ) -> Option<HostClipboardSnapshot> {
+        self.get_clipboard_bundle_full(target_id)
+    }
     /// Writes a lossless PNG bitmap (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into the controlled host OS clipboard.
     fn set_clipboard_image(&self, _target_id: &str, _png_bytes: &[u8]) -> Result<(), String> {
         Err("IMAGE_CLIPBOARD_UNSUPPORTED".into())
@@ -1002,6 +1019,21 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
         let _ = (transcript_id, proof);
         None
+    }
+    /// Classifies an E2EE transcript-bound proof so temporary 5-minute dynamic tokens never
+    /// auto-enroll 90-day trust or mint 15-minute reconnect tickets.
+    fn verify_pin_channel_bound_kind(
+        &self,
+        transcript_id: &[u8; 32],
+        proof: &str,
+    ) -> Option<PinAuthVerification> {
+        self.verify_pin_channel_bound(transcript_id, proof).map(|ok| {
+            if ok {
+                PinAuthVerification::PermanentPassword
+            } else {
+                PinAuthVerification::Rejected
+            }
+        })
     }
     /// Whether incoming connections without a pre-entered code/token can wait for manual host user approval.
     fn allows_manual_approval(&self) -> bool {
@@ -1376,7 +1408,7 @@ fn probe_written_clipboard_seq(b: &dyn RemoteHostBackend, tid: &str) -> u64 {
                 .map(|(_, _, seq, _)| seq)
                 .filter(|&s| s != 0)
         })
-        .or_else(|| b.get_clipboard_bundle_full(tid).map(|s| s.seq))
+        .or_else(|| b.get_clipboard_bundle_full_ex(tid, false).map(|s| s.seq))
         .unwrap_or(0)
 }
 
@@ -3462,6 +3494,7 @@ struct SubscriberStreamSpec {
 struct TargetSharedStreamState {
     subscribers: HashMap<String, SubscriberStreamSpec>,
     subscriber_seqs: HashMap<String, u32>,
+    subscriber_kf_forwarded: HashMap<String, bool>,
     applied_hw_fps: u32,
     applied_hw_bps: u32,
     applied_hw_ratio: Option<f32>,
@@ -3475,12 +3508,55 @@ struct TargetSharedStreamState {
     shared_ring: std::collections::VecDeque<SharedEncodedVideoUnit>,
     next_out_seq: u32,
     force_keyframe: bool,
+    kf_request_epoch: u64,
+    kf_in_flight_epoch: Option<u64>,
+    kf_completed_epoch: u64,
     last_hw_kf_req_at: Option<Instant>,
     sw_h264_failed: bool,
     worker_running: bool,
 }
 
 impl TargetSharedStreamState {
+    fn latch_force_keyframe(&mut self) {
+        self.kf_request_epoch = self.kf_request_epoch.saturating_add(1);
+        self.force_keyframe = true;
+    }
+
+    fn pop_worker_force_keyframe(
+        &mut self,
+        emitted_in_worker: bool,
+        capture_rebound: bool,
+    ) -> (bool, u64) {
+        let popped_force_kf = std::mem::replace(&mut self.force_keyframe, false);
+        let force_kf = popped_force_kf || !emitted_in_worker || capture_rebound;
+        let dispatched_kf_epoch = if popped_force_kf {
+            self.kf_request_epoch
+        } else {
+            0
+        };
+        self.kf_in_flight_epoch = if force_kf {
+            Some(dispatched_kf_epoch)
+        } else {
+            None
+        };
+        (force_kf, dispatched_kf_epoch)
+    }
+
+    fn finish_worker_encode_kf(
+        &mut self,
+        dispatched_kf_epoch: u64,
+        emitted_kf: bool,
+        relatch_force_kf: bool,
+    ) {
+        self.kf_in_flight_epoch = None;
+        if emitted_kf {
+            self.kf_completed_epoch = self.kf_completed_epoch.max(dispatched_kf_epoch);
+        }
+        if relatch_force_kf || self.kf_request_epoch > self.kf_completed_epoch {
+            self.force_keyframe = true;
+        }
+    }
+
     fn alloc_next_out_seq(&mut self) -> u32 {
         self.next_out_seq = self.next_out_seq.wrapping_add(1).max(1);
         self.next_out_seq
@@ -3510,7 +3586,7 @@ impl TargetSharedStreamState {
         // advance the eviction watermark and request a fresh IDR so the lagging viewer resyncs cleanly.
         if max_seq > eff_min && max_seq.saturating_sub(eff_min) > 24 {
             eff_min = max_seq.saturating_sub(8);
-            self.force_keyframe = true;
+            self.latch_force_keyframe();
         }
         if eff_min > 0 {
             while self
@@ -3644,6 +3720,56 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
         8_000_000
     };
     (sw_fps_cap, sw_bps_cap)
+}
+
+const SHARED_ENCODE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedEncodeZeroOutputOutcome {
+    ProducedOutput,
+    KeepWaiting,
+    CaptureWaitTimeout,
+    EncoderStallReset {
+        consecutive_enc_errors: u8,
+        fallback_to_sw_stream: bool,
+    },
+}
+
+fn classify_shared_encode_output_cycle(
+    has_output: bool,
+    attempted_encode: bool,
+    relatch_force_kf: bool,
+    pending_async_polls: u8,
+    now: Instant,
+    worker_no_output_since: &mut Option<Instant>,
+    consecutive_enc_errors: &mut u8,
+) -> SharedEncodeZeroOutputOutcome {
+    if has_output {
+        *worker_no_output_since = None;
+        *consecutive_enc_errors = 0;
+        return SharedEncodeZeroOutputOutcome::ProducedOutput;
+    }
+
+    if attempted_encode || relatch_force_kf {
+        let started = *worker_no_output_since.get_or_insert(now);
+        if now.saturating_duration_since(started) >= SHARED_ENCODE_STALL_TIMEOUT {
+            *worker_no_output_since = None;
+            if attempted_encode {
+                *consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
+                return SharedEncodeZeroOutputOutcome::EncoderStallReset {
+                    consecutive_enc_errors: *consecutive_enc_errors,
+                    fallback_to_sw_stream: *consecutive_enc_errors
+                        >= SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS,
+                };
+            }
+            return SharedEncodeZeroOutputOutcome::CaptureWaitTimeout;
+        }
+    } else if pending_async_polls == 0 {
+        *worker_no_output_since = None;
+    }
+
+    SharedEncodeZeroOutputOutcome::KeepWaiting
 }
 
 impl SharedStreamHub {
@@ -3835,11 +3961,17 @@ impl SharedStreamHub {
                 if tid != target_id {
                     st.subscribers.remove(session_id);
                     st.subscriber_seqs.remove(session_id);
+                    st.subscriber_kf_forwarded.remove(session_id);
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
             let prev_force_kf = st.force_keyframe;
             let is_new_sub = !st.subscribers.contains_key(session_id);
+            let prev_kf_forwarded = st
+                .subscriber_kf_forwarded
+                .get(session_id)
+                .copied()
+                .unwrap_or(false);
             let already_primed_by_resubscribe = st.subscriber_seqs.get(session_id).copied() == Some(0)
                 && st
                     .last_hw_kf_req_at
@@ -3852,8 +3984,21 @@ impl SharedStreamHub {
                 st.sw_h264_failed = false;
             }
             st.subscribers.insert(session_id.to_owned(), spec);
-            if force_kf || is_new_sub {
-                st.force_keyframe = true;
+            let rising_kf_demand = if force_kf {
+                if prev_kf_forwarded {
+                    false
+                } else {
+                    st.subscriber_kf_forwarded
+                        .insert(session_id.to_owned(), true);
+                    true
+                }
+            } else {
+                st.subscriber_kf_forwarded
+                    .insert(session_id.to_owned(), false);
+                false
+            };
+            if rising_kf_demand || is_new_sub {
+                st.latch_force_keyframe();
                 wake_worker = true;
                 if !spec.want_shared_sw_enc
                     && (spec.accepts_h264 || spec.accepts_hevc)
@@ -3883,11 +4028,11 @@ impl SharedStreamHub {
                 let prev_yuv444 = st.applied_yuv444;
                 st.applied_yuv444 = Some(all_yuv444);
                 if prev_yuv444.is_some() {
-                    st.force_keyframe = true;
+                    st.latch_force_keyframe();
                     wake_worker = true;
                 }
             }
-            if force_kf || is_new_sub {
+            if rising_kf_demand || is_new_sub {
                 let capped_wake = match st.sw_capture_fps_override {
                     Some(cap) => agg_moving_fps.min(cap),
                     None => agg_moving_fps,
@@ -3901,7 +4046,7 @@ impl SharedStreamHub {
                 st.applied_prefer_hevc = Some(prefer_native_hevc);
                 to_apply_hevc = Some(prefer_native_hevc);
                 if prev_applied_hevc.is_some() {
-                    st.force_keyframe = true;
+                    st.latch_force_keyframe();
                     to_req_kf = prefer_native_h264;
                 }
             }
@@ -3948,7 +4093,7 @@ impl SharedStreamHub {
                     if prev_applied_h
                         .is_some_and(|prev_h| is_max_height_upgrade(prev_h, eff_hw_max_h))
                     {
-                        st.force_keyframe = true;
+                        st.latch_force_keyframe();
                         wake_worker = true;
                         to_req_kf = true;
                         wake_backend_fps = Some(eff_hw_fps);
@@ -3957,7 +4102,7 @@ impl SharedStreamHub {
             }
             if any_sw_enc && !st.worker_running {
                 st.worker_running = true;
-                st.force_keyframe = true;
+                st.latch_force_keyframe();
                 spawn_worker = true;
             }
             if !prev_force_kf && st.force_keyframe {
@@ -4157,9 +4302,8 @@ impl SharedStreamHub {
                         .any(|s| {
                             !s.is_auto_bitrate || s.dynamic_fps == Some(false)
                         });
-                    let mut force_kf = std::mem::replace(&mut st.force_keyframe, false)
-                        || !emitted_in_worker
-                        || capture_rebound;
+                    let (mut force_kf, dispatched_kf_epoch) =
+                        st.pop_worker_force_keyframe(emitted_in_worker, capture_rebound);
                     let ring_backlog = st.prune_consumed_and_unconsumed_backlog();
                     if ring_backlog >= backlog_cap && !force_kf {
                         let stalled_too_long = backlog_stall_since
@@ -4172,6 +4316,7 @@ impl SharedStreamHub {
                             // and emit a fresh IDR keyframe so live recovery is instantaneous.
                             st.shared_ring.clear();
                             force_kf = true;
+                            st.kf_in_flight_epoch = Some(dispatched_kf_epoch);
                             backlog_stall_since = None;
                         }
                     } else {
@@ -4190,6 +4335,7 @@ impl SharedStreamHub {
                         all_hevc,
                         all_yuv444,
                         force_kf,
+                        dispatched_kf_epoch,
                         eff_backlog,
                     )
                 };
@@ -4206,6 +4352,7 @@ impl SharedStreamHub {
                     prefer_hevc,
                     want_yuv444,
                     force_kf,
+                    dispatched_kf_epoch,
                     ring_backlog,
                 ) = step_cfg;
                 if ring_backlog >= backlog_cap && !force_kf {
@@ -4714,6 +4861,7 @@ impl SharedStreamHub {
                                 );
                                 let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(st) = guard.get_mut(&target_id) {
+                                    st.kf_in_flight_epoch = None;
                                     st.sw_h264_failed = true;
                                     st.worker_running = false;
                                     st.shared_ring.clear();
@@ -4721,10 +4869,14 @@ impl SharedStreamHub {
                                 hub.frame_notify.notify_waiters();
                                 break;
                             }
+                            if let Ok(mut guard) = hub.targets.lock()
+                                && let Some(st) = guard.get_mut(&target_id)
+                            {
+                                st.finish_worker_encode_kf(dispatched_kf_epoch, false, true);
+                            }
                             tokio::time::sleep(Duration::from_millis(15)).await;
                             continue;
                         }
-                        consecutive_enc_errors = 0;
 
                         if sw_enc_active {
                             if let Some(enc_dur) = encode_dur {
@@ -4815,7 +4967,15 @@ impl SharedStreamHub {
                             last_captured_seq = cap_seq;
                         }
                         if !units.is_empty() {
-                            worker_no_output_since = None;
+                            let _ = classify_shared_encode_output_cycle(
+                                true,
+                                attempted_encode,
+                                relatch_force_kf,
+                                pending_async_polls,
+                                Instant::now(),
+                                &mut worker_no_output_since,
+                                &mut consecutive_enc_errors,
+                            );
                             let now_done = Instant::now();
                             last_encode_done_at = Some(now_done);
                             if did_static_refinement {
@@ -4831,9 +4991,11 @@ impl SharedStreamHub {
                             }
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(st) = guard.get_mut(&target_id) {
-                                if relatch_force_kf {
-                                    st.force_keyframe = true;
-                                }
+                                st.finish_worker_encode_kf(
+                                    dispatched_kf_epoch,
+                                    emitted_kf,
+                                    relatch_force_kf,
+                                );
                                 let _ = st.prune_consumed_and_unconsumed_backlog();
                                 for mut unit in units {
                                     unit.seq = st.alloc_next_out_seq();
@@ -4841,7 +5003,7 @@ impl SharedStreamHub {
                                         st.shared_ring.clear();
                                     } else if st.shared_ring.len() >= 64 {
                                         st.shared_ring.clear();
-                                        st.force_keyframe = true;
+                                        st.latch_force_keyframe();
                                         break;
                                     }
                                     st.shared_ring.push_back(unit);
@@ -4857,37 +5019,68 @@ impl SharedStreamHub {
                             } else if cap_seq != prev_cap_seq {
                                 pending_async_polls = 3;
                             }
-                            if attempted_encode || relatch_force_kf {
-                                let no_out_started =
-                                    *worker_no_output_since.get_or_insert_with(Instant::now);
-                                if no_out_started.elapsed() >= Duration::from_secs(5) {
+                            let wait_ms = worker_no_output_since
+                                .map(|t| t.elapsed().as_millis())
+                                .unwrap_or(0);
+                            match classify_shared_encode_output_cycle(
+                                false,
+                                attempted_encode,
+                                relatch_force_kf,
+                                pending_async_polls,
+                                Instant::now(),
+                                &mut worker_no_output_since,
+                                &mut consecutive_enc_errors,
+                            ) {
+                                SharedEncodeZeroOutputOutcome::CaptureWaitTimeout => {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "video.capture",
+                                        &format!(
+                                            "shared encode worker waiting for capture frame for {wait_ms}ms on {target_id} (no frames from capture backend)"
+                                        ),
+                                    );
+                                    if (relatch_force_kf || eff_force_kf || dispatched_kf_epoch > 0)
+                                        && let Ok(mut guard) = hub.targets.lock()
+                                        && let Some(st) = guard.get_mut(&target_id)
+                                    {
+                                        st.finish_worker_encode_kf(
+                                            dispatched_kf_epoch,
+                                            false,
+                                            relatch_force_kf,
+                                        );
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                    next_tick = tokio::time::Instant::now();
+                                    continue;
+                                }
+                                SharedEncodeZeroOutputOutcome::EncoderStallReset {
+                                    consecutive_enc_errors: errs,
+                                    fallback_to_sw_stream,
+                                } => {
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "video.encoder",
                                         &format!(
-                                            "shared encode worker produced 0 encoded units for {}ms on {target_id} (consecutive_enc_errors={consecutive_enc_errors}), resetting encoder",
-                                            no_out_started.elapsed().as_millis()
+                                            "shared encode worker produced 0 encoded units for {wait_ms}ms on {target_id} (consecutive_enc_errors={errs}), resetting encoder"
                                         ),
                                     );
-                                    worker_no_output_since = None;
                                     pending_async_polls = 0;
                                     pending_static_refinements = 0;
                                     last_captured_seq = cap_seq;
-                                    consecutive_enc_errors =
-                                        consecutive_enc_errors.saturating_add(1);
                                     encoder = None;
                                     sw_enc_active = false;
-                                    if consecutive_enc_errors >= 8 {
+                                    if fallback_to_sw_stream {
                                         kuku_proto::record_diag(
                                             kuku_proto::DiagLevel::Error,
                                             "video.encoder",
                                             &format!(
-                                                "h264 encoder stalled with 0 output {consecutive_enc_errors} consecutive times on {target_id}, falling back to software stream"
+                                                "h264 encoder stalled with 0 output {errs} consecutive times on {target_id}, falling back to software stream"
                                             ),
                                         );
                                         let mut guard =
                                             hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                                         if let Some(st) = guard.get_mut(&target_id) {
+                                            st.kf_in_flight_epoch = None;
                                             st.sw_h264_failed = true;
                                             st.worker_running = false;
                                             st.shared_ring.clear();
@@ -4895,19 +5088,29 @@ impl SharedStreamHub {
                                         hub.frame_notify.notify_waiters();
                                         break;
                                     }
+                                    if let Ok(mut guard) = hub.targets.lock()
+                                        && let Some(st) = guard.get_mut(&target_id)
+                                    {
+                                        st.finish_worker_encode_kf(dispatched_kf_epoch, false, true);
+                                    }
                                     tokio::time::sleep(Duration::from_millis(15)).await;
                                     next_tick = tokio::time::Instant::now();
                                     continue;
                                 }
-                            } else if pending_async_polls == 0 {
-                                worker_no_output_since = None;
+                                SharedEncodeZeroOutputOutcome::KeepWaiting
+                                | SharedEncodeZeroOutputOutcome::ProducedOutput => {}
+                            }
+                            if (relatch_force_kf || eff_force_kf || dispatched_kf_epoch > 0)
+                                && let Ok(mut guard) = hub.targets.lock()
+                                && let Some(st) = guard.get_mut(&target_id)
+                            {
+                                st.finish_worker_encode_kf(
+                                    dispatched_kf_epoch,
+                                    false,
+                                    relatch_force_kf,
+                                );
                             }
                             if relatch_force_kf {
-                                if let Ok(mut guard) = hub.targets.lock()
-                                    && let Some(st) = guard.get_mut(&target_id)
-                                {
-                                    st.force_keyframe = true;
-                                }
                                 tokio::time::sleep(Duration::from_millis(2)).await;
                                 next_tick = tokio::time::Instant::now();
                                 continue;
@@ -4932,6 +5135,7 @@ impl SharedStreamHub {
                     Err(_) => {
                         let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(st) = guard.get_mut(&target_id) {
+                            st.kf_in_flight_epoch = None;
                             st.worker_running = false;
                         }
                         break;
@@ -5015,7 +5219,7 @@ impl SharedStreamHub {
         if let Ok(mut guard) = self.targets.lock()
             && let Some(st) = guard.get_mut(target_id)
         {
-            st.force_keyframe = true;
+            st.latch_force_keyframe();
         }
         self.worker_notify.notify_waiters();
         self.worker_notify.notify_one();
@@ -5065,7 +5269,7 @@ impl SharedStreamHub {
                 }
             }
             if force_kf {
-                st.force_keyframe = true;
+                st.latch_force_keyframe();
             }
             if matched || !st.subscribers.is_empty() {
                 let (
@@ -5085,7 +5289,7 @@ impl SharedStreamHub {
                     let prev_yuv444 = st.applied_yuv444;
                     st.applied_yuv444 = Some(all_yuv444);
                     if prev_yuv444.is_some() {
-                        st.force_keyframe = true;
+                        st.latch_force_keyframe();
                         yuv444_flipped = true;
                     }
                 }
@@ -5149,6 +5353,7 @@ impl SharedStreamHub {
                 if tid != target_id {
                     st.subscribers.remove(session_id);
                     st.subscriber_seqs.remove(session_id);
+                    st.subscriber_kf_forwarded.remove(session_id);
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
@@ -5156,7 +5361,8 @@ impl SharedStreamHub {
                 eff_wake_fps = eff_wake_fps.min(cap);
             }
             st.subscriber_seqs.insert(session_id.to_owned(), 0);
-            st.force_keyframe = true;
+            st.subscriber_kf_forwarded.insert(session_id.to_owned(), false);
+            st.latch_force_keyframe();
             st.last_hw_kf_req_at = Some(Instant::now());
             st.sw_h264_failed = false;
             if st.subscribers.keys().all(|k| k == session_id) {
@@ -5191,7 +5397,9 @@ impl SharedStreamHub {
             }
             if st.shared_ring.is_empty() {
                 if after_seq == 0 {
-                    st.force_keyframe = true;
+                    if st.kf_in_flight_epoch.is_none() && !st.force_keyframe {
+                        st.latch_force_keyframe();
+                    }
                     need_wake_worker = true;
                 }
                 None
@@ -5225,7 +5433,9 @@ impl SharedStreamHub {
                         Some(_) => {
                             // An intermediate P-frame was evicted while this subscriber lagged; request a
                             // fresh IDR keyframe instead of sending an un-decodable orphan P-frame!
-                            st.force_keyframe = true;
+                            if st.kf_in_flight_epoch.is_none() && !st.force_keyframe {
+                                st.latch_force_keyframe();
+                            }
                             need_wake_worker = true;
                             None
                         }
@@ -5233,7 +5443,9 @@ impl SharedStreamHub {
                     }
                 };
                 if picked.is_none() && after_seq == 0 {
-                    st.force_keyframe = true;
+                    if st.kf_in_flight_epoch.is_none() && !st.force_keyframe {
+                        st.latch_force_keyframe();
+                    }
                     need_wake_worker = true;
                 }
                 picked
@@ -5259,6 +5471,7 @@ impl SharedStreamHub {
         guard.retain(|_, st| {
             st.subscribers.remove(sub_key);
             st.subscriber_seqs.remove(sub_key);
+            st.subscriber_kf_forwarded.remove(sub_key);
             let _ = st.prune_consumed_and_unconsumed_backlog();
             !st.subscribers.is_empty() || st.worker_running
         });
@@ -5273,6 +5486,8 @@ impl SharedStreamHub {
                 st.subscribers
                     .retain(|k, _| k != session_id && !k.starts_with(&slot_prefix));
                 st.subscriber_seqs
+                    .retain(|k, _| k != session_id && !k.starts_with(&slot_prefix));
+                st.subscriber_kf_forwarded
                     .retain(|k, _| k != session_id && !k.starts_with(&slot_prefix));
                 let _ = st.prune_consumed_and_unconsumed_backlog();
                 !st.subscribers.is_empty() || st.worker_running
@@ -7260,7 +7475,7 @@ async fn serve_krp_ws_stream(
                                 {
                                     return None;
                                 }
-                                b.get_clipboard_bundle_full(&tid_clone)
+                                b.get_clipboard_bundle_full_ex(&tid_clone, false)
                             })
                             .await;
                             if let Ok(Some(snap)) = snap_res {
@@ -7327,6 +7542,20 @@ async fn serve_krp_ws_stream(
                                             }],
                                         ));
                                     }
+                                } else if seq != 0
+                                    && let Ok(mut g) = clip_cache.lock()
+                                    && g.write_in_flight == 0
+                                    && g.write_epoch == epoch_before
+                                    && g.fingerprint.seq != seq
+                                {
+                                    // Advance cached `seq` even when passive polling skips file-only
+                                    // or oversized clipboard contents so the 550ms poller doesn't spin.
+                                    g.fingerprint = ClipboardFingerprint {
+                                        seq,
+                                        text: String::new(),
+                                        files: Vec::new(),
+                                        image_hash: None,
+                                    };
                                 }
                             }
                         });
@@ -9457,6 +9686,7 @@ async fn handle_rpc_text(
                     });
 
         let mut trusted_enrolled = false;
+        let mut issue_reconn = trust_this_device.unwrap_or(true);
         let needs_verify = if same_bound_account || verified_by_handoff {
             false
         } else {
@@ -9535,59 +9765,71 @@ async fn handle_rpc_text(
                             true,
                         );
                     }
-                    let verified_by_pin = backend.verify_pin_channel_bound(tid, proof).unwrap_or(false);
-                    if verified_by_pin {
-                        auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
-                        if trust_this_device.unwrap_or(true)
-                            && let Some(ref cpk) = verified_ctrl_pubkey
-                        {
-                            trusted_enrolled = backend
-                                .enroll_trusted_controller(
-                                    client_id,
-                                    cpk,
-                                    client_name,
-                                    client_platform,
-                                )
-                                .is_some();
-                        }
-                        backend.on_security_event(
-                            "auth_pin_verified",
-                            session_id,
-                            Some(&format!("client={client_name} enrolled={trusted_enrolled}")),
-                        );
-                    } else {
-                        *authenticated = false;
-                        *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                        let (_total_fail, lock_secs) = auth_failures
-                            .record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
-                        backend.on_security_event(
-                            "auth_pin_failed",
-                            session_id,
-                            Some(&format!(
-                                "client={client_name} locked_s={}",
-                                lock_secs.unwrap_or(0)
-                            )),
-                        );
-                        let fatal = *failed_auth_attempts >= 3 || lock_secs.is_some();
-                        return (
-                            vec![KrpRpcMessage::Error {
-                                code: if fatal {
-                                    "rate_limited".into()
-                                } else {
-                                    "invalid_pin_or_token".into()
-                                },
-                                message: if let Some(ls) = lock_secs {
-                                    format!(
-                                        "安全码或连接密码错误次数过多，已触发防爆破保护锁定 {ls} 秒"
+                    match backend.verify_pin_channel_bound_kind(tid, proof) {
+                        Some(PinAuthVerification::PermanentPassword) => {
+                            auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
+                            if trust_this_device.unwrap_or(true)
+                                && let Some(ref cpk) = verified_ctrl_pubkey
+                            {
+                                trusted_enrolled = backend
+                                    .enroll_trusted_controller(
+                                        client_id,
+                                        cpk,
+                                        client_name,
+                                        client_platform,
                                     )
-                                } else if fatal {
-                                    "安全码或连接密码连续错误次数过多，连接已关闭".into()
-                                } else {
-                                    "安全码或连接密码错误".into()
-                                },
-                            }],
-                            fatal,
-                        );
+                                    .is_some();
+                            }
+                            backend.on_security_event(
+                                "auth_pin_verified",
+                                session_id,
+                                Some(&format!("client={client_name} enrolled={trusted_enrolled}")),
+                            );
+                        }
+                        Some(PinAuthVerification::TemporaryDynamicToken) => {
+                            auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
+                            trusted_enrolled = false;
+                            issue_reconn = false;
+                            backend.on_security_event(
+                                "auth_dynamic_token_verified",
+                                session_id,
+                                Some(&format!("client={client_name} enrolled=false")),
+                            );
+                        }
+                        Some(PinAuthVerification::Rejected) | None => {
+                            *authenticated = false;
+                            *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                            let (_total_fail, lock_secs) = auth_failures
+                                .record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
+                            backend.on_security_event(
+                                "auth_pin_failed",
+                                session_id,
+                                Some(&format!(
+                                    "client={client_name} locked_s={}",
+                                    lock_secs.unwrap_or(0)
+                                )),
+                            );
+                            let fatal = *failed_auth_attempts >= 3 || lock_secs.is_some();
+                            return (
+                                vec![KrpRpcMessage::Error {
+                                    code: if fatal {
+                                        "rate_limited".into()
+                                    } else {
+                                        "invalid_pin_or_token".into()
+                                    },
+                                    message: if let Some(ls) = lock_secs {
+                                        format!(
+                                            "安全码或连接密码错误次数过多，已触发防爆破保护锁定 {ls} 秒"
+                                        )
+                                    } else if fatal {
+                                        "安全码或连接密码连续错误次数过多，连接已关闭".into()
+                                    } else {
+                                        "安全码或连接密码错误".into()
+                                    },
+                                }],
+                                fatal,
+                            );
+                        }
                     }
                 } else {
                     *authenticated = false;
@@ -9695,7 +9937,6 @@ async fn handle_rpc_text(
             None,
             None,
         );
-        let issue_reconn = trust_this_device.unwrap_or(true);
         return (
             vec![build_welcome_message(
                 backend,
@@ -9767,13 +10008,23 @@ async fn handle_rpc_text(
         }
 
         let clean_proof = pin_channel_binding_hex.trim();
-        let valid = !clean_proof.is_empty()
-            && backend.verify_pin_channel_bound(tid, clean_proof) == Some(true);
-        if valid {
+        let verification = if clean_proof.is_empty() {
+            Some(PinAuthVerification::Rejected)
+        } else {
+            backend.verify_pin_channel_bound_kind(tid, clean_proof)
+        };
+        if matches!(
+            verification,
+            Some(
+                PinAuthVerification::PermanentPassword
+                    | PinAuthVerification::TemporaryDynamicToken
+            )
+        ) {
+            let is_permanent = matches!(verification, Some(PinAuthVerification::PermanentPassword));
             let mut pa = pending_auth.take().expect("pending_auth present");
             pa.cancel_now();
             auth_failures.clear_bucket(peer_ip, pa.verified_ctrl_pubkey.as_deref());
-            let want_trust = trust_this_device.unwrap_or(pa.trust_this_device);
+            let want_trust = is_permanent && trust_this_device.unwrap_or(pa.trust_this_device);
             let mut trusted_enrolled = false;
             if want_trust
                 && let Some(ref cpk) = pa.verified_ctrl_pubkey
@@ -9788,7 +10039,11 @@ async fn handle_rpc_text(
                     .is_some();
             }
             backend.on_security_event(
-                "auth_pin_verified",
+                if is_permanent {
+                    "auth_pin_verified"
+                } else {
+                    "auth_dynamic_token_verified"
+                },
                 session_id,
                 Some(&format!("client={} enrolled={trusted_enrolled}", pa.client_name)),
             );
@@ -10061,7 +10316,7 @@ async fn handle_rpc_text(
                         let cache_seed = Arc::clone(last_pushed_clipboard);
                         let epoch_seed = cache_seed.lock().map(|g| g.write_epoch).unwrap_or(0);
                         tokio::task::spawn_blocking(move || {
-                            if let Some(snap) = b_seed.get_clipboard_bundle_full(&tid_seed)
+                            if let Some(snap) = b_seed.get_clipboard_bundle_full_ex(&tid_seed, false)
                                 && let Ok(mut g) = cache_seed.lock()
                                 && g.write_epoch == epoch_seed
                                 && g.fingerprint == ClipboardFingerprint::default()
@@ -10816,11 +11071,19 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::GetClipboardBundle { target_id } => {
+        KrpRpcRequest::GetClipboardBundle {
+            target_id,
+            include_files,
+        } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle_full(&tid)).await {
+            let want_files = include_files.unwrap_or(false);
+            match tokio::task::spawn_blocking(move || {
+                b.get_clipboard_bundle_full_ex(&tid, want_files)
+            })
+            .await
+            {
                 Ok(snap_opt) => {
                     let snap = snap_opt.unwrap_or_default();
                     let text = snap.text.unwrap_or_default();
@@ -11485,7 +11748,7 @@ async fn handle_rpc_text(
                     .map(|g| g.write_epoch)
                     .unwrap_or(0);
                 if let Ok(Some(snap)) = tokio::task::spawn_blocking(move || {
-                    b_seed.get_clipboard_bundle_full(&tid_seed)
+                    b_seed.get_clipboard_bundle_full_ex(&tid_seed, false)
                 })
                 .await
                     && let Ok(mut g) = last_pushed_clipboard.lock()
@@ -15629,7 +15892,10 @@ impl VideoQosController {
                 })
             && self
                 .last_pli_keyframe_at
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(400))
+                .is_none_or(|prev| {
+                    now.saturating_duration_since(prev)
+                        >= stall_thresh.max(Duration::from_millis(800))
+                })
         {
             self.fec.on_packet_loss(true);
             while let Some(entry) = self.in_flight.pop_front() {
@@ -21740,12 +22006,15 @@ mod tests {
         // 1. Drain initial IDR keyframe
         let t_start = Instant::now();
         let mut last_seq = 0u32;
-        let first_idr = tokio::time::timeout(Duration::from_secs(2), async {
+        let first_idr = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                let notified = hub.frame_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(unit) = hub.take_shared_frame(sid, tid, last_seq) {
                     return unit;
                 }
-                hub.frame_notify.notified().await;
+                notified.await;
             }
         })
         .await
@@ -22938,5 +23207,852 @@ mod tests {
         assert_eq!(qos.effective_stream_fps(144, true), 120);
         qos.set_fps_cap(144);
         assert_eq!(qos.effective_stream_fps(144, true), 144);
+    }
+
+    #[test]
+    fn shared_stream_hub_force_keyframe_edge_prevents_16ms_rearm_race() {
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let tid = "display-0";
+        let sub_a = "sess-a";
+        let sub_b = "sess-b";
+        let spec = SubscriberStreamSpec {
+            qos_fps: 60,
+            is_still: false,
+            qos_ratio: 1.0,
+            h264_qp_min: 15,
+            h264_qp_max: 37,
+            target_bps: 12_000_000,
+            is_auto_bitrate: true,
+            dynamic_fps: None,
+            max_height: 0,
+            accepts_h264: true,
+            accepts_hevc: false,
+            accepts_yuv444: false,
+            want_yuv444: false,
+            want_shared_sw_enc: true,
+        };
+
+        // Prevent `spawn_shared_encode_worker` from spawning a real background Tokio task in sync test.
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.entry(tid.to_owned()).or_default();
+            st.worker_running = true;
+        }
+
+        // 1. First `sync_subscriber(..., true)` arms epoch 1 and `force_keyframe = true`.
+        hub.sync_subscriber(&backend, sub_a, tid, spec, true);
+        let dispatched_epoch = {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(st.force_keyframe);
+            assert_eq!(st.kf_request_epoch, 1);
+            let (force_kf, epoch) = st.pop_worker_force_keyframe(true, false);
+            assert!(force_kf);
+            assert_eq!(epoch, 1);
+            assert_eq!(st.kf_in_flight_epoch, Some(1));
+            assert!(!st.force_keyframe);
+            epoch
+        };
+
+        // 2. Repeated ~16ms `sync_subscriber(..., true)` ticks while worker is in-flight
+        //    must NOT advance `kf_request_epoch` or re-arm `force_keyframe`.
+        for _ in 0..10 {
+            hub.sync_subscriber(&backend, sub_a, tid, spec, true);
+            assert!(hub.take_shared_frame(sub_a, tid, 0).is_none());
+            let guard = hub.targets.lock().unwrap();
+            let st = guard.get(tid).unwrap();
+            assert_eq!(st.kf_request_epoch, 1);
+            assert!(!st.force_keyframe);
+        }
+
+        // 3. Completing the in-flight IDR marks `kf_completed_epoch = 1` and keeps `force_keyframe = false`.
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            st.finish_worker_encode_kf(dispatched_epoch, true, false);
+            assert_eq!(st.kf_in_flight_epoch, None);
+            assert_eq!(st.kf_completed_epoch, 1);
+            assert!(!st.force_keyframe);
+        }
+
+        // 4. `true -> false -> true` transition on `sub_a` arms a genuinely new keyframe epoch (`2`).
+        hub.sync_subscriber(&backend, sub_a, tid, spec, false);
+        hub.sync_subscriber(&backend, sub_a, tid, spec, true);
+        let dispatched_epoch_2 = {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(st.force_keyframe);
+            assert_eq!(st.kf_request_epoch, 2);
+            let (force_kf, epoch) = st.pop_worker_force_keyframe(true, false);
+            assert!(force_kf);
+            assert_eq!(epoch, 2);
+            epoch
+        };
+
+        // 5. While epoch 2 is in-flight, a second subscriber's fresh demand DOES arm epoch 3,
+        //    which remains latched after epoch 2 completes.
+        hub.sync_subscriber(&backend, sub_b, tid, spec, true);
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            st.finish_worker_encode_kf(dispatched_epoch_2, true, false);
+            assert_eq!(st.kf_completed_epoch, 2);
+            assert!(st.kf_request_epoch > st.kf_completed_epoch);
+            assert!(st.force_keyframe);
+        }
+
+        // Clean up synthetic `worker_running` so `remove_session` drops target cleanly.
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            if let Some(st) = guard.get_mut(tid) {
+                st.worker_running = false;
+            }
+        }
+        hub.remove_session(sub_a);
+        hub.remove_session(sub_b);
+    }
+
+    #[test]
+    fn video_qos_poll_deferred_pli_guards_stall_interval_and_pending_keyframe() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        let _ = qos.take_force_keyframe();
+        qos.peer_supports_ack = true;
+        let t0 = Instant::now();
+        qos.last_ack_at = Some(t0);
+        qos.last_pli_keyframe_at = Some(t0);
+        for seq in 1..=6u32 {
+            qos.record_frame_enqueued(seq, 8_000, true, t0);
+        }
+
+        // Within 800ms stall PLI cooldown (e.g. 500ms > old 400ms), poll_deferred_pli must NOT arm.
+        qos.poll_deferred_pli(t0 + Duration::from_millis(500));
+        assert!(!qos.has_pending_keyframe_request());
+
+        // At >= 800ms, stall PLI fires once.
+        qos.poll_deferred_pli(t0 + Duration::from_millis(850));
+        assert!(qos.has_pending_keyframe_request());
+        let first_pli_ts = qos.last_pli_keyframe_at;
+
+        // Calling poll_deferred_pli again while `force_keyframe` is already true must be a no-op.
+        qos.poll_deferred_pli(t0 + Duration::from_millis(2_000));
+        assert_eq!(qos.last_pli_keyframe_at, first_pli_ts);
+    }
+
+    #[tokio::test]
+    async fn passive_clipboard_poller_never_requests_files_and_advances_seq_without_spinning() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct PassiveClipBackend {
+            staging: PathBuf,
+            seq: AtomicU64,
+            calls: Mutex<Vec<(u64, bool)>>,
+        }
+        impl RemoteHostBackend for PassiveClipBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("passive-clip-host".into(), "Passive Clip Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Main".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn clipboard_change_seq(&self, _: &str) -> Option<u64> {
+                Some(self.seq.load(Ordering::Relaxed))
+            }
+            fn get_clipboard_bundle_full(&self, target_id: &str) -> Option<HostClipboardSnapshot> {
+                self.get_clipboard_bundle_full_ex(target_id, false)
+            }
+            fn get_clipboard_bundle_full_ex(
+                &self,
+                _: &str,
+                include_files: bool,
+            ) -> Option<HostClipboardSnapshot> {
+                let s = self.seq.load(Ordering::Relaxed);
+                self.calls.lock().unwrap().push((s, include_files));
+                Some(HostClipboardSnapshot {
+                    text: Some(String::new()),
+                    files: if include_files {
+                        vec![ClipboardFileItem {
+                            name: "secret.txt".into(),
+                            remote_path: "/Users/host/Desktop/secret.txt".into(),
+                            size_bytes: 12,
+                            is_dir: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    image_png: None,
+                    seq: s,
+                    updated_at_ms: 0,
+                })
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-passive-clip-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(PassiveClipBackend {
+            staging: staging.clone(),
+            seq: AtomicU64::new(10),
+            calls: Mutex::new(Vec::new()),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Passive-Clip-Client",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        cli.subscribe_stream("display-0", 30).await.unwrap();
+        cli.set_auto_clipboard(true).await.unwrap();
+
+        // Advance OS pasteboard changeCount (simulating a Finder file copy whose file URLs are skipped).
+        backend.seq.store(11, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(1450)).await;
+
+        let passive_calls = backend.calls.lock().unwrap().clone();
+        assert!(
+            !passive_calls.is_empty(),
+            "poller must probe once when changeCount advances"
+        );
+        assert!(
+            passive_calls.iter().all(|&(_, inc)| !inc),
+            "passive poller and seeders MUST always pass include_files = false, got {passive_calls:?}"
+        );
+        let seq11_reads = passive_calls.iter().filter(|&&(s, _)| s == 11).count();
+        assert_eq!(
+            seq11_reads, 1,
+            "seq=11 must be read at most once without spinning when empty/skipped, got {passive_calls:?}"
+        );
+        assert!(
+            cli.pushed_clipboard_bundle_since(0).is_none(),
+            "empty skipped snapshot must not emit unsolicited ClipboardData"
+        );
+
+        // Explicit RPC with include_files = Some(true) must forward `true` cleanly.
+        let explicit = cli
+            .get_clipboard_bundle_ex("display-0", Some(true))
+            .await
+            .unwrap();
+        assert_eq!(explicit.kind, "files");
+        assert_eq!(explicit.files.len(), 1);
+        assert_eq!(explicit.files[0].name, "secret.txt");
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn shared_encode_zero_output_separates_capture_wait_from_encoder_stall() {
+        let t0 = Instant::now();
+        let mut no_out_since: Option<Instant> = None;
+        let mut errs = 2u8;
+
+        // 1. Capture wait (`!attempted_encode`) with latched keyframe starts timer without incrementing errors.
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                false,
+                true,
+                0,
+                t0,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::KeepWaiting
+        );
+        assert_eq!(no_out_since, Some(t0));
+        assert_eq!(errs, 2);
+
+        // Reaching 5s without attempting an encode reports CaptureWaitTimeout and preserves `errs`.
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                false,
+                true,
+                0,
+                t0 + SHARED_ENCODE_STALL_TIMEOUT,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::CaptureWaitTimeout
+        );
+        assert_eq!(no_out_since, None);
+        assert_eq!(errs, 2);
+
+        // 2. Real encoder stall (`attempted_encode == true`) accumulates `errs` across `Ok(empty)` cycles.
+        errs = 0;
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                true,
+                true,
+                0,
+                t1,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::KeepWaiting
+        );
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                true,
+                true,
+                0,
+                t1 + SHARED_ENCODE_STALL_TIMEOUT,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::EncoderStallReset {
+                consecutive_enc_errors: 1,
+                fallback_to_sw_stream: false,
+            }
+        );
+        assert_eq!(errs, 1);
+
+        // Subsequent `Ok(empty)` ticks must NOT reset `errs` to 0 before reaching 8.
+        let t2 = t1 + Duration::from_secs(11);
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                true,
+                false,
+                0,
+                t2,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::KeepWaiting
+        );
+        assert_eq!(errs, 1);
+
+        for expected in 2..SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS {
+            let base = t2 + Duration::from_secs(u64::from(expected) * 6);
+            no_out_since = Some(base);
+            assert_eq!(
+                classify_shared_encode_output_cycle(
+                    false,
+                    true,
+                    false,
+                    0,
+                    base + SHARED_ENCODE_STALL_TIMEOUT,
+                    &mut no_out_since,
+                    &mut errs,
+                ),
+                SharedEncodeZeroOutputOutcome::EncoderStallReset {
+                    consecutive_enc_errors: expected,
+                    fallback_to_sw_stream: false,
+                }
+            );
+        }
+        let t_final = t2 + Duration::from_secs(60);
+        no_out_since = Some(t_final);
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                false,
+                true,
+                false,
+                0,
+                t_final + SHARED_ENCODE_STALL_TIMEOUT,
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::EncoderStallReset {
+                consecutive_enc_errors: SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS,
+                fallback_to_sw_stream: true,
+            }
+        );
+
+        // Only emitting actual encoded output resets `consecutive_enc_errors` back to 0.
+        assert_eq!(
+            classify_shared_encode_output_cycle(
+                true,
+                true,
+                false,
+                0,
+                t_final + Duration::from_secs(66),
+                &mut no_out_since,
+                &mut errs,
+            ),
+            SharedEncodeZeroOutputOutcome::ProducedOutput
+        );
+        assert_eq!(errs, 0);
+        assert_eq!(no_out_since, None);
+    }
+
+    #[tokio::test]
+    async fn dynamic_token_does_not_enroll_trust_or_issue_reconnect_ticket_in_hello_and_submit_auth() {
+        struct DualAuthMockHost {
+            host_id: String,
+            staging: PathBuf,
+            enrolled: Mutex<Vec<(String, String)>>,
+            events: Mutex<Vec<String>>,
+            manual_waiters: Mutex<Vec<tokio::sync::oneshot::Sender<bool>>>,
+        }
+
+        impl DualAuthMockHost {
+            fn new(host_id: String, staging: PathBuf) -> Self {
+                Self {
+                    host_id,
+                    staging,
+                    enrolled: Mutex::new(Vec::new()),
+                    events: Mutex::new(Vec::new()),
+                    manual_waiters: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl RemoteHostBackend for DualAuthMockHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "DualAuthHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn allows_manual_approval(&self) -> bool {
+                true
+            }
+            fn enqueue_manual_approval(
+                &self,
+                _client_id: &str,
+                _client_name: &str,
+                _client_platform: &str,
+                _peer_desc: &str,
+            ) -> Option<(String, tokio::sync::oneshot::Receiver<bool>)> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if let Ok(mut g) = self.manual_waiters.lock() {
+                    g.push(tx);
+                }
+                Some(("manual-req-1".into(), rx))
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                matches!(pin.map(str::trim), Some("Perm#1234") | Some("ABCD-2345") | Some("ABCD2345"))
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                self.verify_pin_channel_bound_kind(tid, proof).map(|k| {
+                    matches!(
+                        k,
+                        PinAuthVerification::PermanentPassword
+                            | PinAuthVerification::TemporaryDynamicToken
+                    )
+                })
+            }
+            fn verify_pin_channel_bound_kind(
+                &self,
+                tid: &[u8; 32],
+                proof: &str,
+            ) -> Option<PinAuthVerification> {
+                if crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "Perm#1234") {
+                    Some(PinAuthVerification::PermanentPassword)
+                } else if crate::e2ee::verify_dynamic_token_channel_binding(
+                    tid,
+                    proof,
+                    "ABCD2345",
+                ) {
+                    Some(PinAuthVerification::TemporaryDynamicToken)
+                } else {
+                    Some(PinAuthVerification::Rejected)
+                }
+            }
+            fn enroll_trusted_controller(
+                &self,
+                controller_id: &str,
+                pubkey_hex: &str,
+                client_name: &str,
+                client_platform: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                if let Ok(mut g) = self.enrolled.lock() {
+                    g.push((controller_id.to_owned(), pubkey_hex.to_owned()));
+                }
+                Some(kuku_proto::TrustedControllerEntry {
+                    controller_id: controller_id.to_owned(),
+                    pubkey_hex: pubkey_hex.to_owned(),
+                    pubkey_fingerprint: crate::e2ee::ed25519_pubkey_fingerprint(pubkey_hex),
+                    display_name: client_name.to_owned(),
+                    platform: client_platform.to_owned(),
+                    allowed_scopes: vec!["desktop_view".into(), "desktop_control".into()],
+                    created_at_ms: 1,
+                    last_used_at_ms: 1,
+                    expires_at_ms: u64::MAX,
+                })
+            }
+            fn verify_trusted_controller(
+                &self,
+                pubkey_hex: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                let is_enrolled = self
+                    .enrolled
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.iter().any(|(_, pk)| pk == pubkey_hex));
+                is_enrolled.then(|| kuku_proto::TrustedControllerEntry {
+                    controller_id: "enrolled".into(),
+                    pubkey_hex: pubkey_hex.to_owned(),
+                    pubkey_fingerprint: crate::e2ee::ed25519_pubkey_fingerprint(pubkey_hex),
+                    display_name: "Enrolled".into(),
+                    platform: "macos".into(),
+                    allowed_scopes: vec!["desktop_view".into(), "desktop_control".into()],
+                    created_at_ms: 1,
+                    last_used_at_ms: 1,
+                    expires_at_ms: u64::MAX,
+                })
+            }
+            fn on_security_event(&self, event: &str, _session_id: &str, _detail: Option<&str>) {
+                if let Ok(mut g) = self.events.lock() {
+                    g.push(event.to_owned());
+                }
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-dyn-auth-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+
+        // 1. Hello path: dynamic token must NOT enroll trust or issue a reconnect_ticket.
+        let hello_hid = format!("dyn-hello-{}", uuid::Uuid::new_v4().simple());
+        let hello_host = Arc::new(DualAuthMockHost::new(hello_hid.clone(), staging.clone()));
+        let (shut1, rx1) = watch::channel(false);
+        let port1 = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&hello_host) as Arc<dyn RemoteHostBackend>,
+            rx1,
+        )
+        .unwrap();
+        let ep1 = format!("127.0.0.1:{port1}");
+
+        let cli_dyn = crate::KrpRemoteClient::connect(
+            &ep1,
+            "DynHelloCtrl",
+            "macos",
+            Some("ABCD-2345".into()),
+            None,
+        )
+        .await
+        .expect("dynamic token Hello must succeed");
+        assert!(!cli_dyn.trusted_device_enrolled);
+        assert!(hello_host.enrolled.lock().unwrap().is_empty());
+        assert!(
+            hello_host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "auth_dynamic_token_verified")
+        );
+        cli_dyn.disconnect();
+
+        let no_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep1,
+            Some(&hello_hid),
+            "ctrl-dyn-1",
+            "DynHelloCtrl",
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            5,
+        )
+        .await;
+        assert!(
+            no_reconn.is_err(),
+            "dynamic token must not issue a reconnect_ticket or enroll trusted controller"
+        );
+
+        let cli_perm = crate::KrpRemoteClient::connect(
+            &ep1,
+            "PermHelloCtrl",
+            "macos",
+            Some("Perm#1234".into()),
+            None,
+        )
+        .await
+        .expect("permanent password Hello must succeed");
+        assert!(cli_perm.trusted_device_enrolled);
+        assert_eq!(hello_host.enrolled.lock().unwrap().len(), 1);
+        assert!(
+            hello_host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "auth_pin_verified")
+        );
+        cli_perm.disconnect();
+
+        let with_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep1,
+            Some(&hello_hid),
+            "ctrl-perm-1",
+            "PermHelloCtrl",
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            5,
+        )
+        .await
+        .expect("permanent password Hello must enroll trust and/or issue reconnect_ticket");
+        with_reconn.disconnect();
+        let _ = shut1.send(true);
+
+        // 2. SubmitAuth path: dynamic token must NOT enroll trust or issue a reconnect_ticket.
+        let sub_dyn_hid = format!("dyn-submit-{}", uuid::Uuid::new_v4().simple());
+        let sub_dyn_host = Arc::new(DualAuthMockHost::new(sub_dyn_hid.clone(), staging.clone()));
+        let (shut2, rx2) = watch::channel(false);
+        let port2 = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&sub_dyn_host) as Arc<dyn RemoteHostBackend>,
+            rx2,
+        )
+        .unwrap();
+        let ep2 = format!("127.0.0.1:{port2}");
+
+        let driver_hid = sub_dyn_hid.clone();
+        let drv2 = tokio::spawn(async move {
+            for _ in 0..200 {
+                match crate::client::submit_pending_auth(
+                    None,
+                    Some(&driver_hid),
+                    "ABCD-2345",
+                    Some(true),
+                )
+                .await
+                {
+                    Ok(()) => return,
+                    Err(e) if e.contains("已结束或超时") => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => panic!("unexpected submit_pending_auth error: {e}"),
+                }
+            }
+            panic!("submit_pending_auth did not find pending auth entry");
+        });
+        let cli_sub_dyn = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep2,
+            Some(&sub_dyn_hid),
+            "ctrl-sub-dyn",
+            "DynSubmitCtrl",
+            None,
+            None,
+            Some("guest-1"),
+            None,
+            true,
+            None,
+            10,
+        )
+        .await
+        .expect("dynamic token SubmitAuth must succeed");
+        drv2.await.unwrap();
+        assert!(!cli_sub_dyn.trusted_device_enrolled);
+        assert!(sub_dyn_host.enrolled.lock().unwrap().is_empty());
+        assert!(
+            sub_dyn_host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "auth_dynamic_token_verified")
+        );
+        cli_sub_dyn.disconnect();
+
+        let no_sub_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep2,
+            Some(&sub_dyn_hid),
+            "ctrl-sub-dyn",
+            "DynSubmitCtrl",
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            5,
+        )
+        .await;
+        assert!(
+            no_sub_reconn.is_err(),
+            "dynamic token SubmitAuth must not issue a reconnect_ticket or enroll trust"
+        );
+        let _ = shut2.send(true);
+
+        // 3. SubmitAuth with permanent password enrolls trust and issues reconnect_ticket.
+        let sub_perm_hid = format!("perm-submit-{}", uuid::Uuid::new_v4().simple());
+        let sub_perm_host = Arc::new(DualAuthMockHost::new(sub_perm_hid.clone(), staging.clone()));
+        let (shut3, rx3) = watch::channel(false);
+        let port3 = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&sub_perm_host) as Arc<dyn RemoteHostBackend>,
+            rx3,
+        )
+        .unwrap();
+        let ep3 = format!("127.0.0.1:{port3}");
+
+        let driver_hid3 = sub_perm_hid.clone();
+        let drv3 = tokio::spawn(async move {
+            for _ in 0..200 {
+                match crate::client::submit_pending_auth(
+                    None,
+                    Some(&driver_hid3),
+                    "Perm#1234",
+                    Some(true),
+                )
+                .await
+                {
+                    Ok(()) => return,
+                    Err(e) if e.contains("已结束或超时") => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => panic!("unexpected submit_pending_auth error: {e}"),
+                }
+            }
+            panic!("submit_pending_auth did not find pending auth entry");
+        });
+        let cli_sub_perm = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep3,
+            Some(&sub_perm_hid),
+            "ctrl-sub-perm",
+            "PermSubmitCtrl",
+            None,
+            None,
+            Some("guest-1"),
+            None,
+            true,
+            None,
+            10,
+        )
+        .await
+        .expect("permanent password SubmitAuth must succeed");
+        drv3.await.unwrap();
+        assert!(cli_sub_perm.trusted_device_enrolled);
+        assert_eq!(sub_perm_host.enrolled.lock().unwrap().len(), 1);
+        assert!(
+            sub_perm_host
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "auth_pin_verified")
+        );
+        cli_sub_perm.disconnect();
+        let _ = shut3.send(true);
+        let _ = fs::remove_dir_all(&staging);
     }
 }

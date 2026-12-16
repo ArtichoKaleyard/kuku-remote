@@ -2,6 +2,7 @@ export type SettingsOutlineMenuSection =
   | "account"
   | "private_net"
   | "security"
+  | "permissions"
   | "general"
   | "about";
 
@@ -17,6 +18,7 @@ export type SettingsOutlineIcon =
   | "network"
   | "lock"
   | "shield"
+  | "folder"
   | "key"
   | "terminal"
   | "server"
@@ -212,6 +214,29 @@ export function buildDesktopSettingsOutline(
           labelKey: "desk.secMcpGateway",
           icon: "cpu",
           badgeTone: flags.mcpGatewayRunning ? "online" : undefined,
+        });
+      }
+      return items;
+    }
+
+    case "permissions": {
+      const items: SettingsOutlineItem[] = [
+        {
+          id: "sec-perm-system",
+          labelKey: "desk.secPermSystem",
+          icon: "shield",
+        },
+        {
+          id: "sec-perm-clipboard-files",
+          labelKey: "desk.secPermClipboardFiles",
+          icon: "folder",
+        },
+      ];
+      if (flags.agentSupported) {
+        items.push({
+          id: "sec-perm-file-scope",
+          labelKey: "desk.secPermFileScope",
+          icon: "lock",
         });
       }
       return items;

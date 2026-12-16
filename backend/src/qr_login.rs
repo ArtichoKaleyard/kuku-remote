@@ -850,6 +850,7 @@ async fn try_refresh_qr_access_token(
         *g = updated.clone();
     }
     crate::ops::persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    crate::ops::sync_cloud_mesh_registration_inner(state);
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "qr.login",

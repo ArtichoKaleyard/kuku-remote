@@ -6785,65 +6785,71 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
-pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+pub fn read_local_clipboard_bundle_ex(
+    include_files: bool,
+) -> Result<super::LocalClipboardBundle, String> {
     #[cfg(test)]
     {
-        return super::test_clipboard_get_bundle();
+        return super::test_clipboard_get_bundle_ex(include_files);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = include_files;
     #[cfg(target_os = "linux")]
     {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
-        let uri_candidates: &[(&str, &[&str], bool)] = if has_wayland_env() {
-            &[
-                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-            ]
-        } else {
-            &[
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-            ]
-        };
-        for &(bin, args, is_gnome) in uri_candidates {
-            if !command_exists(bin) {
-                continue;
-            }
-            if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(650), 256 * 1024)
-            {
-                let raw = String::from_utf8_lossy(&out);
-                let (is_cut, decoded_paths) = parse_linux_clipboard_uris(&raw, is_gnome);
-                if is_cut {
-                    break;
+        if include_files {
+            let uri_candidates: &[(&str, &[&str], bool)] = if has_wayland_env() {
+                &[
+                    ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+                    ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+                    ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+                    ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+                ]
+            } else {
+                &[
+                    ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+                    ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+                    ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+                    ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+                ]
+            };
+            for &(bin, args, is_gnome) in uri_candidates {
+                if !command_exists(bin) {
+                    continue;
                 }
-                let files = super::build_clipboard_file_entries(&decoded_paths, 64);
-                if !files.is_empty() {
-                    let fp = format!(
-                        "files:{}",
-                        files
-                            .iter()
-                            .map(|f| f.local_path.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
-                    let age_ms = super::clipboard_age_ms(updated_at_ms);
-                    return Ok(super::LocalClipboardBundle {
-                        kind: "files".into(),
-                        text: String::new(),
-                        files,
-                        seq,
-                        updated_at_ms,
-                        age_ms,
-                        image_png_base64: None,
-                        image_sha256: None,
-                    });
+                if let Some(out) =
+                    run_command_stdout_bounded(bin, args, Duration::from_millis(650), 256 * 1024)
+                {
+                    let raw = String::from_utf8_lossy(&out);
+                    let (is_cut, decoded_paths) = parse_linux_clipboard_uris(&raw, is_gnome);
+                    if is_cut {
+                        break;
+                    }
+                    let files = super::build_clipboard_file_entries(&decoded_paths, 64);
+                    if !files.is_empty() {
+                        let fp = format!(
+                            "files:{}",
+                            files
+                                .iter()
+                                .map(|f| f.local_path.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        );
+                        let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+                        let age_ms = super::clipboard_age_ms(updated_at_ms);
+                        return Ok(super::LocalClipboardBundle {
+                            kind: "files".into(),
+                            text: String::new(),
+                            files,
+                            seq,
+                            updated_at_ms,
+                            age_ms,
+                            image_png_base64: None,
+                            image_sha256: None,
+                        });
+                    }
                 }
             }
         }
@@ -6935,6 +6941,14 @@ pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, Stri
             ..Default::default()
         })
     }
+}
+
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    read_local_clipboard_bundle_ex(crate::is_clipboard_file_sync_enabled())
+}
+
+pub fn open_files_and_folders_privacy_settings() -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg_attr(test, allow(unreachable_code))]

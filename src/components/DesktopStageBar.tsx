@@ -160,10 +160,14 @@ export interface DesktopStageBarProps {
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  desktopCursorMode?: "smart" | "controller" | "locked";
+  onChangeDesktopCursorMode?: (mode: "smart" | "controller" | "locked") => void;
   relativeMouseLocked: boolean;
   onToggleRelativeMouse?: () => void;
   pointerSpeed?: number;
   onChangePointerSpeed?: (speed: number) => void;
+  desktopRelativeSpeed?: number;
+  onChangeDesktopRelativeSpeed?: (next: number) => void;
   stageScaleMode?: StageScaleMode;
   customPhysicalScale?: number;
   effectivePhysicalScale?: number;
@@ -431,10 +435,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
+    desktopCursorMode = "smart",
+    onChangeDesktopCursorMode,
     relativeMouseLocked,
     onToggleRelativeMouse,
     pointerSpeed = 1.0,
     onChangePointerSpeed,
+    desktopRelativeSpeed,
+    onChangeDesktopRelativeSpeed,
     stageScaleMode = "adaptive",
     customPhysicalScale = 1.0,
     effectivePhysicalScale = 1.0,
@@ -510,9 +518,35 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onUpdateRemoteHostUpdateStatus,
   } = props;
 
-  const [openMenu, setOpenMenu] = useState<"none" | "switcher" | "signal" | "scale" | "control">(
-    "none"
-  );
+  const [openMenu, setOpenMenu] = useState<
+    "none" | "switcher" | "signal" | "scale" | "cursorMode" | "control"
+  >("none");
+  const effDesktopSpeed = desktopRelativeSpeed ?? pointerSpeed;
+  const onDesktopSpeed = onChangeDesktopRelativeSpeed ?? onChangePointerSpeed;
+  const [speedDraft, setSpeedDraft] = useState<string>(() => effDesktopSpeed.toFixed(1));
+  const speedInputFocusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!speedInputFocusedRef.current) {
+      setSpeedDraft(effDesktopSpeed.toFixed(1));
+    }
+  }, [effDesktopSpeed]);
+
+  const commitSpeedDraft = (raw: string, normalizeDraft: boolean) => {
+    if (!onDesktopSpeed) return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || raw.trim() === "") {
+      if (normalizeDraft) {
+        setSpeedDraft(effDesktopSpeed.toFixed(1));
+      }
+      return;
+    }
+    const clamped = Math.round(Math.min(20.0, Math.max(0.2, parsed)) * 10) / 10;
+    onDesktopSpeed(clamped);
+    if (normalizeDraft) {
+      setSpeedDraft(clamped.toFixed(1));
+    }
+  };
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
@@ -2888,23 +2922,139 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           {/* Right: Contextual Status Pills + Scale + Pan + Mouse Lock + Fullscreen + Control Center */}
           {activeHost && activeTarget && (
             <div className="kr-pro-topbar-right">
-              {isDesktopTarget && onToggleRelativeMouse && (
-                <Button variant="ghost" size="xs"
-                  type="button"
-                  className={`kr-pro-badge-pill${relativeMouseLocked ? " accent" : ""}`}
-                  title={
-                    relativeMouseLocked
-                      ? t("stage.mouseModeLockedHint")
-                      : t("stage.mouseModeControllerHint")
-                  }
-                  onClick={onToggleRelativeMouse}
-                >
-                  <span>
-                    {relativeMouseLocked
-                      ? t("stage.mouseModeLockedShort")
-                      : t("stage.mouseModeControllerShort")}
-                  </span>
-                </Button>
+              {isDesktopTarget && (onChangeDesktopCursorMode || onToggleRelativeMouse) && (
+                onChangeDesktopCursorMode ? (
+                  <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      type="button"
+                      className={`kr-pro-badge-pill${
+                        desktopCursorMode === "locked" ||
+                        (desktopCursorMode === "smart" && relativeMouseLocked)
+                          ? " accent"
+                          : ""
+                      }`}
+                      aria-expanded={openMenu === "cursorMode"}
+                      title={
+                        desktopCursorMode === "smart"
+                          ? t("stage.mouseModeSmartDesc")
+                          : desktopCursorMode === "locked"
+                          ? t("stage.mouseModeLockedHint")
+                          : t("stage.mouseModeControllerDesc")
+                      }
+                      onClick={() =>
+                        setOpenMenu((prev) => (prev === "cursorMode" ? "none" : "cursorMode"))
+                      }
+                    >
+                      <span>
+                        {desktopCursorMode === "smart"
+                          ? relativeMouseLocked
+                            ? t("stage.mouseModeSmartLockedShort")
+                            : t("stage.mouseModeSmartShort")
+                          : desktopCursorMode === "locked"
+                          ? t("stage.mouseModeLockedShort")
+                          : t("stage.mouseModeControllerShort")}
+                      </span>
+                    </Button>
+
+                    {openMenu === "cursorMode" && (
+                      <div
+                        className="kr-pro-popover"
+                        style={{
+                          right: 0,
+                          top: 34,
+                          width: 300,
+                          maxWidth: "calc(100vw - 24px)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              mode: "smart" as const,
+                              title: t("stage.mouseModeSmartTitle"),
+                              desc: t("stage.mouseModeSmartDesc"),
+                            },
+                            {
+                              mode: "controller" as const,
+                              title: t("stage.mouseModeControllerTitle"),
+                              desc: t("stage.mouseModeControllerDesc"),
+                            },
+                            {
+                              mode: "locked" as const,
+                              title: t("stage.mouseModeLockedTitle"),
+                              desc: t("stage.mouseModeLockedDesc"),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = desktopCursorMode === opt.mode;
+                          return (
+                            <Button
+                              key={opt.mode}
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-menu-item${active ? " active" : ""}`}
+                              style={{
+                                flexDirection: "column",
+                                alignItems: "stretch",
+                                gap: 2,
+                                padding: "7px 9px",
+                              }}
+                              onClick={() => {
+                                onChangeDesktopCursorMode(opt.mode);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                <span>{opt.title}</span>
+                                {active && <span aria-hidden="true">✓</span>}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 10.5,
+                                  lineHeight: 1.35,
+                                  opacity: active ? 0.92 : 0.72,
+                                  fontWeight: 400,
+                                }}
+                              >
+                                {opt.desc}
+                              </div>
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Button variant="ghost" size="xs"
+                    type="button"
+                    className={`kr-pro-badge-pill${relativeMouseLocked ? " accent" : ""}`}
+                    title={
+                      relativeMouseLocked
+                        ? t("stage.mouseModeLockedHint")
+                        : t("stage.mouseModeControllerHint")
+                    }
+                    onClick={onToggleRelativeMouse}
+                  >
+                    <span>
+                      {relativeMouseLocked
+                        ? t("stage.mouseModeLockedShort")
+                        : t("stage.mouseModeControllerShort")}
+                    </span>
+                  </Button>
+                )
               )}
 
               {isDesktopTarget && onToggleHandTool && (
@@ -4055,32 +4205,60 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         ))}
                       </div>
                     </div>
-                    {isDesktopTarget && onToggleRelativeMouse && (
-                      <div className="kr-pro-seg-row">
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className={`kr-pro-seg-btn${!relativeMouseLocked ? " active" : ""}`}
-                          onClick={() => {
-                            if (relativeMouseLocked) {
-                              onToggleRelativeMouse();
-                            }
-                          }}
-                        >
-                          {t("stage.mouseModeControllerShort")}
-                        </Button>
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className={`kr-pro-seg-btn${relativeMouseLocked ? " active" : ""}`}
-                          onClick={() => {
-                            if (!relativeMouseLocked) {
-                              onToggleRelativeMouse();
-                              setOpenMenu("none");
-                            }
-                          }}
-                        >
-                          {t("stage.mouseModeLockedShort")}
-                        </Button>
-                      </div>
+                    {isDesktopTarget && (onChangeDesktopCursorMode || onToggleRelativeMouse) && (
+                      onChangeDesktopCursorMode ? (
+                        <div className="kr-pro-seg-row">
+                          {(
+                            [
+                              { mode: "smart" as const, label: t("stage.mouseModeSmartShort") },
+                              { mode: "controller" as const, label: t("stage.mouseModeControllerShort") },
+                              { mode: "locked" as const, label: t("stage.mouseModeLockedShort") },
+                            ] as const
+                          ).map((opt) => (
+                            <Button
+                              key={opt.mode}
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              className={`kr-pro-seg-btn${desktopCursorMode === opt.mode ? " active" : ""}`}
+                              onClick={() => {
+                                onChangeDesktopCursorMode(opt.mode);
+                                if (opt.mode === "locked") {
+                                  setOpenMenu("none");
+                                }
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="kr-pro-seg-row">
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-seg-btn${!relativeMouseLocked ? " active" : ""}`}
+                            onClick={() => {
+                              if (relativeMouseLocked) {
+                                onToggleRelativeMouse?.();
+                              }
+                            }}
+                          >
+                            {t("stage.mouseModeControllerShort")}
+                          </Button>
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-seg-btn${relativeMouseLocked ? " active" : ""}`}
+                            onClick={() => {
+                              if (!relativeMouseLocked) {
+                                onToggleRelativeMouse?.();
+                                setOpenMenu("none");
+                              }
+                            }}
+                          >
+                            {t("stage.mouseModeLockedShort")}
+                          </Button>
+                        </div>
+                      )
                     )}
                     {isDesktopTarget && onChangeStageScaleMode && (
                       <>
@@ -4170,20 +4348,73 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         )}
                       </>
                     )}
-                    {isDesktopTarget && onChangePointerSpeed && (
-                      <div className="kr-pro-inline-row">
-                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                          {t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
+                    {isDesktopTarget && onDesktopSpeed && (
+                      <div className="kr-pro-inline-row" style={{ gap: 6 }}>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
+                          {t("stage.pointerSpeedLabel", { speed: effDesktopSpeed.toFixed(1) })}
                         </span>
-                        <Slider
-                          aria-label={t("stage.pointerSpeedLabel", { speed: pointerSpeed.toFixed(1) })}
-                          min={0.4}
-                          max={3.0}
-                          step={0.1}
-                          value={[pointerSpeed]}
-                          onValueChange={([next]) => onChangePointerSpeed(next)}
-                          style={{ width: 128 }}
-                        />
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+                          <Slider
+                            aria-label={t("stage.pointerSpeedLabel", { speed: effDesktopSpeed.toFixed(1) })}
+                            min={0.2}
+                            max={10.0}
+                            step={0.1}
+                            value={[Math.min(10.0, Math.max(0.2, effDesktopSpeed))]}
+                            onValueChange={([next]) =>
+                              onDesktopSpeed(Math.round(next * 10) / 10)
+                            }
+                            style={{ width: 96 }}
+                          />
+                          <input
+                            type="number"
+                            min={0.2}
+                            max={20.0}
+                            step={0.1}
+                            value={speedDraft}
+                            title={t("stage.desktopRelativeSpeedInputTitle")}
+                            aria-label={t("stage.desktopRelativeSpeedInputTitle")}
+                            onFocus={(e) => {
+                              speedInputFocusedRef.current = true;
+                              e.currentTarget.select();
+                            }}
+                            onChange={(e) => {
+                              const nextRaw = e.target.value;
+                              setSpeedDraft(nextRaw);
+                              const parsed = Number(nextRaw);
+                              if (
+                                nextRaw.trim() !== "" &&
+                                Number.isFinite(parsed) &&
+                                parsed >= 0.2 &&
+                                parsed <= 20.0
+                              ) {
+                                onDesktopSpeed(Math.round(parsed * 10) / 10);
+                              }
+                            }}
+                            onBlur={() => {
+                              speedInputFocusedRef.current = false;
+                              commitSpeedDraft(speedDraft, true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitSpeedDraft(speedDraft, true);
+                                e.currentTarget.blur();
+                              }
+                            }}
+                            style={{
+                              width: 54,
+                              height: 24,
+                              padding: "0 5px",
+                              fontSize: 11.5,
+                              fontVariantNumeric: "tabular-nums",
+                              borderRadius: "var(--radius-sm, 6px)",
+                              border: "1px solid var(--border)",
+                              background: "var(--background)",
+                              color: "var(--foreground)",
+                              textAlign: "right",
+                            }}
+                          />
+                        </div>
                       </div>
                     )}
                     <div className="kr-pro-tile-grid-2">

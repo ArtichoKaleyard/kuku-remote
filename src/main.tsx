@@ -1,6 +1,10 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { confirmAppBootHealthy, confirmHotUiHealthy } from "./api/remote";
+import {
+  confirmAppBootHealthy,
+  confirmHotUiHealthy,
+  reportHotUiBootFailure,
+} from "./api/remote";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider, useI18n } from "./i18n";
 import { initThemeOnBoot } from "./theme/themeEngine";
@@ -74,7 +78,39 @@ async function mountApp() {
           if (hotVer) {
             window.__KUKU_HOT_UI_CONFIRMED__ = true;
             window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
-            void confirmHotUiHealthy(hotVer).catch(() => {});
+            void confirmHotUiHealthy(hotVer)
+              .then(() => {
+                try {
+                  const pendingHotVer = window.localStorage.getItem("kuku_pending_ui_hot_toast_ver");
+                  window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+                  if (
+                    pendingHotVer &&
+                    pendingHotVer.replace(/^v/i, "") === hotVer.replace(/^v/i, "")
+                  ) {
+                    window.sessionStorage.setItem("kuku_verified_ui_hot_toast_ver", pendingHotVer);
+                    window.dispatchEvent(
+                      new CustomEvent("kuku:ui-hot-verified", {
+                        detail: { version: pendingHotVer },
+                      })
+                    );
+                  }
+                } catch {
+                  // ignore storage errors
+                }
+              })
+              .catch(() => {
+                try {
+                  window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+                } catch {
+                  // ignore storage errors
+                }
+              });
+          } else {
+            try {
+              window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+            } catch {
+              // ignore storage errors
+            }
           }
           void confirmAppBootHealthy().catch(() => {});
         }
@@ -83,4 +119,16 @@ async function mountApp() {
   }
 }
 
-void mountApp();
+void mountApp().catch((err) => {
+  console.error("[kuku-remote] mountApp failed:", err);
+  if (typeof window !== "undefined") {
+    window.__KUKU_HOT_UI_FATAL__ = true;
+    window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
+    const hotVer = window.__KUKU_ACTIVE_HOT_UI_VERSION__;
+    if (hotVer) {
+      void reportHotUiBootFailure(hotVer, String(err)).finally(() => {
+        window.location.reload();
+      });
+    }
+  }
+});

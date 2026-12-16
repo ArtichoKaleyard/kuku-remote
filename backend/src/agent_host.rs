@@ -172,6 +172,8 @@ pub struct PersistedHostSecuritySettings {
     pub wol_verified_macs: Vec<String>,
     #[serde(default)]
     pub wol_verified_os_ready: bool,
+    #[serde(default)]
+    pub agent_only_mode_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -288,6 +290,7 @@ impl Default for PersistedHostSecuritySettings {
             wol_verified_at_ms: 0,
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
+            agent_only_mode_enabled: false,
         }
     }
 }
@@ -509,6 +512,7 @@ pub struct LocalAgentHostBackend {
     dynamic_token_state: Mutex<DynamicTokenState>,
     manual_approval_enabled: AtomicBool,
     require_verify_for_same_account: AtomicBool,
+    agent_only_mode_enabled: AtomicBool,
     lan_only_mode: AtomicBool,
     guard_banner_mode: RwLock<String>,
     self_hosted_enforced: AtomicBool,
@@ -793,6 +797,7 @@ impl LocalAgentHostBackend {
             dynamic_token_state: Mutex::new(DynamicTokenState::new_fresh(now_ms)),
             manual_approval_enabled: AtomicBool::new(saved_sec.manual_approval_enabled),
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
+            agent_only_mode_enabled: AtomicBool::new(saved_sec.agent_only_mode_enabled),
             lan_only_mode: AtomicBool::new(saved_sec.lan_only_mode),
             guard_banner_mode: RwLock::new(normalize_guard_banner_mode(
                 &saved_sec.guard_banner_mode,
@@ -1383,6 +1388,7 @@ impl LocalAgentHostBackend {
             wol_verified_at_ms: wol_state.verified_at_ms,
             wol_verified_macs: wol_state.verified_macs,
             wol_verified_os_ready: wol_state.verified_os_ready,
+            agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
@@ -2069,6 +2075,47 @@ impl LocalAgentHostBackend {
             None,
         );
         self.notify_guard_ui_changed();
+    }
+
+    pub fn is_agent_only_mode_enabled(&self) -> bool {
+        self.agent_only_mode_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_agent_only_mode(
+        &self,
+        enabled: bool,
+        unlock_pin: Option<&str>,
+    ) -> Result<(), String> {
+        if !enabled
+            && let Ok(guard) = self.security_pin.read()
+            && let Some(ref expected) = *guard
+        {
+            let expected_trimmed = expected.trim();
+            if !expected_trimmed.is_empty() {
+                let given = unlock_pin.map(str::trim).unwrap_or("");
+                if given.is_empty() {
+                    return Err(
+                        "AGENT_ONLY_UNLOCK_PIN_REQUIRED: 请输入本机连接密码以关闭纯被控模式"
+                            .to_owned(),
+                    );
+                }
+                if !constant_time_str_eq(given, expected_trimmed) {
+                    return Err(
+                        "AGENT_ONLY_UNLOCK_PIN_INVALID: 本机连接密码错误，无法关闭纯被控模式"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        self.agent_only_mode_enabled.store(enabled, Ordering::SeqCst);
+        self.persist_security_settings();
+        self.record_local_audit(
+            "agent_only_mode_updated",
+            "local_ui",
+            Some(if enabled { "enabled" } else { "disabled" }),
+        );
+        self.notify_guard_ui_changed();
+        Ok(())
     }
 
     pub fn set_self_hosted_enforced(&self, enforced: bool) {
@@ -3075,7 +3122,7 @@ impl LocalAgentHostBackend {
             dynamic_token_enabled: dyn_enabled,
             dynamic_token,
             dynamic_token_expires_at_ms,
-            manual_approval_enabled: !paused,
+            manual_approval_enabled: !paused && self.manual_approval_enabled.load(Ordering::SeqCst),
             require_verify_for_same_account: self
                 .require_verify_for_same_account
                 .load(Ordering::SeqCst),
@@ -3136,6 +3183,7 @@ impl LocalAgentHostBackend {
             require_piv_hardware_controller: self
                 .require_piv_hardware_controller
                 .load(Ordering::SeqCst),
+            agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
         }
     }
 
@@ -3920,10 +3968,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         false
     }
 
-    fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+    fn verify_pin_channel_bound_kind(
+        &self,
+        transcript_id: &[u8; 32],
+        proof: &str,
+    ) -> Option<kuku_remote::server::PinAuthVerification> {
+        use kuku_remote::server::PinAuthVerification;
         let clean = proof.trim();
         if clean.is_empty() {
-            return Some(false);
+            return Some(PinAuthVerification::Rejected);
+        }
+        if let Ok(guard) = self.security_pin.read()
+            && let Some(ref expected) = *guard
+            && !expected.trim().is_empty()
+            && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
+        {
+            return Some(PinAuthVerification::PermanentPassword);
         }
         if self.effective_dynamic_token_enabled()
             && let Ok(mut st) = self.dynamic_token_state.lock()
@@ -3935,27 +3995,32 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 clean,
                 &st.current_token,
             ) {
-                return Some(true);
+                return Some(PinAuthVerification::TemporaryDynamicToken);
             }
             if now <= st.prev_grace_until_ms
                 && let Some(ref prev) = st.prev_token
                 && kuku_remote::verify_dynamic_token_channel_binding(transcript_id, clean, prev)
             {
-                return Some(true);
+                return Some(PinAuthVerification::TemporaryDynamicToken);
             }
         }
-        if let Ok(guard) = self.security_pin.read()
-            && let Some(ref expected) = *guard
-            && !expected.trim().is_empty()
-            && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
-        {
-            return Some(true);
-        }
-        Some(false)
+        Some(PinAuthVerification::Rejected)
+    }
+
+    fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+        use kuku_remote::server::PinAuthVerification;
+        self.verify_pin_channel_bound_kind(transcript_id, proof)
+            .map(|kind| {
+                matches!(
+                    kind,
+                    PinAuthVerification::PermanentPassword
+                        | PinAuthVerification::TemporaryDynamicToken
+                )
+            })
     }
 
     fn allows_manual_approval(&self) -> bool {
-        !self.is_shield_paused()
+        !self.is_shield_paused() && self.manual_approval_enabled.load(Ordering::SeqCst)
     }
 
     fn enqueue_manual_approval(
@@ -3965,7 +4030,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         client_platform: &str,
         peer_desc: &str,
     ) -> Option<(String, tokio::sync::oneshot::Receiver<bool>)> {
-        if self.is_shield_paused() {
+        if !self.allows_manual_approval() {
             return None;
         }
         let now_ms = now_epoch_ms();
@@ -5295,7 +5360,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         if self.is_desktop_host() {
-            let bundle = desktop_host::read_local_clipboard_bundle().ok()?;
+            let bundle = desktop_host::read_local_clipboard_bundle_ex(cfg!(test)).ok()?;
             if bundle.kind == "files" && !bundle.files.is_empty() {
                 let mut items = Vec::with_capacity(bundle.files.len());
                 for f in bundle.files {
@@ -5394,11 +5459,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn get_clipboard_bundle_full(&self, target_id: &str) -> Option<kuku_remote::HostClipboardSnapshot> {
+        self.get_clipboard_bundle_full_ex(target_id, false)
+    }
+
+    fn get_clipboard_bundle_full_ex(
+        &self,
+        target_id: &str,
+        include_files: bool,
+    ) -> Option<kuku_remote::HostClipboardSnapshot> {
         if self.is_shield_paused() {
             return None;
         }
         if self.is_desktop_host() {
-            let bundle = desktop_host::read_local_clipboard_bundle().ok()?;
+            let allow_files = include_files && crate::is_clipboard_file_sync_enabled();
+            let bundle = desktop_host::read_local_clipboard_bundle_ex(allow_files).ok()?;
             if bundle.kind == "files" && !bundle.files.is_empty() {
                 let mut items = Vec::with_capacity(bundle.files.len());
                 for f in bundle.files {
@@ -5455,6 +5529,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 updated_at_ms: bundle.updated_at_ms,
             });
         }
+        let _ = include_files;
         self.get_clipboard_bundle_with_meta(target_id).map(
             |(text, files, seq, updated_at_ms)| kuku_remote::HostClipboardSnapshot {
                 text,
@@ -8147,6 +8222,36 @@ fn host_path_touches_data_dir(
     false
 }
 
+fn collect_user_home_allowed_roots(env: &HostPathEnv, ci: bool) -> Vec<PathBuf> {
+    let mut allowed_roots: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut allowed_keys: Vec<String> = Vec::with_capacity(4);
+    for cand in [
+        Some(env.known.home.as_str()),
+        Some(env.known.desktop.as_str()),
+        Some(env.known.downloads.as_str()),
+        env.known.documents.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        let (key, _) = normalize_host_path_key_and_depth(&pb, ci);
+        if allowed_keys
+            .iter()
+            .any(|existing| host_path_key_eq_or_descendant(&key, existing))
+        {
+            continue;
+        }
+        allowed_keys.push(key);
+        allowed_roots.push(pb);
+    }
+    allowed_roots
+}
+
 fn verify_canonical_ancestor_within_roots(
     fs_path: &Path,
     allowed_roots: &[PathBuf],
@@ -8676,22 +8781,9 @@ fn resolve_scoped_host_file_path_with_env(
         }
         let (fs_path, display, parent) =
             resolve_host_file_path_with_env(env, fallback_root, raw_path)?;
-        let mut allowed_roots: Vec<PathBuf> = Vec::with_capacity(4);
-        for cand in [
-            Some(env.known.home.as_str()),
-            Some(env.known.desktop.as_str()),
-            Some(env.known.downloads.as_str()),
-            env.known.documents.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !cand.trim().is_empty() {
-                allowed_roots.push(PathBuf::from(cand));
-            }
-        }
         let ci = matches!(env.os_platform.as_str(), "windows" | "macos")
             || cfg!(any(target_os = "windows", target_os = "macos"));
+        let allowed_roots = collect_user_home_allowed_roots(env, ci);
         let (fs_key, _) = normalize_host_path_key_and_depth(&fs_path, ci);
         let syntactically_allowed = allowed_roots.iter().any(|r| {
             let (rk, _) = normalize_host_path_key_and_depth(r, ci);
@@ -9623,16 +9715,14 @@ mod tests {
                 assert!(reloaded.close_to_tray());
                 assert!(reloaded.silent_autostart());
 
-                // Connect a controller with the auto-enabled 5m dynamic token -> enrolls Ed25519 key in vault!
-                let dyn_token = backend
-                    .status_view()
-                    .dynamic_token
-                    .expect("dynamic token auto-enabled");
+                // Set a permanent custom password so initial connect enrolls Ed25519 key in trusted vault
+                // (5-minute dynamic token stays single-session only under 1A policy).
+                backend.set_security_pin(Some("GuardPass99".into()));
                 let cli = KrpRemoteClient::connect_with_account(
                     &format!("127.0.0.1:{port}"),
                     "Xiaomi 15 Pro",
                     "android",
-                    Some(dyn_token),
+                    Some("GuardPass99".into()),
                     None,
                     Some("owner-guard".into()),
                 )
@@ -11249,5 +11339,146 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn user_home_allowed_roots_deduplicates_nested_known_dirs_and_preserves_external_ones() {
+        let nested_env = HostPathEnv {
+            os_platform: "macos".into(),
+            known: KnownUserPaths {
+                home: "/Users/tester".into(),
+                desktop: "/Users/tester/Desktop".into(),
+                downloads: "/Users/tester/Downloads".into(),
+                documents: Some("/Users/tester/Documents".into()),
+                temp: "/tmp".into(),
+            },
+            appdata: None,
+            local_appdata: None,
+        };
+        let nested_roots = collect_user_home_allowed_roots(&nested_env, true);
+        assert_eq!(nested_roots, vec![PathBuf::from("/Users/tester")]);
+
+        let external_env = HostPathEnv {
+            os_platform: "windows".into(),
+            known: KnownUserPaths {
+                home: r"C:\Users\tester".into(),
+                desktop: r"D:\Redirected\Desktop".into(),
+                downloads: r"C:\Users\tester\Downloads".into(),
+                documents: Some(r"E:\Docs".into()),
+                temp: r"C:\Users\tester\AppData\Local\Temp".into(),
+            },
+            appdata: None,
+            local_appdata: None,
+        };
+        let external_roots = collect_user_home_allowed_roots(&external_env, true);
+        assert_eq!(
+            external_roots,
+            vec![
+                PathBuf::from(r"C:\Users\tester"),
+                PathBuf::from(r"D:\Redirected\Desktop"),
+                PathBuf::from(r"E:\Docs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_pin_kind_manual_approval_and_agent_only_mode_enforced() {
+        use kuku_remote::server::PinAuthVerification;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-agent-sec-modes-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let backend = LocalAgentHostBackend::new(
+            "host-sec-modes-1".into(),
+            "Sec Host".into(),
+            "macos".into(),
+            staging.clone(),
+            None,
+        );
+
+        // 1. verify_pin_channel_bound_kind differentiates PermanentPassword, TemporaryDynamicToken, Rejected
+        backend.set_security_pin(Some("Perm#5678".into()));
+        let dyn_tok = backend
+            .status_view()
+            .dynamic_token
+            .expect("dynamic token enabled by default");
+        let tid = [0x3Au8; 32];
+        let perm_proof = kuku_remote::e2ee::compute_pin_channel_binding(&tid, "Perm#5678");
+        let dyn_proof = kuku_remote::e2ee::compute_pin_channel_binding(&tid, &dyn_tok);
+        let bad_proof = kuku_remote::e2ee::compute_pin_channel_binding(&tid, "Wrong#0000");
+
+        assert_eq!(
+            backend.verify_pin_channel_bound_kind(&tid, &perm_proof),
+            Some(PinAuthVerification::PermanentPassword)
+        );
+        assert_eq!(
+            backend.verify_pin_channel_bound_kind(&tid, &dyn_proof),
+            Some(PinAuthVerification::TemporaryDynamicToken)
+        );
+        assert_eq!(
+            backend.verify_pin_channel_bound_kind(&tid, &bad_proof),
+            Some(PinAuthVerification::Rejected)
+        );
+        assert_eq!(
+            backend.verify_pin_channel_bound_kind(&tid, "   "),
+            Some(PinAuthVerification::Rejected)
+        );
+
+        // 2. manual_approval_enabled is honored in allows_manual_approval(), enqueue_manual_approval(), and status_view()
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        assert!(backend.allows_manual_approval());
+        assert!(backend.status_view().manual_approval_enabled);
+
+        backend.set_security_options(None, Some(false), None);
+        assert!(!backend.allows_manual_approval());
+        assert!(!backend.status_view().manual_approval_enabled);
+        assert!(
+            backend
+                .enqueue_manual_approval("c1", "Ctrl", "macos", "127.0.0.1")
+                .is_none()
+        );
+
+        backend.set_security_options(None, Some(true), None);
+        assert!(backend.allows_manual_approval());
+        assert!(backend.status_view().manual_approval_enabled);
+
+        // 3. agent_only_mode_enabled defaults false, persists across reload, and requires security_pin to unlock
+        assert!(!backend.is_agent_only_mode_enabled());
+        assert!(!backend.status_view().agent_only_mode_enabled);
+
+        backend.set_agent_only_mode(true, None).unwrap();
+        assert!(backend.is_agent_only_mode_enabled());
+        assert!(backend.status_view().agent_only_mode_enabled);
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-sec-modes-1".into(),
+            "Sec Host".into(),
+            "macos".into(),
+            staging.clone(),
+            None,
+        );
+        assert!(reloaded.is_agent_only_mode_enabled());
+        assert!(reloaded.status_view().agent_only_mode_enabled);
+
+        let req_err = reloaded
+            .set_agent_only_mode(false, None)
+            .expect_err("missing unlock_pin must fail when custom password is set");
+        assert!(req_err.contains("AGENT_ONLY_UNLOCK_PIN_REQUIRED"));
+
+        let inv_err = reloaded
+            .set_agent_only_mode(false, Some("Wrong#0000"))
+            .expect_err("wrong unlock_pin must fail");
+        assert!(inv_err.contains("AGENT_ONLY_UNLOCK_PIN_INVALID"));
+        assert!(reloaded.is_agent_only_mode_enabled());
+
+        reloaded.set_agent_only_mode(false, Some("Perm#5678")).unwrap();
+        assert!(!reloaded.is_agent_only_mode_enabled());
+        assert!(!reloaded.status_view().agent_only_mode_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

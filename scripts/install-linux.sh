@@ -252,6 +252,17 @@ arm64_gui_supported() {
   return 1
 }
 
+fetch_url_fast_probe() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --connect-timeout 3 --speed-time 5 --speed-limit 49152 -o "$dest" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=1 --timeout=5 -O "$dest" "$url"
+  else
+    return 1
+  fi
+}
+
 fetch_url_to_file() {
   local url="$1" dest="$2"
   if command -v curl >/dev/null 2>&1; then
@@ -428,6 +439,8 @@ fi
 
 CACHE_TS="$(date +%s)"
 RESOLVED_VER=""
+R2_MIRROR_BASE="${KUKU_R2_MIRROR_BASE:-}"
+BOOT_JSON=""
 if [[ "$TARGET_VERSION" == "latest" ]]; then
   VER_PATH="latest"
   BOOT_JSON="$(fetch_url_text "${CONTROL_URL}/v1/site/bootstrap?channel=stable")"
@@ -458,6 +471,9 @@ for preferred in prefs:
     if [[ -z "$RESOLVED_VER" ]]; then
       RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | tr -d '\r\n' | tr '{' '\n' | grep -E '"platform"[[:space:]]*:[[:space:]]*"linux-(x64|deb|arm64|arm64-deb|agent)"' | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 || true)"
     fi
+    if [[ -z "$R2_MIRROR_BASE" ]]; then
+      R2_MIRROR_BASE="$(printf '%s' "$BOOT_JSON" | tr -d '\r\n' | grep -oE '"id"[[:space:]]*:[[:space:]]*"r2-cdn"[^}]*"url"[[:space:]]*:[[:space:]]*"https://[^"]+/remote/v' | head -n 1 | grep -oE 'https://[^"]+/remote' || true)"
+    fi
   fi
 else
   VER_PATH="v${TARGET_VERSION}"
@@ -470,13 +486,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
+is_valid_sums_file() {
+  [[ -s "$1" ]] && grep -qE '^[0-9a-fA-F]{64}[[:space:]]+' "$1"
+}
+
 SUMS_FILE="${TMP_WORK}/SHA256SUMS.txt"
 log_info "Fetching release manifest (${RESOLVED_VER:-latest} · ${ARCH} · mode=${MODE})..."
-if ! fetch_url_to_file "${MIRROR_BASE}/${VER_PATH}/SHA256SUMS.txt?t=${CACHE_TS}" "$SUMS_FILE" 2>/dev/null; then
-  if [[ -n "$RESOLVED_VER" ]]; then
-    fetch_url_to_file "https://github.com/${GH_REPO}/releases/download/v${RESOLVED_VER}/SHA256SUMS.txt" "$SUMS_FILE" 2>/dev/null || true
+GH_SUMS_URL="https://github.com/${GH_REPO}/releases/latest/download/SHA256SUMS.txt"
+if [[ -n "$RESOLVED_VER" ]]; then
+  GH_SUMS_URL="https://github.com/${GH_REPO}/releases/download/v${RESOLVED_VER}/SHA256SUMS.txt"
+fi
+if fetch_url_fast_probe "$GH_SUMS_URL" "$SUMS_FILE" 2>/dev/null && is_valid_sums_file "$SUMS_FILE"; then
+  true
+else
+  rm -f "$SUMS_FILE"
+  if [[ -n "$R2_MIRROR_BASE" && -n "$RESOLVED_VER" ]] && fetch_url_fast_probe "${R2_MIRROR_BASE}/v${RESOLVED_VER}/SHA256SUMS.txt" "$SUMS_FILE" 2>/dev/null && is_valid_sums_file "$SUMS_FILE"; then
+    true
   else
-    fetch_url_to_file "https://github.com/${GH_REPO}/releases/latest/download/SHA256SUMS.txt" "$SUMS_FILE" 2>/dev/null || true
+    rm -f "$SUMS_FILE"
+    if ! (fetch_url_to_file "${MIRROR_BASE}/${VER_PATH}/SHA256SUMS.txt?t=${CACHE_TS}" "$SUMS_FILE" 2>/dev/null && is_valid_sums_file "$SUMS_FILE"); then
+      rm -f "$SUMS_FILE"
+    fi
   fi
 fi
 
@@ -500,28 +530,56 @@ download_verified_artifact() {
     gh_url="https://github.com/${GH_REPO}/releases/latest/download/${fname}"
   fi
 
-  if ! fetch_url_to_file "$primary_url" "$out_path" 2>/dev/null; then
-    if ! fetch_url_to_file "$gh_url" "$out_path" 2>/dev/null; then
-      if [[ "$required" -eq 1 ]]; then
-        log_err "Failed to download ${fname} from both ${MIRROR_BASE} and GitHub Releases."
-        exit 1
-      fi
-      return 1
-    fi
+  local -a cand_urls=("$gh_url")
+  local -a cand_modes=("fast")
+  if [[ -n "$R2_MIRROR_BASE" && -n "$RESOLVED_VER" ]]; then
+    cand_urls+=("${R2_MIRROR_BASE}/v${RESOLVED_VER}/${fname}")
+    cand_modes+=("fast")
   fi
+  cand_urls+=("$primary_url")
+  cand_modes+=("full")
 
-  local got_sha
-  got_sha="$(sha256_file "$out_path" | tr '[:upper:]' '[:lower:]')"
-  if [[ -n "$exp_sha" ]]; then
-    if [[ "$got_sha" != "$exp_sha" ]]; then
-      log_err "SHA-256 verification FAILED for ${fname}!"
-      log_err "  Expected: ${exp_sha}"
-      log_err "  Actual:   ${got_sha}"
+  local part_path="${out_path}.part"
+  local verified_ok=0
+  local verified_sha=""
+  local i url mode got_sha
+  for i in "${!cand_urls[@]}"; do
+    url="${cand_urls[$i]}"
+    mode="${cand_modes[$i]}"
+    rm -f "$part_path"
+    if [[ "$mode" == "fast" ]]; then
+      fetch_url_fast_probe "$url" "$part_path" 2>/dev/null || continue
+    else
+      fetch_url_to_file "$url" "$part_path" 2>/dev/null || continue
+    fi
+    [[ -s "$part_path" ]] || continue
+    got_sha="$(sha256_file "$part_path" | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "$exp_sha" ]]; then
+      if [[ "$got_sha" != "$exp_sha" ]]; then
+        log_warn "SHA-256 mismatch from ${url} (${got_sha:0:16} != ${exp_sha:0:16}); trying next mirror..."
+        rm -f "$part_path"
+        continue
+      fi
+    fi
+    mv -f "$part_path" "$out_path"
+    verified_ok=1
+    verified_sha="$got_sha"
+    break
+  done
+
+  if [[ "$verified_ok" -eq 0 ]]; then
+    rm -f "$part_path"
+    if [[ "$required" -eq 1 ]]; then
+      log_err "Failed to download verified ${fname} from GitHub Releases, R2 mirror, and ${MIRROR_BASE}."
       exit 1
     fi
-    log_ok "Verified SHA-256 (${fname}): ${got_sha:0:16}..."
+    return 1
+  fi
+
+  if [[ -n "$exp_sha" ]]; then
+    log_ok "Verified SHA-256 (${fname}): ${verified_sha:0:16}..."
   else
-    log_warn "SHA256SUMS entry not found for ${fname}; computed SHA-256: ${got_sha:0:16}..."
+    log_warn "SHA256SUMS entry not found for ${fname}; computed SHA-256: ${verified_sha:0:16}..."
   fi
   return 0
 }

@@ -8,11 +8,23 @@ declare global {
     __KUKU_ACTIVE_HOT_UI_VERSION__?: string;
     __KUKU_HOT_UI_CONFIRMED__?: boolean;
     __KUKU_HOT_UI_FATAL__?: boolean;
+    __KUKU_HOT_UI_BOOT_STARTED__?: boolean;
     __KUKU_CLEAR_HOT_UI_WATCHDOG__?: () => void;
   }
 }
 
 async function bootstrapKuKuRemote(): Promise<void> {
+  if (typeof window !== "undefined") {
+    if (window.__KUKU_HOT_UI_BOOT_STARTED__) {
+      console.warn(
+        "[kuku-remote] boot.ts re-entered during active bootstrap; falling back to ./main"
+      );
+      await import("./main");
+      return;
+    }
+    window.__KUKU_HOT_UI_BOOT_STARTED__ = true;
+  }
+
   if (import.meta.env.DEV) {
     await import("./main");
     return;
@@ -35,6 +47,7 @@ async function bootstrapKuKuRemote(): Promise<void> {
         document.head.appendChild(link);
       }
 
+      window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
       const watchdog = window.setTimeout(() => {
         if (!window.__KUKU_HOT_UI_CONFIRMED__) {
           void reportHotUiBootFailure(desc.version, "watchdog_8s_timeout").finally(() => {

@@ -6326,6 +6326,7 @@ int kuku_macos_set_host_cursor_hidden(int hidden) {
 
 static os_unfair_lock gPasteboardBundleCacheLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t gCachedPasteboardSeq = UINT64_MAX;
+static BOOL gCachedPasteboardIncludeFiles = NO;
 static char *gCachedPasteboardJson = NULL;
 
 uint64_t kuku_macos_clipboard_change_count(void) {
@@ -6337,14 +6338,18 @@ uint64_t kuku_macos_clipboard_change_count(void) {
     }
 }
 
-char *kuku_macos_read_clipboard_bundle_json(void) {
+char *kuku_macos_read_clipboard_bundle_json(int include_files) {
     @autoreleasepool {
+        BOOL wantFiles = (include_files != 0);
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSInteger cc = [pb changeCount];
         uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
 
         os_unfair_lock_lock(&gPasteboardBundleCacheLock);
-        if (seq != 0 && seq == gCachedPasteboardSeq && gCachedPasteboardJson != NULL) {
+        if (seq != 0
+            && seq == gCachedPasteboardSeq
+            && gCachedPasteboardIncludeFiles == wantFiles
+            && gCachedPasteboardJson != NULL) {
             size_t cachedLen = strlen(gCachedPasteboardJson);
             char *dup = (char *)malloc(cachedLen + 1);
             if (dup) {
@@ -6361,7 +6366,10 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
         BOOL isRemoteContinuity = types && [types containsObject:@"com.apple.is-remote-clipboard"];
 
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        if (!isRemoteContinuity) {
+        // When `wantFiles == NO` (passive polling / opt-out), completely skip `NSFilenamesPboardType`
+        // / `NSURL` file enumeration / `fileExistsAtPath:` so macOS never triggers Desktop/Documents/
+        // Downloads TCC prompts.
+        if (!isRemoteContinuity && wantFiles) {
             NSMutableSet<NSString *> *seen = [NSMutableSet set];
             NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
             NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
@@ -6456,6 +6464,7 @@ char *kuku_macos_read_clipboard_bundle_json(void) {
                 memcpy(cacheCopy, buf, jsonData.length + 1);
                 gCachedPasteboardJson = cacheCopy;
                 gCachedPasteboardSeq = seq;
+                gCachedPasteboardIncludeFiles = wantFiles;
             }
             os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
         }
@@ -6520,12 +6529,25 @@ int32_t kuku_macos_write_clipboard_image(
         if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
         os_unfair_lock_lock(&gPasteboardBundleCacheLock);
         gCachedPasteboardSeq = UINT64_MAX;
+        gCachedPasteboardIncludeFiles = NO;
         if (gCachedPasteboardJson) {
             free(gCachedPasteboardJson);
             gCachedPasteboardJson = NULL;
         }
         os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
         return ok ? 0 : -3;
+    }
+}
+
+int kuku_macos_open_files_and_folders_privacy_settings(void) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:
+            @"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"];
+        if (!url) {
+            return 0;
+        }
+        BOOL ok = [[NSWorkspace sharedWorkspace] openURL:url];
+        return ok ? 1 : 0;
     }
 }
 
@@ -8164,5 +8186,83 @@ void kuku_macos_activate_app(void) {
         work();
     } else {
         dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+void kuku_macos_clear_local_event_suppression(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (src) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+#pragma clang diagnostic pop
+        CFRelease(src);
+    }
+}
+
+typedef void (*kuku_rel_mouse_cb)(double dx, double dy);
+
+static id s_kuku_rel_mouse_monitor = nil;
+static _Atomic(kuku_rel_mouse_cb) s_kuku_rel_mouse_cb = NULL;
+
+int kuku_macos_start_relative_mouse_monitor(kuku_rel_mouse_cb cb) {
+    if (cb == NULL) {
+        return 0;
+    }
+    __block int installed = 0;
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (s_kuku_rel_mouse_monitor != nil) {
+                [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
+                s_kuku_rel_mouse_monitor = nil;
+            }
+            atomic_store_explicit(&s_kuku_rel_mouse_cb, cb, memory_order_release);
+            NSEventMask mask = NSEventMaskMouseMoved
+                             | NSEventMaskLeftMouseDragged
+                             | NSEventMaskRightMouseDragged
+                             | NSEventMaskOtherMouseDragged;
+            id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                               handler:^NSEvent * _Nullable(NSEvent *ev) {
+                if (ev != nil) {
+                    double dx = [ev deltaX];
+                    double dy = [ev deltaY];
+                    kuku_rel_mouse_cb activeCb = atomic_load_explicit(&s_kuku_rel_mouse_cb, memory_order_acquire);
+                    if ((dx != 0.0 || dy != 0.0) && activeCb != NULL) {
+                        activeCb(dx, dy);
+                    }
+                }
+                return ev;
+            }];
+            if (monitor != nil) {
+                s_kuku_rel_mouse_monitor = monitor;
+                installed = 1;
+            } else {
+                atomic_store_explicit(&s_kuku_rel_mouse_cb, NULL, memory_order_release);
+                installed = 0;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return installed;
+}
+
+void kuku_macos_stop_relative_mouse_monitor(void) {
+    atomic_store_explicit(&s_kuku_rel_mouse_cb, NULL, memory_order_release);
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (s_kuku_rel_mouse_monitor != nil) {
+                [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
+                s_kuku_rel_mouse_monitor = nil;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
     }
 }

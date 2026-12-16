@@ -554,6 +554,7 @@ pub fn nudge_ensure_uac_service_async() {
     {
         std::thread::spawn(|| {
             ensure_windows_uac_service_installed_and_running(None);
+            notify_uac_helper_active_session_if_needed(true);
         });
     }
 }
@@ -1614,6 +1615,452 @@ const UAC_OP_INPUT: u8 = 0x02;
 const UAC_OP_COMBO: u8 = 0x03;
 #[cfg(target_os = "windows")]
 const UAC_OP_VDD_PROVISION: u8 = 0x04;
+#[cfg(target_os = "windows")]
+const UAC_CTL_SET_ACTIVE_SESSION: u8 = 0x10;
+#[cfg(target_os = "windows")]
+const UAC_CTL_PING_WORKER: u8 = 0x11;
+
+/// Normalizes a Windows executable or directory path for strict kernel-identity matching.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn normalize_win_image_path_for_match(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_owned();
+    } else if let Some(rest) = s.strip_prefix(r"\??\") {
+        s = rest.to_owned();
+    }
+    let mut lower = s.to_ascii_lowercase();
+    while lower.len() > 3 && lower.ends_with('\\') {
+        lower.pop();
+    }
+    lower
+}
+
+/// Returns `true` only when `normalized_path` sits strictly inside directory `normalized_root`
+/// (`\` boundary enforced so `c:\program files2\...` never matches `c:\program files`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_path_under_win_root(normalized_path: &str, normalized_root: &str) -> bool {
+    if normalized_root.is_empty() || normalized_path.len() <= normalized_root.len() {
+        return false;
+    }
+    if normalized_root.ends_with('\\') {
+        normalized_path.starts_with(normalized_root)
+    } else {
+        normalized_path.starts_with(normalized_root)
+            && normalized_path.as_bytes().get(normalized_root.len()) == Some(&b'\\')
+    }
+}
+
+/// Evaluates whether a Named Pipe peer verified by kernel PID/session/image path may access
+/// `--uac-helper` / `--uac-desktop-worker`.
+///
+/// Non-elevated callers are permitted ONLY when the service executable itself resides under an
+/// administrator-protected Windows install root (e.g. `C:\Program Files\...`), blocking local UAC
+/// bypasses or unprivileged tampering while allowing zero-prompt UAC clicks after install.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_uac_pipe_caller_authorized(
+    caller_exe: &str,
+    service_exe: &str,
+    caller_sid: u32,
+    console_sid: u32,
+    caller_elevated: bool,
+    protected_roots: &[&str],
+) -> bool {
+    if console_sid == 0 || caller_sid != console_sid {
+        return false;
+    }
+    let norm_caller = normalize_win_image_path_for_match(caller_exe);
+    let norm_srv = normalize_win_image_path_for_match(service_exe);
+    if norm_caller.is_empty() || norm_srv.is_empty() || norm_caller != norm_srv {
+        return false;
+    }
+    if caller_elevated {
+        return true;
+    }
+    protected_roots.iter().any(|root| {
+        let norm_root = normalize_win_image_path_for_match(root);
+        is_path_under_win_root(&norm_srv, &norm_root)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn uac_control_pipe_name(session_id: u32) -> String {
+    format!(r"\\.\pipe\KuKuRemoteUacControlV1_s{session_id}")
+}
+
+#[cfg(target_os = "windows")]
+fn uac_worker_pipe_name(session_id: u32) -> String {
+    format!(r"\\.\pipe\KuKuRemoteUacWorkerV1_s{session_id}")
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinSecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut std::ffi::c_void,
+    b_inherit_handle: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinTokenElevation {
+    token_is_elevated: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn OpenProcessToken(
+        process_handle: *mut std::ffi::c_void,
+        desired_access: u32,
+        token_handle: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut std::ffi::c_void,
+        token_information_class: u32,
+        token_information: *mut std::ffi::c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateNamedPipeW(
+        lp_name: *const u16,
+        dw_open_mode: u32,
+        dw_pipe_mode: u32,
+        n_max_instances: u32,
+        n_out_buffer_size: u32,
+        n_in_buffer_size: u32,
+        n_default_time_out: u32,
+        lp_security_attributes: *const WinSecurityAttributes,
+    ) -> *mut std::ffi::c_void;
+    fn ConnectNamedPipe(
+        h_named_pipe: *mut std::ffi::c_void,
+        lp_overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn DisconnectNamedPipe(h_named_pipe: *mut std::ffi::c_void) -> i32;
+    fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
+    fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    fn GetNamedPipeClientProcessId(
+        pipe: *mut std::ffi::c_void,
+        client_process_id: *mut u32,
+    ) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *mut std::ffi::c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn QueryFullProcessImageNameW(
+        h_process: *mut std::ffi::c_void,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(target_os = "windows")]
+const WIN_INVALID_HANDLE: *mut std::ffi::c_void = (-1isize) as *mut std::ffi::c_void;
+
+#[cfg(target_os = "windows")]
+struct ServerNamedPipeStream {
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "windows")]
+impl ServerNamedPipeStream {
+    unsafe fn from_raw(raw: *mut std::ffi::c_void) -> Self {
+        use std::os::windows::io::FromRawHandle;
+        Self {
+            file: unsafe { std::fs::File::from_raw_handle(raw) },
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::io::Read for ServerNamedPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::io::Write for ServerNamedPipeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ServerNamedPipeStream {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            let h = self.file.as_raw_handle();
+            let _ = FlushFileBuffers(h);
+            let _ = DisconnectNamedPipe(h);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct VerifiedUacPipeClient {
+    pid: u32,
+    elevated: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn create_uac_named_pipe_instance(pipe_name: &str, max_instances: u32) -> Option<*mut std::ffi::c_void> {
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const SDDL_REVISION_1: u32 = 1;
+
+    // Allow SYSTEM & Builtin Admins full access, Authenticated Users read/write pipe I/O,
+    // and enforce Medium integrity label with No-Write-Up (blocks Low IL / AppContainer).
+    let sddl_wide: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name_wide: Vec<u16> = pipe_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut p_sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if sd_ok == 0 || p_sd.is_null() {
+        return None;
+    }
+
+    let sa = WinSecurityAttributes {
+        n_length: std::mem::size_of::<WinSecurityAttributes>() as u32,
+        lp_security_descriptor: p_sd,
+        b_inherit_handle: 0,
+    };
+    let h = unsafe {
+        CreateNamedPipeW(
+            name_wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            max_instances,
+            65_536,
+            65_536,
+            200,
+            &sa,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(p_sd);
+    }
+    if h.is_null() || h == WIN_INVALID_HANDLE {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_protected_install_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let s = val.to_string_lossy().into_owned();
+            if !s.trim().is_empty() {
+                roots.push(s);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(r"C:\Program Files".to_owned());
+        roots.push(r"C:\Program Files (x86)".to_owned());
+        roots.push(r"C:\Windows".to_owned());
+    }
+    roots
+}
+
+#[cfg(target_os = "windows")]
+fn verify_uac_pipe_client_win32(
+    pipe_handle: *mut std::ffi::c_void,
+    console_sid: u32,
+) -> Result<VerifiedUacPipeClient, &'static str> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+    let mut client_pid: u32 = 0;
+    if unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut client_pid) } == 0 || client_pid == 0 {
+        return Err("pipe_client_pid_unavailable");
+    }
+
+    let mut caller_sid: u32 = 0;
+    if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0
+        || console_sid == 0
+        || caller_sid != console_sid
+    {
+        return Err("pipe_caller_session_mismatch");
+    }
+
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
+            .map_err(|_| "pipe_open_caller_process_failed")?;
+
+    let mut path_buf = vec![0u16; 1024];
+    let mut path_len = path_buf.len() as u32;
+    let path_ok =
+        unsafe { QueryFullProcessImageNameW(proc_handle.0, 0, path_buf.as_mut_ptr(), &mut path_len) };
+    let caller_exe = if path_ok != 0 && path_len > 0 {
+        String::from_utf16_lossy(&path_buf[..path_len as usize])
+    } else {
+        unsafe {
+            let _ = CloseHandle(proc_handle);
+        }
+        return Err("pipe_caller_image_path_unavailable");
+    };
+
+    let mut caller_elevated = false;
+    let mut tok_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(proc_handle.0, TOKEN_QUERY, &mut tok_raw) } != 0
+        && !tok_raw.is_null()
+    {
+        let mut elev = WinTokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: u32 = 0;
+        if unsafe {
+            GetTokenInformation(
+                tok_raw,
+                TOKEN_ELEVATION_CLASS,
+                (&raw mut elev).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<WinTokenElevation>() as u32,
+                &mut ret_len,
+            )
+        } != 0
+        {
+            caller_elevated = elev.token_is_elevated != 0;
+        }
+        unsafe {
+            let _ = CloseHandle(HANDLE(tok_raw));
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+
+    let service_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| "service_current_exe_unavailable")?;
+    let roots = win_protected_install_roots();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    if !is_uac_pipe_caller_authorized(
+        &caller_exe,
+        &service_exe,
+        caller_sid,
+        console_sid,
+        caller_elevated,
+        &root_refs,
+    ) {
+        return Err("pipe_caller_unauthorized");
+    }
+
+    Ok(VerifiedUacPipeClient {
+        pid: client_pid,
+        elevated: caller_elevated,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn open_uac_client_named_pipe(pipe_name: &str, wait_ms: u32) -> Result<std::fs::File, u32> {
+    use std::os::windows::io::FromRawHandle;
+    const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const SECURITY_SQOS_IDENTIFICATION: u32 = 0x0010_0000 | 0x0001_0000;
+    const ERROR_PIPE_BUSY: u32 = 231;
+
+    let name_wide: Vec<u16> = pipe_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for attempt in 0..2 {
+        let h = unsafe {
+            CreateFileW(
+                name_wide.as_ptr(),
+                GENERIC_READ_WRITE,
+                0,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if !h.is_null() && h != WIN_INVALID_HANDLE {
+            return Ok(unsafe { std::fs::File::from_raw_handle(h) });
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_BUSY && attempt == 0 {
+            if unsafe { WaitNamedPipeW(name_wide.as_ptr(), wait_ms) } == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            continue;
+        }
+        return Err(err);
+    }
+    Err(unsafe { GetLastError() })
+}
+
+#[cfg(target_os = "windows")]
+fn current_process_session_id_win32() -> Option<u32> {
+    let mut sid: u32 = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) } != 0 && sid != 0 {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    let wide: Vec<u16> = uac_worker_pipe_name(session_id)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) } != 0;
+    if ok {
+        return true;
+    }
+    unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+}
 
 #[cfg(target_os = "windows")]
 fn uac_bridge_endpoint_path() -> PathBuf {
@@ -1678,14 +2125,29 @@ fn load_uac_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
 }
 
 #[cfg(target_os = "windows")]
+static LAST_SEEN_UAC_HELPER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static LAST_SEEN_UAC_WORKER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
 pub fn uac_protected_pids() -> Vec<u32> {
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(4);
     if let Some(ep) = read_uac_bridge_endpoint_record() {
         if ep.pid > 0 {
             out.push(ep.pid);
         }
         if ep.supervisor_pid > 0 && ep.supervisor_pid != ep.pid {
             out.push(ep.supervisor_pid);
+        }
+    }
+    for extra in [
+        LAST_SEEN_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_SEEN_UAC_HELPER_PID.load(std::sync::atomic::Ordering::Relaxed),
+    ] {
+        if extra > 0 && !out.contains(&extra) && is_pid_alive_win32(extra) {
+            out.push(extra);
         }
     }
     out
@@ -1931,6 +2393,120 @@ impl UacDesktopInputManager {
     }
 }
 
+#[cfg(target_os = "windows")]
+static ACTIVE_UAC_SESSION_OWNER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static ACTIVE_UAC_WORKER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static UAC_HELPER_WAKE_PAIR: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn wake_uac_helper_loop() {
+    if let Some(pair) = UAC_HELPER_WAKE_PAIR.get() {
+        let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        pair.1.notify_all();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_uac_control_pipe_server(console_sid: u32) {
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    let helper_pid = std::process::id();
+    let pipe_name = uac_control_pipe_name(console_sid);
+    let active_ctl_conns = Arc::new(AtomicUsize::new(0));
+
+    let _ = std::thread::Builder::new()
+        .name("kuku-uac-ctl-pipe".into())
+        .spawn(move || {
+            loop {
+                if active_ctl_conns.load(Ordering::Relaxed) >= 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                let Some(pipe_h) = create_uac_named_pipe_instance(&pipe_name, 8) else {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    continue;
+                };
+                let conn_ok = unsafe { ConnectNamedPipe(pipe_h, std::ptr::null_mut()) } != 0
+                    || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                if !conn_ok {
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(pipe_h));
+                    }
+                    continue;
+                }
+
+                let Ok(verified) = verify_uac_pipe_client_win32(pipe_h, console_sid) else {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(pipe_h);
+                        let _ = CloseHandle(HANDLE(pipe_h));
+                    }
+                    continue;
+                };
+
+                active_ctl_conns.fetch_add(1, Ordering::SeqCst);
+                let conn_cnt = Arc::clone(&active_ctl_conns);
+                let mut stream = unsafe { ServerNamedPipeStream::from_raw(pipe_h) };
+                std::thread::spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _g = Guard(conn_cnt);
+                    let mut op = [0u8; 1];
+                    if stream.read_exact(&mut op).is_err() {
+                        return;
+                    }
+                    match op[0] {
+                        UAC_CTL_SET_ACTIVE_SESSION => {
+                            let mut active = [0u8; 1];
+                            if stream.read_exact(&mut active).is_err() {
+                                return;
+                            }
+                            if active[0] != 0 {
+                                ACTIVE_UAC_SESSION_OWNER_PID.store(verified.pid, Ordering::Release);
+                            } else {
+                                let cur = ACTIVE_UAC_SESSION_OWNER_PID.load(Ordering::Acquire);
+                                if cur == verified.pid || !is_pid_alive_win32(cur) {
+                                    ACTIVE_UAC_SESSION_OWNER_PID.store(0, Ordering::Release);
+                                }
+                            }
+                            wake_uac_helper_loop();
+                            let wpid = ACTIVE_UAC_WORKER_PID.load(Ordering::Acquire);
+                            let mut rep = [0u8; 9];
+                            rep[0] = u8::from(wpid != 0 && is_pid_alive_win32(wpid));
+                            rep[1..5].copy_from_slice(&helper_pid.to_le_bytes());
+                            rep[5..9].copy_from_slice(&wpid.to_le_bytes());
+                            let _ = stream.write_all(&rep);
+                        }
+                        UAC_CTL_PING_WORKER => {
+                            let wpid = ACTIVE_UAC_WORKER_PID.load(Ordering::Acquire);
+                            let mut rep = [0u8; 9];
+                            rep[0] = u8::from(wpid != 0 && is_pid_alive_win32(wpid));
+                            rep[1..5].copy_from_slice(&helper_pid.to_le_bytes());
+                            rep[5..9].copy_from_slice(&wpid.to_le_bytes());
+                            let _ = stream.write_all(&rep);
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+}
+
 /// Interactive console-session supervisor (`--uac-helper`): keeps a dedicated child worker process
 /// (`--uac-desktop-worker <desktop> <supervisor_pid>`) pre-warmed and bound at process creation
 /// (`STARTUPINFOW.lpDesktop = "winsta0\\Winlogon"`) with `winlogon.exe`'s `SYSTEM` token, and
@@ -1958,7 +2534,9 @@ pub fn run_windows_uac_helper() {
     if resolved_sid == 0 || resolved_sid == 0xFFFF_FFFF {
         return;
     }
+    let _ = UAC_HELPER_WAKE_PAIR.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
     spawn_privacy_bridge_server(resolved_sid);
+    spawn_uac_control_pipe_server(resolved_sid);
 
     let mut active_worker: Option<(HANDLE, u32, String)> = None;
     let mut worker_used_on_secure_desk = false;
@@ -1974,12 +2552,25 @@ pub fn run_windows_uac_helper() {
                     let _ = CloseHandle(*h);
                 }
                 active_worker = None;
+                ACTIVE_UAC_WORKER_PID.store(0, std::sync::atomic::Ordering::Release);
                 worker_used_on_secure_desk = false;
                 default_return_ticks = 0;
             }
         }
 
-        let session_active = crate::desktop_host::has_active_remote_session_flag();
+        let owner_pid = ACTIVE_UAC_SESSION_OWNER_PID.load(std::sync::atomic::Ordering::Acquire);
+        let ipc_session_active = if owner_pid != 0 {
+            if is_pid_alive_win32(owner_pid) {
+                true
+            } else {
+                ACTIVE_UAC_SESSION_OWNER_PID.store(0, std::sync::atomic::Ordering::Release);
+                false
+            }
+        } else {
+            false
+        };
+        let session_active =
+            crate::desktop_host::has_active_remote_session_flag() || ipc_session_active;
         let cur_desk = crate::desktop_host::query_active_input_desktop_name();
         let is_secure = cur_desk
             .as_deref()
@@ -1988,10 +2579,11 @@ pub fn run_windows_uac_helper() {
         if !session_active && !is_secure {
             idle_no_session_ticks = idle_no_session_ticks.saturating_add(1);
             // When 0 remote controllers are connected on Default desktop for >=15s, release the
-            // standby `--uac-desktop-worker` process and sleep 500ms per check (0.0% idle CPU!).
+            // standby `--uac-desktop-worker` process and wait cleanly on wake condvar (0.0% CPU!).
             if idle_no_session_ticks >= 30
                 && let Some((h, _, _)) = active_worker.take()
             {
+                ACTIVE_UAC_WORKER_PID.store(0, std::sync::atomic::Ordering::Release);
                 unsafe {
                     let _ = TerminateProcess(h, 0);
                     let _ = CloseHandle(h);
@@ -2005,7 +2597,19 @@ pub fn run_windows_uac_helper() {
             } else {
                 500
             };
-            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            if let Some(pair) = UAC_HELPER_WAKE_PAIR.get() {
+                let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !*g {
+                    let (ng, _) = pair
+                        .1
+                        .wait_timeout(g, std::time::Duration::from_millis(sleep_ms))
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = ng;
+                }
+                *g = false;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            }
             continue;
         }
         idle_no_session_ticks = 0;
@@ -2025,6 +2629,7 @@ pub fn run_windows_uac_helper() {
             if mismatch
                 && let Some((h, _, _)) = active_worker.take()
             {
+                ACTIVE_UAC_WORKER_PID.store(0, std::sync::atomic::Ordering::Release);
                 unsafe {
                     let _ = TerminateProcess(h, 0);
                     let _ = CloseHandle(h);
@@ -2038,6 +2643,7 @@ pub fn run_windows_uac_helper() {
             // `winsta0\Winlogon` worker is pre-warmed for the next prompt.
             if default_return_ticks >= 4 {
                 if let Some((h, _, _)) = active_worker.take() {
+                    ACTIVE_UAC_WORKER_PID.store(0, std::sync::atomic::Ordering::Release);
                     unsafe {
                         let _ = TerminateProcess(h, 0);
                         let _ = CloseHandle(h);
@@ -2054,6 +2660,7 @@ pub fn run_windows_uac_helper() {
             if let Some((h, child_pid)) =
                 spawn_console_system_worker_on_desktop(resolved_sid, &desired_desk, &cli)
             {
+                ACTIVE_UAC_WORKER_PID.store(child_pid, std::sync::atomic::Ordering::Release);
                 active_worker = Some((h, child_pid, desired_desk));
             }
         }
@@ -2062,19 +2669,151 @@ pub fn run_windows_uac_helper() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
+    caller_elevated: bool,
+    cap_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopCaptureManager>>,
+    inp_ref: &std::sync::Arc<std::sync::Mutex<UacDesktopInputManager>>,
+) {
+    let mut hdr = [0u8; 5];
+    let mut payload = Vec::<u8>::with_capacity(1024);
+    while stream.read_exact(&mut hdr).is_ok() {
+        let op = hdr[0];
+        let plen = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if plen > 65_536 {
+            break;
+        }
+        payload.resize(plen, 0);
+        if plen > 0 && stream.read_exact(&mut payload).is_err() {
+            break;
+        }
+        match op {
+            UAC_OP_CAPTURE => {
+                let Ok(req) = serde_json::from_slice::<UacCaptureReqPayload>(&payload) else {
+                    let _ = stream.write_all(&[0x02]);
+                    continue;
+                };
+                let outcome = cap_ref
+                    .lock()
+                    .map(|mut mgr| mgr.capture(req.monitor, req.want_cursor, req.force_full))
+                    .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable);
+                match outcome {
+                    crate::desktop_host::UacHelperCaptureOutcome::Unchanged => {
+                        if stream.write_all(&[0x00]).is_err() {
+                            break;
+                        }
+                    }
+                    crate::desktop_host::UacHelperCaptureOutcome::Unavailable => {
+                        if stream.write_all(&[0x02]).is_err() {
+                            break;
+                        }
+                    }
+                    crate::desktop_host::UacHelperCaptureOutcome::Frame(w, h, rgba) => {
+                        let mut resp_hdr = [0u8; 13];
+                        resp_hdr[0] = 0x01;
+                        resp_hdr[1..5].copy_from_slice(&w.to_le_bytes());
+                        resp_hdr[5..9].copy_from_slice(&h.to_le_bytes());
+                        resp_hdr[9..13].copy_from_slice(&(rgba.len() as u32).to_le_bytes());
+                        if stream.write_all(&resp_hdr).is_err() || stream.write_all(&rgba).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            UAC_OP_INPUT => {
+                if payload.len() < 4 {
+                    let _ = stream.write_all(&[0x00]);
+                    continue;
+                }
+                let mlen = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    as usize;
+                if 4 + mlen > payload.len() {
+                    let _ = stream.write_all(&[0x00]);
+                    continue;
+                }
+                let ok = match (
+                    serde_json::from_slice::<crate::desktop_host::DesktopMonitorInfo>(
+                        &payload[4..4 + mlen],
+                    ),
+                    kuku_proto::KrpInputPacket::decode(&payload[4 + mlen..]),
+                ) {
+                    (Ok(mon), Ok(pkt)) => inp_ref
+                        .lock()
+                        .map(|mut mgr| mgr.dispatch(mon, pkt))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if stream.write_all(&[u8::from(ok)]).is_err() {
+                    break;
+                }
+            }
+            UAC_OP_COMBO => {
+                let combo = String::from_utf8_lossy(&payload).into_owned();
+                let res = inp_ref
+                    .lock()
+                    .map(|mut mgr| mgr.send_combo(combo))
+                    .unwrap_or_else(|_| Err("uac_input_lock_poisoned".into()));
+                let (tag, msg) = match res {
+                    Ok(s) => (0x01u8, s),
+                    Err(e) => (0x00u8, e),
+                };
+                let mb = msg.as_bytes();
+                let mut rhdr = [0u8; 5];
+                rhdr[0] = tag;
+                rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
+                if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
+                    break;
+                }
+            }
+            UAC_OP_VDD_PROVISION => {
+                let res = if !caller_elevated {
+                    Err("uac_vdd_provision_requires_elevated_caller".to_owned())
+                } else {
+                    serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
+                        .map_err(|e| format!("invalid vdd payload: {e}"))
+                        .and_then(|req| {
+                            crate::win_vdd::handle_elevated_vdd_cli_provision(
+                                &req.extracted_dir,
+                                req.width,
+                                req.height,
+                                req.refresh_rate,
+                                req.desired_count,
+                            )
+                        })
+                };
+                let (tag, msg) = match res {
+                    Ok(()) => (0x01u8, String::new()),
+                    Err(e) => (0x00u8, e),
+                };
+                let mb = msg.as_bytes();
+                let mut rhdr = [0u8; 5];
+                rhdr[0] = tag;
+                rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
+                if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
 /// Dedicated Secure-Desktop worker (`--uac-desktop-worker <desktop_name> <supervisor_pid>`):
 /// spawned directly onto `winsta0\Winlogon` via `STARTUPINFOW.lpDesktop` with `winlogon.exe`'s
-/// `SYSTEM` primary token (`TokenUIAccess = 1`), serving single-hop authenticated loopback capture
-/// and `SendInput` requests from the user-session KuKu Remote host.
+/// `SYSTEM` primary token (`TokenUIAccess = 1`), serving single-hop authenticated loopback and
+/// kernel-PID-verified Named Pipe capture/`SendInput` requests from the user-session KuKu host.
 #[cfg(target_os = "windows")]
 pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
     use rand::RngCore;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
     crate::desktop_host::mark_system_desktop_worker_mode();
     crate::desktop_host::init_worker_dpi_and_timer();
@@ -2084,7 +2823,6 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
         let _ = std::thread::Builder::new()
             .name("kuku-uac-parent-watch".into())
             .spawn(move || {
-                use windows::Win32::Foundation::CloseHandle;
                 use windows::Win32::System::Threading::{
                     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
                 };
@@ -2137,8 +2875,66 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
     let inp_mgr = Arc::new(Mutex::new(UacDesktopInputManager::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
 
+    if let Some(own_sid) = current_process_session_id_win32() {
+        let pipe_name = uac_worker_pipe_name(own_sid);
+        let pipe_cap = Arc::clone(&cap_mgr);
+        let pipe_inp = Arc::clone(&inp_mgr);
+        let pipe_conns = Arc::clone(&active_conns);
+        let _ = std::thread::Builder::new()
+            .name("kuku-uac-worker-pipe".into())
+            .spawn(move || {
+                const ERROR_PIPE_CONNECTED: u32 = 535;
+                loop {
+                    if pipe_conns.load(Ordering::Relaxed) >= 6 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                    let Some(pipe_h) = create_uac_named_pipe_instance(&pipe_name, 6) else {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        continue;
+                    };
+                    let conn_ok = unsafe { ConnectNamedPipe(pipe_h, std::ptr::null_mut()) } != 0
+                        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    if !conn_ok {
+                        unsafe {
+                            let _ = CloseHandle(HANDLE(pipe_h));
+                        }
+                        continue;
+                    }
+                    let Ok(verified) = verify_uac_pipe_client_win32(pipe_h, own_sid) else {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe_h);
+                            let _ = CloseHandle(HANDLE(pipe_h));
+                        }
+                        continue;
+                    };
+
+                    pipe_conns.fetch_add(1, Ordering::SeqCst);
+                    let c_ref = Arc::clone(&pipe_cap);
+                    let i_ref = Arc::clone(&pipe_inp);
+                    let n_ref = Arc::clone(&pipe_conns);
+                    let mut pipe_stream = unsafe { ServerNamedPipeStream::from_raw(pipe_h) };
+                    std::thread::spawn(move || {
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _guard = ConnGuard(n_ref);
+                        serve_uac_bridge_stream(
+                            &mut pipe_stream,
+                            verified.elevated,
+                            &c_ref,
+                            &i_ref,
+                        );
+                    });
+                }
+            });
+    }
+
     for stream in listener.incoming().flatten() {
-        if active_conns.load(Ordering::Relaxed) >= 4 {
+        if active_conns.load(Ordering::Relaxed) >= 6 {
             drop(stream);
             continue;
         }
@@ -2170,134 +2966,115 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
             if diff != 0 {
                 return;
             }
-
-            let mut hdr = [0u8; 5];
-            let mut payload = Vec::<u8>::with_capacity(1024);
-            while stream.read_exact(&mut hdr).is_ok() {
-                let op = hdr[0];
-                let plen = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                if plen > 65_536 {
-                    break;
-                }
-                payload.resize(plen, 0);
-                if plen > 0 && stream.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                match op {
-                    UAC_OP_CAPTURE => {
-                        let Ok(req) = serde_json::from_slice::<UacCaptureReqPayload>(&payload) else {
-                            let _ = stream.write_all(&[0x02]);
-                            continue;
-                        };
-                        let outcome = cap_ref
-                            .lock()
-                            .map(|mut mgr| mgr.capture(req.monitor, req.want_cursor, req.force_full))
-                            .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable);
-                        match outcome {
-                            crate::desktop_host::UacHelperCaptureOutcome::Unchanged => {
-                                if stream.write_all(&[0x00]).is_err() {
-                                    break;
-                                }
-                            }
-                            crate::desktop_host::UacHelperCaptureOutcome::Unavailable => {
-                                if stream.write_all(&[0x02]).is_err() {
-                                    break;
-                                }
-                            }
-                            crate::desktop_host::UacHelperCaptureOutcome::Frame(w, h, rgba) => {
-                                let mut resp_hdr = [0u8; 13];
-                                resp_hdr[0] = 0x01;
-                                resp_hdr[1..5].copy_from_slice(&w.to_le_bytes());
-                                resp_hdr[5..9].copy_from_slice(&h.to_le_bytes());
-                                resp_hdr[9..13].copy_from_slice(&(rgba.len() as u32).to_le_bytes());
-                                if stream.write_all(&resp_hdr).is_err()
-                                    || stream.write_all(&rgba).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    UAC_OP_INPUT => {
-                        if payload.len() < 4 {
-                            let _ = stream.write_all(&[0x00]);
-                            continue;
-                        }
-                        let mlen = u32::from_le_bytes([
-                            payload[0], payload[1], payload[2], payload[3],
-                        ]) as usize;
-                        if 4 + mlen > payload.len() {
-                            let _ = stream.write_all(&[0x00]);
-                            continue;
-                        }
-                        let ok = match (
-                            serde_json::from_slice::<crate::desktop_host::DesktopMonitorInfo>(
-                                &payload[4..4 + mlen],
-                            ),
-                            kuku_proto::KrpInputPacket::decode(&payload[4 + mlen..]),
-                        ) {
-                            (Ok(mon), Ok(pkt)) => inp_ref
-                                .lock()
-                                .map(|mut mgr| mgr.dispatch(mon, pkt))
-                                .unwrap_or(false),
-                            _ => false,
-                        };
-                        if stream.write_all(&[u8::from(ok)]).is_err() {
-                            break;
-                        }
-                    }
-                    UAC_OP_COMBO => {
-                        let combo = String::from_utf8_lossy(&payload).into_owned();
-                        let res = inp_ref
-                            .lock()
-                            .map(|mut mgr| mgr.send_combo(combo))
-                            .unwrap_or_else(|_| Err("uac_input_lock_poisoned".into()));
-                        let (tag, msg) = match res {
-                            Ok(s) => (0x01u8, s),
-                            Err(e) => (0x00u8, e),
-                        };
-                        let mb = msg.as_bytes();
-                        let mut rhdr = [0u8; 5];
-                        rhdr[0] = tag;
-                        rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
-                        if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
-                            break;
-                        }
-                    }
-                    UAC_OP_VDD_PROVISION => {
-                        let res = serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
-                            .map_err(|e| format!("invalid vdd payload: {e}"))
-                            .and_then(|req| {
-                                crate::win_vdd::handle_elevated_vdd_cli_provision(
-                                    &req.extracted_dir,
-                                    req.width,
-                                    req.height,
-                                    req.refresh_rate,
-                                    req.desired_count,
-                                )
-                            });
-                        let (tag, msg) = match res {
-                            Ok(()) => (0x01u8, String::new()),
-                            Err(e) => (0x00u8, e),
-                        };
-                        let mb = msg.as_bytes();
-                        let mut rhdr = [0u8; 5];
-                        rhdr[0] = tag;
-                        rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
-                        if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+            // Reading `SystemHost\uac_bridge_endpoint.json` proves SYSTEM/Administrators ACL access.
+            serve_uac_bridge_stream(&mut stream, true, &cap_ref, &inp_ref);
         });
     }
 }
 
 #[cfg(target_os = "windows")]
+enum UacBridgeStream {
+    Tcp(std::net::TcpStream),
+    Pipe(std::fs::File),
+}
+
+#[cfg(target_os = "windows")]
+impl std::io::Read for UacBridgeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Pipe(f) => f.read(buf),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::io::Write for UacBridgeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Pipe(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Pipe(f) => f.flush(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct UacClientSlot {
-    stream: std::net::TcpStream,
+    stream: UacBridgeStream,
+}
+
+#[cfg(target_os = "windows")]
+static LAST_UAC_HELPER_POKE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn send_uac_helper_control_op(active: Option<bool>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let Some(sid) = current_process_session_id_win32() else {
+        return;
+    };
+    let Ok(mut pipe) = open_uac_client_named_pipe(&uac_control_pipe_name(sid), 40) else {
+        return;
+    };
+    let req: &[u8] = match active {
+        Some(v) => &[UAC_CTL_SET_ACTIVE_SESSION, u8::from(v)],
+        None => &[UAC_CTL_PING_WORKER],
+    };
+    if pipe.write_all(req).is_err() {
+        return;
+    }
+    let mut rep = [0u8; 9];
+    if pipe.read_exact(&mut rep).is_ok() {
+        let hpid = u32::from_le_bytes([rep[1], rep[2], rep[3], rep[4]]);
+        let wpid = u32::from_le_bytes([rep[5], rep[6], rep[7], rep[8]]);
+        LAST_SEEN_UAC_HELPER_PID.store(hpid, Ordering::Relaxed);
+        LAST_SEEN_UAC_WORKER_PID.store(wpid, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "windows")]
+static WIN_UAC_SESSION_ACTIVE_LOCAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+pub fn notify_uac_helper_active_session(active: bool) {
+    WIN_UAC_SESSION_ACTIVE_LOCAL.store(active, std::sync::atomic::Ordering::Release);
+    if kuku_remote::portable::is_portable_mode() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-uac-ctl-notify".into())
+        .spawn(move || {
+            send_uac_helper_control_op(Some(active));
+        });
+}
+
+#[cfg(target_os = "windows")]
+fn notify_uac_helper_active_session_if_needed(active: bool) {
+    use std::sync::atomic::Ordering;
+    if kuku_remote::portable::is_portable_mode() {
+        return;
+    }
+    let now_ms = uac_monotonic_ms().max(1);
+    let prev = LAST_UAC_HELPER_POKE_MS.load(Ordering::Relaxed);
+    if prev > 0 && now_ms.saturating_sub(prev) < 2_000 {
+        return;
+    }
+    if LAST_UAC_HELPER_POKE_MS
+        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        send_uac_helper_control_op(Some(active));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2322,8 +3099,9 @@ fn uac_monotonic_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Fast non-blocking check returning whether the Secure-Desktop loopback worker is currently
-/// reachable (`0` disk I/O when already connected or within the 200ms negative-cache TTL).
+/// Fast non-blocking check returning whether the Secure-Desktop worker is currently reachable via
+/// either the `SystemHost` loopback token or the kernel-authenticated Named Pipe (`0` disk I/O
+/// when already connected or within the 200ms negative-cache TTL).
 #[cfg(target_os = "windows")]
 pub fn is_uac_bridge_available_fast() -> bool {
     use std::sync::atomic::Ordering;
@@ -2338,10 +3116,47 @@ pub fn is_uac_bridge_available_fast() -> bool {
     if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 200 {
         return UAC_AVAIL_PROBE_VAL.load(Ordering::Relaxed);
     }
-    let avail = load_uac_bridge_endpoint().is_some();
+    let avail = load_uac_bridge_endpoint().is_some()
+        || current_process_session_id_win32().is_some_and(is_uac_worker_pipe_available_fast);
     UAC_AVAIL_PROBE_VAL.store(avail, Ordering::Relaxed);
     UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
     avail
+}
+
+#[cfg(target_os = "windows")]
+fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
+    use std::io::Write;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    if let Some((port, token, _)) = load_uac_bridge_endpoint() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        if let Ok(mut stream) =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
+        {
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(80)));
+            if stream.write_all(&token).is_ok() {
+                return Some(UacBridgeStream::Tcp(stream));
+            }
+        }
+    }
+
+    let sid = current_process_session_id_win32()?;
+    match open_uac_client_named_pipe(&uac_worker_pipe_name(sid), 80) {
+        Ok(pipe) => Some(UacBridgeStream::Pipe(pipe)),
+        Err(err) => {
+            if err == ERROR_FILE_NOT_FOUND
+                && WIN_UAC_SESSION_ACTIVE_LOCAL.load(std::sync::atomic::Ordering::Acquire)
+            {
+                let _ = std::thread::Builder::new()
+                    .name("kuku-uac-wake".into())
+                    .spawn(|| notify_uac_helper_active_session_if_needed(true));
+            }
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2351,17 +3166,15 @@ fn with_uac_bridge_stream<T, F>(
     mut op_fn: F,
 ) -> Option<T>
 where
-    F: FnMut(&mut std::net::TcpStream) -> std::io::Result<T>,
+    F: FnMut(&mut UacBridgeStream) -> std::io::Result<T>,
 {
-    use std::io::Write;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
     use std::sync::atomic::Ordering;
 
     let lock = slot_cell.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().ok()?;
     let mut had_stale_cached_conn = false;
 
-    // Fast path: reuse live authenticated loopback socket with 0 disk I/O!
+    // Fast path: reuse live authenticated socket/pipe with 0 disk I/O!
     if let Some(slot) = guard.as_mut() {
         match op_fn(&mut slot.stream) {
             Ok(val) => return Some(val),
@@ -2374,7 +3187,7 @@ where
 
     // Bounded negative-cache backoff (80ms) so VBlank & Input threads NEVER stall when
     // `--uac-desktop-worker` is absent, while bypassing backoff when rolling over from a
-    // freshly recycled worker socket.
+    // freshly recycled worker channel.
     let now_ms = uac_monotonic_ms().max(1);
     if !had_stale_cached_conn {
         let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
@@ -2383,26 +3196,12 @@ where
         }
     }
 
-    let Some((port, token, _)) = load_uac_bridge_endpoint() else {
+    let Some(mut stream) = open_uac_bridge_stream(read_timeout_ms) else {
         UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
         UAC_AVAIL_PROBE_VAL.store(false, Ordering::Relaxed);
         UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
         return None;
     };
-
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
-    else {
-        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
-        return None;
-    };
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(80)));
-    if stream.write_all(&token).is_err() {
-        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
-        return None;
-    }
     UAC_LAST_CONNECT_FAIL_MS.store(0, Ordering::Relaxed);
     UAC_AVAIL_PROBE_VAL.store(true, Ordering::Relaxed);
     UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
@@ -2840,5 +3639,80 @@ mod tests {
         assert_eq!(sanitize_desktop_arg("  Custom_Desk-1.0  "), "Custom_Desk-1.0");
         assert_eq!(sanitize_desktop_arg("winsta0\\Winlogon\" --bad"), "winsta0Winlogon--bad");
         assert_eq!(sanitize_desktop_arg("   "), "Winlogon");
+    }
+
+    #[test]
+    fn uac_pipe_caller_authorization_enforces_install_root_session_and_elevation_boundaries() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"];
+        let srv_installed = r"C:\Program Files\KuKu Remote\kuku-remote-app.exe";
+        let srv_desktop = r"C:\Users\alice\Desktop\kuku-remote-app.exe";
+
+        // 1. Installed under Program Files + same exe + same console session + non-elevated => ALLOW
+        assert!(is_uac_pipe_caller_authorized(
+            r"\\?\C:\program files\KuKu Remote\kuku-remote-app.exe",
+            srv_installed,
+            1,
+            1,
+            false,
+            &roots,
+        ));
+
+        // 2. User-writable Desktop/Temp copy + non-elevated => REJECT (blocks UAC bypass / LPE)
+        assert!(!is_uac_pipe_caller_authorized(
+            srv_desktop,
+            srv_desktop,
+            1,
+            1,
+            false,
+            &roots,
+        ));
+
+        // 3. Elevated dev/custom binary + matching path & session => ALLOW
+        assert!(is_uac_pipe_caller_authorized(
+            srv_desktop,
+            srv_desktop,
+            1,
+            1,
+            true,
+            &roots,
+        ));
+
+        // 4. Different caller binary (even inside Program Files or elevated) => REJECT
+        assert!(!is_uac_pipe_caller_authorized(
+            r"C:\Program Files\OtherApp\evil.exe",
+            srv_installed,
+            1,
+            1,
+            true,
+            &roots,
+        ));
+
+        // 5. Cross-session or session 0 caller => REJECT
+        assert!(!is_uac_pipe_caller_authorized(
+            srv_installed,
+            srv_installed,
+            2,
+            1,
+            true,
+            &roots,
+        ));
+        assert!(!is_uac_pipe_caller_authorized(
+            srv_installed,
+            srv_installed,
+            0,
+            0,
+            true,
+            &roots,
+        ));
+
+        // 6. Directory boundary bypass attempt (`C:\Program Files2\...`) => REJECT
+        assert!(!is_uac_pipe_caller_authorized(
+            r"C:\Program Files2\KuKu Remote\kuku-remote-app.exe",
+            r"C:\Program Files2\KuKu Remote\kuku-remote-app.exe",
+            1,
+            1,
+            false,
+            &roots,
+        ));
     }
 }

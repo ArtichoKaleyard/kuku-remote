@@ -139,6 +139,23 @@ void describe("buildDesktopSettingsOutline", () => {
     assert.equal(full[7]?.badgeTone, "online");
   });
 
+  void it("returns permissions sections with conditional file scope card", () => {
+    const withAgent = buildDesktopSettingsOutline("permissions", desktopNativeFlags);
+    assert.deepEqual(
+      withAgent.map((i) => i.id),
+      ["sec-perm-system", "sec-perm-clipboard-files", "sec-perm-file-scope"]
+    );
+
+    const withoutAgent = buildDesktopSettingsOutline("permissions", {
+      ...desktopNativeFlags,
+      agentSupported: false,
+    });
+    assert.deepEqual(
+      withoutAgent.map((i) => i.id),
+      ["sec-perm-system", "sec-perm-clipboard-files"]
+    );
+  });
+
   void it("returns about and conditional account sections", () => {
     const about = buildDesktopSettingsOutline("about", desktopNativeFlags);
     assert.deepEqual(
@@ -162,6 +179,7 @@ void describe("buildDesktopSettingsOutline", () => {
       "general",
       "private_net",
       "security",
+      "permissions",
       "about",
       "account",
     ];

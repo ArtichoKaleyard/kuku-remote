@@ -325,7 +325,8 @@ export function evaluateSmartClipboardEntrySync(
   }
 
   if (winner === "local") {
-    const decisionSig = `L>${localSig}`;
+    const decisionSig =
+      params.local.seq > 0 ? `L>${params.local.seq}:${localSig}` : `L>${localSig}`;
     if (params.lastReconciledSignature && params.lastReconciledSignature === decisionSig) {
       return {
         action: "none",
@@ -363,7 +364,8 @@ export function evaluateSmartClipboardEntrySync(
     };
   }
 
-  const decisionSig = `R>${remoteSig}`;
+  const decisionSig =
+    params.remote.seq > 0 ? `R>${params.remote.seq}:${remoteSig}` : `R>${remoteSig}`;
   if (params.lastReconciledSignature && params.lastReconciledSignature === decisionSig) {
     return {
       action: "none",

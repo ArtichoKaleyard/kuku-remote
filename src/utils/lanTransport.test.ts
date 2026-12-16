@@ -299,4 +299,63 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
       "stage.badgeRelay · stage.encFullShort"
     );
   });
+
+  await it("honors direct_network across other, wan, routed_lan, and lan inputs", () => {
+    // "other" and "wan" always resolve to p2p even if legacy is_lan was true
+    for (const dn of ["other", "wan"] as const) {
+      const host = {
+        addr: "udp://192.168.20.240:17582",
+        transport_kind: "direct_p2p" as const,
+        is_lan: true,
+        direct_network: dn,
+        rtt_ms: 16,
+      };
+      assert.equal(isHostOnLan(host), false);
+      assert.equal(isHostDirectWanP2p(host), true);
+      assert.equal(resolveHostTransportTier(host), "p2p");
+      const summary = resolveHostTransportSummary(mockT, host, {
+        compact: false,
+        includeRtt: true,
+      });
+      assert.equal(summary.tier, "p2p");
+      assert.equal(summary.tone, "p2p");
+      assert.equal(summary.label, "hosts.pathDirectP2p · 16ms");
+    }
+
+    // "routed_lan" resolves to lan tier with distinct routed label (not plain pathLanDirect)
+    const routedHost = {
+      addr: "10.2.0.5:17582",
+      transport_kind: "direct_p2p" as const,
+      is_lan: true,
+      direct_network: "routed_lan" as const,
+      rtt_ms: 4,
+    };
+    assert.equal(isHostOnLan(routedHost), true);
+    assert.equal(isHostDirectWanP2p(routedHost), false);
+    assert.equal(resolveHostTransportTier(routedHost), "lan");
+    const routedSummary = resolveHostTransportSummary(mockT, routedHost, {
+      compact: false,
+      includeRtt: true,
+    });
+    assert.equal(routedSummary.tier, "lan");
+    assert.equal(routedSummary.tone, "lan");
+    assert.equal(routedSummary.label, "stage.badgeRoutedLanDirect · 4ms");
+
+    // "lan" resolves to lan tier with hosts.pathLanDirect
+    const lanHost = {
+      addr: "192.168.1.20:17582",
+      transport_kind: "direct_p2p" as const,
+      is_lan: false,
+      direct_network: "lan" as const,
+      rtt_ms: 2,
+    };
+    assert.equal(isHostOnLan(lanHost), true);
+    assert.equal(resolveHostTransportTier(lanHost), "lan");
+    const lanSummary = resolveHostTransportSummary(mockT, lanHost, {
+      compact: false,
+      includeRtt: true,
+    });
+    assert.equal(lanSummary.tier, "lan");
+    assert.equal(lanSummary.label, "hosts.pathLanDirect · 2ms");
+  });
 });

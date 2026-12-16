@@ -55,6 +55,7 @@ pub const SPA_VIDEO_FORMAT_ARGB: u32 = 13;
 #[cfg(target_os = "linux")]
 pub const SPA_VIDEO_FORMAT_ABGR: u32 = 14;
 
+pub const SPA_CHOICE_NONE: u32 = 0;
 pub const SPA_CHOICE_RANGE: u32 = 1;
 pub const SPA_CHOICE_ENUM: u32 = 3;
 pub const SPA_CHOICE_FLAGS: u32 = 4;
@@ -348,16 +349,6 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn add_prop_long(&mut self, key: u32, flags: u32, val: i64) {
-        self.push_u32(key);
-        self.push_u32(flags);
-        self.push_u32(8);
-        self.push_u32(SPA_TYPE_LONG);
-        self.push_i64(val);
-        self.pad8();
-    }
-
     pub fn add_prop_choice_ids(&mut self, key: u32, choice_type: u32, vals: &[u32]) {
         self.push_u32(key);
         self.push_u32(0); // flags
@@ -449,17 +440,6 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn add_prop_rect(&mut self, key: u32, r: SpaRectangle) {
-        self.push_u32(key);
-        self.push_u32(0);
-        self.push_u32(8);
-        self.push_u32(SPA_TYPE_RECTANGLE);
-        self.push_u32(r.width);
-        self.push_u32(r.height);
-        self.pad8();
-    }
-
     pub fn add_prop_choice_fraction_range(
         &mut self,
         key: u32,
@@ -494,7 +474,7 @@ impl SpaPodBuilder {
 }
 
 /// Builds the initial `SPA_PARAM_EnumFormat` pod offering raw 32-bit RGB/BGR SHM video formats.
-pub fn build_enum_video_format_pod(max_fps: u32) -> SpaPodBuilder {
+pub fn build_enum_video_format_pod(_max_fps: u32) -> SpaPodBuilder {
     let mut b = SpaPodBuilder::new();
     b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
         obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
@@ -527,12 +507,9 @@ pub fn build_enum_video_format_pod(max_fps: u32) -> SpaPodBuilder {
         );
         obj.add_prop_choice_fraction_range(
             SPA_FORMAT_VIDEO_FRAMERATE,
-            SpaFraction {
-                num: max_fps.clamp(15, 144),
-                denom: 1,
-            },
             SpaFraction { num: 0, denom: 1 },
-            SpaFraction { num: 144, denom: 1 },
+            SpaFraction { num: 0, denom: 1 },
+            SpaFraction { num: 1000, denom: 1 },
         );
     });
     b
@@ -541,7 +518,7 @@ pub fn build_enum_video_format_pod(max_fps: u32) -> SpaPodBuilder {
 /// Builds an `SPA_PARAM_EnumFormat` pod advertising DMA-BUF modifiers (`MANDATORY | DONT_FIXATE`)
 /// for KDE KWin / GNOME Mutter two-step modifier negotiation.
 #[cfg(any(target_os = "linux", test))]
-pub fn build_enum_video_format_dmabuf_pod(max_fps: u32, modifiers: &[i64]) -> SpaPodBuilder {
+pub fn build_enum_video_format_dmabuf_pod(_max_fps: u32, modifiers: &[i64]) -> SpaPodBuilder {
     let mut b = SpaPodBuilder::new();
     b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
         obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
@@ -580,54 +557,26 @@ pub fn build_enum_video_format_dmabuf_pod(max_fps: u32, modifiers: &[i64]) -> Sp
         );
         obj.add_prop_choice_fraction_range(
             SPA_FORMAT_VIDEO_FRAMERATE,
-            SpaFraction {
-                num: max_fps.clamp(15, 144),
-                denom: 1,
-            },
             SpaFraction { num: 0, denom: 1 },
-            SpaFraction { num: 144, denom: 1 },
+            SpaFraction { num: 0, denom: 1 },
+            SpaFraction { num: 1000, denom: 1 },
         );
     });
     b
 }
 
-/// Builds a fixated `SPA_PARAM_EnumFormat` pod locking the chosen `modifier` after KWin/Mutter
-/// offers a `DONT_FIXATE` choice set.
-#[cfg(target_os = "linux")]
-pub fn build_enum_video_format_fixated_pod(
-    spa_format: u32,
-    width: u32,
-    height: u32,
-    max_fps: u32,
-    modifier: i64,
-) -> SpaPodBuilder {
-    let mut b = SpaPodBuilder::new();
-    b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
-        obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
-        obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
-        obj.add_prop_id(SPA_FORMAT_VIDEO_FORMAT, spa_format);
-        obj.add_prop_long(SPA_FORMAT_VIDEO_MODIFIER, SPA_POD_PROP_FLAG_MANDATORY, modifier);
-        obj.add_prop_rect(SPA_FORMAT_VIDEO_SIZE, SpaRectangle { width, height });
-        obj.add_prop_choice_fraction_range(
-            SPA_FORMAT_VIDEO_FRAMERATE,
-            SpaFraction {
-                num: max_fps.clamp(15, 144),
-                denom: 1,
-            },
-            SpaFraction { num: 0, denom: 1 },
-            SpaFraction { num: 144, denom: 1 },
-        );
-    });
-    b
-}
-
-/// Builds `SPA_PARAM_Buffers` accepting `MemFd`, `MemPtr`, and `DmaBuf` via `SPA_CHOICE_FLAGS`.
-pub fn build_param_buffers_pod() -> SpaPodBuilder {
+/// Builds `SPA_PARAM_Buffers` accepting `MemFd`, `MemPtr`, and optionally `DmaBuf` via `SPA_CHOICE_FLAGS`.
+pub fn build_param_buffers_pod(allow_dmabuf: bool) -> SpaPodBuilder {
     let mut b = SpaPodBuilder::new();
     b.write_object(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS, |obj| {
-        obj.add_prop_choice_int_range(SPA_PARAM_BUFFERS_BUFFERS, 4, 2, 16);
-        let data_mask =
-            (1i32 << SPA_DATA_MEMFD) | (1i32 << SPA_DATA_MEMPTR) | (1i32 << SPA_DATA_DMABUF);
+        obj.add_prop_choice_int_range(SPA_PARAM_BUFFERS_BUFFERS, 4, 1, 16);
+        let data_mask = (1i32 << SPA_DATA_MEMFD)
+            | (1i32 << SPA_DATA_MEMPTR)
+            | if allow_dmabuf {
+                1i32 << SPA_DATA_DMABUF
+            } else {
+                0
+            };
         obj.add_prop_choice_flags_int(SPA_PARAM_BUFFERS_DATA_TYPE, data_mask);
     });
     b
@@ -713,7 +662,7 @@ pub fn parse_negotiated_video_format_bytes(raw: &[u8]) -> Option<NegotiatedVideo
     let mut pos = 16usize;
     while pos + 16 <= body_end {
         let prop_key = read_u32_ne(raw, pos)?;
-        let _prop_flags = read_u32_ne(raw, pos + 4)?;
+        let prop_flags = read_u32_ne(raw, pos + 4)?;
         let val_size = read_u32_ne(raw, pos + 8)? as usize;
         let val_type = read_u32_ne(raw, pos + 12)?;
         let val_payload_start = pos + 16;
@@ -754,11 +703,13 @@ pub fn parse_negotiated_video_format_bytes(raw: &[u8]) -> Option<NegotiatedVideo
                     modifier_fixated = true;
                     candidate_modifiers.push(m);
                 } else if val_type == SPA_TYPE_CHOICE && val_bytes.len() >= 24 {
+                    let choice_type = read_u32_ne(val_bytes, 0)?;
                     let child_type = read_u32_ne(val_bytes, 12)?;
                     if child_type == SPA_TYPE_LONG {
                         let first = read_i64_ne(val_bytes, 16)? as u64;
                         modifier = Some(first);
-                        modifier_fixated = false;
+                        modifier_fixated = !((prop_flags & SPA_POD_PROP_FLAG_DONT_FIXATE) != 0
+                            && choice_type != SPA_CHOICE_NONE);
                         let mut off = 16usize;
                         while off + 8 <= val_bytes.len() {
                             if let Some(v) = read_i64_ne(val_bytes, off) {
@@ -936,7 +887,7 @@ mod tests {
 
     #[test]
     fn param_buffers_and_meta_pods_are_valid_8_byte_aligned_objects() {
-        let bufs = build_param_buffers_pod();
+        let bufs = build_param_buffers_pod(true);
         assert_eq!(bufs.as_bytes().len() % 8, 0);
         assert_eq!(read_u32_ne(bufs.as_bytes(), 4), Some(SPA_TYPE_OBJECT));
         assert_eq!(
@@ -986,5 +937,124 @@ mod tests {
         assert_eq!((parsed.width, parsed.height), (2560, 1440));
         assert_eq!(parsed.modifier, Some(0x0100_0000_0000_0001));
         assert!(parsed.modifier_fixated);
+    }
+
+    fn find_pod_prop(raw: &[u8], target_key: u32) -> Option<(u32, u32, &[u8])> {
+        let obj_size = read_u32_ne(raw, 0)? as usize;
+        let body_end = (8 + obj_size).min(raw.len());
+        let mut pos = 16usize;
+        while pos + 16 <= body_end {
+            let key = read_u32_ne(raw, pos)?;
+            let flags = read_u32_ne(raw, pos + 4)?;
+            let val_size = read_u32_ne(raw, pos + 8)? as usize;
+            let val_type = read_u32_ne(raw, pos + 12)?;
+            let end = pos + 16 + val_size;
+            if end > body_end {
+                break;
+            }
+            if key == target_key {
+                return Some((flags, val_type, &raw[pos + 16..end]));
+            }
+            pos = align8(end);
+        }
+        None
+    }
+
+    #[test]
+    fn choice_none_modifier_without_dont_fixate_is_treated_as_fixated() {
+        let mut b = SpaPodBuilder::new();
+        b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |obj| {
+            obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+            obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+            obj.add_prop_id(SPA_FORMAT_VIDEO_FORMAT, SPA_VIDEO_FORMAT_BGRX);
+            obj.push_u32(SPA_FORMAT_VIDEO_SIZE);
+            obj.push_u32(0);
+            obj.push_u32(8);
+            obj.push_u32(SPA_TYPE_RECTANGLE);
+            obj.push_u32(1920);
+            obj.push_u32(1080);
+            obj.push_u32(SPA_FORMAT_VIDEO_MODIFIER);
+            obj.push_u32(0); // no DONT_FIXATE
+            obj.push_u32(24);
+            obj.push_u32(SPA_TYPE_CHOICE);
+            obj.push_u32(SPA_CHOICE_NONE);
+            obj.push_u32(0);
+            obj.push_u32(8);
+            obj.push_u32(SPA_TYPE_LONG);
+            obj.push_i64(0x0100_0000_0000_0001_i64);
+            obj.pad8();
+        });
+
+        let parsed = parse_negotiated_video_format_bytes(b.as_bytes()).expect("parsed");
+        assert_eq!(parsed.modifier, Some(0x0100_0000_0000_0001));
+        assert!(parsed.modifier_fixated);
+    }
+
+    #[test]
+    fn choice_enum_modifier_with_dont_fixate_remains_unfixated() {
+        let mut b = SpaPodBuilder::new();
+        b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |obj| {
+            obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+            obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+            obj.add_prop_id(SPA_FORMAT_VIDEO_FORMAT, SPA_VIDEO_FORMAT_BGRX);
+            obj.push_u32(SPA_FORMAT_VIDEO_SIZE);
+            obj.push_u32(0);
+            obj.push_u32(8);
+            obj.push_u32(SPA_TYPE_RECTANGLE);
+            obj.push_u32(1920);
+            obj.push_u32(1080);
+            obj.add_prop_choice_long_enum(
+                SPA_FORMAT_VIDEO_MODIFIER,
+                SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE,
+                &[0, 0x0100_0000_0000_0001_i64],
+            );
+        });
+
+        let parsed = parse_negotiated_video_format_bytes(b.as_bytes()).expect("parsed");
+        assert!(!parsed.modifier_fixated);
+        assert_eq!(
+            parsed.candidate_modifiers,
+            vec![0, 0x0100_0000_0000_0001]
+        );
+    }
+
+    #[test]
+    fn param_buffers_data_mask_respects_allow_dmabuf_and_enum_framerate_range() {
+        let shm_bufs = build_param_buffers_pod(false);
+        let (_, ty_shm, val_shm) =
+            find_pod_prop(shm_bufs.as_bytes(), SPA_PARAM_BUFFERS_DATA_TYPE).expect("data_type");
+        assert_eq!(ty_shm, SPA_TYPE_CHOICE);
+        assert_eq!(read_u32_ne(val_shm, 0), Some(SPA_CHOICE_FLAGS));
+        let mask_shm = read_u32_ne(val_shm, 16).unwrap() as i32;
+        assert_eq!(mask_shm & (1 << SPA_DATA_DMABUF), 0);
+        assert_ne!(mask_shm & (1 << SPA_DATA_MEMFD), 0);
+        assert_ne!(mask_shm & (1 << SPA_DATA_MEMPTR), 0);
+
+        let dmabuf_bufs = build_param_buffers_pod(true);
+        let (_, ty_dma, val_dma) =
+            find_pod_prop(dmabuf_bufs.as_bytes(), SPA_PARAM_BUFFERS_DATA_TYPE).expect("data_type");
+        assert_eq!(ty_dma, SPA_TYPE_CHOICE);
+        let mask_dma = read_u32_ne(val_dma, 16).unwrap() as i32;
+        assert_ne!(mask_dma & (1 << SPA_DATA_DMABUF), 0);
+        assert_ne!(mask_dma & (1 << SPA_DATA_MEMFD), 0);
+        assert_ne!(mask_dma & (1 << SPA_DATA_MEMPTR), 0);
+
+        let (_, ty_cnt, val_cnt) =
+            find_pod_prop(shm_bufs.as_bytes(), SPA_PARAM_BUFFERS_BUFFERS).expect("buffers");
+        assert_eq!(ty_cnt, SPA_TYPE_CHOICE);
+        assert_eq!(read_u32_ne(val_cnt, 0), Some(SPA_CHOICE_RANGE));
+        assert_eq!(read_u32_ne(val_cnt, 16), Some(4)); // default
+        assert_eq!(read_u32_ne(val_cnt, 20), Some(1)); // min
+        assert_eq!(read_u32_ne(val_cnt, 24), Some(16)); // max
+
+        let enum_pod = build_enum_video_format_pod(60);
+        let (_, ty_fps, val_fps) =
+            find_pod_prop(enum_pod.as_bytes(), SPA_FORMAT_VIDEO_FRAMERATE).expect("framerate");
+        assert_eq!(ty_fps, SPA_TYPE_CHOICE);
+        assert_eq!(read_u32_ne(val_fps, 0), Some(SPA_CHOICE_RANGE));
+        assert_eq!(read_u32_ne(val_fps, 12), Some(SPA_TYPE_FRACTION));
+        assert_eq!((read_u32_ne(val_fps, 16), read_u32_ne(val_fps, 20)), (Some(0), Some(1)));
+        assert_eq!((read_u32_ne(val_fps, 24), read_u32_ne(val_fps, 28)), (Some(0), Some(1)));
+        assert_eq!((read_u32_ne(val_fps, 32), read_u32_ne(val_fps, 36)), (Some(1000), Some(1)));
     }
 }

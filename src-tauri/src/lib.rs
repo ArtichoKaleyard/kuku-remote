@@ -3316,11 +3316,16 @@ pub fn run() {
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
+                let mut last_seen_clip_seq = desktop_host::poll_clipboard_seq_probe();
                 desktop_host::tick_clipboard_timestamp_watcher();
+                let clip_watcher_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        desktop_host::tick_clipboard_timestamp_watcher();
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        tick_local_clipboard_change_watcher(
+                            &clip_watcher_app,
+                            &mut last_seen_clip_seq,
+                        );
                     }
                 });
             }
@@ -3601,6 +3606,9 @@ pub fn run() {
             commands::submit_pending_connect_auth,
             commands::cancel_pending_connect_auth,
             commands::set_native_pointer_lock,
+            commands::set_native_pointer_speed,
+            commands::is_native_relative_delta_active,
+            commands::wake_cloud_signal,
             commands::set_native_system_key_capture,
             commands::set_native_trackpad_capture,
             commands::set_window_fullscreen,
@@ -3675,6 +3683,7 @@ pub fn run() {
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
+            commands::set_agent_only_mode,
             commands::rotate_agent_dynamic_token,
             commands::resolve_incoming_control_approval,
             commands::list_trusted_controllers,
@@ -3683,6 +3692,7 @@ pub fn run() {
             commands::list_security_audit_logs,
             commands::get_desktop_permissions,
             commands::request_desktop_permission,
+            commands::open_macos_files_privacy_settings,
             commands::get_macos_prelogin_status,
             commands::install_macos_prelogin_service,
             commands::uninstall_macos_prelogin_service,
@@ -3838,6 +3848,28 @@ pub fn run() {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);
     });
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn tick_local_clipboard_change_watcher(app: &AppHandle, last_seen_seq: &mut u64) {
+    desktop_host::tick_clipboard_timestamp_watcher();
+    if commands::is_remote_clipboard_write_in_flight() {
+        return;
+    }
+    let seq = desktop_host::poll_clipboard_seq_probe();
+    if seq != 0 && seq != *last_seen_seq {
+        *last_seen_seq = seq;
+        if !commands::is_last_remote_clipboard_write_seq(seq) {
+            let _ = app.emit(
+                "local-clipboard-changed",
+                commands::LocalClipboardChangedPayload {
+                    seq,
+                    source_host_id: None,
+                    kind: "local",
+                },
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]

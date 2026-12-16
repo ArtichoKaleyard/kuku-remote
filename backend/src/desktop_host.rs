@@ -665,6 +665,77 @@ pub fn stabilize_win_busy_cursor_shape(
     shape
 }
 
+/// Snapshot of Windows cursor visibility, pointer confinement, and recent remote pointer
+/// movement fed into [`WinSmartRelativeCursorDetector`] on each cursor poll tick.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinSmartRelativeCursorSample {
+    pub now_ms: u64,
+    pub mouse_present: bool,
+    pub cursor_suppressed: bool,
+    pub cursor_showing: bool,
+    pub has_hcursor: bool,
+    pub is_tight_clip: bool,
+    pub is_sub_monitor_clip: bool,
+    pub last_remote_move_ms: u64,
+}
+
+/// Stateful hysteresis detector that identifies when a Windows host app (e.g., FPS/3D game)
+/// has entered relative pointer capture while ignoring typing auto-hide, video player idle hide,
+/// and headless/touch cursor suppression.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+pub struct WinSmartRelativeCursorDetector {
+    active: bool,
+    hidden_since_ms: u64,
+    visible_since_ms: u64,
+    hidden_motion_seen: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WinSmartRelativeCursorDetector {
+    pub fn update(&mut self, sample: WinSmartRelativeCursorSample) -> bool {
+        if !sample.mouse_present || sample.cursor_suppressed {
+            *self = Self::default();
+            return false;
+        }
+        let cursor_hidden = !sample.cursor_showing || !sample.has_hcursor;
+        if !cursor_hidden {
+            self.hidden_since_ms = 0;
+            self.hidden_motion_seen = false;
+            if self.active {
+                if self.visible_since_ms == 0 {
+                    self.visible_since_ms = sample.now_ms.max(1);
+                }
+                if sample.now_ms.saturating_sub(self.visible_since_ms) >= 100 {
+                    self.active = false;
+                    self.visible_since_ms = 0;
+                }
+            }
+            return self.active;
+        }
+
+        self.visible_since_ms = 0;
+        if self.hidden_since_ms == 0 {
+            self.hidden_since_ms = sample.now_ms.max(1);
+        }
+        if sample.last_remote_move_ms >= self.hidden_since_ms
+            && sample.now_ms.saturating_sub(sample.last_remote_move_ms) <= 1500
+        {
+            self.hidden_motion_seen = true;
+        }
+        if !self.active {
+            let hidden_elapsed = sample.now_ms.saturating_sub(self.hidden_since_ms);
+            if (sample.is_tight_clip && hidden_elapsed >= 150)
+                || ((sample.is_sub_monitor_clip || self.hidden_motion_seen) && hidden_elapsed >= 180)
+            {
+                self.active = true;
+            }
+        }
+        self.active
+    }
+}
+
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
 /// `(hx, hy)` into a `CursorShapeKind` (`Hidden` for 0-alpha blank cursors, `Text` for I-beams,
 /// `EwResize`/`NsResize`/`NwseResize`/`NeswResize` for splitters/handles, `Crosshair`, `Pointer`,
@@ -2012,6 +2083,11 @@ pub fn test_clipboard_set(text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
+    test_clipboard_get_bundle_ex(true)
+}
+
+#[cfg(test)]
+pub fn test_clipboard_get_bundle_ex(include_files: bool) -> Result<LocalClipboardBundle, String> {
     let g = test_clipboard_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -2020,7 +2096,7 @@ pub fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
     }
     let updated_at_ms = g.updated_at_ms;
     let age_ms = clipboard_age_ms(updated_at_ms);
-    if !g.files.is_empty() {
+    if include_files && !g.files.is_empty() {
         Ok(LocalClipboardBundle {
             kind: "files".into(),
             text: String::new(),
@@ -2134,8 +2210,9 @@ pub use platform::{
     ensure_capture_started, ensure_headless_virtual_display_if_needed, get_clipboard,
     init_process_dpi_awareness, inspect_active_file_drag, inspect_ui_tree,
     is_virtual_display_ready, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
-    list_monitors, monitor_topology_epoch, permission_status, prepare_virtual_display_driver,
-    query_session_lock_state, read_local_clipboard_bundle, release_all_modifiers,
+    list_monitors, monitor_topology_epoch, open_files_and_folders_privacy_settings,
+    permission_status, prepare_virtual_display_driver, query_session_lock_state,
+    read_local_clipboard_bundle, read_local_clipboard_bundle_ex, release_all_modifiers,
     release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
     request_permission, resolve_drop_target_at, restore_all_display_resolutions, send_key_combo,
     set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
@@ -2148,7 +2225,10 @@ pub use platform::{
 };
 
 #[cfg(target_os = "macos")]
-pub use self::platform::activate_app_foreground;
+pub use self::platform::{
+    activate_app_foreground, clear_local_event_suppression, start_relative_mouse_monitor,
+    stop_relative_mouse_monitor,
+};
 
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
 /// opening System Settings; no-op on non-macOS platforms.
@@ -3693,5 +3773,259 @@ mod tests {
             (1, 0, 2, 5),
             (1, 0, 2, 16),
         ]));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_headless_and_touch_suppression() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        // Headless (`mouse_present = false`) never activates even with tight clip + hidden cursor.
+        for t in [100u64, 300, 600] {
+            assert!(!det.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: false,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: false,
+                is_tight_clip: true,
+                is_sub_monitor_clip: true,
+                last_remote_move_ms: t,
+            }));
+        }
+        // Touch-suppressed (`cursor_suppressed = true`) stays false and resets active state.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 1160,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1200,
+            mouse_present: true,
+            cursor_suppressed: true,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 1200,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_typing_and_video_idle_hide() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        // Video player / typing hides cursor with zero motion while hidden and no clip rect.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 500,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 6000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 500,
+        }));
+        // Instant show on mouse move keeps detector false.
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 6010,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 6010,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_engages_on_tight_clip_and_hysteresis_exits() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 1149,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Engages at 150ms hidden with tight clip.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 1150,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: true,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Remains locked during idle pause while hidden.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 0,
+        }));
+        // Exits only after 100ms of visible cursor.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5100,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5100,
+        }));
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 5199,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5199,
+        }));
+        assert!(!det.update(WinSmartRelativeCursorSample {
+            now_ms: 5200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 5200,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_engages_on_sub_monitor_clip_or_hidden_motion() {
+        // 1. Sub-monitor clip engages at 180ms.
+        let mut det_clip = WinSmartRelativeCursorDetector::default();
+        assert!(!det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+        assert!(!det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2179,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+        assert!(det_clip.update(WinSmartRelativeCursorSample {
+            now_ms: 2180,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 0,
+        }));
+
+        // 2. UE4 ShowCursor(FALSE) with no clip rect but remote motion while hidden engages at 180ms.
+        let mut det_ue4 = WinSmartRelativeCursorDetector::default();
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 2900,
+        }));
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3179,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3150,
+        }));
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3180,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: false,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3150,
+        }));
+        // Opening pause menu (`cursor_showing = true`, `has_hcursor = true`) exits after 100ms.
+        assert!(det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3200,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3200,
+        }));
+        assert!(!det_ue4.update(WinSmartRelativeCursorSample {
+            now_ms: 3300,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: true,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: false,
+            last_remote_move_ms: 3300,
+        }));
     }
 }

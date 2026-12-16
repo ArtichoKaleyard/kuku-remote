@@ -624,6 +624,7 @@ export const remoteApi = {
           directEncryptionMode?: string | null;
           allowWanP2pUnencrypted?: boolean | null;
           hostMinDirectEncryptionMode?: string | null;
+          clipboardFileSyncEnabled?: boolean | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -660,6 +661,7 @@ export const remoteApi = {
         directEncryptionMode: languageOrPatch.directEncryptionMode ?? null,
         allowWanP2pUnencrypted: languageOrPatch.allowWanP2pUnencrypted ?? null,
         hostMinDirectEncryptionMode: languageOrPatch.hostMinDirectEncryptionMode ?? null,
+        clipboardFileSyncEnabled: languageOrPatch.clipboardFileSyncEnabled ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -683,6 +685,7 @@ export const remoteApi = {
       directEncryptionMode: null,
       allowWanP2pUnencrypted: null,
       hostMinDirectEncryptionMode: null,
+      clipboardFileSyncEnabled: null,
     });
   },
 
@@ -1188,7 +1191,13 @@ export const remoteApi = {
     }).catch(() => {});
   },
 
-  setNativePointerLock(locked: boolean, fixXPct = 0.5, fixYPct = 0.5): Promise<boolean> {
+  setNativePointerLock(
+    locked: boolean,
+    fixXPct = 0.5,
+    fixYPct = 0.5,
+    hostId?: string | null,
+    pointerSpeed?: number | null
+  ): Promise<boolean> {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
     }
@@ -1196,9 +1205,36 @@ export const remoteApi = {
       locked,
       fixXPct,
       fixYPct,
+      hostId: hostId ?? null,
+      pointerSpeed: pointerSpeed ?? null,
     })
       .then((ok) => Boolean(ok))
       .catch(() => false);
+  },
+
+  setNativePointerSpeed(pointerSpeed: number): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("set_native_pointer_speed", {
+      pointerSpeed,
+    }).catch(() => {});
+  },
+
+  isNativeRelativeDeltaActive(): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("is_native_relative_delta_active")
+      .then((active) => Boolean(active))
+      .catch(() => false);
+  },
+
+  wakeCloudSignal(): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("wake_cloud_signal").catch(() => {});
   },
 
   setNativeSystemKeyCapture(enabled: boolean, reason?: string): Promise<boolean> {
@@ -2191,6 +2227,17 @@ export const remoteApi = {
     return invoke<DesktopPermissionStatus>("request_desktop_permission", { kind });
   },
 
+  async openMacosFilesPrivacySettings(): Promise<boolean> {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return false;
+    }
+    try {
+      return Boolean(await invoke<boolean>("open_macos_files_privacy_settings"));
+    } catch {
+      return false;
+    }
+  },
+
   sendRemoteText(hostId: string, text: string): Promise<void> {
     if (!text) return Promise.resolve();
     const ws = getOpenFrameSocket(hostId);
@@ -2677,6 +2724,24 @@ export const remoteApi = {
     });
   },
 
+  setAgentOnlyMode(
+    enabled: boolean,
+    unlockPin?: string | null
+  ): Promise<AgentHostStatusView> {
+    if (
+      typeof window === "undefined" ||
+      !("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
+    ) {
+      return Promise.reject(
+        new Error("Agent-Only mode is only supported on native host runtimes")
+      );
+    }
+    return invoke<AgentHostStatusView>("set_agent_only_mode", {
+      enabled,
+      unlockPin: unlockPin ?? null,
+    });
+  },
+
   rotateAgentDynamicToken(): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("rotate_agent_dynamic_token");
   },
@@ -3153,8 +3218,11 @@ export const remoteApi = {
     return invoke<string>("read_local_clipboard_text");
   },
 
-  writeLocalClipboardText(text: string): Promise<void> {
-    return invoke<void>("write_local_clipboard_text", { text });
+  writeLocalClipboardText(text: string, sourceHostId?: string | null): Promise<void> {
+    return invoke<void>("write_local_clipboard_text", {
+      text,
+      sourceHostId: sourceHostId ?? null,
+    });
   },
 
   setMobileKeepScreenAwake(enabled: boolean): Promise<void> {
@@ -3265,7 +3333,8 @@ export const remoteApi = {
 
   async readLocalClipboardBundle(
     suppressEcho = false,
-    suppressHostId?: string | null
+    suppressHostId?: string | null,
+    includeFiles = false
   ): Promise<LocalClipboardBundle> {
     const raw = await invoke<{
       kind?: string;
@@ -3291,6 +3360,7 @@ export const remoteApi = {
     }>("read_local_clipboard_bundle", {
       suppressEcho,
       suppressHostId: suppressHostId ?? null,
+      includeFiles,
     });
     const files = Array.isArray(raw?.files)
       ? raw.files
@@ -3375,7 +3445,8 @@ export const remoteApi = {
 
   async getRemoteClipboardBundle(
     targetId?: string,
-    hostId?: string | null
+    hostId?: string | null,
+    includeFiles = false
   ): Promise<RemoteClipboardBundle> {
     const raw = await invoke<{
       kind?: string;
@@ -3401,6 +3472,7 @@ export const remoteApi = {
     }>("get_remote_clipboard_bundle", {
       hostId: hostId ?? null,
       targetId: targetId ?? null,
+      includeFiles,
     });
     const files = Array.isArray(raw?.files)
       ? raw.files
@@ -3752,6 +3824,7 @@ export const setRemoteClipboardImage = remoteApi.setRemoteClipboardImage;
 export const getRemoteClipboardBundle = remoteApi.getRemoteClipboardBundle;
 export const stageRemoteClipboardFiles = remoteApi.stageRemoteClipboardFiles;
 export const syncRemoteClipboardFilesToLocal = remoteApi.syncRemoteClipboardFilesToLocal;
+export const openMacosFilesPrivacySettings = remoteApi.openMacosFilesPrivacySettings;
 
 export interface AndroidWolMagicPacketResult {
   sent: number;
@@ -3808,11 +3881,14 @@ export function isIpadClient(): boolean {
   );
 }
 
-export async function copyTextSafe(text: string): Promise<boolean> {
+export async function copyTextSafe(
+  text: string,
+  sourceHostId?: string | null
+): Promise<boolean> {
   if (!text) return false;
   if (hasNativeRuntime()) {
     try {
-      await remoteApi.writeLocalClipboardText(text);
+      await remoteApi.writeLocalClipboardText(text, sourceHostId);
       return true;
     } catch {
       // fall through to browser clipboard fallback
@@ -3827,7 +3903,7 @@ export async function copyTextSafe(text: string): Promise<boolean> {
     // fall back to native command
   }
   try {
-    await remoteApi.writeLocalClipboardText(text);
+    await remoteApi.writeLocalClipboardText(text, sourceHostId);
     return true;
   } catch {
     return false;

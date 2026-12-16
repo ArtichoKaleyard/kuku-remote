@@ -2119,6 +2119,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
+            agent_only_mode_enabled: false,
         }
     }
 }
@@ -2226,6 +2227,50 @@ pub async fn set_agent_security_options(
         }
     })
     .await
+}
+
+pub fn ensure_not_agent_only_mode(state: &RemoteAppState) -> Result<(), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        if state.agent_backend.is_agent_only_mode_enabled() {
+            return Err(
+                "AGENT_ONLY_MODE_LOCKED: 本机已开启「纯被控模式」，已禁止向其他设备发起远程控制"
+                    .to_owned(),
+            );
+        }
+    }
+    #[cfg(not(feature = "role-agent"))]
+    let _ = state;
+    Ok(())
+}
+
+pub async fn set_agent_only_mode(
+    enabled: bool,
+    unlock_pin: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (enabled, unlock_pin, state);
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state
+            .agent_backend
+            .set_agent_only_mode(enabled, unlock_pin.as_deref())?;
+        if enabled {
+            let clients_to_disconnect: Vec<Arc<kuku_remote::KrpRemoteClient>> = state
+                .clients
+                .lock()
+                .map(|mut map| map.drain().map(|(_, c)| c).collect())
+                .unwrap_or_default();
+            for c in clients_to_disconnect {
+                c.disconnect();
+            }
+        }
+        Ok(state.agent_backend.status_view())
+    }
 }
 
 pub async fn rotate_agent_dynamic_token(
@@ -2462,6 +2507,16 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     }
 }
 
+/// Triggers an immediate `/v1/signal` WebSocket reconnect on the active cloud mesh handle
+/// (if present), e.g., upon Android foreground resume after Doze.
+pub fn wake_cloud_signal_reconnect(state: &RemoteAppState) {
+    if let Ok(ch) = state.cloud_handle.lock()
+        && let Some(ref handle) = *ch
+    {
+        handle.reconnect_now();
+    }
+}
+
 /// Automatically restores local controlled hosting on startup / session refresh when the user had
 /// previously enabled hosting (`hosting_remembered && remember_hosting_state`) and OS permissions
 /// are granted.
@@ -2630,6 +2685,7 @@ pub fn stop_all_agent_sessions_inner(
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
+            agent_only_mode_enabled: false,
         }
     }
 }
@@ -3696,6 +3752,66 @@ pub fn is_pure_self_hosted_or_community_mode(state: &RemoteAppState) -> bool {
             .unwrap_or(true)
 }
 
+async fn downgrade_ui_hot_view_fallback(
+    data_dir: &Path,
+    base: &str,
+    slot: &str,
+    native_ver: &str,
+    view: &mut kuku_remote::AppUpdateCheckView,
+    force_downgrade: bool,
+) {
+    if view.update_mode != "ui_hot" {
+        return;
+    }
+    let blacklisted = crate::ota_updater::is_hot_ui_version_blacklisted(
+        data_dir,
+        &view.latest_version,
+    ) || view
+        .ota_ui_bundle
+        .as_ref()
+        .is_some_and(|b| crate::ota_updater::is_hot_ui_version_blacklisted(data_dir, &b.version));
+    if !force_downgrade && !blacklisted {
+        return;
+    }
+    view.ota_ui_bundle = None;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(ref patch) = view.ota_core_patch {
+        let core_patch_allowed = !cfg!(target_os = "linux")
+            || is_linux_core_patch_eligible(detect_linux_install_kind());
+        if core_patch_allowed {
+            view.update_mode = "core_silent".to_owned();
+            if patch.file_size_bytes > 0 {
+                view.file_size_bytes = patch.file_size_bytes;
+            }
+            return;
+        }
+    }
+
+    if !view.download_url.trim().is_empty() {
+        view.update_mode = "full_installer".to_owned();
+        return;
+    }
+
+    if let Ok(full_fallback) = CloudClient::new(base)
+        .check_latest_release("kuku-remote", slot, native_ver)
+        .await
+        && full_fallback.has_update
+        && !full_fallback.download_url.trim().is_empty()
+    {
+        let mut next = full_fallback;
+        if next.update_mode.trim().is_empty() || next.update_mode == "ui_hot" {
+            next.update_mode = "full_installer".to_owned();
+        }
+        next.ota_ui_bundle = None;
+        *view = next;
+        return;
+    }
+
+    view.update_mode = "none".to_owned();
+    view.has_update = false;
+}
+
 async fn check_app_update_inner(
     state: &RemoteAppState,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
@@ -3713,6 +3829,7 @@ async fn check_app_update_inner(
             file_size_bytes: 0,
             sha256: String::new(),
             download_url: "https://github.com/kukuvm/kuku-remote/releases/latest".to_owned(),
+            download_mirrors: Vec::new(),
             published_at: String::new(),
             update_mode: "none".to_owned(),
             is_major_baseline_update: false,
@@ -3725,7 +3842,7 @@ async fn check_app_update_inner(
         });
     }
     let base = official_update_cloud_base_url(state);
-    let view = CloudClient::new(&base)
+    let mut view = CloudClient::new(&base)
         .check_smart_app_update(
             "kuku-remote",
             slot,
@@ -3735,6 +3852,8 @@ async fn check_app_update_inner(
             crate::ota_updater::split_ota_enabled(),
         )
         .await?;
+    downgrade_ui_hot_view_fallback(&state.data_dir, &base, slot, &native_ver, &mut view, false)
+        .await;
     if let Ok(mut guard) = state.cached_update_check.write() {
         *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
     }
@@ -3879,7 +3998,6 @@ async fn download_and_install_app_update_outer(
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     crate::ota_updater::is_non_recoverable_ota_security_error(err)
 }
@@ -3922,22 +4040,88 @@ async fn download_and_install_app_update_inner(
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     )))]
-    if info.update_mode == "ui_hot"
+    let info = if info.update_mode == "ui_hot"
         && let Some(ref bundle) = info.ota_ui_bundle
     {
-        return match crate::ota_updater::download_and_stage_ui_bundle(
-            Some(&ui),
-            &data_dir,
-            &base,
-            bundle,
-            &info.authority_pubkey_hex,
-        )
-        .await
-        {
-            Ok(ver) => (Ok(format!("ui_hot_applied:{ver}")), None),
-            Err(e) => (Err(e), updated_cache),
-        };
-    }
+        if crate::ota_updater::is_hot_ui_version_blacklisted(&data_dir, &bundle.version) {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "ota.ui_hot_skip_blacklisted",
+                &format!(
+                    "skipping blacklisted ui_hot v{}, falling back to core/full",
+                    bundle.version
+                ),
+            );
+            let mut downgraded = info.clone();
+            downgrade_ui_hot_view_fallback(
+                &data_dir,
+                &base,
+                slot,
+                &native_ver,
+                &mut downgraded,
+                true,
+            )
+            .await;
+            if downgraded.update_mode == "none" {
+                let msg = format!(
+                    "版本 {} 曾因热更启动异常已被跳过，且暂无可用的完整或核心安装包",
+                    bundle.version
+                );
+                crate::ota_updater::emit_app_update_progress(
+                    Some(ui.as_ref()),
+                    "error",
+                    &bundle.version,
+                    0,
+                    0,
+                    0,
+                    &msg,
+                );
+                return (Err(msg), updated_cache);
+            }
+            downgraded
+        } else {
+            match crate::ota_updater::download_and_stage_ui_bundle(
+                Some(&ui),
+                &data_dir,
+                &base,
+                bundle,
+                &info.authority_pubkey_hex,
+            )
+            .await
+            {
+                Ok(ver) => return (Ok(format!("ui_hot_applied:{ver}")), None),
+                Err(ui_err) => {
+                    if is_non_recoverable_ota_security_error(&ui_err) {
+                        return (Err(ui_err), updated_cache);
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.ui_hot_fallback",
+                        &format!(
+                            "ui_hot v{} failed ({ui_err}), attempting core/full fallback",
+                            bundle.version
+                        ),
+                    );
+                    let mut fallback = info.clone();
+                    downgrade_ui_hot_view_fallback(
+                        &data_dir,
+                        &base,
+                        slot,
+                        &native_ver,
+                        &mut fallback,
+                        true,
+                    )
+                    .await;
+                    if fallback.update_mode == "none" {
+                        return (Err(ui_err), updated_cache);
+                    }
+                    fallback
+                }
+            }
+        }
+    } else {
+        info
+    };
 
     // 2. Tier 2: Desktop `Core Silent OTA` (~2s atomic self-swap, 0 NSIS/DMG wizard!)
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4060,7 +4244,8 @@ async fn download_and_install_app_update_inner(
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = info.latest_version.clone();
         let ui_for_prog = Arc::clone(&ui);
-        let saved = match crate::ota_updater::download_verified_ota_artifact_with_progress(
+        let saved = match crate::ota_updater::download_verified_ota_artifact_candidates_with_progress(
+            &info.download_mirrors,
             &info.download_url,
             &info.sha256,
             &dest,
@@ -4490,6 +4675,13 @@ fn sync_ui_patch_to_prefs_v2_ram(
             state,
             "hide_dock_when_in_tray",
             serde_json::json!(saved.hide_dock_when_in_tray),
+        );
+    }
+    if patch.clipboard_file_sync_enabled.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "clipboard_file_sync_enabled",
+            serde_json::json!(saved.clipboard_file_sync_enabled),
         );
     }
 }

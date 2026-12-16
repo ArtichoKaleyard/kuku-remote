@@ -1571,22 +1571,90 @@ fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
 }
 
 fn format_bookmark_addr_for_connection(
-    transport_kind: TransportPathKind,
+    _transport_kind: TransportPathKind,
     client_addr: &str,
     effective_code: &str,
 ) -> String {
-    let trimmed = client_addr.trim();
-    if transport_kind == TransportPathKind::DirectP2p
-        && !trimmed.is_empty()
-        && !trimmed.starts_with("ws")
-        && !trimmed.starts_with("peer:")
-    {
-        trimmed.to_owned()
-    } else if !effective_code.is_empty() {
-        format!("peer:{effective_code}")
+    let clean_code = effective_code.trim();
+    if !clean_code.is_empty() {
+        format!("peer:{clean_code}")
     } else {
-        trimmed.to_owned()
+        client_addr.trim().to_owned()
     }
+}
+
+fn is_peer_connect_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid_pin_or_token")
+        || lower.contains("auth_locked")
+        || lower.contains("manual_rejected")
+        || lower.contains("manual_approval_rejected")
+        || lower.contains("manual_approval_timeout")
+        || lower.contains("remote_control_disabled")
+        || lower.contains("host_unconfigured_security")
+        || lower.contains("agent_shield_paused")
+        || lower.contains("不能远程连接本机自身")
+}
+
+fn finalize_peer_id_connect(
+    state: &RemoteAppState,
+    app: &AppHandle,
+    client: std::sync::Arc<KrpRemoteClient>,
+    transport_kind: TransportPathKind,
+    lease_meta: (Option<String>, Option<kuku_proto::MeshNodeSummary>),
+    effective_code_hint: &str,
+    pin_opt: &mut Option<String>,
+) -> Result<ConnectedHostView, String> {
+    let (direct_addr_for_lease, matched_mesh) = lease_meta;
+    if client.host_id == state.device_id {
+        client.disconnect();
+        if let Some(p) = pin_opt.as_mut() {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    let view = build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
+        transport_kind,
+        client.cached_policy(),
+    );
+    let effective_code = if effective_code_hint.is_empty() {
+        kuku_proto::derive_peer_code(&client.host_id)
+    } else {
+        effective_code_hint.to_owned()
+    };
+    let bm_addr = format_bookmark_addr_for_connection(
+        transport_kind,
+        &client.addr,
+        &effective_code,
+    );
+    let bm_pin = (!client.trusted_device_enrolled)
+        .then_some(pin_opt.as_deref())
+        .flatten();
+    kuku_remote_backend::ops::record_connected_host_bookmark(
+        state,
+        &client.host_id,
+        &view.host_name,
+        &bm_addr,
+        Some(&effective_code),
+        bm_pin,
+        client.host_identity_pubkey_hex.as_deref(),
+    );
+    state.record_authorized_session_lease(
+        &client,
+        direct_addr_for_lease,
+        matched_mesh,
+        (!effective_code.is_empty()).then_some(effective_code),
+        pin_opt.as_deref(),
+    );
+    if let Some(p) = pin_opt.as_mut() {
+        kuku_remote::zeroize_string(p);
+    }
+    state.clear_silent_upgrade_backoff(&client.host_id);
+    install_connected_client(state, app, &client);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -1596,6 +1664,7 @@ pub async fn connect_private_cloud_peer_id(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
     let diag_peer = peer_id.trim().to_owned();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
@@ -1690,6 +1759,67 @@ async fn connect_private_cloud_peer_id_inner(
         .ok()
         .and_then(|g| g.clone())
         .or_else(|| load_standby_self_hosted(&state.data_dir));
+    let ui_prefs = kuku_remote_backend::load_ui_preferences(&state.data_dir);
+    let official_pinned = kuku_remote::prefer_official_relay_only()
+        || ui_prefs.preferred_self_hosted_relay_id.as_deref()
+            == Some(kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID);
+    let cached_sh_match = sh_cfg_opt.as_ref().is_some_and(|cfg| {
+        !official_pinned
+            && kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
+                .is_some_and(|peers| {
+                    peers.iter().any(|n| {
+                        (!clean_code.is_empty()
+                            && kuku_proto::derive_peer_code(&n.device_id) == clean_code)
+                            || n.device_id.eq_ignore_ascii_case(raw_trimmed)
+                    })
+                })
+    });
+
+    let effective_code_hint = if is_host_id { "" } else { clean_code.as_str() };
+    // 0b. If the target peer is present on the configured Self-Hosted Private Cloud (and Official
+    // relay was not explicitly pinned), route via Private Cloud first so Official Cloud never hijacks it.
+    if cached_sh_match && let Some(ref cfg) = sh_cfg_opt {
+        match smart_connect_self_hosted_peer(
+            &cfg.ws_url,
+            &clean_code,
+            cfg.access_token.as_deref(),
+            None,
+            &state.device_id,
+            &local_client_name,
+            current_os_label(),
+            pin_opt.clone(),
+        )
+        .await
+        {
+            Ok((client, transport_kind)) => {
+                let matched_peer = kuku_remote::cached_private_node_peers(
+                    &cfg.ws_url,
+                    cfg.access_token.as_deref(),
+                )
+                .and_then(|peers| peers.into_iter().find(|n| n.device_id == client.host_id));
+                let lease_addr =
+                    (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone());
+                return finalize_peer_id_connect(
+                    &state,
+                    &app,
+                    client,
+                    transport_kind,
+                    (lease_addr, matched_peer),
+                    effective_code_hint,
+                    &mut pin_opt,
+                );
+            }
+            Err(err) if is_peer_connect_auth_error(&err) => {
+                if let Some(ref mut p_str) = pin_opt {
+                    kuku_remote::zeroize_string(p_str);
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                // Fall through to Official Cloud / final Self-Hosted pass if cached peer wasn't reachable via SH.
+            }
+        }
+    }
 
     // 1. Official Cloud Password / Security-Code Connect (`密码连接` — works out-of-the-box without Self-Hosted!).
     let (cloud_url_opt, cloud_tok_opt, self_uid_opt) = state
@@ -1743,7 +1873,15 @@ async fn connect_private_cloud_peer_id_inner(
                     }
                 }
             }
-            let chosen_sh = resolve_preferred_self_hosted_relay(&state, None);
+            let chosen_sh = resolve_preferred_self_hosted_relay(&state, None).or_else(|| {
+                if official_pinned {
+                    None
+                } else {
+                    sh_cfg_opt
+                        .clone()
+                        .map(kuku_remote_backend::ops::standby_cfg_to_relay_node)
+                }
+            });
             let (client, transport_kind) = core_smart_connect(
                 Some(&cloud_client),
                 Some(&c_tok),
@@ -1757,55 +1895,15 @@ async fn connect_private_cloud_peer_id_inner(
                 None,
             )
             .await?;
-            if client.host_id == state.device_id {
-                client.disconnect();
-                if let Some(ref mut p) = pin_opt {
-                    kuku_remote::zeroize_string(p);
-                }
-                return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
-            }
-            let view = build_connected_host_view(
-                &client,
-                client.addr.clone(),
-                client.is_connected(),
-                transport_kind,
-                client.cached_policy(),
-            );
-            let effective_code = if is_host_id || clean_code.is_empty() {
-                kuku_proto::derive_peer_code(&client.host_id)
-            } else {
-                clean_code.clone()
-            };
-            let bm_addr = format_bookmark_addr_for_connection(
-                transport_kind,
-                &client.addr,
-                &effective_code,
-            );
-            let bm_pin = (!client.trusted_device_enrolled)
-                .then_some(pin_opt.as_deref())
-                .flatten();
-            kuku_remote_backend::ops::record_connected_host_bookmark(
+            return finalize_peer_id_connect(
                 &state,
-                &client.host_id,
-                &view.host_name,
-                &bm_addr,
-                Some(&effective_code),
-                bm_pin,
-                client.host_identity_pubkey_hex.as_deref(),
+                &app,
+                client,
+                transport_kind,
+                (None, Some(matched)),
+                effective_code_hint,
+                &mut pin_opt,
             );
-            state.record_authorized_session_lease(
-                &client,
-                None,
-                Some(matched),
-                (!effective_code.is_empty()).then_some(effective_code),
-                pin_opt.as_deref(),
-            );
-            if let Some(ref mut p) = pin_opt {
-                kuku_remote::zeroize_string(p);
-            }
-            state.clear_silent_upgrade_backoff(&client.host_id);
-            install_connected_client(&state, &app, &client);
-            return Ok(view);
         } else if sh_cfg_opt.is_none() {
             // Try pure LAN discovery by 9-digit peer code before reporting not found!
             let hints = collect_known_lan_unicast_hints(&state);
@@ -1841,6 +1939,11 @@ async fn connect_private_cloud_peer_id_inner(
                 } else {
                     clean_code.clone()
                 };
+                let bm_addr = format_bookmark_addr_for_connection(
+                    TransportPathKind::DirectP2p,
+                    &p.addr,
+                    &effective_code,
+                );
                 let bm_pin = (!client.trusted_device_enrolled)
                     .then_some(pin_opt.as_deref())
                     .flatten();
@@ -1848,7 +1951,7 @@ async fn connect_private_cloud_peer_id_inner(
                     &state,
                     &client.host_id,
                     &view.host_name,
-                    &p.addr,
+                    &bm_addr,
                     Some(&effective_code),
                     bm_pin,
                     client.host_identity_pubkey_hex.as_deref(),
@@ -1911,6 +2014,11 @@ async fn connect_private_cloud_peer_id_inner(
             } else {
                 clean_code.clone()
             };
+            let bm_addr = format_bookmark_addr_for_connection(
+                TransportPathKind::DirectP2p,
+                &p.addr,
+                &effective_code,
+            );
             let bm_pin = (!client.trusted_device_enrolled)
                 .then_some(pin_opt.as_deref())
                 .flatten();
@@ -1918,7 +2026,7 @@ async fn connect_private_cloud_peer_id_inner(
                 &state,
                 &client.host_id,
                 &view.host_name,
-                &p.addr,
+                &bm_addr,
                 Some(&effective_code),
                 bm_pin,
                 client.host_identity_pubkey_hex.as_deref(),
@@ -1968,60 +2076,20 @@ async fn connect_private_cloud_peer_id_inner(
         }
     };
 
-    if client.host_id == state.device_id {
-        client.disconnect();
-        if let Some(ref mut p_str) = pin_opt {
-            kuku_remote::zeroize_string(p_str);
-        }
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
-    }
-
     let matched_peer =
         kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).and_then(
             |peers| peers.into_iter().find(|n| n.device_id == client.host_id),
         );
-    let view = build_connected_host_view(
-        &client,
-        client.addr.clone(),
-        client.is_connected(),
-        transport_kind,
-        client.cached_policy(),
-    );
-    let effective_code = if is_host_id || clean_code.is_empty() {
-        kuku_proto::derive_peer_code(&client.host_id)
-    } else {
-        clean_code.clone()
-    };
-    let bm_addr = format_bookmark_addr_for_connection(
-        transport_kind,
-        &client.addr,
-        &effective_code,
-    );
-    let bm_pin = (!client.trusted_device_enrolled)
-        .then_some(pin_opt.as_deref())
-        .flatten();
-    kuku_remote_backend::ops::record_connected_host_bookmark(
+    let lease_addr = (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone());
+    finalize_peer_id_connect(
         &state,
-        &client.host_id,
-        &view.host_name,
-        &bm_addr,
-        Some(&effective_code),
-        bm_pin,
-        client.host_identity_pubkey_hex.as_deref(),
-    );
-    state.record_authorized_session_lease(
-        &client,
-        (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone()),
-        matched_peer,
-        (!effective_code.is_empty()).then_some(effective_code),
-        pin_opt.as_deref(),
-    );
-    if let Some(ref mut p_str) = pin_opt {
-        kuku_remote::zeroize_string(p_str);
-    }
-    state.clear_silent_upgrade_backoff(&client.host_id);
-    install_connected_client(&state, &app, &client);
-    Ok(view)
+        &app,
+        client,
+        transport_kind,
+        (lease_addr, matched_peer),
+        effective_code_hint,
+        &mut pin_opt,
+    )
 }
 
 #[tauri::command]
@@ -2039,6 +2107,7 @@ pub async fn smart_connect_mesh_node(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
     // Heap-box on entry so Android's 1 MiB JVM WebView IPC thread (`Ipc.kt` -> `tokio::spawn`)
     // never constructs or copies a large connection state machine on stack (`SIGSEGV` guard).
     Box::pin(smart_connect_mesh_node_inner(
@@ -2436,6 +2505,7 @@ pub async fn connect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
     let diag_addr = addr.trim().to_owned();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
@@ -4834,6 +4904,9 @@ pub fn send_remote_pointer(
     y_or_dy: i32,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
+    if relative {
+        crate::pointer_lock::note_macos_relative_buttons(buttons);
+    }
     let client = get_client(&state, &host_id)?;
     client.send_pointer_mouse(relative, buttons, x_or_dx, y_or_dy)
 }
@@ -5152,13 +5225,52 @@ pub fn set_native_pointer_lock(
     locked: bool,
     fix_x_pct: Option<f64>,
     fix_y_pct: Option<f64>,
+    host_id: Option<String>,
+    pointer_speed: Option<f64>,
+    state: State<'_, RemoteAppState>,
 ) -> Result<bool, String> {
-    crate::pointer_lock::set_pointer_lock(
+    let locked_ok = crate::pointer_lock::set_pointer_lock(
         &window,
         locked,
         fix_x_pct.unwrap_or(0.5),
         fix_y_pct.unwrap_or(0.5),
-    )
+    )?;
+    #[cfg(target_os = "macos")]
+    {
+        if locked && locked_ok {
+            let client = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|hid| get_client(&state, hid).ok());
+            let scale = window.scale_factor().unwrap_or(2.0).max(1.0);
+            crate::pointer_lock::set_macos_relative_dispatch_target(
+                client,
+                scale,
+                pointer_speed.unwrap_or(1.0),
+            );
+        } else {
+            crate::pointer_lock::set_macos_relative_dispatch_target(None, 2.0, 1.0);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (host_id, pointer_speed, state);
+    Ok(locked_ok)
+}
+
+#[tauri::command]
+pub fn set_native_pointer_speed(pointer_speed: f64) {
+    crate::pointer_lock::update_macos_relative_pointer_speed(pointer_speed);
+}
+
+#[tauri::command]
+pub fn is_native_relative_delta_active() -> bool {
+    crate::pointer_lock::is_native_relative_delta_active()
+}
+
+#[tauri::command]
+pub fn wake_cloud_signal(state: State<'_, RemoteAppState>) {
+    kuku_remote_backend::ops::wake_cloud_signal_reconnect(&state);
 }
 
 #[tauri::command]
@@ -5631,12 +5743,102 @@ struct SuppressedClipboardEcho {
     seq: u64,
     paths: HashSet<String>,
     image_sha256: Option<String>,
+    #[cfg(desktop)]
+    text_sha256: Option<String>,
     source_host_id: Option<String>,
 }
 
 static SUPPRESSED_CLIPBOARD_ECHO: std::sync::LazyLock<
     std::sync::Mutex<Option<SuppressedClipboardEcho>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct LocalClipboardChangedPayload {
+    pub seq: u64,
+    pub source_host_id: Option<String>,
+    pub kind: &'static str,
+}
+
+#[cfg(desktop)]
+fn emit_local_clipboard_changed(
+    app: &AppHandle,
+    seq: u64,
+    source_host_id: Option<String>,
+    kind: &'static str,
+) {
+    let cleaned_source = source_host_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let _ = app.emit(
+        "local-clipboard-changed",
+        LocalClipboardChangedPayload {
+            seq,
+            source_host_id: cleaned_source,
+            kind,
+        },
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+static LAST_REMOTE_CLIP_WRITE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+static REMOTE_CLIP_WRITE_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct RemoteClipboardWriteGuard;
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl RemoteClipboardWriteGuard {
+    fn enter() -> Self {
+        REMOTE_CLIP_WRITE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl Drop for RemoteClipboardWriteGuard {
+    fn drop(&mut self) {
+        REMOTE_CLIP_WRITE_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_last_remote_clipboard_write_seq(seq: u64) {
+    if seq != 0 {
+        LAST_REMOTE_CLIP_WRITE_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn is_remote_clipboard_write_in_flight() -> bool {
+    REMOTE_CLIP_WRITE_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn is_last_remote_clipboard_write_seq(seq: u64) -> bool {
+    seq != 0 && LAST_REMOTE_CLIP_WRITE_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
+}
+
+#[cfg(desktop)]
+fn clipboard_text_digest(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let normalized = if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    Some(format!(
+        "{}:{}",
+        normalized.len(),
+        crate::desktop_host::sha256_hex_bytes(normalized.as_bytes())
+    ))
+}
 
 fn record_suppressed_clipboard_echo(
     paths: &[String],
@@ -5649,11 +5851,67 @@ fn record_suppressed_clipboard_echo(
             seq,
             paths: paths.iter().cloned().collect(),
             image_sha256,
+            #[cfg(desktop)]
+            text_sha256: None,
             source_host_id: source_host_id
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         });
     }
+}
+
+#[cfg(desktop)]
+fn record_suppressed_clipboard_text_echo(
+    text_sha256: Option<String>,
+    seq: u64,
+    source_host_id: String,
+) {
+    let clean_src = source_host_id.trim().to_owned();
+    if clean_src.is_empty() || text_sha256.is_none() {
+        return;
+    }
+    if let Ok(mut g) = SUPPRESSED_CLIPBOARD_ECHO.lock() {
+        *g = Some(SuppressedClipboardEcho {
+            seq,
+            paths: HashSet::new(),
+            image_sha256: None,
+            text_sha256,
+            source_host_id: Some(clean_src),
+        });
+    }
+}
+
+fn is_suppressed_clipboard_echo_against(
+    suppressed: &SuppressedClipboardEcho,
+    bundle: &crate::desktop_host::LocalClipboardBundle,
+    target_host_id: Option<&str>,
+) -> bool {
+    if let (Some(target), Some(src)) = (target_host_id, suppressed.source_host_id.as_deref())
+        && !target.is_empty()
+        && target != src
+    {
+        return false;
+    }
+    let seq_matches = bundle.seq != 0 && suppressed.seq != 0 && bundle.seq == suppressed.seq;
+    if !bundle.files.is_empty() && !suppressed.paths.is_empty() {
+        return seq_matches
+            && bundle
+                .files
+                .iter()
+                .all(|f| suppressed.paths.contains(&f.local_path));
+    }
+    if bundle.kind == "image" && suppressed.image_sha256.is_some() {
+        return seq_matches;
+    }
+    #[cfg(desktop)]
+    if bundle.kind == "text"
+        && let Some(ref suppressed_text_sha) = suppressed.text_sha256
+    {
+        let text_matches =
+            clipboard_text_digest(&bundle.text).as_deref() == Some(suppressed_text_sha.as_str());
+        return seq_matches || text_matches;
+    }
+    false
 }
 
 fn is_suppressed_clipboard_echo(
@@ -5666,25 +5924,7 @@ fn is_suppressed_clipboard_echo(
     let Some(ref suppressed) = *g else {
         return false;
     };
-    if let (Some(target), Some(src)) = (target_host_id, suppressed.source_host_id.as_deref())
-        && !target.is_empty()
-        && target != src
-    {
-        return false;
-    }
-    if bundle.seq == 0 || bundle.seq != suppressed.seq {
-        return false;
-    }
-    if !bundle.files.is_empty() && !suppressed.paths.is_empty() {
-        return bundle
-            .files
-            .iter()
-            .all(|f| suppressed.paths.contains(&f.local_path));
-    }
-    if bundle.kind == "image" && suppressed.image_sha256.is_some() {
-        return true;
-    }
-    false
+    is_suppressed_clipboard_echo_against(suppressed, bundle, target_host_id)
 }
 
 fn is_ignored_folder_junk(name: &str) -> bool {
@@ -5843,9 +6083,18 @@ pub async fn expand_local_drop_paths(paths: Vec<String>) -> Result<Vec<ExpandedD
 }
 
 async fn write_local_clipboard_files_blocking(paths: Vec<String>) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || crate::desktop_host::write_local_clipboard_files(&paths))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let _write_guard = RemoteClipboardWriteGuard::enter();
+        let seq = crate::desktop_host::write_local_clipboard_files(&paths)?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if seq != 0 {
+            record_last_remote_clipboard_write_seq(seq);
+        }
+        Ok(seq)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -5876,6 +6125,7 @@ pub async fn write_local_clipboard_files(
 pub async fn write_local_clipboard_image(
     image_png_base64: String,
     source_host_id: Option<String>,
+    app: AppHandle,
 ) -> Result<LocalClipboardWriteResult, String> {
     Box::pin(async move {
         let trimmed = image_png_base64.trim();
@@ -5889,7 +6139,9 @@ pub async fn write_local_clipboard_image(
             ));
         }
         let b64_owned = trimmed.to_owned();
-        tokio::task::spawn_blocking(move || {
+        #[cfg(desktop)]
+        let source_for_event = source_host_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
             let Some(png_bytes) = kuku_remote::base64_decode(&b64_owned) else {
                 return Err("INVALID_CLIPBOARD_PNG_BASE64".to_owned());
             };
@@ -5912,7 +6164,13 @@ pub async fn write_local_clipboard_image(
                     image_sha256: Some(sha),
                 });
             }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let _write_guard = RemoteClipboardWriteGuard::enter();
             let seq = crate::desktop_host::write_local_clipboard_image(&png_bytes)?;
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if seq != 0 {
+                record_last_remote_clipboard_write_seq(seq);
+            }
             record_suppressed_clipboard_echo(&[], Some(sha.clone()), seq, source_host_id);
             Ok(LocalClipboardWriteResult {
                 written: 1,
@@ -5921,7 +6179,14 @@ pub async fn write_local_clipboard_image(
             })
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+        #[cfg(desktop)]
+        if res.written > 0 {
+            emit_local_clipboard_changed(&app, res.seq, source_for_event, "image");
+        }
+        #[cfg(not(desktop))]
+        let _ = &app;
+        Ok(res)
     })
     .await
 }
@@ -5930,12 +6195,15 @@ pub async fn write_local_clipboard_image(
 pub async fn get_remote_clipboard_bundle(
     host_id: Option<String>,
     target_id: Option<String>,
+    include_files: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<RemoteClipboardBundleDto, String> {
     Box::pin(async move {
         let (client, tid) =
             resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
-        let bundle = client.get_clipboard_bundle(&tid).await?;
+        let want_files = include_files.unwrap_or(false)
+            && kuku_remote_backend::is_clipboard_file_sync_enabled();
+        let bundle = client.get_clipboard_bundle_ex(&tid, Some(want_files)).await?;
         let image_b64 = bundle.image_png_base64;
         let (image_b64, image_sha256) = if let Some(b64) = image_b64 {
             tokio::task::spawn_blocking(move || {
@@ -6741,6 +7009,7 @@ pub async fn sync_remote_clipboard_files_to_local(
             } else {
                 let s = write_local_clipboard_files_blocking(paths.clone()).await?;
                 record_suppressed_clipboard_echo(&paths, None, s, Some(client.host_id.clone()));
+                emit_local_clipboard_changed(&app, s, Some(client.host_id.clone()), "files");
                 s
             };
             (paths, s, None)
@@ -8708,6 +8977,20 @@ pub async fn set_agent_security_options(
 }
 
 #[tauri::command]
+pub async fn set_agent_only_mode(
+    enabled: bool,
+    unlock_pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    Box::pin(kuku_remote_backend::ops::set_agent_only_mode(
+        enabled,
+        unlock_pin,
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
 pub async fn rotate_agent_dynamic_token(
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
@@ -8975,6 +9258,11 @@ pub async fn request_desktop_permission(
     state: State<'_, RemoteAppState>,
 ) -> Result<crate::desktop_host::DesktopPermissionStatus, String> {
     Box::pin(kuku_remote_backend::ops::request_desktop_permission(kind, &state)).await
+}
+
+#[tauri::command]
+pub fn open_macos_files_privacy_settings() -> Result<bool, String> {
+    crate::desktop_host::open_files_and_folders_privacy_settings()
 }
 
 #[tauri::command]
@@ -9466,9 +9754,12 @@ pub async fn read_local_clipboard_bundle(
     app: AppHandle,
     suppress_echo: Option<bool>,
     suppress_host_id: Option<String>,
+    include_files: Option<bool>,
 ) -> Result<crate::desktop_host::LocalClipboardBundle, String> {
     Box::pin(async move {
         let should_suppress = suppress_echo.unwrap_or(false);
+        let want_files = include_files.unwrap_or(false)
+            && kuku_remote_backend::is_clipboard_file_sync_enabled();
         let target_host = suppress_host_id
             .as_deref()
             .map(str::trim)
@@ -9477,12 +9768,15 @@ pub async fn read_local_clipboard_bundle(
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let bundle = {
             let _ = app;
-            tokio::task::spawn_blocking(crate::desktop_host::read_local_clipboard_bundle)
-                .await
-                .map_err(|e| e.to_string())??
+            tokio::task::spawn_blocking(move || {
+                crate::desktop_host::read_local_clipboard_bundle_ex(want_files)
+            })
+            .await
+            .map_err(|e| e.to_string())??
         };
         #[cfg(target_os = "android")]
         let bundle = {
+            let _ = want_files;
             let (text, seq, updated_at_ms) = android_read_system_clipboard_snapshot(&app)?;
             let kind = if text.is_empty() {
                 "empty".to_owned()
@@ -9503,7 +9797,7 @@ pub async fn read_local_clipboard_bundle(
         };
         #[cfg(target_os = "ios")]
         let bundle = {
-            let _ = app;
+            let _ = (app, want_files);
             let skip_stale_unprompted = should_suppress;
             tokio::task::spawn_blocking(move || {
                 unsafe extern "C" {
@@ -9590,10 +9884,14 @@ pub async fn read_local_clipboard_bundle(
 }
 
 #[tauri::command]
-pub async fn write_local_clipboard_text(text: String, app: AppHandle) -> Result<(), String> {
+pub async fn write_local_clipboard_text(
+    text: String,
+    source_host_id: Option<String>,
+    app: AppHandle,
+) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
-        let _ = app;
+        let _ = (&app, &source_host_id);
         tokio::task::spawn_blocking(move || {
             unsafe extern "C" {
                 fn kuku_ios_set_clipboard(utf8: *const std::ffi::c_char) -> i32;
@@ -9610,14 +9908,37 @@ pub async fn write_local_clipboard_text(text: String, app: AppHandle) -> Result<
     }
     #[cfg(target_os = "android")]
     {
+        let _ = source_host_id;
         android_write_system_clipboard_text(&app, &text)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
-        let _ = app;
-        tokio::task::spawn_blocking(move || crate::desktop_host::set_clipboard(&text))
+        Box::pin(async move {
+            let normalized_source = source_host_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let source_for_event = normalized_source.clone();
+            let seq = tokio::task::spawn_blocking(move || {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let _write_guard = RemoteClipboardWriteGuard::enter();
+                let text_sha256 = clipboard_text_digest(&text);
+                crate::desktop_host::set_clipboard(&text)?;
+                let seq_after = crate::desktop_host::poll_clipboard_seq_probe();
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if seq_after != 0 {
+                    record_last_remote_clipboard_write_seq(seq_after);
+                }
+                if let Some(src_host) = normalized_source {
+                    record_suppressed_clipboard_text_echo(text_sha256, seq_after, src_host);
+                }
+                Ok::<u64, String>(seq_after)
+            })
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+            emit_local_clipboard_changed(&app, seq, source_for_event, "text");
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -11491,6 +11812,7 @@ pub fn sync_ui_preferences(
     allow_wan_p2p_unencrypted: Option<bool>,
     host_min_direct_encryption_mode: Option<String>,
     hide_dock_when_in_tray: Option<bool>,
+    clipboard_file_sync_enabled: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -11520,6 +11842,7 @@ pub fn sync_ui_preferences(
             allow_wan_p2p_unencrypted,
             host_min_direct_encryption_mode: host_min_direct_encryption_mode.as_deref(),
             hide_dock_when_in_tray,
+            clipboard_file_sync_enabled,
             ..Default::default()
         },
         &state,
@@ -12112,7 +12435,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "read_local_clipboard_bundle",
-                ret_sz_3::<AppHandle, _, _, _>(read_local_clipboard_bundle),
+                ret_sz_4::<AppHandle, _, _, _, _>(read_local_clipboard_bundle),
             ),
             (
                 "set_remote_clipboard_image",
@@ -12123,12 +12446,16 @@ mod ipc_stack_budget_tests {
                 ret_sz_1::<_, _>(write_local_clipboard_files),
             ),
             (
+                "write_local_clipboard_text",
+                ret_sz_3::<_, _, AppHandle, _>(write_local_clipboard_text),
+            ),
+            (
                 "write_local_clipboard_image",
-                ret_sz_2::<_, _, _>(write_local_clipboard_image),
+                ret_sz_3::<_, _, AppHandle, _>(write_local_clipboard_image),
             ),
             (
                 "get_remote_clipboard_bundle",
-                ret_sz_3::<_, _, St, _>(get_remote_clipboard_bundle),
+                ret_sz_4::<_, _, _, St, _>(get_remote_clipboard_bundle),
             ),
             (
                 "stage_remote_clipboard_files",
@@ -12269,6 +12596,10 @@ mod ipc_stack_budget_tests {
                 ret_sz_7::<_, _, _, _, _, _, St, _>(set_agent_security_options),
             ),
             (
+                "set_agent_only_mode",
+                ret_sz_3::<_, _, St, _>(set_agent_only_mode),
+            ),
+            (
                 "set_agent_host_preferences",
                 ret_sz_8::<_, _, _, _, _, _, AppHandle, St, _>(set_agent_host_preferences),
             ),
@@ -12377,6 +12708,34 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Mutex, RwLock};
+
+    #[test]
+    fn format_bookmark_addr_keeps_peer_code_for_direct_p2p_and_relay() {
+        assert_eq!(
+            format_bookmark_addr_for_connection(
+                TransportPathKind::DirectP2p,
+                "192.168.1.50:17582",
+                "515677601",
+            ),
+            "peer:515677601"
+        );
+        assert_eq!(
+            format_bookmark_addr_for_connection(
+                TransportPathKind::SelfHostedRelay,
+                "ws://124.220.1.2:54188/v1/relay/abc",
+                "515677601",
+            ),
+            "peer:515677601"
+        );
+        assert_eq!(
+            format_bookmark_addr_for_connection(
+                TransportPathKind::DirectP2p,
+                " 192.168.1.50:17582 ",
+                "",
+            ),
+            "192.168.1.50:17582"
+        );
+    }
 
     #[test]
     fn temporary_trust_mode_preserves_ram_lease_without_disk_leak() {
@@ -13128,5 +13487,82 @@ mod tests {
         assert!(!is_host_device_id("kcremote-95f91a7fde92.local"));
         assert!(!is_host_device_id("kcremote-95f9 1a7fde92"));
         assert!(!is_host_device_id("384 920 174"));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn suppressed_clipboard_echo_blocks_origin_host_text_while_allowing_other_hosts() {
+        let digest = clipboard_text_digest("hello\r\nworld");
+        assert!(digest.is_some());
+        let suppressed = SuppressedClipboardEcho {
+            seq: 101,
+            paths: HashSet::new(),
+            image_sha256: None,
+            text_sha256: digest,
+            source_host_id: Some("host-a".to_owned()),
+        };
+
+        let same_seq_bundle = crate::desktop_host::LocalClipboardBundle {
+            kind: "text".to_owned(),
+            text: "hello\nworld".to_owned(),
+            files: Vec::new(),
+            seq: 101,
+            updated_at_ms: 0,
+            age_ms: None,
+            image_png_base64: None,
+            image_sha256: None,
+        };
+        assert!(is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &same_seq_bundle,
+            Some("host-a"),
+        ));
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &same_seq_bundle,
+            Some("host-b"),
+        ));
+
+        let zero_seq_same_text = crate::desktop_host::LocalClipboardBundle {
+            seq: 0,
+            ..same_seq_bundle.clone()
+        };
+        assert!(is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &zero_seq_same_text,
+            Some("host-a"),
+        ));
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &zero_seq_same_text,
+            Some("host-b"),
+        ));
+
+        let different_text = crate::desktop_host::LocalClipboardBundle {
+            kind: "text".to_owned(),
+            text: "new-local-copy".to_owned(),
+            files: Vec::new(),
+            seq: 102,
+            updated_at_ms: 0,
+            age_ms: None,
+            image_png_base64: None,
+            image_sha256: None,
+        };
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &different_text,
+            Some("host-a"),
+        ));
+
+        // Exercise write guard & remote write seq tracking across all desktop test targets.
+        assert!(!is_remote_clipboard_write_in_flight());
+        {
+            let _guard = RemoteClipboardWriteGuard::enter();
+            assert!(is_remote_clipboard_write_in_flight());
+            record_last_remote_clipboard_write_seq(777);
+        }
+        assert!(!is_remote_clipboard_write_in_flight());
+        assert!(is_last_remote_clipboard_write_seq(777));
+        assert!(!is_last_remote_clipboard_write_seq(778));
     }
 }

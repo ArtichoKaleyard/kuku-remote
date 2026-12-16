@@ -2,6 +2,7 @@ import type {
   ActiveControllerSessionView,
   ConnectedHostView,
   DirectCipherMode,
+  DirectNetwork,
   TransportPathKind,
 } from "../types/remote";
 
@@ -114,19 +115,30 @@ export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
 }
 
 /**
- * Checks whether a direct session is on the same subnet or a routed LAN. The native
- * `host.is_lan` verdict (true for both LAN types, false for other connections) is
- * authoritative; `isLanEndpointAddr(host.addr)` is only used as a fallback when `host.is_lan == null`.
+ * Checks whether a direct session is on the same subnet or a routed LAN. Native `direct_network`
+ * (`"other"` / `"wan"` -> false, `"lan"` / `"routed_lan"` -> true) takes precedence over legacy
+ * `is_lan`; `isLanEndpointAddr(host.addr)` is only used as a fallback when both are absent.
  */
 export function isHostOnLan(
   host:
-    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan">
-    | { addr?: string | null; transport_kind?: TransportPathKind | null; is_lan?: boolean | null }
+    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">
+    | {
+        addr?: string | null;
+        transport_kind?: TransportPathKind | null;
+        is_lan?: boolean | null;
+        direct_network?: DirectNetwork | null;
+      }
     | null
     | undefined
 ): boolean {
   if (!host || host.transport_kind !== "direct_p2p") {
     return false;
+  }
+  if (host.direct_network === "other" || host.direct_network === "wan") {
+    return false;
+  }
+  if (host.direct_network === "lan" || host.direct_network === "routed_lan") {
+    return true;
   }
   if (typeof host.is_lan === "boolean") {
     return host.is_lan;
@@ -139,8 +151,13 @@ export function isHostOnLan(
  */
 export function isHostDirectWanP2p(
   host:
-    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan">
-    | { addr?: string | null; transport_kind?: TransportPathKind | null; is_lan?: boolean | null }
+    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">
+    | {
+        addr?: string | null;
+        transport_kind?: TransportPathKind | null;
+        is_lan?: boolean | null;
+        direct_network?: DirectNetwork | null;
+      }
     | null
     | undefined
 ): boolean {
@@ -153,8 +170,13 @@ export function isHostDirectWanP2p(
  */
 export function resolveHostTransportTier(
   host:
-    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan">
-    | { addr?: string | null; transport_kind?: TransportPathKind | null; is_lan?: boolean | null }
+    | Pick<ConnectedHostView, "addr" | "transport_kind" | "is_lan" | "direct_network">
+    | {
+        addr?: string | null;
+        transport_kind?: TransportPathKind | null;
+        is_lan?: boolean | null;
+        direct_network?: DirectNetwork | null;
+      }
     | null
     | undefined
 ): TransportTier {
@@ -202,6 +224,7 @@ export function resolveHostTransportSummary(
     addr?: string | null;
     transport_kind?: TransportPathKind | null;
     is_lan?: boolean | null;
+    direct_network?: DirectNetwork | null;
     rtt_ms?: number | null;
   },
   options?: { compact?: boolean; includeRtt?: boolean }
@@ -219,7 +242,11 @@ export function resolveHostTransportSummary(
 
   if (tier === "lan") {
     const shortLabel = t("hosts.badgeLanShort");
-    const base = compact ? shortLabel : t("hosts.pathLanDirect");
+    const base = compact
+      ? shortLabel
+      : host.direct_network === "routed_lan"
+      ? t("stage.badgeRoutedLanDirect")
+      : t("hosts.pathLanDirect");
     return {
       tier: "lan",
       tone: "lan",

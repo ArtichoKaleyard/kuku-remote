@@ -485,6 +485,7 @@ struct ConnectedPeer {
     addr: Option<SocketAddr>,
     local_ip: Option<IpAddr>,
     via_proxy: bool,
+    peer_different_wan: AtomicBool,
 }
 
 impl ConnectedPeer {
@@ -497,15 +498,54 @@ impl ConnectedPeer {
             return None;
         }
         let ip = self.addr?.ip().to_canonical();
-        if crate::discovery::is_local_socket_peer(ip, self.local_ip) {
+        if ip.is_loopback() {
             return Some(DirectNetwork::Lan);
         }
-        Some(match ip {
-            IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4) => DirectNetwork::Wan,
-            IpAddr::V6(v6) if crate::discovery::is_global_unicast_ipv6(v6) => DirectNetwork::Wan,
-            _ if crate::is_lan_only_allowed_ip(ip) => DirectNetwork::RoutedLan,
-            _ => DirectNetwork::Other,
-        })
+        let is_virtual_overlay = match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    || crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
+                    || o[0] == 26
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || (o[0] == 172
+                        && o[1] == 19
+                        && crate::discovery::is_any_tun_adapter_active())
+            }
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                (segs[0] == 0xfd7a && segs[1] == 0x115c)
+                    || segs[0] == 0xfc00
+                    || (segs[0] == 0xfdfe && segs[1] == 0xdcba)
+                    || v6.is_unique_local()
+            }
+        };
+        if is_virtual_overlay {
+            return Some(DirectNetwork::Other);
+        }
+        let is_public = match ip {
+            IpAddr::V4(v4) => crate::ws::is_public_unicast_ipv4(v4),
+            IpAddr::V6(v6) => crate::discovery::is_global_unicast_ipv6(v6),
+        };
+        let peer_different_wan = self.peer_different_wan.load(Ordering::Relaxed);
+        if peer_different_wan && !is_public {
+            return Some(DirectNetwork::Other);
+        }
+        if !peer_different_wan && crate::discovery::is_local_socket_peer(ip, self.local_ip) {
+            return Some(DirectNetwork::Lan);
+        }
+        if is_public {
+            return Some(DirectNetwork::Wan);
+        }
+        let is_genuine_non_virtual_lan = match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+        if is_genuine_non_virtual_lan {
+            Some(DirectNetwork::RoutedLan)
+        } else {
+            Some(DirectNetwork::Other)
+        }
     }
 }
 
@@ -2408,7 +2448,7 @@ pub struct KrpRemoteClient {
     last_bound_input_target: Mutex<Option<String>>,
     multi_lane_relay: bool,
     latest_cursor: RwLock<CursorShapeSync>,
-    pushed_clipboard: RwLock<(u64, String)>,
+    pushed_clipboard: RwLock<(u64, u64, String)>,
     pushed_clipboard_bundle: RwLock<(u64, ClipboardBundle)>,
     #[allow(clippy::type_complexity)]
     clipboard_bundle_callback: Mutex<Option<Arc<dyn Fn(ClipboardBundle) + Send + Sync>>>,
@@ -3014,6 +3054,7 @@ impl KrpRemoteClient {
                 .map(|sa| sa.ip().to_canonical())
                 .filter(|ip| !ip.is_unspecified()),
             via_proxy,
+            peer_different_wan: AtomicBool::new(false),
         };
         let shared_udp_transport = stream.shared_client_udp();
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -3902,7 +3943,7 @@ impl KrpRemoteClient {
             last_bound_input_target: Mutex::new(None),
             multi_lane_relay,
             latest_cursor: RwLock::new(CursorShapeSync::default()),
-            pushed_clipboard: RwLock::new((0, String::new())),
+            pushed_clipboard: RwLock::new((0, 0, String::new())),
             pushed_clipboard_bundle: RwLock::new((0, ClipboardBundle::default())),
             clipboard_bundle_callback: Mutex::new(None),
             connected: Arc::clone(&connected),
@@ -5136,11 +5177,8 @@ impl KrpRemoteClient {
                                         ..
                                     } = msg
                                     {
-                                        if let Ok(mut g) = client_reader.pushed_clipboard.write()
-                                            && g.1 != *text
-                                        {
-                                            g.0 = g.0.saturating_add(1);
-                                            g.1 = text.clone();
+                                        if let Ok(mut g) = client_reader.pushed_clipboard.write() {
+                                            record_pushed_clipboard_slot(&mut g, text, seq);
                                         }
                                         let valid_image_b64 = image_png_base64.as_ref().and_then(|s| {
                                             let trimmed = s.trim();
@@ -5307,6 +5345,14 @@ impl KrpRemoteClient {
         !self.via_relay
             && (self.is_lan_endpoint
                 || crate::discovery::is_endpoint_on_local_lan(&self.addr, false))
+    }
+
+    /// Marks whether cloud locality detected distinct WAN egress IPs for controller and host,
+    /// preventing VPN/overlapping private IPs from being misclassified as local LAN.
+    pub(crate) fn set_peer_different_wan(&self, different_wan: bool) {
+        self.peer
+            .peer_different_wan
+            .store(different_wan, Ordering::Relaxed);
     }
 
     /// Recheck the socket peer against current interfaces for the controller HUD.
@@ -6567,11 +6613,7 @@ impl KrpRemoteClient {
 
     pub fn pushed_clipboard_since(&self, since_seq: u64) -> Option<(u64, String)> {
         let guard = self.pushed_clipboard.read().ok()?;
-        if guard.0 > since_seq && !guard.1.is_empty() {
-            Some((guard.0, guard.1.clone()))
-        } else {
-            None
-        }
+        read_pushed_clipboard_since(&guard, since_seq)
     }
 
     pub fn set_clipboard_bundle_callback(
@@ -7121,10 +7163,19 @@ impl KrpRemoteClient {
     }
 
     pub async fn get_clipboard_bundle(&self, target_id: &str) -> Result<ClipboardBundle, String> {
+        self.get_clipboard_bundle_ex(target_id, None).await
+    }
+
+    pub async fn get_clipboard_bundle_ex(
+        &self,
+        target_id: &str,
+        include_files: Option<bool>,
+    ) -> Result<ClipboardBundle, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::GetClipboardBundle {
                     target_id: target_id.to_owned(),
+                    include_files,
                 },
                 10,
             )
@@ -9955,6 +10006,29 @@ pub(crate) fn decode_video_packet_with_state(
     })
 }
 
+fn record_pushed_clipboard_slot(slot: &mut (u64, u64, String), text: &str, seq: u64) -> bool {
+    if (seq != 0 && slot.1 != seq) || slot.2 != text {
+        slot.0 = slot.0.saturating_add(1);
+        slot.1 = seq;
+        slot.2.clear();
+        slot.2.push_str(text);
+        true
+    } else {
+        false
+    }
+}
+
+fn read_pushed_clipboard_since(
+    slot: &(u64, u64, String),
+    since_seq: u64,
+) -> Option<(u64, String)> {
+    if slot.0 > since_seq && !slot.2.is_empty() {
+        Some((slot.0, slot.2.clone()))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11279,5 +11353,81 @@ mod tests {
         assert_eq!(f.record_rtt_us(15_400), 3);
         assert_eq!(f.record_rtt_us(15_600), 15);
         assert_eq!(f.record_rtt_us(15_600), 16);
+    }
+
+    #[test]
+    fn pushed_clipboard_bumps_on_new_remote_seq_even_with_identical_text() {
+        let mut slot = (0u64, 0u64, String::new());
+        assert!(record_pushed_clipboard_slot(&mut slot, "abc", 1));
+        assert_eq!(read_pushed_clipboard_since(&slot, 0), Some((1, "abc".to_owned())));
+
+        // Duplicate notification with same seq and same text must not bump.
+        assert!(!record_pushed_clipboard_slot(&mut slot, "abc", 1));
+        assert_eq!(read_pushed_clipboard_since(&slot, 1), None);
+
+        // Re-copying identical text "abc" with a new remote seq=2 MUST bump pushed_clipboard_since.
+        assert!(record_pushed_clipboard_slot(&mut slot, "abc", 2));
+        assert_eq!(read_pushed_clipboard_since(&slot, 1), Some((2, "abc".to_owned())));
+
+        // Legacy seq=0 updates still trigger when text changes, and ignore identical text.
+        assert!(record_pushed_clipboard_slot(&mut slot, "xyz", 0));
+        assert_eq!(read_pushed_clipboard_since(&slot, 2), Some((3, "xyz".to_owned())));
+        assert!(!record_pushed_clipboard_slot(&mut slot, "xyz", 0));
+        assert_eq!(read_pushed_clipboard_since(&slot, 3), None);
+    }
+
+    #[test]
+    fn classify_direct_network_marks_virtual_and_different_wan_private_ips_as_non_lan() {
+        let make_peer = |addr: &str, local_ip: Option<&str>, different_wan: bool| ConnectedPeer {
+            addr: Some(addr.parse().expect("valid SocketAddr")),
+            local_ip: local_ip.map(|s| s.parse().expect("valid IpAddr")),
+            via_proxy: false,
+            peer_different_wan: AtomicBool::new(different_wan),
+        };
+
+        // NAT1 / VPN peer on a different WAN with private IP 192.168.20.240 must be Other (non-LAN),
+        // even if the controller happens to have a colliding 192.168.20.x local IP.
+        let diff_wan_priv = make_peer("192.168.20.240:17582", Some("192.168.20.10"), true);
+        assert_eq!(
+            diff_wan_priv.classify_direct_network(false, TransportPathKind::DirectP2p),
+            Some(DirectNetwork::Other)
+        );
+        assert!(!DirectNetwork::Other.is_lan());
+
+        // Different WAN peer over public unicast IPv4 remains DirectNetwork::Wan.
+        let diff_wan_pub = make_peer("114.240.10.20:54321", Some("192.168.20.10"), true);
+        assert_eq!(
+            diff_wan_pub.classify_direct_network(false, TransportPathKind::DirectP2p),
+            Some(DirectNetwork::Wan)
+        );
+
+        // Virtual / SD-WAN / CGNAT / Radmin / ULA overlays must always be DirectNetwork::Other.
+        for overlay_addr in [
+            "100.64.12.9:17582",
+            "26.12.34.56:17582",
+            "198.18.0.2:17582",
+            "[fd7a:115c:a1e0::12]:17582",
+            "[fd12:3456::1]:17582",
+        ] {
+            let p = make_peer(overlay_addr, None, false);
+            let net = p.classify_direct_network(false, TransportPathKind::DirectP2p);
+            assert_eq!(
+                net,
+                Some(DirectNetwork::Other),
+                "overlay address {overlay_addr} must classify as DirectNetwork::Other"
+            );
+            assert!(!net.unwrap().is_lan());
+        }
+
+        // Loopback remains DirectNetwork::Lan; relay & proxy return None.
+        let loopback = make_peer("127.0.0.1:17582", Some("127.0.0.1"), false);
+        assert_eq!(
+            loopback.classify_direct_network(false, TransportPathKind::DirectP2p),
+            Some(DirectNetwork::Lan)
+        );
+        assert_eq!(
+            loopback.classify_direct_network(true, TransportPathKind::OfficialRelay),
+            None
+        );
     }
 }

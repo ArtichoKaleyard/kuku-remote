@@ -12,6 +12,8 @@ pub mod discovery;
 pub mod e2ee;
 pub mod frame_ws;
 pub mod h264_vt;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_enc;
 pub mod mcp_core;
 pub mod net_profile;
 pub mod p2p_config;

@@ -45,6 +45,15 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (!raw) return t("errors.genericOperationFailed");
 
   // 1. Authentication, Cooldown & Manual Approval
+  if (/AGENT_ONLY_MODE_LOCKED|agent_only_mode_locked/i.test(raw)) {
+    return t("errors.agentOnlyModeLocked");
+  }
+  if (/AGENT_ONLY_UNLOCK_PIN_REQUIRED|agent_only_unlock_pin_required/i.test(raw)) {
+    return t("errors.agentOnlyUnlockPinRequired");
+  }
+  if (/AGENT_ONLY_UNLOCK_PIN_INVALID|agent_only_unlock_pin_invalid/i.test(raw)) {
+    return t("errors.agentOnlyUnlockPinInvalid");
+  }
   if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
     const secs = extractCooldownSeconds(raw);
     return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");

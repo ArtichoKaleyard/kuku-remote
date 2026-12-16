@@ -10,6 +10,7 @@ import {
   Cpu,
   Database,
   EyeOff,
+  FolderOpen,
   History,
   KeyRound,
   Keyboard,
@@ -30,6 +31,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
 import { ArrowLeft, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -147,6 +149,7 @@ export type SettingsMenuSection =
   | "account"
   | "private_net"
   | "security"
+  | "permissions"
   | "general"
   | "about";
 
@@ -225,6 +228,10 @@ interface SettingsCenterViewProps {
     manualApprovalEnabled?: boolean;
     requireVerifyForSameAccount?: boolean;
   }) => void;
+  onSetAgentOnlyMode?: (
+    enabled: boolean,
+    unlockPin?: string | null
+  ) => Promise<void> | void;
   onUpdateTerminalAndMcpOptions?: (opts: {
     allowRemoteTerminal?: boolean;
     allowGuestPowerControl?: boolean;
@@ -289,6 +296,8 @@ interface SettingsCenterViewProps {
   settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
   localAvatar?: string;
   onOpenAvatarPicker?: () => void;
+  clipboardFileSyncEnabled?: boolean;
+  onChangeClipboardFileSyncEnabled?: (enabled: boolean) => void;
 }
 
 function formatTokenCountdown(expiresAtMs?: number): string {
@@ -440,6 +449,8 @@ function renderOutlineIcon(icon: SettingsOutlineIcon) {
       return <Lock className={cls} />;
     case "shield":
       return <Shield className={cls} />;
+    case "folder":
+      return <FolderOpen className={cls} />;
     case "key":
       return <KeyRound className={cls} />;
     case "terminal":
@@ -579,6 +590,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRequestWindowsAdmin,
     onSaveAgentPin,
     onUpdateSecurityOptions,
+    onSetAgentOnlyMode,
     onRotateDynamicToken,
     onCopyDynamicToken,
     onRefreshAgentStatus,
@@ -602,6 +614,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     settingsResetRootRef,
     localAvatar = "",
     onOpenAvatarPicker,
+    clipboardFileSyncEnabled = false,
+    onChangeClipboardFileSyncEnabled,
   } = props;
 
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
@@ -617,10 +631,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [hideGuardPauseHostBtn, setHideGuardPauseHostBtn] = useState<boolean>(() =>
     readHideGuardPauseHostBtn()
   );
+  const [agentOnlyBusy, setAgentOnlyBusy] = useState(false);
+  const [agentOnlyUnlockOpen, setAgentOnlyUnlockOpen] = useState(false);
+  const [agentOnlyUnlockPin, setAgentOnlyUnlockPin] = useState("");
+  const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection ? props.initialMenuSection : null
   );
   const edgeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!agentHostStatus?.agent_only_mode_enabled) {
+      setAgentOnlyUnlockOpen(false);
+      setAgentOnlyUnlockPin("");
+      setAgentOnlyUnlockError(null);
+    }
+  }, [agentHostStatus?.agent_only_mode_enabled]);
 
   useEffect(() => {
     const syncPref = () => {
@@ -1594,6 +1620,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       badge: Boolean(agentHostStatus?.listening),
     },
     {
+      key: "permissions",
+      label: t("mobile.settingsMenuPermissions"),
+    },
+    {
       key: "about",
       label: t("mobile.settingsMenuAbout"),
     },
@@ -1608,6 +1638,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     account: t("desk.acct"),
     private_net: t("desk.net"),
     security: t("desk.sec"),
+    permissions: t("desk.perm"),
     general: t("desk.gen"),
     about: t("desk.about"),
   };
@@ -2173,6 +2204,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
         detail: appLockConfig.enabled ? t("me.appLockEnabled") :
           agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
+      { key: "permissions", icon: FolderOpen, title: t("mobile.settingsMenuPermissions"),
+        detail: clipboardFileSyncEnabled ? t("permCenter.clipFilesOnShort") : t("permCenter.clipFilesOffShort") },
       { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
         detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
       { key: "account", icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
@@ -5790,8 +5823,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             onCheckedChange={(checked) =>
                               onUpdateSecurityOptions({
                                 dynamicTokenEnabled: checked,
-                                manualApprovalEnabled: true,
-                                requireVerifyForSameAccount: false,
+                                manualApprovalEnabled: Boolean(
+                                  agentHostStatus.manual_approval_enabled
+                                ),
+                                requireVerifyForSameAccount: Boolean(
+                                  agentHostStatus.require_verify_for_same_account
+                                ),
                               })
                             }
                           />
@@ -5944,6 +5981,221 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </Button>
                               )}
                             </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Card 3: Manual Pop-up Approval Switch */}
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 10,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                              {t("kuku.secManualApprovalTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                              {t("kuku.secManualApprovalDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(agentHostStatus.manual_approval_enabled)}
+                            onCheckedChange={(checked) =>
+                              onUpdateSecurityOptions({
+                                manualApprovalEnabled: checked,
+                              })
+                            }
+                          />
+                        </label>
+                      </div>
+
+                      {!agentHostStatus.dynamic_token_enabled &&
+                        !agentHostStatus.has_custom_password &&
+                        !agentHostStatus.manual_approval_enabled && (
+                          <Alert
+                            style={{
+                              background: "rgba(16, 185, 129, 0.10)",
+                              borderColor: "rgba(16, 185, 129, 0.36)",
+                              color: "var(--online-text)",
+                            }}
+                          >
+                            <ShieldCheck className="size-4" />
+                            <AlertTitle style={{ fontSize: 12.5, fontWeight: 700 }}>
+                              {t("kuku.secStrictIsolationTitle")}
+                            </AlertTitle>
+                            <AlertDescription style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                              {t("kuku.secStrictIsolationDesc")}
+                            </AlertDescription>
+                          </Alert>
+                        )}
+
+                      {/* Card 4: Agent-Only Mode (Lock Outbound Control) */}
+                      {(() => {
+                        const agentOnlyEnabled = Boolean(agentHostStatus.agent_only_mode_enabled);
+                        const hasCustomPwd = Boolean(agentHostStatus.has_custom_password);
+                        const submitAgentOnlyUnlock = () => {
+                          if (!onSetAgentOnlyMode || agentOnlyBusy || !agentOnlyUnlockPin.trim()) {
+                            return;
+                          }
+                          setAgentOnlyBusy(true);
+                          setAgentOnlyUnlockError(null);
+                          void Promise.resolve(onSetAgentOnlyMode(false, agentOnlyUnlockPin.trim()))
+                            .then(() => {
+                              setAgentOnlyUnlockOpen(false);
+                              setAgentOnlyUnlockPin("");
+                              setAgentOnlyUnlockError(null);
+                            })
+                            .catch((e) => {
+                              setAgentOnlyUnlockError(localizeRemoteError(e, t));
+                            })
+                            .finally(() => setAgentOnlyBusy(false));
+                        };
+                        return (
+                          <div
+                            style={{
+                              borderTop: "1px solid var(--border-subtle)",
+                              paddingTop: 10,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                            }}
+                          >
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                cursor: agentOnlyBusy ? "default" : "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                                  {t("kuku.secAgentOnlyTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                                  {t("kuku.secAgentOnlyDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={agentOnlyEnabled}
+                                disabled={agentOnlyBusy || !onSetAgentOnlyMode}
+                                onCheckedChange={(checked) => {
+                                  if (!onSetAgentOnlyMode || agentOnlyBusy) return;
+                                  if (checked) {
+                                    setAgentOnlyUnlockOpen(false);
+                                    setAgentOnlyUnlockPin("");
+                                    setAgentOnlyUnlockError(null);
+                                    setAgentOnlyBusy(true);
+                                    void Promise.resolve(onSetAgentOnlyMode(true))
+                                      .catch((e) => onShowToast?.(localizeRemoteError(e, t)))
+                                      .finally(() => setAgentOnlyBusy(false));
+                                  } else if (!hasCustomPwd) {
+                                    setAgentOnlyBusy(true);
+                                    void Promise.resolve(onSetAgentOnlyMode(false))
+                                      .catch((e) => onShowToast?.(localizeRemoteError(e, t)))
+                                      .finally(() => setAgentOnlyBusy(false));
+                                  } else {
+                                    setAgentOnlyUnlockError(null);
+                                    setAgentOnlyUnlockPin("");
+                                    setAgentOnlyUnlockOpen(true);
+                                  }
+                                }}
+                              />
+                            </label>
+
+                            {agentOnlyEnabled && !hasCustomPwd && (
+                              <div
+                                style={{
+                                  padding: "7px 10px",
+                                  borderRadius: 8,
+                                  background: "rgba(245, 158, 11, 0.11)",
+                                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                                  fontSize: 11,
+                                  color: "var(--text-secondary)",
+                                  lineHeight: 1.45,
+                                }}
+                              >
+                                {t("kuku.secAgentOnlyNoPwdTip")}
+                              </div>
+                            )}
+
+                            {agentOnlyEnabled && hasCustomPwd && agentOnlyUnlockOpen && (
+                              <div
+                                style={{
+                                  padding: "10px 12px",
+                                  borderRadius: 9,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-strong)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-strong)" }}>
+                                  {t("kuku.secAgentOnlyUnlockLabel")}
+                                </div>
+                                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                                  <Input
+                                    type="password"
+                                    autoFocus
+                                    style={{ flex: "1 1 180px", minWidth: 0 }}
+                                    value={agentOnlyUnlockPin}
+                                    onChange={(e) => {
+                                      setAgentOnlyUnlockPin(e.target.value);
+                                      if (agentOnlyUnlockError) setAgentOnlyUnlockError(null);
+                                    }}
+                                    placeholder={t("kuku.secAgentOnlyUnlockPlaceholder")}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        submitAgentOnlyUnlock();
+                                      }
+                                    }}
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={agentOnlyBusy || !agentOnlyUnlockPin.trim()}
+                                    onClick={submitAgentOnlyUnlock}
+                                  >
+                                    {t("kuku.secAgentOnlyUnlockConfirmBtn")}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={agentOnlyBusy}
+                                    onClick={() => {
+                                      setAgentOnlyUnlockOpen(false);
+                                      setAgentOnlyUnlockPin("");
+                                      setAgentOnlyUnlockError(null);
+                                    }}
+                                  >
+                                    {t("kuku.secAgentOnlyUnlockCancelBtn")}
+                                  </Button>
+                                </div>
+                                {agentOnlyUnlockError && (
+                                  <div style={{ fontSize: 11.5, color: "var(--destructive, #ef4444)", lineHeight: 1.4 }}>
+                                    {agentOnlyUnlockError}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
                       })()}
@@ -7701,6 +7953,263 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     )}
                   </div>
+                </Card>
+              )}
+            </>
+          )}
+
+          {/* ================= 3b. PERMISSIONS MANAGEMENT ================= */}
+          {activeMenu === "permissions" && (
+            <>
+              <Alert>
+                <ShieldCheck />
+                <AlertTitle>{t("permCenter.leastPrivTitle")}</AlertTitle>
+                <AlertDescription>{t("permCenter.leastPrivDesc")}</AlertDescription>
+              </Alert>
+
+              <Card
+                id="sec-perm-system"
+                data-settings-anchor="sec-perm-system"
+                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div>
+                  <h3 className="text-sm font-semibold">{t("permCenter.systemTitle")}</h3>
+                  <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
+                    {t("permCenter.systemDesc")}
+                  </p>
+                </div>
+
+                {agentHostStatus?.supported && (() => {
+                  const isDesktopPerms = Boolean(desktopPermissions?.supported);
+                  const screenGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.screen_capture_granted ||
+                          agentHostStatus.screen_capture_granted
+                      )
+                    : Boolean(agentHostStatus.screen_capture_granted);
+                  const inputGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.input_control_granted ||
+                          agentHostStatus.input_control_granted
+                      )
+                    : Boolean(agentHostStatus.input_control_granted);
+                  const screenPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopScreenPermBtn")
+                    : t("agentShield.capturePermBtn");
+                  const inputPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopInputPermBtn")
+                    : t("agentShield.a11yPermBtn");
+                  return (
+                    <div className="ku-permission-actions">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={screenGranted}
+                        style={{
+                          flex: 1,
+                          borderColor: screenGranted ? "var(--online-border)" : undefined,
+                          color: screenGranted ? "var(--online-text)" : undefined,
+                          opacity: screenGranted ? 0.92 : undefined,
+                          cursor: screenGranted ? "default" : "pointer",
+                        }}
+                        onClick={() => {
+                          if (!screenGranted) onRequestCapturePerm();
+                        }}
+                      >
+                        {`${screenPermLabel} · ${t(
+                          screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                        )}`}
+                      </Button>
+                      {!isIosMobile && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={inputGranted}
+                          style={{
+                            flex: 1,
+                            borderColor: inputGranted ? "var(--online-border)" : undefined,
+                            color: inputGranted ? "var(--online-text)" : undefined,
+                            opacity: inputGranted ? 0.92 : undefined,
+                            cursor: inputGranted ? "default" : "pointer",
+                          }}
+                          onClick={() => {
+                            if (!inputGranted) onOpenA11yWizard();
+                          }}
+                        >
+                          {`${inputPermLabel} · ${t(
+                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                          )}`}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(isMacDesktop ||
+                  (!isMobile &&
+                    typeof navigator !== "undefined" &&
+                    /mac/i.test(navigator.platform || navigator.userAgent))) && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("permCenter.macosFilesTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.macosFilesGuide")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        void remoteApi.openMacosFilesPrivacySettings().then((opened) => {
+                          onShowToast?.(
+                            t(
+                              opened
+                                ? "permCenter.macosFilesOpenedToast"
+                                : "permCenter.macosFilesUnavailableToast"
+                            )
+                          );
+                        });
+                      }}
+                    >
+                      <FolderOpen className="size-3.5" aria-hidden="true" />
+                      {t("permCenter.macosFilesOpenBtn")}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
+              <Card
+                id="sec-perm-clipboard-files"
+                data-settings-anchor="sec-perm-clipboard-files"
+                data-flash={flashingAnchor === "sec-perm-clipboard-files" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <h3 className="text-sm font-semibold">{t("permCenter.clipFilesSectionTitle")}</h3>
+                  <span className={`kr-status-pill ${clipboardFileSyncEnabled ? "online" : ""}`}>
+                    {t(clipboardFileSyncEnabled ? "permCenter.clipFilesOnShort" : "permCenter.clipFilesOffShort")}
+                  </span>
+                </div>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("permCenter.clipFilesTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("permCenter.clipFilesDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(clipboardFileSyncEnabled)}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      onChangeClipboardFileSyncEnabled?.(checked);
+                    }}
+                  />
+                </label>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  {t("permCenter.clipFilesPrivacyNote")}
+                </div>
+              </Card>
+
+              {agentHostStatus?.supported && (
+                <Card
+                  id="sec-perm-file-scope"
+                  data-settings-anchor="sec-perm-file-scope"
+                  data-flash={flashingAnchor === "sec-perm-file-scope" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div>
+                      <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
+                      <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
+                        {t("permCenter.fileScopeDesc")}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setActiveMenu("security")}
+                    >
+                      {t("permCenter.openSecurityBtn")}
+                    </Button>
+                  </div>
+                  {props.onUpdateTerminalAndMcpOptions && (
+                    <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("mcpHost.scopeFileRead")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("permCenter.mcpFileReadDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={agentHostStatus.mcp_allow_file_read !== false}
+                          disabled={!agentHostStatus.mcp_allowed}
+                          onCheckedChange={(checked) => {
+                            triggerHapticSafe("light");
+                            props.onUpdateTerminalAndMcpOptions?.({
+                              mcpAllowFileRead: checked,
+                            });
+                          }}
+                        />
+                      </label>
+
+                      <label style={desktopToggleTileStyle}>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("mcpHost.scopeFileWrite")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("permCenter.mcpFileWriteDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Boolean(agentHostStatus.mcp_allow_file_write)}
+                          disabled={!agentHostStatus.mcp_allowed}
+                          onCheckedChange={(checked) => {
+                            triggerHapticSafe("light");
+                            props.onUpdateTerminalAndMcpOptions?.({
+                              mcpAllowFileWrite: checked,
+                            });
+                          }}
+                        />
+                      </label>
+                    </div>
+                  )}
                 </Card>
               )}
             </>

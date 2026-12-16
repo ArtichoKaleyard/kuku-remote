@@ -203,6 +203,10 @@ interface RemoteStageViewProps {
   liveSpeedKbps?: number;
   autoEquilibriumTier?: number;
   pipelineDiag?: PipelineDiagnostics;
+  desktopCursorMode?: "smart" | "controller" | "locked";
+  onChangeDesktopCursorMode?: (mode: "smart" | "controller" | "locked") => void;
+  desktopRelativeSpeed?: number;
+  onChangeDesktopRelativeSpeed?: (speed: number) => void;
   relativeMouseLocked?: boolean;
   onToggleRelativeMouse?: () => void;
   remoteCursorCss?: string;
@@ -880,6 +884,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     liveSpeedKbps = 0,
     autoEquilibriumTier = 1,
     pipelineDiag,
+    desktopCursorMode = "smart",
+    onChangeDesktopCursorMode,
+    desktopRelativeSpeed,
+    onChangeDesktopRelativeSpeed,
     relativeMouseLocked = false,
     onToggleRelativeMouse,
     remoteCursorCss = "default",
@@ -3966,10 +3974,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onChangeQualityPreset={onChangeQualityPreset}
           onChangeTargetFps={onChangeTargetFps}
           onApplyStreamQuality={onApplyStreamQuality}
+          desktopCursorMode={desktopCursorMode}
+          onChangeDesktopCursorMode={onChangeDesktopCursorMode}
           relativeMouseLocked={relativeMouseLocked}
           onToggleRelativeMouse={onToggleRelativeMouse}
           pointerSpeed={pointerSpeed}
           onChangePointerSpeed={onChangePointerSpeed}
+          desktopRelativeSpeed={desktopRelativeSpeed}
+          onChangeDesktopRelativeSpeed={onChangeDesktopRelativeSpeed}
           stageScaleMode={stageViewportState.scaleMode}
           customPhysicalScale={stageViewportState.customPhysicalScale}
           effectivePhysicalScale={desktopStageMetrics?.effectivePhysicalScale ?? 1.0}

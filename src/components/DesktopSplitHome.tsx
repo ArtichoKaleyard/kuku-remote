@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Plus, Search, ShieldAlert, Trash2 } from "lucide-react";
+import { Lock, Plus, Search, ShieldAlert, Trash2 } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -190,6 +190,8 @@ export interface DesktopSplitHomeProps {
   /** Host currently shown in the inline terminal section (highlights its sidebar device cell). */
   terminalHostId?: string | null;
   terminalTargetId?: string | null;
+  agentOnlyModeEnabled?: boolean;
+  onOpenSecuritySettings?: () => void;
 }
 
 type SidebarItem = WorkbenchDeviceItem;
@@ -301,6 +303,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onReconnectWithRouteMode,
     terminalHostId = null,
     terminalTargetId = null,
+    agentOnlyModeEnabled = false,
+    onOpenSecuritySettings,
   } = props;
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
@@ -395,6 +399,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       (h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)
     );
     const connectedIds = new Set(liveHosts.map((h) => h.host_id));
+    const discoveredById = new Map<string, DiscoveredPeer>();
+    for (const peer of discovered) {
+      const hid = peer.beacon.host_id?.trim();
+      if (!hid) continue;
+      const existing = discoveredById.get(hid);
+      if (!existing || (existing.beacon.krp_port <= 0 && peer.beacon.krp_port > 0)) {
+        discoveredById.set(hid, peer);
+      }
+    }
 
     for (const h of liveHosts) {
       const vmHost = isVmEntry(h.targets);
@@ -486,53 +499,72 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       ) {
         continue;
       }
-      const vmHost = isVmEntry(n.targets, n.node_kind);
-      if (vmHost && n.targets.length > 0) {
-        for (const tg of n.targets) {
-          const devId = `${n.device_id}:${tg.id}`;
-          const meta = deviceMetaMap[devId] ?? deviceMetaMap[n.device_id];
-          const rawTitle = tg.name || n.display_name;
+      const lanPeer = discoveredById.get(n.device_id);
+      const lanPeerAddr = lanPeer?.addr.trim() ?? "";
+      const lanReachable = Boolean(!n.online && lanPeer && lanPeer.beacon.krp_port > 0);
+      const effectiveNode: MeshNodeSummary =
+        lanReachable && lanPeer
+          ? {
+              ...n,
+              online: true,
+              krp_port: n.krp_port > 0 ? n.krp_port : lanPeer.beacon.krp_port,
+              lan_addrs: lanPeerAddr
+                ? [lanPeerAddr, ...n.lan_addrs.filter((a) => a !== lanPeerAddr)]
+                : n.lan_addrs,
+            }
+          : n;
+      const vmHost = isVmEntry(effectiveNode.targets, effectiveNode.node_kind);
+      if (vmHost && effectiveNode.targets.length > 0) {
+        for (const tg of effectiveNode.targets) {
+          const devId = `${effectiveNode.device_id}:${tg.id}`;
+          const meta = deviceMetaMap[devId] ?? deviceMetaMap[effectiveNode.device_id];
+          const rawTitle = tg.name || effectiveNode.display_name;
           out.push({
-            key: `dev:${n.device_id}:${tg.id}`,
+            key: `dev:${effectiveNode.device_id}:${tg.id}`,
             deviceId: devId,
             group: "vm",
             kind: "cloud",
-            node: n,
+            node: effectiveNode,
             target: tg,
             platformKind: "vm",
             rawTitle,
             displayTitle: meta?.remark || rawTitle,
             remark: meta?.remark,
             favorite: Boolean(meta?.favorite),
-            online: n.online && (tg.status === "running" || tg.status === "online"),
+            online: effectiveNode.online && (tg.status === "running" || tg.status === "online"),
             hostDisabled: false,
-            lastSeenMs: n.last_seen_ms,
+            lastSeenMs: effectiveNode.last_seen_ms,
           });
         }
       } else {
-        const pKind = detectPlatformKind(n.os_platform, n.node_kind, vmHost, n.display_name);
-        const meta = deviceMetaMap[n.device_id];
+        const pKind = detectPlatformKind(
+          effectiveNode.os_platform,
+          effectiveNode.node_kind,
+          vmHost,
+          effectiveNode.display_name
+        );
+        const meta = deviceMetaMap[effectiveNode.device_id];
         out.push({
-          key: `dev:${n.device_id}:primary`,
-          deviceId: n.device_id,
+          key: `dev:${effectiveNode.device_id}:primary`,
+          deviceId: effectiveNode.device_id,
           group: vmHost ? "vm" : "my",
           kind: "cloud",
-          node: n,
-          target: n.targets[0] ?? null,
+          node: effectiveNode,
+          target: effectiveNode.targets[0] ?? null,
           platformKind: pKind,
-          rawTitle: n.display_name,
-          displayTitle: meta?.remark || n.display_name,
+          rawTitle: effectiveNode.display_name,
+          displayTitle: meta?.remark || effectiveNode.display_name,
           remark: meta?.remark,
           favorite: Boolean(meta?.favorite),
-          online: n.online,
-          hostDisabled: n.online && n.krp_port <= 0 && pKind !== "vm",
-          lastSeenMs: n.last_seen_ms,
+          online: effectiveNode.online,
+          hostDisabled: effectiveNode.online && effectiveNode.krp_port <= 0 && pKind !== "vm",
+          lastSeenMs: effectiveNode.last_seen_ms,
         });
       }
     }
 
     return out;
-  }, [hosts, cloudNodes, selfDeviceId, account?.device_id, deviceMetaMap]);
+  }, [hosts, cloudNodes, discovered, selfDeviceId, account?.device_id, deviceMetaMap]);
 
   const filteredItems = useMemo(
     () =>
@@ -846,7 +878,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         }}
       />
       <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
-        {!(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
+        {!agentOnlyModeEnabled && !(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -1143,10 +1175,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       </WorkspaceRail>
       <div className="ku-canvas">
         <WorkspaceHeader model={props} pane={paneMode}
-          showAdd={activeSection === "devices" && paneMode === "device"}
-          showRefresh={activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
+          showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
+          showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "wall" || activeSection === "settings") && transferSubView ? transferSubView :
+          {(activeSection === "settings" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1223,7 +1255,130 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
             );
           })()}
-          {(activeSection === "transfer" ||
+          {agentOnlyModeEnabled ? (
+            <div className="mx-auto flex w-full max-w-xl flex-col gap-5 px-6 py-12">
+              {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
+                <div className="kr-pro-controlling-card" style={{ width: "100%" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="kr-pro-state-dot controlled" />
+                      <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("proHome.controllingBadge")} ·{" "}
+                        {t("proHome.controllingCountDesc", {
+                          count: agentHostStatus!.active_controllers!.length,
+                        })}
+                      </span>
+                    </div>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      type="button"
+                      className="kr-btn danger"
+                      style={{ height: 30, fontSize: 12 }}
+                      onClick={onDisconnectAllControllers}
+                    >
+                      {t("proHome.controllingDisconnectAll")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  borderRadius: 16,
+                  padding: "28px 24px",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 18,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 14 }}>
+                  <div
+                    style={{
+                      width: 44,
+                      height: 44,
+                      borderRadius: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                      background: "rgba(245, 158, 11, 0.14)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      color: "#f59e0b",
+                    }}
+                  >
+                    <Lock className="size-5" aria-hidden="true" />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("kuku.agentOnlyHomeTitle")}
+                    </div>
+                    <p style={{ marginTop: 6, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                      {t("kuku.agentOnlyHomeDesc")}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    borderRadius: 12,
+                    padding: "14px 16px",
+                    background: "var(--bg-surface, var(--bg-base))",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("kuku.agentOnlyHomeLocalInfoTitle")}
+                    </span>
+                    <span className={`kr-badge ${agentHostStatus?.listening ? "online" : ""}`} style={{ fontSize: 11 }}>
+                      {agentHostStatus?.listening
+                        ? t("kuku.agentOnlyHomeHostingReady", { port: agentHostStatus.krp_port })
+                        : t("kuku.agentOnlyHomeHostingPaused")}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px", color: "var(--text-secondary)" }}>
+                    <span>{agentHostStatus?.host_name || account?.display_name || "—"}</span>
+                    {privateCloud?.peer_code && (
+                      <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--text-strong)" }}>
+                        {t("desk.peerId")}: {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                      </span>
+                    )}
+                    {agentHostStatus?.dynamic_token_enabled && agentHostStatus?.dynamic_token && (
+                      <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--accent-text)" }}>
+                        {t("proHome.assistDynCodeLabel")}: {agentHostStatus.dynamic_token}
+                      </span>
+                    )}
+                    {agentHostStatus?.has_custom_password && (
+                      <span>· {t("kuku.agentOnlyHomePwdProtected")}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10 }}>
+                  <Button
+                    type="button"
+                    size="default"
+                    onClick={() => {
+                      if (onOpenSecuritySettings) {
+                        onOpenSecuritySettings();
+                      } else {
+                        onOpenSettings("security");
+                      }
+                    }}
+                  >
+                    {t("kuku.agentOnlyHomeUnlockBtn")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : (activeSection === "transfer" ||
             activeSection === "apps" ||
             activeSection === "terminal") &&
           transferSubView ? (

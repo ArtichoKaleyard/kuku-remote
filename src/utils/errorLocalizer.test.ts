@@ -231,3 +231,33 @@ describe("errorLocalizer PIN vs non-PIN unauthorized errors", () => {
     );
   });
 });
+
+describe("errorLocalizer Agent-Only Mode errors", () => {
+  it("maps AGENT_ONLY_MODE_LOCKED, AGENT_ONLY_UNLOCK_PIN_REQUIRED, and AGENT_ONLY_UNLOCK_PIN_INVALID cleanly", () => {
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_MODE_LOCKED: outbound remote control is locked on this host",
+        mockT
+      ),
+      "errors.agentOnlyModeLocked"
+    );
+    assert.equal(
+      localizeRemoteError("agent_only_mode_locked", mockT),
+      "errors.agentOnlyModeLocked"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_UNLOCK_PIN_REQUIRED: custom connection password is required",
+        mockT
+      ),
+      "errors.agentOnlyUnlockPinRequired"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "AGENT_ONLY_UNLOCK_PIN_INVALID: invalid custom connection password",
+        mockT
+      ),
+      "errors.agentOnlyUnlockPinInvalid"
+    );
+  });
+});

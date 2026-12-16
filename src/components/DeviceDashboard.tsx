@@ -1,7 +1,7 @@
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, RotateCcw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Lock, Power, RefreshCw, RotateCcw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -146,6 +146,8 @@ interface DeviceDashboardProps {
   portMappingTotalActiveCount?: number;
   onWakeSuccess?: (nodeId: string) => void;
   backHandlerRef?: { current: (() => boolean) | null };
+  agentOnlyModeEnabled?: boolean;
+  onOpenSecuritySettings?: () => void;
 }
 
 function PortMappingIcon({ size = 14 }: { size?: number }) {
@@ -318,6 +320,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     portMappingTotalActiveCount = 0,
     onWakeSuccess,
     backHandlerRef,
+    agentOnlyModeEnabled = false,
+    onOpenSecuritySettings,
   } = props;
 
   type MobileDeviceSheetTarget =
@@ -792,6 +796,100 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     { id: "history", name: t("mobile.filterHistory"), count: unconnectedDiscovered.length + unconnectedBookmarks.length },
   ] : [];
   const currentFilter = mobileFilters.find(filter => filter.id === effectiveFilter);
+
+  if (agentOnlyModeEnabled) {
+    return (
+      <div className="kr-devices-layout">
+        <section className={"kr-dashboard kr-scroll" + (isMobile ? " ku-mobile-dashboard" : "")}>
+          <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-8">
+            <Card className="p-6 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+                <div
+                  style={{
+                    width: 42,
+                    height: 42,
+                    borderRadius: 11,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                    background: "rgba(245, 158, 11, 0.14)",
+                    border: "1px solid rgba(245, 158, 11, 0.35)",
+                    color: "#f59e0b",
+                  }}
+                >
+                  <Lock className="size-5" aria-hidden="true" />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("kuku.agentOnlyHomeTitle")}
+                  </div>
+                  <p style={{ marginTop: 6, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                    {t("kuku.agentOnlyHomeDesc")}
+                  </p>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  borderRadius: 10,
+                  padding: "12px 14px",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 700, color: "var(--text-strong)" }}>
+                    {t("kuku.agentOnlyHomeLocalInfoTitle")}
+                  </span>
+                  <span className={`kr-status-pill ${agentHostStatus?.listening ? "online" : "offline"}`}>
+                    {agentHostStatus?.listening
+                      ? t("kuku.agentOnlyHomeHostingReady", { port: agentHostStatus.krp_port })
+                      : t("kuku.agentOnlyHomeHostingPaused")}
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", color: "var(--text-secondary)" }}>
+                  <span>{agentHostStatus?.host_name || account?.display_name || "—"}</span>
+                  {privateCloud?.peer_code && (
+                    <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--text-strong)" }}>
+                      {t("desk.peerId")}: {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                    </span>
+                  )}
+                  {agentHostStatus?.dynamic_token_enabled && agentHostStatus?.dynamic_token && (
+                    <span style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", color: "var(--accent-text)" }}>
+                      {t("proHome.assistDynCodeLabel")}: {agentHostStatus.dynamic_token}
+                    </span>
+                  )}
+                  {agentHostStatus?.has_custom_password && (
+                    <span>· {t("kuku.agentOnlyHomePwdProtected")}</span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenSecuritySettings) {
+                      onOpenSecuritySettings();
+                    } else {
+                      onOpenAgentSettings();
+                    }
+                  }}
+                >
+                  {t("kuku.agentOnlyHomeUnlockBtn")}
+                </Button>
+              </div>
+            </Card>
+          </div>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="kr-devices-layout">

@@ -427,6 +427,17 @@ export function useOfficialAnnouncementsState(enabled = true) {
   };
 }
 
+const PENDING_UI_HOT_TOAST_VER_KEY = "kuku_pending_ui_hot_toast_ver";
+
+function triggerUiHotReload(version: string) {
+  try {
+    window.localStorage.setItem(PENDING_UI_HOT_TOAST_VER_KEY, version);
+  } catch {
+    // ignore storage errors
+  }
+  window.location.reload();
+}
+
 async function checkSessionActiveForUiHot(hasActiveRemoteSession?: boolean): Promise<boolean> {
   if (hasActiveRemoteSession) return true;
   try {
@@ -579,7 +590,7 @@ export function StartupUpdateAndAnnouncementPopups({
           version={pendingUiHotVersion}
           t={t}
           onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
+          onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       </div>
     );
@@ -668,8 +679,8 @@ export function StartupUpdateAndAnnouncementPopups({
                           setPendingUiHotVersion(ver);
                           onShowToast(t("proHome.updUiHotReadyToast", { version: ver }));
                         } else {
-                          onShowToast(t("proHome.updUiHotAppliedToast", { version: ver }));
-                          window.setTimeout(() => window.location.reload(), 350);
+                          onShowToast(t("updateCenter.uiHotStagingReloading", { version: ver }));
+                          window.setTimeout(() => triggerUiHotReload(ver), 350);
                         }
                       });
                       return;
@@ -877,7 +888,7 @@ export function AppUpdateCard({
           version={pendingUiHotVersion}
           t={t}
           onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
+          onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       )}
       {updateInfo?.has_update && (
@@ -915,8 +926,8 @@ export function AppUpdateCard({
                           setPendingUiHotVersion(ver);
                           onShowToast?.(t("proHome.updUiHotReadyToast", { version: ver }));
                         } else {
-                          onShowToast?.(t("proHome.updUiHotAppliedToast", { version: ver }));
-                          window.setTimeout(() => window.location.reload(), 350);
+                          onShowToast?.(t("updateCenter.uiHotStagingReloading", { version: ver }));
+                          window.setTimeout(() => triggerUiHotReload(ver), 350);
                         }
                       });
                       return;
@@ -955,7 +966,7 @@ export function AppUpdateCard({
           version={pendingUiHotVersion}
           t={t}
           onLater={() => setPendingUiHotVersion(null)}
-          onReloadNow={() => window.location.reload()}
+          onReloadNow={() => triggerUiHotReload(pendingUiHotVersion)}
         />
       )}
       {updateInfo?.has_update && (
