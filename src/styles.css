@@ -3963,12 +3963,13 @@ canvas[data-crisp-webkit="1"] {
 }
 
 .kr-pro-state-dot.offline {
-  background: var(--text-disabled);
+  background: var(--text-disabled, #94a3b8);
+  background: color-mix(in srgb, var(--muted-foreground, #94a3b8) 55%, transparent);
 }
 
 .kr-pro-state-dot.controlled {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  background: var(--online);
+  box-shadow: 0 0 0 3px var(--online-soft);
 }
 
 .kr-pro-assist-nav {

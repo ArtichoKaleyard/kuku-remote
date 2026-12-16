@@ -1619,6 +1619,16 @@ pub async fn connect_private_cloud_peer_id(
     res
 }
 
+fn is_host_device_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() > "kcremote-".len()
+        && bytes[..9].eq_ignore_ascii_case(b"kcremote-")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
 async fn connect_private_cloud_peer_id_inner(
     peer_id: String,
     security_pin: Option<String>,
@@ -1626,12 +1636,17 @@ async fn connect_private_cloud_peer_id_inner(
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let raw_trimmed = peer_id.trim();
-    let clean_code = kuku_proto::normalize_peer_code(raw_trimmed);
+    let is_host_id = is_host_device_id(raw_trimmed);
+    let clean_code = if is_host_id {
+        kuku_proto::derive_peer_code(raw_trimmed)
+    } else {
+        kuku_proto::normalize_peer_code(raw_trimmed)
+    };
     if clean_code.is_empty() && raw_trimmed.is_empty() {
         return Err("请输入远端设备识别码".into());
     }
     if clean_code == kuku_proto::derive_peer_code(&state.device_id)
-        || raw_trimmed == state.device_id
+        || raw_trimmed.eq_ignore_ascii_case(&state.device_id)
     {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
@@ -1655,7 +1670,7 @@ async fn connect_private_cloud_peer_id_inner(
             c.is_connected()
                 && ((!clean_code.is_empty()
                     && kuku_proto::derive_peer_code(&c.host_id) == clean_code)
-                    || c.host_id == raw_trimmed
+                    || c.host_id.eq_ignore_ascii_case(raw_trimmed)
                     || c.host_id == clean_code)
         })
     {
@@ -1694,12 +1709,20 @@ async fn connect_private_cloud_peer_id_inner(
         cloud_tok_opt.filter(|s| !s.trim().is_empty()),
     ) {
         let cloud_client = CloudClient::new(&c_url);
-        let lookup_key = if clean_code.is_empty() {
-            raw_trimmed
+        let lookup_key = if is_host_id || clean_code.is_empty() {
+            raw_trimmed.to_owned()
         } else {
-            clean_code.as_str()
+            clean_code.clone()
         };
-        if let Ok(mut matched) = cloud_client.resolve_mesh_peer(&c_tok, lookup_key).await {
+        let resolved_mesh = match cloud_client.resolve_mesh_peer(&c_tok, &lookup_key).await {
+            Ok(m) => Ok(m),
+            Err(primary_err) if is_host_id && clean_code != lookup_key => cloud_client
+                .resolve_mesh_peer(&c_tok, &clean_code)
+                .await
+                .map_err(|_| primary_err),
+            Err(err) => Err(err),
+        };
+        if let Ok(mut matched) = resolved_mesh {
             if matched.lan_addrs.is_empty() {
                 // Probe local LAN beacons in case the partner device is on the same Wi-Fi/LAN!
                 let mut hints = collect_known_lan_unicast_hints(&state);
@@ -1748,7 +1771,7 @@ async fn connect_private_cloud_peer_id_inner(
                 transport_kind,
                 client.cached_policy(),
             );
-            let effective_code = if clean_code.is_empty() {
+            let effective_code = if is_host_id || clean_code.is_empty() {
                 kuku_proto::derive_peer_code(&client.host_id)
             } else {
                 clean_code.clone()
@@ -1795,7 +1818,7 @@ async fn connect_private_cloud_peer_id_inner(
             if let Some(p) = lan_peers.into_iter().find(|p| {
                 (!clean_code.is_empty()
                     && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
-                    || p.beacon.host_id == raw_trimmed
+                    || p.beacon.host_id.eq_ignore_ascii_case(raw_trimmed)
             }) {
                 let client = KrpRemoteClient::connect_with_account(
                     &p.addr,
@@ -1865,7 +1888,7 @@ async fn connect_private_cloud_peer_id_inner(
         if let Some(p) = lan_peers.into_iter().find(|p| {
             (!clean_code.is_empty()
                 && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
-                || p.beacon.host_id == raw_trimmed
+                || p.beacon.host_id.eq_ignore_ascii_case(raw_trimmed)
         }) {
             let client = KrpRemoteClient::connect_with_account(
                 &p.addr,
@@ -1883,7 +1906,7 @@ async fn connect_private_cloud_peer_id_inner(
                 TransportPathKind::DirectP2p,
                 client.cached_policy(),
             );
-            let effective_code = if clean_code.is_empty() {
+            let effective_code = if is_host_id || clean_code.is_empty() {
                 kuku_proto::derive_peer_code(&client.host_id)
             } else {
                 clean_code.clone()
@@ -1964,7 +1987,7 @@ async fn connect_private_cloud_peer_id_inner(
         transport_kind,
         client.cached_policy(),
     );
-    let effective_code = if clean_code.is_empty() {
+    let effective_code = if is_host_id || clean_code.is_empty() {
         kuku_proto::derive_peer_code(&client.host_id)
     } else {
         clean_code.clone()
@@ -2498,6 +2521,15 @@ async fn connect_remote_host_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    if is_host_device_id(&addr) {
+        return Box::pin(connect_private_cloud_peer_id_inner(
+            addr,
+            security_pin,
+            state,
+            app,
+        ))
+        .await;
+    }
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     let is_auto = auto_reconnect.unwrap_or(!remember);
     let (known_hid_for_addr, lock_key) = resolve_connect_lock_key_for_addr(&state, &clean_addr);
@@ -7704,6 +7736,7 @@ fn close_current_remote_window_fut<'a>(
         #[cfg(not(mobile))]
         if window.label() != "main" && window.label() != crate::desktop_tray::HOST_GUARD_WINDOW_LABEL
         {
+            crate::capture_and_flush_stage_window_bounds(&app, &window, true);
             let _ = window.hide();
         }
         let no_standalone_left = {
@@ -7911,6 +7944,8 @@ pub fn activate_stage_window_tab(
     };
     let (payload, active_title, active_host_id) =
         state.activate_stage_tab_in_state(window.label(), &host_id, &target_id, focus_seq)?;
+    #[cfg(not(mobile))]
+    crate::update_stage_window_runtime_host(window.label(), &active_host_id);
     state.record_window_stream(window.label(), &active_host_id);
     #[cfg(not(mobile))]
     if !active_title.is_empty() {
@@ -8154,11 +8189,11 @@ fn detach_stage_tab_to_window_inner(
         .ok()
         .map(|s| {
             (
-                ((f64::from(s.width) / scale).round() as u32).max(420),
-                ((f64::from(s.height) / scale).round() as u32).max(360),
+                (f64::from(s.width) / scale).max(420.0),
+                (f64::from(s.height) / scale).max(360.0),
             )
         })
-        .unwrap_or((1200, 713));
+        .unwrap_or((1200.0, 713.0));
 
     let removed_tab = outcome.removed_tab;
     let new_lbl = match crate::build_and_register_vm_remote_window(
@@ -8167,10 +8202,11 @@ fn detach_stage_tab_to_window_inner(
         &removed_tab.host_id,
         &removed_tab.target_id,
         &removed_tab.title,
-        win_w,
-        win_h,
+        win_w.round() as u32,
+        win_h.round() as u32,
         false,
         initial_position,
+        Some((win_w, win_h)),
     ) {
         Ok(lbl) => lbl,
         Err(err) => {
@@ -8195,6 +8231,7 @@ fn detach_stage_tab_to_window_inner(
             state.clear_window_stream(src_label, Some(&removed_tab.host_id));
         }
         if !next_host.is_empty() {
+            crate::update_stage_window_runtime_host(src_label, &next_host);
             state.record_window_stream(src_label, &next_host);
         }
         if !next_title.is_empty() {
@@ -8261,6 +8298,7 @@ fn merge_stage_tab_into_window_inner(
             state.clear_window_stream(src_label, Some(&outcome.removed_tab.host_id));
         }
         if !next_hid.is_empty() {
+            crate::update_stage_window_runtime_host(src_label, next_hid);
             state.record_window_stream(src_label, next_hid);
         }
     }
@@ -8271,6 +8309,7 @@ fn merge_stage_tab_into_window_inner(
             &outcome.removed_tab.host_id,
         );
     }
+    crate::update_stage_window_runtime_host(target_window_label, &outcome.removed_tab.host_id);
     state.record_window_stream(target_window_label, &outcome.removed_tab.host_id);
 
     if !outcome.dst_title.is_empty() {
@@ -8287,6 +8326,7 @@ fn merge_stage_tab_into_window_inner(
         }
         let _ = window.emit("stage-window-tabs-updated", &src_payload);
     } else if outcome.src_emptied {
+        crate::capture_and_flush_stage_window_bounds(app, window, true);
         crate::safely_close_webview_window(window.clone());
     }
 
@@ -10033,6 +10073,24 @@ pub fn get_dynamic_network_profile() -> kuku_proto::DynamicNetworkProfile {
 }
 
 #[tauri::command]
+pub fn get_local_network_profile_override() -> kuku_remote::LocalNetworkProfileOverride {
+    kuku_remote::get_local_network_profile_override()
+}
+
+#[tauri::command]
+pub fn set_local_network_profile_override(
+    lan_auto_bitrate_kbps: Option<u32>,
+    wan_p2p_auto_bitrate_kbps: Option<u32>,
+    relay_auto_bitrate_kbps: Option<u32>,
+) -> kuku_proto::DynamicNetworkProfile {
+    kuku_remote::set_local_network_profile_override(kuku_remote::LocalNetworkProfileOverride {
+        lan_auto_bitrate_kbps,
+        wan_p2p_auto_bitrate_kbps,
+        relay_auto_bitrate_kbps,
+    })
+}
+
+#[tauri::command]
 pub async fn sync_dynamic_network_profile(
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_proto::DynamicNetworkProfile, String> {
@@ -10794,11 +10852,55 @@ pub async fn wake_remote_device(
     device_id: String,
     macs: Option<Vec<String>>,
     broadcast_addrs: Option<Vec<String>>,
+    app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<WakeRemoteDeviceResult, String> {
     Box::pin(async move {
-        kuku_remote_backend::ops::wake_remote_device(&state, device_id, macs, broadcast_addrs)
-            .await
+        let android_bcasts = broadcast_addrs.clone().unwrap_or_default();
+        let res = kuku_remote_backend::ops::wake_remote_device(
+            &state,
+            device_id,
+            macs,
+            broadcast_addrs,
+        )
+        .await?;
+        #[cfg(all(target_os = "android", feature = "role-controller"))]
+        let res = {
+            let mut res = res;
+            if !res.normalized_macs.is_empty() {
+                let app_for_wol = app.clone();
+                let payload = serde_json::json!({
+                    "macs": res.normalized_macs.clone(),
+                    "broadcastAddrs": android_bcasts,
+                });
+                if let Ok(Some(plugin_res)) = tokio::task::spawn_blocking(move || {
+                    use tauri::Manager;
+                    let handle = app_for_wol.try_state::<crate::KukuAndroidControllerHandle>()?;
+                    handle
+                        .0
+                        .run_mobile_plugin::<serde_json::Value>("sendWolMagicPacket", payload)
+                        .ok()
+                })
+                .await
+                {
+                    let bound_wifi = plugin_res
+                        .get("boundWifi")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let sent = plugin_res
+                        .get("sent")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    if bound_wifi && sent > 0 {
+                        res.local_packets_sent = res.local_packets_sent.saturating_add(sent);
+                    }
+                }
+            }
+            res
+        };
+        #[cfg(not(all(target_os = "android", feature = "role-controller")))]
+        let _ = (&app, android_bcasts);
+        Ok(res)
     })
     .await
 }
@@ -11388,11 +11490,14 @@ pub fn sync_ui_preferences(
     direct_encryption_mode: Option<String>,
     allow_wan_p2p_unencrypted: Option<bool>,
     host_min_direct_encryption_mode: Option<String>,
+    hide_dock_when_in_tray: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
     let direct_cipher_changed =
         direct_encryption_mode.is_some() || allow_wan_p2p_unencrypted.is_some();
+    #[cfg(target_os = "macos")]
+    let language_changed = language.is_some();
     let saved = kuku_remote_backend::ops::sync_ui_preferences_patch(
         kuku_remote_backend::UiPreferencesPatch {
             language: language.as_deref(),
@@ -11414,11 +11519,22 @@ pub fn sync_ui_preferences(
             direct_encryption_mode: direct_encryption_mode.as_deref(),
             allow_wan_p2p_unencrypted,
             host_min_direct_encryption_mode: host_min_direct_encryption_mode.as_deref(),
+            hide_dock_when_in_tray,
             ..Default::default()
         },
         &state,
     );
     let _ = crate::boss_key::reconfigure(&app, &saved);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(enabled) = hide_dock_when_in_tray {
+            crate::desktop_tray::set_hide_dock_when_in_tray_checked(enabled);
+            crate::sync_macos_dock_visibility(&app);
+        }
+        if hide_dock_when_in_tray.is_some() || language_changed {
+            crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+        }
+    }
     if direct_cipher_changed {
         spawn_live_direct_cipher_renegotiation(&app);
     }
@@ -12072,7 +12188,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "wake_remote_device",
-                ret_sz_4::<_, _, _, St, _>(wake_remote_device),
+                ret_sz_5::<_, _, _, AppHandle, St, _>(wake_remote_device),
             ),
             (
                 "inspect_local_wol_readiness",
@@ -13001,5 +13117,16 @@ mod tests {
         )
         .expect("GET request ignores body cleanly");
         assert!(get_ok.3.is_none());
+    }
+
+    #[test]
+    fn host_device_id_detection_accepts_kcremote_ids_and_rejects_addrs() {
+        assert!(is_host_device_id("kcremote-95f91a7fde92"));
+        assert!(is_host_device_id("  KCREMOTE-95F91A7FDE92_01  "));
+        assert!(!is_host_device_id("kcremote-"));
+        assert!(!is_host_device_id("kcremote-95f91a7fde92:17582"));
+        assert!(!is_host_device_id("kcremote-95f91a7fde92.local"));
+        assert!(!is_host_device_id("kcremote-95f9 1a7fde92"));
+        assert!(!is_host_device_id("384 920 174"));
     }
 }

@@ -499,6 +499,7 @@ unsafe extern "system" {
     fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
     fn WindowFromPoint(point: POINT) -> *mut c_void;
     fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+    fn GetWindow(hwnd: *mut c_void, u_cmd: u32) -> *mut c_void;
     fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
@@ -10244,7 +10245,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                 .lock()
                 .map(|g| g.is_some())
                 .unwrap_or(false);
-        let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 60);
+        let target_fps = WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed).clamp(8, 144);
 
         if has_live_frame && !force_recomposite && last_emit_us > 0 {
             let min_gap_us = (1_000_000u64 / u64::from(target_fps)).saturating_sub(1_000);
@@ -15467,9 +15468,230 @@ static WIN_BLACKOUT_WANTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WIN_BLACKOUT_THREAD_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WIN_BLACKOUT_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static WIN_BLACKOUT_TEARDOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_BLACKOUT_DELEGATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_BLACKOUT_LOCAL_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_BLACKOUT_MANAGE_CURSOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+type BlackoutSyncNotify = (
+    std::sync::Mutex<Option<Result<(), String>>>,
+    std::sync::Condvar,
+);
+static WIN_BLACKOUT_SYNC_NOTIFY: std::sync::OnceLock<BlackoutSyncNotify> =
+    std::sync::OnceLock::new();
 
 const BLACKOUT_SWP_FLAGS: u32 = 0x0010 | 0x0040 | 0x0400; // SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING
 const BLACK_BRUSH: i32 = 4;
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
+struct WINDOWPOS {
+    hwnd: *mut c_void,
+    hwnd_insert_after: *mut c_void,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+fn is_process_uiaccess_win32() -> bool {
+    static UIACCESS_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UIACCESS_CACHE.get_or_init(|| {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_UIACCESS_CLASS: u32 = 26;
+        unsafe {
+            let mut token: *mut c_void = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            let mut ui_access: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_UIACCESS_CLASS,
+                (&mut ui_access as *mut u32) as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(token);
+            ok != 0 && ui_access != 0
+        }
+    })
+}
+
+fn notify_blackout_sync_result(res: Result<(), String>) {
+    let pair = WIN_BLACKOUT_SYNC_NOTIFY
+        .get_or_init(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    if let Ok(mut g) = pair.0.lock() {
+        *g = Some(res);
+        pair.1.notify_all();
+    }
+}
+
+unsafe fn create_privacy_curtain_window(
+    ex_style: u32,
+    class_name: *const u16,
+    title: *const u16,
+    style: u32,
+    bounds: (i32, i32, i32, i32),
+    h_inst: *mut c_void,
+) -> (*mut c_void, bool) {
+    let (x, y, w, h) = bounds;
+    const ZBID_UIACCESS: u32 = 2;
+    type CreateWindowInBandFn = unsafe extern "system" fn(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: *mut c_void,
+        h_menu: *mut c_void,
+        h_instance: *mut c_void,
+        lp_param: *mut c_void,
+        dw_band: u32,
+    ) -> *mut c_void;
+
+    static CREATE_WINDOW_IN_BAND_FN: std::sync::OnceLock<Option<CreateWindowInBandFn>> =
+        std::sync::OnceLock::new();
+
+    if is_process_uiaccess_win32() {
+        let create_in_band_opt = *CREATE_WINDOW_IN_BAND_FN.get_or_init(|| unsafe {
+            let user32 = wide_z("user32.dll");
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(hmod, c"CreateWindowInBand".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, CreateWindowInBandFn>(
+                    proc,
+                ))
+            }
+        });
+        if let Some(create_in_band) = create_in_band_opt {
+            let hwnd = unsafe {
+                create_in_band(
+                    ex_style,
+                    class_name,
+                    title,
+                    style,
+                    x,
+                    y,
+                    w,
+                    h,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    h_inst,
+                    ptr::null_mut(),
+                    ZBID_UIACCESS,
+                )
+            };
+            if !hwnd.is_null() {
+                return (hwnd, true);
+            }
+            let err = unsafe { GetLastError() };
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.privacy",
+                &format!("CreateWindowInBand(ZBID_UIACCESS) returned NULL (err={err}); falling back to CreateWindowExW"),
+            );
+        }
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class_name,
+            title,
+            style,
+            x,
+            y,
+            w,
+            h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            h_inst,
+            ptr::null_mut(),
+        )
+    };
+    (hwnd, false)
+}
+
+unsafe extern "system" fn blackout_win_event_proc(
+    _h_win_event_hook: *mut c_void,
+    event: u32,
+    hwnd: *mut c_void,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
+    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+    const EVENT_OBJECT_REORDER: u32 = 0x8004;
+    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+    const OBJID_WINDOW: i32 = 0;
+    const CHILDID_SELF: i32 = 0;
+    const GW_HWNDPREV: u32 = 3;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const SWP_REASSERT_FLAGS: u32 = 0x0001 | 0x0002 | 0x0010 | 0x0400; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOSENDCHANGING
+
+    if !WIN_BLACKOUT_WANTED.load(Ordering::Relaxed)
+        || WIN_BLACKOUT_TEARDOWN.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if id_object != OBJID_WINDOW || id_child != CHILDID_SELF {
+        return;
+    }
+    if !matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MENUPOPUPSTART
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_REORDER
+            | EVENT_OBJECT_LOCATIONCHANGE
+    ) {
+        return;
+    }
+    let curtain_raw = WIN_BLACKOUT_HWND.load(Ordering::Acquire);
+    if curtain_raw == 0 {
+        return;
+    }
+    let curtain_hwnd = curtain_raw as *mut c_void;
+    if hwnd.is_null() || hwnd == curtain_hwnd {
+        return;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        if matches!(event, EVENT_OBJECT_REORDER | EVENT_OBJECT_LOCATIONCHANGE)
+            && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) == 0
+        {
+            return;
+        }
+        if !GetWindow(curtain_hwnd, GW_HWNDPREV).is_null() {
+            let hwnd_topmost = (-1isize) as *mut c_void;
+            let _ = SetWindowPos(curtain_hwnd, hwnd_topmost, 0, 0, 0, 0, SWP_REASSERT_FLAGS);
+        }
+    }
+}
 
 unsafe fn sync_blackout_curtain_to_virtual_screen(hwnd: *mut c_void) -> (i32, i32, i32, i32) {
     let hwnd_topmost = (-1isize) as *mut c_void;
@@ -15495,9 +15717,11 @@ extern "system" fn blackout_wnd_proc(
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_SETTINGCHANGE: u32 = 0x001A;
     const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_WINDOWPOSCHANGING: u32 = 0x0046;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_DPICHANGED: u32 = 0x02E0;
+    const SWP_NOZORDER: u32 = 0x0004;
     const HTTRANSPARENT: isize = -1;
     const MA_NOACTIVATE: isize = 3;
 
@@ -15505,6 +15729,17 @@ extern "system" fn blackout_wnd_proc(
         // Belt-and-suspenders click-through guarantee alongside `WS_EX_LAYERED | WS_EX_TRANSPARENT`.
         WM_NCHITTEST => return HTTRANSPARENT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE,
+        WM_WINDOWPOSCHANGING => unsafe {
+            if lparam != 0
+                && WIN_BLACKOUT_WANTED.load(Ordering::Acquire)
+                && !WIN_BLACKOUT_TEARDOWN.load(Ordering::Acquire)
+            {
+                let wp = &mut *(lparam as *mut WINDOWPOS);
+                wp.hwnd_insert_after = (-1isize) as *mut c_void;
+                wp.flags &= !SWP_NOZORDER;
+            }
+            return 0;
+        },
         WM_ERASEBKGND => unsafe {
             let hdc = wparam as *mut c_void;
             let mut rc: RECT = zeroed();
@@ -15542,20 +15777,7 @@ extern "system" fn blackout_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Windows 10 (2004+) / Windows 11 Privacy Screen Blackout:
-/// Spawns a topmost click-through (`WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-/// WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) solid `#000000` curtain across the entire virtual
-/// desktop (`SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN`) with `WDA_EXCLUDEFROMCAPTURE (0x11)` so
-/// physical monitors turn pitch-black while DXGI/WGC/BitBlt screen capture and `SendInput`
-/// continue operating on the real desktop windows underneath!
-pub fn set_privacy_blackout(enabled: bool) {
-    if cfg!(test) {
-        return;
-    }
-    WIN_BLACKOUT_WANTED.store(enabled, Ordering::SeqCst);
-    if !enabled {
-        return;
-    }
+fn spawn_blackout_worker_thread_if_needed(allow_uac_delegation: bool) {
     if WIN_BLACKOUT_THREAD_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
         .is_err()
@@ -15564,7 +15786,7 @@ pub fn set_privacy_blackout(enabled: bool) {
     }
     let _ = std::thread::Builder::new()
         .name("kuku-win-blackout".into())
-        .spawn(|| {
+        .spawn(move || {
             enter_per_monitor_dpi_v2_thread();
             loop {
                 if !WIN_BLACKOUT_WANTED.load(Ordering::SeqCst) {
@@ -15577,6 +15799,103 @@ pub fn set_privacy_blackout(enabled: bool) {
                         break;
                     }
                 }
+
+                if allow_uac_delegation
+                    && !is_process_uiaccess_win32()
+                    && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+                {
+                    match crate::win_service::try_set_privacy_blackout_via_uac_helper(true) {
+                        Some(Ok(true)) => {
+                            WIN_BLACKOUT_DELEGATED.store(true, Ordering::SeqCst);
+                            if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                                super::set_blackout_cursor_cloak(true);
+                            }
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "video.privacy",
+                                "privacy blackout delegated to UIAccess KuKuRemoteService helper (ZBID_UIACCESS)",
+                            );
+                            let mut del_tick: u32 = 0;
+                            let mut fallback_to_local = false;
+                            while WIN_BLACKOUT_WANTED.load(Ordering::SeqCst) {
+                                unsafe {
+                                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                                    let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+                                    let key_b = (GetAsyncKeyState(0x42) as u16 & 0x8000) != 0;
+                                    if ctrl && alt && shift && key_b {
+                                        WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                                        super::force_clear_all_cursor_cloak();
+                                        break;
+                                    }
+                                }
+                                del_tick = del_tick.wrapping_add(1);
+                                if del_tick.is_multiple_of(5) {
+                                    match crate::win_service::is_uac_privacy_blackout_active() {
+                                        Some(true) => {}
+                                        Some(false) => {
+                                            WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                                            super::force_clear_all_cursor_cloak();
+                                            break;
+                                        }
+                                        None => {
+                                            fallback_to_local = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            if !WIN_BLACKOUT_WANTED.load(Ordering::SeqCst) {
+                                let _ = crate::win_service::try_set_privacy_blackout_via_uac_helper(
+                                    false,
+                                );
+                                WIN_BLACKOUT_DELEGATED.store(false, Ordering::SeqCst);
+                                if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                                    super::set_blackout_cursor_cloak(false);
+                                }
+                            } else if fallback_to_local {
+                                WIN_BLACKOUT_DELEGATED.store(false, Ordering::SeqCst);
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "video.privacy",
+                                    "UIAccess privacy helper disconnected; falling back to local curtain",
+                                );
+                            }
+                            if !fallback_to_local {
+                                WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                                if !WIN_BLACKOUT_WANTED.load(Ordering::SeqCst)
+                                    || WIN_BLACKOUT_THREAD_RUNNING
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        Some(Err(reason)) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.privacy",
+                                &format!("UIAccess privacy blackout unavailable on host: {reason}"),
+                            );
+                            if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                                super::set_blackout_cursor_cloak(false);
+                            }
+                            WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                            WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        Some(Ok(false)) | None => {}
+                    }
+                }
+
                 unsafe {
                     const SM_REMOTESESSION: i32 = 0x1000;
                     // Inside a Windows RDP session there is no local physical monitor to shield,
@@ -15588,9 +15907,14 @@ pub fn set_privacy_blackout(enabled: bool) {
                             "video.privacy",
                             "privacy blackout skipped inside RDP remote session",
                         );
-                        super::set_blackout_cursor_cloak(false);
+                        if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                            super::set_blackout_cursor_cloak(false);
+                        }
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                        notify_blackout_sync_result(Err(
+                            "privacy blackout skipped inside RDP remote session".to_owned(),
+                        ));
                         break;
                     }
 
@@ -15633,12 +15957,20 @@ pub fn set_privacy_blackout(enabled: bool) {
                     const LWA_ALPHA: u32 = 0x0000_0002;
                     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
                     const PM_REMOVE: u32 = 0x0001;
+                    const WINEVENT_FLAGS: u32 = 0x0002; // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+                    const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
+                    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+                    const EVENT_OBJECT_REORDER: u32 = 0x8004;
+                    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
                     let hwnd_topmost = (-1isize) as *mut c_void;
+
+                    WIN_BLACKOUT_TEARDOWN.store(false, Ordering::Release);
 
                     // Create initially HIDDEN (`WS_POPUP` without `WS_VISIBLE`) so we verify
                     // both `SetLayeredWindowAttributes` (click-through) and `WDA_EXCLUDEFROMCAPTURE`
                     // BEFORE DWM ever composites a single frame onto the captured stream!
-                    let hwnd = CreateWindowExW(
+                    let (hwnd, used_uiaccess_band) = create_privacy_curtain_window(
                         WS_EX_TOPMOST
                             | WS_EX_LAYERED
                             | WS_EX_TRANSPARENT
@@ -15647,19 +15979,18 @@ pub fn set_privacy_blackout(enabled: bool) {
                         class_name.as_ptr(),
                         title.as_ptr(),
                         WS_POPUP,
-                        vx,
-                        vy,
-                        vw,
-                        vh,
-                        ptr::null_mut(),
-                        ptr::null_mut(),
+                        (vx, vy, vw, vh),
                         h_inst,
-                        ptr::null_mut(),
                     );
                     if hwnd.is_null() {
-                        super::set_blackout_cursor_cloak(false);
+                        if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                            super::set_blackout_cursor_cloak(false);
+                        }
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                        notify_blackout_sync_result(Err(
+                            "privacy blackout curtain creation failed".to_owned(),
+                        ));
                         break;
                     }
 
@@ -15676,27 +16007,77 @@ pub fn set_privacy_blackout(enabled: bool) {
                         // Older pre-2004 build (<19041) or unsupported display driver cannot exclude
                         // the curtain from capture or guarantee layered click-through; destroy the
                         // still-hidden HWND immediately so the remote stream is NEVER blinded.
+                        WIN_BLACKOUT_TEARDOWN.store(true, Ordering::Release);
                         let _ = DestroyWindow(hwnd);
+                        let reason = format!(
+                            "privacy blackout unsupported on host (build={build_num} layered_ok={layered_ok} affinity_verified={affinity_verified})"
+                        );
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
                             "video.privacy",
-                            &format!(
-                                "privacy blackout unsupported on host (build={build_num} layered_ok={layered_ok} affinity_verified={affinity_verified})"
-                            ),
+                            &reason,
                         );
                         WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
                         WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
-                        super::set_blackout_cursor_cloak(false);
+                        if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                            super::set_blackout_cursor_cloak(false);
+                        }
+                        notify_blackout_sync_result(Err(reason));
                         break;
                     }
 
+                    WIN_BLACKOUT_HWND.store(hwnd as isize, Ordering::Release);
+                    WIN_BLACKOUT_LOCAL_ACTIVE.store(true, Ordering::Release);
+
+                    let win_event_hooks = [
+                        SetWinEventHook(
+                            EVENT_SYSTEM_FOREGROUND,
+                            EVENT_SYSTEM_FOREGROUND,
+                            ptr::null_mut(),
+                            blackout_win_event_proc,
+                            0,
+                            0,
+                            WINEVENT_FLAGS,
+                        ),
+                        SetWinEventHook(
+                            EVENT_SYSTEM_MENUPOPUPSTART,
+                            EVENT_SYSTEM_MENUPOPUPSTART,
+                            ptr::null_mut(),
+                            blackout_win_event_proc,
+                            0,
+                            0,
+                            WINEVENT_FLAGS,
+                        ),
+                        SetWinEventHook(
+                            EVENT_OBJECT_SHOW,
+                            EVENT_OBJECT_REORDER,
+                            ptr::null_mut(),
+                            blackout_win_event_proc,
+                            0,
+                            0,
+                            WINEVENT_FLAGS,
+                        ),
+                        SetWinEventHook(
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            ptr::null_mut(),
+                            blackout_win_event_proc,
+                            0,
+                            0,
+                            WINEVENT_FLAGS,
+                        ),
+                    ];
+
                     (vx, vy, vw, vh) = sync_blackout_curtain_to_virtual_screen(hwnd);
-                    super::set_blackout_cursor_cloak(true);
+                    if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                        super::set_blackout_cursor_cloak(true);
+                    }
+                    notify_blackout_sync_result(Ok(()));
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Info,
                         "video.privacy",
                         &format!(
-                            "privacy blackout curtain active bounds=({vx},{vy},{vw}x{vh})"
+                            "privacy blackout curtain active bounds=({vx},{vy},{vw}x{vh}) uiaccess_band={used_uiaccess_band}"
                         ),
                     );
 
@@ -15718,7 +16099,9 @@ pub fn set_privacy_blackout(enabled: bool) {
                             break;
                         }
                         tick = tick.wrapping_add(1);
-                        if tick.is_multiple_of(20) {
+                        // 50ms fallback Z-order / affinity / virtual-screen integrity check
+                        // (2 * 25ms) complementing immediate `SetWinEventHook` re-assertion.
+                        if tick.is_multiple_of(2) {
                             let mut cur_aff: u32 = 0;
                             if (GetWindowDisplayAffinity(hwnd, &mut cur_aff) == 0
                                 || cur_aff != WDA_EXCLUDEFROMCAPTURE)
@@ -15752,8 +16135,18 @@ pub fn set_privacy_blackout(enabled: bool) {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
 
+                    WIN_BLACKOUT_TEARDOWN.store(true, Ordering::Release);
+                    for hook in win_event_hooks {
+                        if !hook.is_null() {
+                            let _ = UnhookWinEvent(hook);
+                        }
+                    }
+                    WIN_BLACKOUT_HWND.store(0, Ordering::Release);
+                    WIN_BLACKOUT_LOCAL_ACTIVE.store(false, Ordering::Release);
                     let _ = DestroyWindow(hwnd);
-                    super::set_blackout_cursor_cloak(false);
+                    if WIN_BLACKOUT_MANAGE_CURSOR.load(Ordering::Relaxed) {
+                        super::set_blackout_cursor_cloak(false);
+                    }
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Info,
                         "video.privacy",
@@ -15770,6 +16163,85 @@ pub fn set_privacy_blackout(enabled: bool) {
                 }
             }
         });
+}
+
+/// Synchronously starts or stops the in-process privacy blackout curtain (used by `--uac-helper`
+/// running with `TokenUIAccess = 1` on `winsta0\Default`, where `CreateWindowInBand(...,
+/// ZBID_UIACCESS)` promotes the curtain above IMEs & popups).
+pub fn set_privacy_blackout_local_sync(enabled: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    WIN_BLACKOUT_MANAGE_CURSOR.store(false, Ordering::SeqCst);
+    WIN_BLACKOUT_WANTED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while WIN_BLACKOUT_LOCAL_ACTIVE.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        return Ok(());
+    }
+    if WIN_BLACKOUT_LOCAL_ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let pair = WIN_BLACKOUT_SYNC_NOTIFY
+        .get_or_init(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    if let Ok(mut g) = pair.0.lock() {
+        *g = None;
+    }
+    spawn_blackout_worker_thread_if_needed(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
+    let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.is_none() {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err("privacy blackout worker initialization timed out".to_owned());
+        };
+        if rem.is_zero() {
+            return Err("privacy blackout worker initialization timed out".to_owned());
+        }
+        let (ng, res) = pair
+            .1
+            .wait_timeout(g, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        g = ng;
+        if res.timed_out() && g.is_none() {
+            return Err("privacy blackout worker initialization timed out".to_owned());
+        }
+    }
+    g.take()
+        .unwrap_or_else(|| Err("privacy blackout worker aborted".to_owned()))
+}
+
+pub fn is_privacy_blackout_local_active() -> bool {
+    WIN_BLACKOUT_LOCAL_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Windows 10 (2004+) / Windows 11 Privacy Screen Blackout:
+/// Spawns a topmost click-through (`WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+/// WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) solid `#000000` curtain across the entire virtual
+/// desktop (`SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN`) with `WDA_EXCLUDEFROMCAPTURE (0x11)` so
+/// physical monitors turn pitch-black while DXGI/WGC/BitBlt screen capture and `SendInput`
+/// continue operating on the real desktop windows underneath!
+///
+/// When `KuKuRemoteService` (`--uac-helper` with `TokenUIAccess = 1`) is active, delegates the
+/// curtain to the UIAccess helper (`CreateWindowInBand(..., ZBID_UIACCESS)`) so even UIAccess
+/// IMEs (such as Doubao IME) stay strictly beneath the curtain, falling back seamlessly to the
+/// in-process `SetWinEventHook` + `WM_WINDOWPOSCHANGING`-hardened curtain when unavailable.
+pub fn set_privacy_blackout(enabled: bool) {
+    if cfg!(test) {
+        return;
+    }
+    WIN_BLACKOUT_MANAGE_CURSOR.store(true, Ordering::SeqCst);
+    WIN_BLACKOUT_WANTED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        if WIN_BLACKOUT_DELEGATED.swap(false, Ordering::SeqCst) {
+            let _ = crate::win_service::try_set_privacy_blackout_via_uac_helper(false);
+        }
+        return;
+    }
+    spawn_blackout_worker_thread_if_needed(true);
 }
 
 type WinUipiFilesDroppedCb = std::sync::Arc<dyn Fn(Vec<String>, i32, i32) + Send + Sync>;

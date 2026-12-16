@@ -45,6 +45,7 @@ import {
 import {
   copyTextSafe,
   emitHostEvent,
+  hasNativeRuntime,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent,
@@ -57,6 +58,7 @@ import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import {
   OFFICIAL_RELAY_OVERRIDE_ID,
@@ -71,6 +73,7 @@ import {
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type LinuxPreloginStatus,
+  type LocalNetworkProfileOverride,
   type MacosPreloginStatus,
   type MeshNodeSummary,
   type NetworkProxyMode,
@@ -305,6 +308,28 @@ function formatDynamicTokenDisplay(raw: string): string {
     return `${clean.slice(0, 4)}-${clean.slice(4)}`;
   }
   return clean;
+}
+
+const LAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1500, 60000];
+const WAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1000, 50000];
+const RELAY_BITRATE_KBPS_RANGE: readonly [number, number] = [800, 50000];
+
+function formatKbpsAsMbps(kbps?: number | null): string {
+  if (typeof kbps !== "number" || !Number.isFinite(kbps) || kbps <= 0) return "";
+  const mbps = kbps / 1000;
+  return Number.isInteger(mbps) ? String(mbps) : mbps.toFixed(1).replace(/\.0$/, "");
+}
+
+function parseBitrateMbpsDraft(
+  raw: string,
+  [minKbps, maxKbps]: readonly [number, number]
+): { ok: true; kbps: number | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, kbps: null };
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return { ok: false };
+  const clamped = Math.min(maxKbps, Math.max(minKbps, Math.round(num * 1000)));
+  return { ok: true, kbps: clamped };
 }
 
 let bossKeyRecordingActive = false;
@@ -743,6 +768,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   );
   const [confirmSignOutDeviceId, setConfirmSignOutDeviceId] = useState<string | null>(null);
   const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
+  const [localNetOverride, setLocalNetOverride] = useState<LocalNetworkProfileOverride>({});
+  const [lanDraftMbps, setLanDraftMbps] = useState("");
+  const [wanDraftMbps, setWanDraftMbps] = useState("");
+  const [relayDraftMbps, setRelayDraftMbps] = useState("");
+  const [savingNetOverride, setSavingNetOverride] = useState(false);
+  const [netOverrideOpen, setNetOverrideOpen] = useState(false);
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
   const [preferOfficialRelayOnly, setPreferOfficialRelayOnly] = useState(false);
   const [connectionRouteMode, setConnectionRouteMode] = useState<ConnectionRouteMode>("p2p_first");
@@ -756,6 +787,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [bossKeyShortcut, setBossKeyShortcut] = useState("Ctrl+Alt+Q");
   const [bossKeyMuteAudio, setBossKeyMuteAudio] = useState(true);
   const [bossKeyHideTray, setBossKeyHideTray] = useState(false);
+  const [hideDockWhenInTray, setHideDockWhenInTray] = useState(false);
   const [bossKeyStatus, setBossKeyStatus] = useState<BossKeyStatusView | null>(null);
   const [bossKeyRecording, setBossKeyRecording] = useState(false);
   const bossKeyRecordingRef = useRef(false);
@@ -925,6 +957,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     }
     setBossKeyMuteAudio(prefs.boss_key_mute_audio !== false);
     setBossKeyHideTray(Boolean(prefs.boss_key_hide_tray));
+    setHideDockWhenInTray(Boolean(prefs.hide_dock_when_in_tray ?? false));
   }, []);
 
   const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
@@ -1055,6 +1088,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       }
     },
     [applyUiPrefsToState, onShowToast, t]
+  );
+
+  const handleToggleHideDockWhenInTray = useCallback(
+    async (checked: boolean) => {
+      const prev = hideDockWhenInTray;
+      setHideDockWhenInTray(checked);
+      try {
+        const updated = await remoteApi.syncUiPreferences({ hideDockWhenInTray: checked });
+        applyUiPrefsToState(updated);
+      } catch (err) {
+        setHideDockWhenInTray(prev);
+        onShowToast?.(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyUiPrefsToState, hideDockWhenInTray, onShowToast]
   );
 
   const handleSaveBossKeyPrefs = useCallback(
@@ -1355,11 +1403,36 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
 
+  const applyLocalNetOverrideState = useCallback((ovr: LocalNetworkProfileOverride) => {
+    setLocalNetOverride(ovr);
+    setLanDraftMbps(formatKbpsAsMbps(ovr.lan_auto_bitrate_kbps));
+    setWanDraftMbps(formatKbpsAsMbps(ovr.wan_p2p_auto_bitrate_kbps));
+    setRelayDraftMbps(formatKbpsAsMbps(ovr.relay_auto_bitrate_kbps));
+    if (
+      ovr.lan_auto_bitrate_kbps != null ||
+      ovr.wan_p2p_auto_bitrate_kbps != null ||
+      ovr.relay_auto_bitrate_kbps != null
+    ) {
+      setNetOverrideOpen(true);
+    }
+  }, []);
+
   useEffect(() => {
-    void remoteApi
-      .getDynamicNetworkProfile()
-      .then((prof) => setDynNetProfile(prof))
-      .catch(() => {});
+    let cancelled = false;
+    void Promise.all([
+      remoteApi.getDynamicNetworkProfile().catch(() => null),
+      remoteApi.getLocalNetworkProfileOverride().catch(() => null),
+    ]).then(([prof, ovr]) => {
+      if (cancelled) return;
+      if (prof) setDynNetProfile(prof);
+      if (ovr) applyLocalNetOverrideState(ovr);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyLocalNetOverrideState]);
+
+  useEffect(() => {
     if (!isMobile && activeMenu === "security") {
       void remoteApi
         .getMcpGatewayStatus()
@@ -1402,13 +1475,69 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     try {
       const updated = await remoteApi.syncDynamicNetworkProfile();
       setDynNetProfile(updated);
-    } catch {
+      onShowToast?.(
+        t("kuku.dynNetSyncSuccessToast", {
+          rev: updated.revision,
+          label: updated.profile_label,
+        })
+      );
+    } catch (err) {
+      onShowToast?.(localizeRemoteError(err, t));
       // Fall back to local runtime snapshot
       try {
         setDynNetProfile(await remoteApi.getDynamicNetworkProfile());
-      } catch {}
+      } catch {
+        // Keep previous snapshot when local fallback also fails
+      }
     } finally {
       setSyncingNetProfile(false);
+    }
+  };
+
+  const handleSaveLocalNetOverride = async () => {
+    if (savingNetOverride) return;
+    const lanParsed = parseBitrateMbpsDraft(lanDraftMbps, LAN_BITRATE_KBPS_RANGE);
+    const wanParsed = parseBitrateMbpsDraft(wanDraftMbps, WAN_BITRATE_KBPS_RANGE);
+    const relayParsed = parseBitrateMbpsDraft(relayDraftMbps, RELAY_BITRATE_KBPS_RANGE);
+    if (!lanParsed.ok || !wanParsed.ok || !relayParsed.ok) {
+      onShowToast?.(t("kuku.dynNetOverrideInvalidToast"));
+      return;
+    }
+    const nextOverride: LocalNetworkProfileOverride = {
+      lan_auto_bitrate_kbps: lanParsed.kbps,
+      wan_p2p_auto_bitrate_kbps: wanParsed.kbps,
+      relay_auto_bitrate_kbps: relayParsed.kbps,
+    };
+    setSavingNetOverride(true);
+    try {
+      const updatedProfile = await remoteApi.setLocalNetworkProfileOverride(nextOverride);
+      setDynNetProfile(updatedProfile);
+      applyLocalNetOverrideState(nextOverride);
+      onShowToast?.(t("kuku.dynNetOverrideSavedToast"));
+    } catch (err) {
+      onShowToast?.(localizeRemoteError(err, t));
+    } finally {
+      setSavingNetOverride(false);
+    }
+  };
+
+  const handleResetLocalNetOverride = async () => {
+    if (savingNetOverride) return;
+    const cleared: LocalNetworkProfileOverride = {
+      lan_auto_bitrate_kbps: null,
+      wan_p2p_auto_bitrate_kbps: null,
+      relay_auto_bitrate_kbps: null,
+    };
+    setSavingNetOverride(true);
+    try {
+      const updatedProfile = await remoteApi.setLocalNetworkProfileOverride(cleared);
+      setDynNetProfile(updatedProfile);
+      applyLocalNetOverrideState(cleared);
+      onShowToast?.(t("kuku.dynNetOverrideResetToast"));
+    } catch (err) {
+      onShowToast?.(localizeRemoteError(err, t));
+    } finally {
+      setSavingNetOverride(false);
     }
   };
 
@@ -6434,6 +6563,36 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 />
                               </label>
 
+                              {isMacDesktop && (
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("kuku.hideDockWhenInTrayTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("kuku.hideDockWhenInTrayDesc")}
+                                    </div>
+                                    {!(agentHostStatus.close_to_tray ?? true) && (
+                                      <div
+                                        style={{
+                                          fontSize: 11,
+                                          color: "var(--warning, #d97706)",
+                                          marginTop: 4,
+                                        }}
+                                      >
+                                        {t("kuku.hideDockNeedsCloseToTrayHint")}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <Switch
+                                    checked={hideDockWhenInTray}
+                                    onCheckedChange={(checked) =>
+                                      void handleToggleHideDockWhenInTray(checked)
+                                    }
+                                  />
+                                </label>
+                              )}
+
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -8648,38 +8807,206 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </Card>
                   )}
 
-              <Card
-                id="sec-general-network-profile"
-                data-settings-anchor="sec-general-network-profile"
-                data-flash={flashingAnchor === "sec-general-network-profile" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                      {t("kuku.dynNetTitle")}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.45 }}>
-                      {dynNetProfile
-                        ? t("kuku.dynNetDescActive", {
-                            rev: dynNetProfile.revision,
-                            label: dynNetProfile.profile_label,
-                            lanMbps: Math.round(dynNetProfile.lan_auto_bitrate_kbps / 1000),
-                            wanMbps: (dynNetProfile.wan_p2p_auto_bitrate_kbps / 1000).toFixed(1),
-                          })
-                        : t("kuku.dynNetDescFallback")}
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={syncingNetProfile}
-                    onClick={() => void handleSyncDynamicNetworkProfile()}
+              {(() => {
+                const hasActiveLocalOverride =
+                  localNetOverride.lan_auto_bitrate_kbps != null ||
+                  localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
+                  localNetOverride.relay_auto_bitrate_kbps != null;
+                const canResetNetOverride =
+                  hasActiveLocalOverride ||
+                  lanDraftMbps.trim() !== "" ||
+                  wanDraftMbps.trim() !== "" ||
+                  relayDraftMbps.trim() !== "";
+                const bitrateFields = [
+                  {
+                    id: "dyn-net-lan-ceiling",
+                    label: t("kuku.dynNetLanCeilingLabel"),
+                    hint: t("kuku.dynNetLanCeilingHint"),
+                    value: lanDraftMbps,
+                    onChange: setLanDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps)
+                      : "20",
+                    min: "1.5",
+                    max: "60",
+                  },
+                  {
+                    id: "dyn-net-wan-ceiling",
+                    label: t("kuku.dynNetWanCeilingLabel"),
+                    hint: t("kuku.dynNetWanCeilingHint"),
+                    value: wanDraftMbps,
+                    onChange: setWanDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps)
+                      : "12",
+                    min: "1.0",
+                    max: "50",
+                  },
+                  {
+                    id: "dyn-net-relay-ceiling",
+                    label: t("kuku.dynNetRelayCeilingLabel"),
+                    hint: t("kuku.dynNetRelayCeilingHint"),
+                    value: relayDraftMbps,
+                    onChange: setRelayDraftMbps,
+                    placeholder: dynNetProfile
+                      ? formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps)
+                      : "8",
+                    min: "0.8",
+                    max: "50",
+                  },
+                ];
+                return (
+                  <Card
+                    id="sec-general-network-profile"
+                    data-settings-anchor="sec-general-network-profile"
+                    data-flash={flashingAnchor === "sec-general-network-profile" ? "true" : undefined}
+                    className="overflow-visible p-5 shadow-none"
+                    style={{ display: "flex", flexDirection: "column", gap: 12 }}
                   >
-                    {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                  </Button>
-                </div>
-              </Card>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                            {t("kuku.dynNetTitle")}
+                          </span>
+                          {hasActiveLocalOverride && (
+                            <Badge variant="secondary">
+                              {t("kuku.dynNetLocalOverrideActiveBadge")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.45 }}>
+                          {dynNetProfile
+                            ? t("kuku.dynNetDescActive", {
+                                rev: dynNetProfile.revision,
+                                label: dynNetProfile.profile_label,
+                                lanMbps: formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps),
+                                wanMbps: formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps),
+                                relayMbps: formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps),
+                              })
+                            : t("kuku.dynNetDescFallback")}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={syncingNetProfile}
+                        onClick={() => void handleSyncDynamicNetworkProfile()}
+                      >
+                        {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
+                      </Button>
+                    </div>
+
+                    {hasNativeRuntime() ? (
+                      <Collapsible open={netOverrideOpen} onOpenChange={setNetOverrideOpen}>
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-subtle)",
+                            paddingTop: 10,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 10,
+                          }}
+                        >
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="group w-full justify-between px-2"
+                            >
+                              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("kuku.dynNetCustomBitratesToggle")}
+                              </span>
+                              <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+                            </Button>
+                          </CollapsibleTrigger>
+
+                          <CollapsibleContent className="data-[state=closed]:hidden">
+                            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
+                              <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                                {t("kuku.dynNetCustomBitratesHint")}
+                              </div>
+
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))",
+                                  gap: 10,
+                                }}
+                              >
+                                {bitrateFields.map((field) => (
+                                  <div
+                                    key={field.id}
+                                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                                  >
+                                    <label
+                                      htmlFor={field.id}
+                                      style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}
+                                    >
+                                      {field.label}
+                                    </label>
+                                    <Input
+                                      id={field.id}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min={field.min}
+                                      max={field.max}
+                                      step="0.1"
+                                      value={field.value}
+                                      onChange={(e) => field.onChange(e.target.value)}
+                                      placeholder={field.placeholder}
+                                      autoComplete="off"
+                                      disabled={savingNetOverride}
+                                    />
+                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {field.hint}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={savingNetOverride || syncingNetProfile}
+                                  onClick={() => void handleSaveLocalNetOverride()}
+                                >
+                                  {savingNetOverride
+                                    ? t("kuku.dynNetOverrideSavingBtn")
+                                    : t("kuku.dynNetOverrideSaveBtn")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={!canResetNetOverride || savingNetOverride || syncingNetProfile}
+                                  onClick={() => void handleResetLocalNetOverride()}
+                                >
+                                  {t("kuku.dynNetOverrideResetBtn")}
+                                </Button>
+                              </div>
+                            </div>
+                          </CollapsibleContent>
+                        </div>
+                      </Collapsible>
+                    ) : (
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 8,
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {t("kuku.dynNetWebReadOnlyNote")}
+                      </div>
+                    )}
+                  </Card>
+                );
+              })()}
 
               {isWebControllerRuntime() && (
                 <div

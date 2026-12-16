@@ -249,6 +249,7 @@ unsafe extern "C" {
         paths: *const *const std::ffi::c_char,
         count: usize,
     ) -> i32;
+    fn kuku_macos_activate_app();
 
     // From CoreGraphics & CoreFoundation
     fn CGGetActiveDisplayList(
@@ -1853,6 +1854,15 @@ pub fn sync_controller_app_nap_keepawake(active: bool) {
     }
 }
 
+pub fn activate_app_foreground() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_activate_app();
+    }
+}
+
 static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
     std::sync::OnceLock::new();
 
@@ -1957,9 +1967,13 @@ pub fn release_single_instance_mutex() {
             }
 }
 
+pub fn has_screen_capture_permission_fast() -> bool {
+    unsafe { kuku_macos_preflight_screen_capture() != 0 }
+}
+
 pub fn core_capture_input_permissions() -> (bool, bool) {
     (
-        unsafe { kuku_macos_preflight_screen_capture() != 0 },
+        has_screen_capture_permission_fast(),
         unsafe { kuku_macos_is_accessibility_trusted() != 0 },
     )
 }
@@ -2068,7 +2082,7 @@ pub fn request_permission(kind: &str) -> bool {
 }
 
 const MAC_TARGET_ALL_DISPLAYS: u64 = u64::MAX;
-const MAC_ALL_COMP_RING_CAP: usize = 96;
+const MAC_ALL_COMP_RING_CAP: usize = 32;
 const MAC_ALL_COMP_IDLE_TIMEOUT_MS: u64 = 3_500;
 const MAC_MAX_CONCURRENT_DISPLAYS: usize = 4;
 
@@ -2201,7 +2215,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
         }
 
         let tick_started = std::time::Instant::now();
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let mons = list_monitors();
         let active_mons: Vec<DesktopMonitorInfo> = mons
             .into_iter()
@@ -2385,7 +2399,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
             }
         }
 
-        let frame_budget = std::time::Duration::from_micros((1_000_000 / u64::from(fps)).max(8_000));
+        let frame_budget = std::time::Duration::from_micros((1_000_000 / u64::from(fps)).max(6_500));
         let elapsed = tick_started.elapsed();
         if elapsed < frame_budget
             && let Ok(g) = shared.mu.lock()
@@ -2407,7 +2421,7 @@ fn ensure_mac_all_displays_compositor_started(fps: u32) -> bool {
         return false;
     }
 
-    let comp_fps = fps.clamp(15, 60);
+    let comp_fps = fps.clamp(15, 144);
     let mut started_any = false;
     for m in &active_mons {
         let did = m.native_id as u32;
@@ -2467,7 +2481,7 @@ fn take_mac_all_comp_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let shared = mac_all_comp();
     shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
     }
 
@@ -2538,7 +2552,7 @@ fn take_mac_all_comp_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     let shared = mac_all_comp();
     shared.last_poll_ms.store(now_monotonic_ms(), Ordering::Release);
     if !shared.worker_alive.load(Ordering::Acquire) {
-        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 60);
+        let fps = shared.target_fps.load(Ordering::Acquire).clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
     }
     let guard = shared.mu.lock().ok()?;
@@ -2565,16 +2579,16 @@ fn ensure_capture_alive_if_permitted() {
     }
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
+        if !has_screen_capture_permission_fast() {
+            return;
+        }
         unsafe {
-            if kuku_macos_preflight_screen_capture() == 0 {
-                return;
-            }
             kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
         }
         let fps = mac_all_comp()
             .target_fps
             .load(std::sync::atomic::Ordering::Acquire)
-            .clamp(15, 60);
+            .clamp(15, 144);
         let _ = ensure_mac_all_displays_compositor_started(fps);
         return;
     }
@@ -2582,7 +2596,7 @@ fn ensure_capture_alive_if_permitted() {
         let target_did = active_target as u32;
         if target_did != 0 {
             if kuku_macos_capture_is_active_for_display(target_did) != 0
-                || kuku_macos_preflight_screen_capture() == 0
+                || !has_screen_capture_permission_fast()
             {
                 return;
             }
@@ -2596,7 +2610,7 @@ fn ensure_capture_alive_if_permitted() {
             let _ = start_macos_capture_checked(target_did, 1920, 1200, fps, 1);
             return;
         }
-        if kuku_macos_capture_is_active() != 0 || kuku_macos_preflight_screen_capture() == 0 {
+        if kuku_macos_capture_is_active() != 0 || !has_screen_capture_permission_fast() {
             return;
         }
         kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
@@ -2700,7 +2714,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     if cfg!(test) {
         return false;
     }
-    if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
+    if !has_screen_capture_permission_fast() {
         request_screen_capture_tcc_once();
     }
     unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
@@ -2819,7 +2833,7 @@ pub fn set_capture_fps(fps: u32) {
     let shared = mac_all_comp();
     shared
         .target_fps
-        .store(fps.clamp(15, 60), std::sync::atomic::Ordering::Release);
+        .store(fps.clamp(15, 144), std::sync::atomic::Ordering::Release);
     shared.cv.notify_all();
     unsafe { kuku_macos_capture_set_fps(fps) };
 }
@@ -2846,7 +2860,7 @@ pub fn request_h264_keyframe() {
 pub fn wake_capture(wake_fps: u32) {
     if let Some(shared) = MAC_ALL_COMP.get() {
         let cur = shared.target_fps.load(std::sync::atomic::Ordering::Acquire);
-        let next = wake_fps.clamp(15, 60);
+        let next = wake_fps.clamp(15, 144);
         if next > cur {
             shared
                 .target_fps

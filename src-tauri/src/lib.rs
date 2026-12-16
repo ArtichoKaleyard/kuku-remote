@@ -14,12 +14,12 @@ pub mod system_key_hook;
 pub use kuku_remote_backend::*;
 pub use kuku_remote::SavedHostBookmark;
 
-#[cfg(not(mobile))]
+#[cfg(any(not(mobile), test))]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(not(mobile))]
+#[cfg(any(not(mobile), test))]
 use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -438,6 +438,509 @@ pub(crate) fn update_stage_merge_hover_targets(
     }
 }
 
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_MIN_WIDTH: f64 = 420.0;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_MIN_HEIGHT: f64 = 360.0;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_BOUNDS_MAX_HOSTS: usize = 128;
+#[cfg(any(not(mobile), test))]
+const STAGE_WINDOW_BOUNDS_FILE: &str = "window_bounds.json";
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedStageWindowBounds {
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[cfg(any(not(mobile), test))]
+fn default_stage_bounds_store_version() -> u32 {
+    1
+}
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StageWindowBoundsStore {
+    #[serde(default = "default_stage_bounds_store_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_landscape: Option<SavedStageWindowBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_portrait: Option<SavedStageWindowBounds>,
+    #[serde(default)]
+    pub by_host: HashMap<String, SavedStageWindowBounds>,
+}
+
+#[cfg(any(not(mobile), test))]
+impl Default for StageWindowBoundsStore {
+    fn default() -> Self {
+        Self {
+            version: default_stage_bounds_store_version(),
+            global_landscape: None,
+            global_portrait: None,
+            by_host: HashMap::new(),
+        }
+    }
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn sanitize_stage_window_bounds(
+    bounds: &SavedStageWindowBounds,
+) -> Option<SavedStageWindowBounds> {
+    if !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width < 120.0
+        || bounds.height < 120.0
+    {
+        return None;
+    }
+    Some(SavedStageWindowBounds {
+        width: bounds.width.clamp(STAGE_WINDOW_MIN_WIDTH, 16_384.0),
+        height: bounds.height.clamp(STAGE_WINDOW_MIN_HEIGHT, 16_384.0),
+        x: bounds.x,
+        y: bounds.y,
+        maximized: bounds.maximized,
+        updated_at_ms: bounds.updated_at_ms,
+    })
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn clamp_logical_size_to_work_area(
+    width: f64,
+    height: f64,
+    work_logical_w: f64,
+    work_logical_h: f64,
+) -> (f64, f64) {
+    let safe_w = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        STAGE_WINDOW_MIN_WIDTH
+    };
+    let safe_h = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        STAGE_WINDOW_MIN_HEIGHT
+    };
+    let max_w = if work_logical_w.is_finite() && work_logical_w > 0.0 {
+        work_logical_w.floor().max(STAGE_WINDOW_MIN_WIDTH)
+    } else {
+        16_384.0
+    };
+    let max_h = if work_logical_h.is_finite() && work_logical_h > 0.0 {
+        work_logical_h.floor().max(STAGE_WINDOW_MIN_HEIGHT)
+    } else {
+        16_384.0
+    };
+    (
+        safe_w.clamp(STAGE_WINDOW_MIN_WIDTH, max_w),
+        safe_h.clamp(STAGE_WINDOW_MIN_HEIGHT, max_h),
+    )
+}
+
+#[cfg(any(not(mobile), test))]
+impl StageWindowBoundsStore {
+    pub fn load_from_dir(data_dir: &Path) -> Self {
+        let path = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
+        let mut store = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default();
+        store.version = 1;
+        store.global_landscape = store
+            .global_landscape
+            .as_ref()
+            .and_then(sanitize_stage_window_bounds);
+        store.global_portrait = store
+            .global_portrait
+            .as_ref()
+            .and_then(sanitize_stage_window_bounds);
+        store.by_host = store
+            .by_host
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let trimmed = k.trim().to_owned();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                sanitize_stage_window_bounds(&v).map(|clean| (trimmed, clean))
+            })
+            .collect();
+        store.evict_lru_if_needed();
+        store
+    }
+
+    pub fn save_to_dir(&self, data_dir: &Path) {
+        if kuku_remote::portable::is_read_only_portable() {
+            return;
+        }
+        let _ = fs::create_dir_all(data_dir);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let target = data_dir.join(STAGE_WINDOW_BOUNDS_FILE);
+        let tmp = data_dir.join(format!("{STAGE_WINDOW_BOUNDS_FILE}.tmp"));
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+
+    fn evict_lru_if_needed(&mut self) {
+        while self.by_host.len() > STAGE_WINDOW_BOUNDS_MAX_HOSTS {
+            let oldest_key = self
+                .by_host
+                .iter()
+                .min_by(|(ka, va), (kb, vb)| {
+                    va.updated_at_ms
+                        .cmp(&vb.updated_at_ms)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.by_host.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        host_id: Option<&str>,
+        portrait: bool,
+        bounds: SavedStageWindowBounds,
+    ) -> bool {
+        let Some(clean) = sanitize_stage_window_bounds(&bounds) else {
+            return false;
+        };
+        let apply_to_slot = |slot: &mut Option<SavedStageWindowBounds>| {
+            if clean.maximized {
+                if let Some(prev) = slot.as_ref().and_then(sanitize_stage_window_bounds) {
+                    *slot = Some(SavedStageWindowBounds {
+                        maximized: true,
+                        updated_at_ms: clean.updated_at_ms,
+                        ..prev
+                    });
+                } else {
+                    *slot = Some(clean.clone());
+                }
+            } else {
+                *slot = Some(clean.clone());
+            }
+        };
+        if portrait {
+            apply_to_slot(&mut self.global_portrait);
+        } else {
+            apply_to_slot(&mut self.global_landscape);
+        }
+        if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if clean.maximized {
+                if let Some(prev) = self.by_host.get(hid).and_then(sanitize_stage_window_bounds) {
+                    self.by_host.insert(
+                        hid.to_owned(),
+                        SavedStageWindowBounds {
+                            maximized: true,
+                            updated_at_ms: clean.updated_at_ms,
+                            ..prev
+                        },
+                    );
+                } else {
+                    self.by_host.insert(hid.to_owned(), clean);
+                }
+            } else {
+                self.by_host.insert(hid.to_owned(), clean);
+            }
+            self.evict_lru_if_needed();
+        }
+        true
+    }
+
+    pub fn resolve(&self, host_id: Option<&str>, portrait: bool) -> Option<SavedStageWindowBounds> {
+        if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self.by_host.get(hid).and_then(sanitize_stage_window_bounds)
+        {
+            return Some(found);
+        }
+        let global = if portrait {
+            self.global_portrait.as_ref()
+        } else {
+            self.global_landscape.as_ref()
+        };
+        global.and_then(sanitize_stage_window_bounds)
+    }
+}
+
+#[cfg(not(mobile))]
+#[derive(Debug, Clone)]
+struct StageWindowRuntimeMeta {
+    host_id: String,
+    portrait: bool,
+    dirty_bounds: bool,
+}
+
+#[cfg(not(mobile))]
+#[derive(Default)]
+struct StageWindowBoundsManager {
+    loaded_dir: Option<PathBuf>,
+    store: StageWindowBoundsStore,
+    runtime: HashMap<String, StageWindowRuntimeMeta>,
+}
+
+#[cfg(not(mobile))]
+impl StageWindowBoundsManager {
+    fn ensure_loaded(&mut self, data_dir: &Path) {
+        if self.loaded_dir.as_deref() != Some(data_dir) {
+            self.store = StageWindowBoundsStore::load_from_dir(data_dir);
+            self.loaded_dir = Some(data_dir.to_path_buf());
+        }
+    }
+}
+
+#[cfg(not(mobile))]
+static STAGE_WINDOW_BOUNDS_MANAGER: std::sync::LazyLock<Mutex<StageWindowBoundsManager>> =
+    std::sync::LazyLock::new(|| Mutex::new(StageWindowBoundsManager::default()));
+
+#[cfg(not(mobile))]
+fn app_stage_bounds_data_dir(app: &AppHandle) -> PathBuf {
+    app.try_state::<RemoteAppState>()
+        .map(|st| st.data_dir.clone())
+        .unwrap_or_else(resolve_remote_data_dir)
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn resolve_stage_window_bounds(
+    app: &AppHandle,
+    host_id: Option<&str>,
+    portrait: bool,
+) -> Option<SavedStageWindowBounds> {
+    let data_dir = app_stage_bounds_data_dir(app);
+    let mut mgr = STAGE_WINDOW_BOUNDS_MANAGER.lock().ok()?;
+    mgr.ensure_loaded(&data_dir);
+    mgr.store.resolve(host_id, portrait)
+}
+
+#[cfg(not(mobile))]
+fn register_stage_window_runtime(label: &str, host_id: &str, portrait: bool) {
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    if let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() {
+        mgr.runtime.insert(
+            label.to_owned(),
+            StageWindowRuntimeMeta {
+                host_id: host_id.to_owned(),
+                portrait,
+                dirty_bounds: false,
+            },
+        );
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn update_stage_window_runtime_host(label: &str, host_id: &str) {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() || !is_stage_remote_window_label(label) {
+        return;
+    }
+    if let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock()
+        && let Some(meta) = mgr.runtime.get_mut(label)
+    {
+        meta.host_id = trimmed.to_owned();
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn capture_stage_window_bounds(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let label = win.label();
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if macos_is_borderless_fullscreen(win) {
+        return;
+    }
+    let Ok(inner) = win.inner_size() else {
+        return;
+    };
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let width = f64::from(inner.width) / scale;
+    let height = f64::from(inner.height) / scale;
+    let outer_pos = win.outer_position().ok();
+    let x = outer_pos.map(|p| p.x);
+    let y = outer_pos.map(|p| p.y);
+    let maximized = win.is_maximized().unwrap_or(false);
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let Some((host_id, portrait)) = mgr
+        .runtime
+        .get(label)
+        .map(|m| (m.host_id.clone(), m.portrait))
+    else {
+        return;
+    };
+    mgr.ensure_loaded(&data_dir);
+    let recorded = mgr.store.record(
+        Some(&host_id),
+        portrait,
+        SavedStageWindowBounds {
+            width,
+            height,
+            x,
+            y,
+            maximized,
+            updated_at_ms: kuku_remote::now_epoch_ms(),
+        },
+    );
+    if recorded && let Some(meta) = mgr.runtime.get_mut(label) {
+        meta.dirty_bounds = true;
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn flush_stage_window_bounds(app: &AppHandle, label: &str, remove_runtime: bool) {
+    if !is_stage_remote_window_label(label) {
+        return;
+    }
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let dirty = if remove_runtime {
+        mgr.runtime.remove(label).is_some_and(|m| m.dirty_bounds)
+    } else if let Some(meta) = mgr.runtime.get_mut(label) {
+        let was_dirty = meta.dirty_bounds;
+        meta.dirty_bounds = false;
+        was_dirty
+    } else {
+        false
+    };
+    if dirty {
+        mgr.ensure_loaded(&data_dir);
+        mgr.store.save_to_dir(&data_dir);
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn capture_and_flush_stage_window_bounds(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    remove_runtime: bool,
+) {
+    capture_stage_window_bounds(app, win);
+    flush_stage_window_bounds(app, win.label(), remove_runtime);
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn flush_all_dirty_stage_window_bounds(app: &AppHandle) {
+    let data_dir = app_stage_bounds_data_dir(app);
+    let Ok(mut mgr) = STAGE_WINDOW_BOUNDS_MANAGER.lock() else {
+        return;
+    };
+    let mut any_dirty = false;
+    for meta in mgr.runtime.values_mut() {
+        if meta.dirty_bounds {
+            meta.dirty_bounds = false;
+            any_dirty = true;
+        }
+    }
+    if any_dirty {
+        mgr.ensure_loaded(&data_dir);
+        mgr.store.save_to_dir(&data_dir);
+    }
+}
+
+#[cfg(not(mobile))]
+pub(crate) fn clamp_stage_window_size_to_monitors(
+    app: &AppHandle,
+    width: f64,
+    height: f64,
+    pos_hint: Option<(i32, i32)>,
+) -> (f64, f64) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let target_mon = if let Some((px, py)) = pos_hint {
+        let probe_x = px.saturating_add(160);
+        let probe_y = py.saturating_add(20);
+        monitors
+            .iter()
+            .find(|m| {
+                let pos = m.position();
+                let sz = m.size();
+                let left = pos.x;
+                let top = pos.y;
+                let right = left.saturating_add(sz.width as i32);
+                let bottom = top.saturating_add(sz.height as i32);
+                probe_x >= left && probe_x <= right && probe_y >= top && probe_y <= bottom
+            })
+            .or_else(|| monitors.first())
+            .cloned()
+    } else {
+        app.primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| monitors.into_iter().next())
+    };
+    if let Some(mon) = target_mon {
+        let work = mon.work_area();
+        let scale = mon.scale_factor().max(0.5);
+        let work_logical_w = f64::from(work.size.width) / scale;
+        let work_logical_h = f64::from(work.size.height) / scale;
+        return clamp_logical_size_to_work_area(width, height, work_logical_w, work_logical_h);
+    }
+    clamp_logical_size_to_work_area(width, height, f64::INFINITY, f64::INFINITY)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_macos_dock_visibility(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let hide_dock_when_in_tray = app_handle
+            .try_state::<RemoteAppState>()
+            .map(|st| kuku_remote_backend::ops::get_ui_preferences(&st).hide_dock_when_in_tray)
+            .unwrap_or_else(|| {
+                load_ui_preferences(&resolve_remote_data_dir()).hide_dock_when_in_tray
+            });
+        let has_tray = app_handle.tray_by_id(desktop_tray::MAIN_TRAY_ID).is_some();
+        let visible_normal_count = app_handle
+            .webview_windows()
+            .into_iter()
+            .filter(|(lbl, w)| {
+                lbl != desktop_tray::HOST_GUARD_WINDOW_LABEL && w.is_visible().unwrap_or(false)
+            })
+            .count();
+        let policy = if hide_dock_when_in_tray && has_tray && visible_normal_count == 0 {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        let _ = app_handle.set_activation_policy(policy);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_macos_regular_and_activate(app: &AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let _ = app_handle.show();
+        kuku_remote_backend::desktop_host::activate_app_foreground();
+    });
+}
+
 #[cfg(not(mobile))]
 pub(crate) fn clamp_window_position_to_monitors(
     app: &AppHandle,
@@ -819,6 +1322,7 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
 
 #[cfg(not(mobile))]
 pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<UntrackedWindowHost> {
+    flush_stage_window_bounds(app, label, true);
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return Vec::new();
     };
@@ -895,6 +1399,8 @@ pub(crate) async fn teardown_remote_virtual_displays(
 fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
     let tracked = untrack_remote_vm_window(app, label);
     if tracked.is_empty() {
+        #[cfg(target_os = "macos")]
+        sync_macos_dock_visibility(app);
         return;
     }
     let no_standalone_left = app
@@ -970,6 +1476,9 @@ fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
     }
     if no_standalone_left && !desktop_tray::is_quitting() {
         desktop_tray::show_main_window(app, None);
+    } else {
+        #[cfg(target_os = "macos")]
+        sync_macos_dock_visibility(app);
     }
 }
 
@@ -1028,6 +1537,8 @@ pub(crate) fn spawn_standalone_remote_window(
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
+                    #[cfg(target_os = "macos")]
+                    ensure_macos_regular_and_activate(app);
                     let _ = win.show();
                     let _ = win.unminimize();
                     let _ = win.set_focus();
@@ -1083,6 +1594,9 @@ pub(crate) fn spawn_standalone_remote_window(
             percent_encode(&launch.to_scheme_url())
         );
 
+        #[cfg(target_os = "macos")]
+        ensure_macos_regular_and_activate(app);
+
         let res = apply_windows_webview2_browser_args(
             WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
                 .title(title)
@@ -1135,6 +1649,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     height: u32,
     dedicated_slot: bool,
     initial_position: Option<(i32, i32)>,
+    explicit_size: Option<(f64, f64)>,
 ) -> Result<String, String> {
     let clean_host: String = host_id
         .chars()
@@ -1176,11 +1691,24 @@ pub(crate) fn build_and_register_vm_remote_window(
         );
     }
 
-    let is_landscape = width >= height;
-    let (w, h) = if is_landscape {
-        (1200.0, 713.0)
+    let portrait = height > width;
+    let (w, h, saved_pos, should_maximize) = if let Some((ew, eh)) = explicit_size {
+        let (cw, ch) = clamp_stage_window_size_to_monitors(app, ew, eh, initial_position);
+        (cw, ch, None, false)
+    } else if let Some(saved) = resolve_stage_window_bounds(app, Some(host_id), portrait) {
+        let saved_xy = saved.x.zip(saved.y);
+        let pos_hint = initial_position.or(saved_xy);
+        let (cw, ch) =
+            clamp_stage_window_size_to_monitors(app, saved.width, saved.height, pos_hint);
+        (cw, ch, saved_xy, saved.maximized)
     } else {
-        (432.0, 820.0)
+        let (def_w, def_h) = if portrait {
+            (432.0, 820.0)
+        } else {
+            (1200.0, 713.0)
+        };
+        let (cw, ch) = clamp_stage_window_size_to_monitors(app, def_w, def_h, initial_position);
+        (cw, ch, None, false)
     };
     let query = if dedicated_slot {
         format!(
@@ -1195,11 +1723,13 @@ pub(crate) fn build_and_register_vm_remote_window(
             percent_encode(target_id),
         )
     };
+    #[cfg(target_os = "macos")]
+    ensure_macos_regular_and_activate(app);
     let builder = apply_windows_webview2_browser_args(
         WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
             .title(resolved_title)
             .inner_size(w, h)
-            .min_inner_size(420.0, 360.0)
+            .min_inner_size(STAGE_WINDOW_MIN_WIDTH, STAGE_WINDOW_MIN_HEIGHT)
             .resizable(true),
     );
     #[cfg(target_os = "macos")]
@@ -1209,7 +1739,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     let res = builder
         .build()
         .map(|win| {
-            if let Some((px, py)) = initial_position {
+            if let Some((px, py)) = initial_position.or(saved_pos) {
                 let outer = win.outer_size().ok();
                 let win_w = outer.map_or(w as i32, |s| s.width as i32);
                 let win_h = outer.map_or(h as i32, |s| s.height as i32);
@@ -1220,8 +1750,13 @@ pub(crate) fn build_and_register_vm_remote_window(
             }
             attach_window_uipi_file_drop(&win);
             let _ = win.show();
-            let _ = win.unminimize();
+            if should_maximize {
+                let _ = win.maximize();
+            } else {
+                let _ = win.unminimize();
+            }
             let _ = win.set_focus();
+            register_stage_window_runtime(&label, host_id, portrait);
             label.clone()
         })
         .map_err(|e| e.to_string());
@@ -1252,6 +1787,8 @@ pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
     if let Some(lbl) = target_label
         && let Some(win) = app.get_webview_window(&lbl)
     {
+        #[cfg(target_os = "macos")]
+        ensure_macos_regular_and_activate(app);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -1346,11 +1883,14 @@ pub(crate) fn spawn_vm_remote_window(
                             None
                         };
                         drop(map);
+                        update_stage_window_runtime_host(&lbl, host_id);
                         st.record_window_stream(&lbl, host_id);
                         let _ = win.set_title(resolved_title);
                         if let Some(ref p) = payload {
                             let _ = win.emit("stage-window-tabs-updated", p);
                         }
+                        #[cfg(target_os = "macos")]
+                        ensure_macos_regular_and_activate(app);
                         let _ = win.show();
                         let _ = win.unminimize();
                         let _ = win.set_focus();
@@ -1388,11 +1928,14 @@ pub(crate) fn spawn_vm_remote_window(
                             None
                         };
                         drop(map);
+                        update_stage_window_runtime_host(&lbl, host_id);
                         st.record_window_stream(&lbl, host_id);
                         let _ = win.set_title(resolved_title);
                         if let Some(ref p) = payload {
                             let _ = win.emit("stage-window-tabs-updated", p);
                         }
+                        #[cfg(target_os = "macos")]
+                        ensure_macos_regular_and_activate(app);
                         let _ = win.show();
                         let _ = win.unminimize();
                         let _ = win.set_focus();
@@ -1413,6 +1956,8 @@ pub(crate) fn spawn_vm_remote_window(
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
+                    #[cfg(target_os = "macos")]
+                    ensure_macos_regular_and_activate(app);
                     let _ = win.set_title(resolved_title);
                     let _ = win.show();
                     let _ = win.unminimize();
@@ -1438,6 +1983,7 @@ pub(crate) fn spawn_vm_remote_window(
             height,
             dedicated_slot,
             initial_position,
+            None,
         )?;
         Ok(true)
     }
@@ -2249,6 +2795,13 @@ pub fn run() {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
                     }
                 }
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                    if is_stage_remote_window_label(window.label())
+                        && let Some(wv) = window.app_handle().get_webview_window(window.label())
+                    {
+                        capture_stage_window_bounds(window.app_handle(), &wv);
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::pointer_lock::restore_pointer_lock_unconditional();
@@ -2305,6 +2858,8 @@ pub fn run() {
                                     "main-window-visibility-changed",
                                     serde_json::json!({ "visible": false }),
                                 );
+                                #[cfg(target_os = "macos")]
+                                sync_macos_dock_visibility(app_handle);
                                 if has_active_stage_windows {
                                     focus_most_recent_stage_window(app_handle);
                                 }
@@ -2324,6 +2879,12 @@ pub fn run() {
                             return;
                         }
                         if is_standalone_remote_window_label(window.label()) {
+                            if is_stage_remote_window_label(window.label())
+                                && let Some(wv) =
+                                    window.app_handle().get_webview_window(window.label())
+                            {
+                                capture_stage_window_bounds(window.app_handle(), &wv);
+                            }
                             #[cfg(target_os = "macos")]
                             if let Some(wv) = window.app_handle().get_webview_window(window.label())
                                 && wv.is_fullscreen().unwrap_or(false) {
@@ -2561,6 +3122,17 @@ pub fn run() {
             let lan_only_boot = state.agent_backend.is_lan_only_mode();
             #[cfg(not(feature = "role-agent"))]
             let lan_only_boot = false;
+            let has_cloud_token = state.account.read().ok().is_some_and(|a| {
+                a.access_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+            });
+            let private_cloud_enabled = state
+                .standby_sh_config
+                .read()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
             if !lan_only_boot {
                 let boot_cloud_url = state
                     .account
@@ -2577,7 +3149,10 @@ pub fn run() {
                     commands::current_update_platform_slot(),
                 );
                 tauri::async_runtime::spawn(async move {
-                    let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+                    if !skip_official_network_profile_boot {
+                        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url)
+                            .await;
+                    }
                     #[cfg(target_os = "windows")]
                     if !kuku_remote::portable::is_portable_mode()
                         && crate::autostart::is_autostart_enabled()
@@ -2725,6 +3300,10 @@ pub fn run() {
                         ));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if hide_main_on_boot {
+                    sync_macos_dock_visibility(app.handle());
+                }
             }
             #[cfg(target_os = "ios")]
             {
@@ -2816,6 +3395,8 @@ pub fn run() {
                                     }
                                 }
                             }
+                            #[cfg(target_os = "macos")]
+                            ensure_macos_regular_and_activate(&watcher_app);
                             if boss_key::is_boss_hidden() {
                                 let app_for_main = watcher_app.clone();
                                 let _ = watcher_app.run_on_main_thread(move || {
@@ -2940,6 +3521,8 @@ pub fn run() {
             commands::smart_connect_mesh_node,
             commands::reset_remote_network_stack,
             commands::get_dynamic_network_profile,
+            commands::get_local_network_profile_override,
+            commands::set_local_network_profile_override,
             commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
             commands::remove_saved_bookmark,
@@ -3165,6 +3748,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Reopen { .. } => {
+                ensure_macos_regular_and_activate(app_handle);
                 if boss_key::is_boss_hidden() {
                     boss_key::exit_boss_mode(app_handle);
                 } else {
@@ -3181,6 +3765,10 @@ pub fn run() {
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
+            #[cfg(target_os = "macos")]
+            if !urls.is_empty() {
+                ensure_macos_regular_and_activate(app_handle);
+            }
             for url in urls {
                 let raw = url.as_str();
                 if raw.starts_with("kukuremote://sso-complete") {
@@ -3220,6 +3808,7 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            flush_all_dirty_stage_window_bounds(app_handle);
             desktop_tray::mark_quitting();
             desktop_host::shutdown_for_process_exit();
             crate::pointer_lock::restore_pointer_lock_unconditional();
@@ -3849,6 +4438,178 @@ mod tests {
         assert!(!wins.contains_key("remote-vm-2"));
         assert!(wins.contains_key("remote-vm-3-ded"), "dedicated window stays independent");
         assert!(wins.contains_key("remote-vm-4"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_window_bounds_resolution_priority_separates_host_and_orientation() {
+        let mut store = StageWindowBoundsStore::default();
+        assert_eq!(store.resolve(Some("host-a"), false), None);
+        assert_eq!(store.resolve(Some("host-a"), true), None);
+
+        assert!(store.record(
+            Some("host-a"),
+            false,
+            SavedStageWindowBounds {
+                width: 1440.0,
+                height: 860.0,
+                x: Some(120),
+                y: Some(80),
+                maximized: false,
+                updated_at_ms: 100,
+            },
+        ));
+        assert!(store.record(
+            Some("host-phone-1"),
+            true,
+            SavedStageWindowBounds {
+                width: 500.0,
+                height: 900.0,
+                x: Some(40),
+                y: Some(50),
+                maximized: false,
+                updated_at_ms: 200,
+            },
+        ));
+
+        // 1. Exact by_host match wins over global orientation fallback
+        let resolved_a = store
+            .resolve(Some("host-a"), false)
+            .expect("host-a bounds");
+        assert_eq!(resolved_a.width, 1440.0);
+        assert_eq!(resolved_a.height, 860.0);
+        assert_eq!(resolved_a.x, Some(120));
+        assert_eq!(resolved_a.y, Some(80));
+
+        // 2. Unseen landscape host falls back to global_landscape, not portrait
+        let resolved_unknown_land = store
+            .resolve(Some("host-new-pc"), false)
+            .expect("global landscape fallback");
+        assert_eq!(resolved_unknown_land.width, 1440.0);
+        assert_eq!(resolved_unknown_land.height, 860.0);
+
+        // 3. Unseen portrait host falls back to global_portrait, not landscape
+        let resolved_unknown_port = store
+            .resolve(Some("host-new-phone"), true)
+            .expect("global portrait fallback");
+        assert_eq!(resolved_unknown_port.width, 500.0);
+        assert_eq!(resolved_unknown_port.height, 900.0);
+
+        // 4. Empty host_id falls back to orientation slot
+        let resolved_none_port = store
+            .resolve(Some("   "), true)
+            .expect("blank host_id portrait fallback");
+        assert_eq!(resolved_none_port.width, 500.0);
+    }
+
+    #[test]
+    fn stage_window_bounds_enforces_lru_cap_min_size_work_area_and_json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-stage-bounds-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let mut store = StageWindowBoundsStore::default();
+
+        // Degenerate / zero / NaN values are rejected without mutating store
+        assert!(!store.record(
+            Some("bad-zero"),
+            false,
+            SavedStageWindowBounds {
+                width: 0.0,
+                height: 700.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 1,
+            },
+        ));
+        assert!(!store.record(
+            Some("bad-nan"),
+            false,
+            SavedStageWindowBounds {
+                width: f64::NAN,
+                height: 700.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 2,
+            },
+        ));
+        assert!(!store.record(
+            Some("bad-tiny"),
+            false,
+            SavedStageWindowBounds {
+                width: 32.0,
+                height: 24.0,
+                x: None,
+                y: None,
+                maximized: false,
+                updated_at_ms: 3,
+            },
+        ));
+        assert!(store.by_host.is_empty());
+
+        // Sub-minimum valid bounds clamp up to (420.0, 360.0)
+        assert!(store.record(
+            Some("clamp-min"),
+            false,
+            SavedStageWindowBounds {
+                width: 250.0,
+                height: 200.0,
+                x: Some(10),
+                y: Some(20),
+                maximized: false,
+                updated_at_ms: 5,
+            },
+        ));
+        let clamped_min = store.resolve(Some("clamp-min"), false).expect("min clamped");
+        assert_eq!(clamped_min.width, 420.0);
+        assert_eq!(clamped_min.height, 360.0);
+
+        // Insert 135 entries; LRU cap <= 128 evicts oldest updated_at_ms entries
+        for i in 1..=135u64 {
+            assert!(store.record(
+                Some(&format!("host-{i:03}")),
+                false,
+                SavedStageWindowBounds {
+                    width: 1280.0,
+                    height: 720.0,
+                    x: Some(i as i32),
+                    y: Some(20),
+                    maximized: false,
+                    updated_at_ms: 100 + i,
+                },
+            ));
+        }
+        assert_eq!(store.by_host.len(), 128);
+        assert!(!store.by_host.contains_key("clamp-min"));
+        for evicted in 1..=7 {
+            assert!(!store.by_host.contains_key(&format!("host-{evicted:03}")));
+        }
+        assert!(store.by_host.contains_key("host-008"));
+        assert!(store.by_host.contains_key("host-135"));
+
+        // Work area clamping keeps within monitor logical size and >= (420.0, 360.0)
+        assert_eq!(
+            clamp_logical_size_to_work_area(3000.0, 2000.0, 1440.0, 900.0),
+            (1440.0, 900.0)
+        );
+        assert_eq!(
+            clamp_logical_size_to_work_area(100.0, 100.0, 1440.0, 900.0),
+            (420.0, 360.0)
+        );
+
+        // Atomic JSON save + reload round-trip
+        store.save_to_dir(&dir);
+        let reloaded = StageWindowBoundsStore::load_from_dir(&dir);
+        assert_eq!(reloaded.version, 1);
+        assert_eq!(reloaded.by_host.len(), 128);
+        assert_eq!(
+            reloaded.resolve(Some("host-135"), false),
+            store.resolve(Some("host-135"), false)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

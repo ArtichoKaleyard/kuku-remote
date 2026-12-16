@@ -1237,16 +1237,25 @@ pub fn spawn_private_node_standby_worker(
                                 ext: kuku_proto::KrpExtBag::new(),
                             },
                         };
+                        const SELF_HOSTED_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+                        const SELF_HOSTED_SIGNAL_ACK_TIMEOUT: Duration = Duration::from_secs(35);
+
                         if let Ok(json) = serde_json::to_string(&reg_env)
-                            && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
-                                .await
-                                .is_ok()
+                            && matches!(
+                                tokio::time::timeout(
+                                    SELF_HOSTED_WS_WRITE_TIMEOUT,
+                                    write_ws_frame(&mut writer, 0x1, json.as_bytes(), true),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
                         {
                             let mut rx_frag: Option<(u8, Vec<u8>)> = None;
                             let mut chunk = [0u8; 4096];
                             let mut hb_iv = tokio::time::interval(Duration::from_secs(12));
                             hb_iv.tick().await;
                             let mut hb_ticks: u32 = 0;
+                            let mut last_ack_at = Instant::now();
                             let mut punch_offer_window: std::collections::VecDeque<Instant> =
                                 std::collections::VecDeque::with_capacity(8);
 
@@ -1257,8 +1266,16 @@ pub fn spawn_private_node_standby_worker(
                                     match ws_frame {
                                         WsFrame::Close(_) => break 'ws_loop,
                                         WsFrame::Ping(p) => {
-                                            let _ =
-                                                write_ws_frame(&mut writer, 0xA, &p, true).await;
+                                            if !matches!(
+                                                tokio::time::timeout(
+                                                    SELF_HOSTED_WS_WRITE_TIMEOUT,
+                                                    write_ws_frame(&mut writer, 0xA, &p, true),
+                                                )
+                                                .await,
+                                                Ok(Ok(()))
+                                            ) {
+                                                break 'ws_loop;
+                                            }
                                         }
                                         WsFrame::Text(txt) => {
                                             let Ok(env) = serde_json::from_str::<
@@ -1275,11 +1292,35 @@ pub fn spawn_private_node_standby_worker(
                                                     observed_ip,
                                                     ..
                                                 } => {
+                                                    last_ack_at = Instant::now();
                                                     signal_online_ws.store(
                                                         true,
                                                         std::sync::atomic::Ordering::SeqCst,
                                                     );
                                                     record_self_hosted_observed_ip(&observed_ip);
+                                                }
+                                                SelfHostedSignalEnvelope::Error {
+                                                    code,
+                                                    message,
+                                                } => {
+                                                    tracing::warn!(
+                                                        code = %code,
+                                                        message = %message,
+                                                        "self-hosted signal server error"
+                                                    );
+                                                    if matches!(
+                                                        code.as_str(),
+                                                        "peer_not_registered"
+                                                            | "peer_re_register_failed"
+                                                            | "invalid_registration"
+                                                    ) {
+                                                        signal_online_ws.store(
+                                                            false,
+                                                            std::sync::atomic::Ordering::SeqCst,
+                                                        );
+                                                        backoff_ms = 200;
+                                                        break 'ws_loop;
+                                                    }
                                                 }
                                                 SelfHostedSignalEnvelope::PunchHoleOffer {
                                                     session_id,
@@ -1397,14 +1438,19 @@ pub fn spawn_private_node_standby_worker(
                                                         };
                                                     if let Ok(rjson) =
                                                         serde_json::to_string(&ready)
-                                                        && write_ws_frame(
-                                                            &mut writer,
-                                                            0x1,
-                                                            rjson.as_bytes(),
-                                                            true,
+                                                        && !matches!(
+                                                            tokio::time::timeout(
+                                                                SELF_HOSTED_WS_WRITE_TIMEOUT,
+                                                                write_ws_frame(
+                                                                    &mut writer,
+                                                                    0x1,
+                                                                    rjson.as_bytes(),
+                                                                    true,
+                                                                ),
+                                                            )
+                                                            .await,
+                                                            Ok(Ok(()))
                                                         )
-                                                        .await
-                                                        .is_err()
                                                     {
                                                         break 'ws_loop;
                                                     }
@@ -1430,7 +1476,11 @@ pub fn spawn_private_node_standby_worker(
                                     biased;
                                     _ = shut_rx_sig.changed() => {
                                         if *shut_rx_sig.borrow() {
-                                            let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                write_ws_frame(&mut writer, 0x8, &[], true),
+                                            )
+                                            .await;
                                             signal_online_ws.store(false, std::sync::atomic::Ordering::SeqCst);
                                             return;
                                         }
@@ -1472,6 +1522,19 @@ pub fn spawn_private_node_standby_worker(
                                         }
                                     }
                                     _ = hb_iv.tick() => {
+                                        if last_ack_at.elapsed() >= SELF_HOSTED_SIGNAL_ACK_TIMEOUT {
+                                            signal_online_ws.store(
+                                                false,
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(120),
+                                                write_ws_frame(&mut writer, 0x8, &[], true),
+                                            )
+                                            .await;
+                                            backoff_ms = 200;
+                                            break 'ws_loop;
+                                        }
                                         hb_ticks = hb_ticks.wrapping_add(1);
                                         let latest_lan = if meta_sig.krp_port > 0 {
                                             crate::discovery::detect_local_lan_ips(meta_sig.krp_port)
@@ -1496,9 +1559,36 @@ pub fn spawn_private_node_standby_worker(
                                         let Ok(hjson) = serde_json::to_string(&hb) else {
                                             continue;
                                         };
-                                        if write_ws_frame(&mut writer, 0x1, hjson.as_bytes(), true).await.is_err() {
+                                        if !matches!(
+                                            tokio::time::timeout(
+                                                SELF_HOSTED_WS_WRITE_TIMEOUT,
+                                                write_ws_frame(
+                                                    &mut writer,
+                                                    0x1,
+                                                    hjson.as_bytes(),
+                                                    true,
+                                                ),
+                                            )
+                                            .await,
+                                            Ok(Ok(()))
+                                        ) {
                                             break 'ws_loop;
                                         }
+                                    }
+                                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                                        last_ack_at + SELF_HOSTED_SIGNAL_ACK_TIMEOUT,
+                                    )) => {
+                                        signal_online_ws.store(
+                                            false,
+                                            std::sync::atomic::Ordering::SeqCst,
+                                        );
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(120),
+                                            write_ws_frame(&mut writer, 0x8, &[], true),
+                                        )
+                                        .await;
+                                        backoff_ms = 200;
+                                        break 'ws_loop;
                                     }
                                 }
                             }
@@ -1524,7 +1614,6 @@ pub fn spawn_private_node_standby_worker(
     // 3. Fallback zero-account HTTP presence announce to `/v1/self-hosted/announce` (active only
     //    while `/v1/self-hosted/signal` WS is connecting or against older `kuku-relay` servers).
     crate::spawn_detached("kuku-self-hosted-announce", async move {
-        let client = build_cloud_http_client(Duration::from_secs(6));
         let mut iv = tokio::time::interval(Duration::from_secs(12));
         loop {
             tokio::select! {
@@ -1565,11 +1654,17 @@ pub fn spawn_private_node_standby_worker(
                         Some(ref k) => format!("{http_base}/v1/self-hosted/announce?token={}", percent_encode(k)),
                         None => format!("{http_base}/v1/self-hosted/announce"),
                     };
-                    let mut req = client.post(announce_url).timeout(Duration::from_secs(6)).json(&body);
-                    if let Some(ref k) = clean_key {
-                        req = req.header("x-kuku-relay-key", k);
-                    }
-                    if let Ok(resp) = req.send().await
+                    if let Ok(resp) = send_private_node_resilient(|client| {
+                        let mut req = client
+                            .post(&announce_url)
+                            .timeout(Duration::from_secs(6))
+                            .json(&body);
+                        if let Some(ref k) = clean_key {
+                            req = req.header("x-kuku-relay-key", k);
+                        }
+                        req
+                    })
+                    .await
                         && let Ok(val) = resp.json::<serde_json::Value>().await
                         && let Some(obs) = val.get("observed_ip").and_then(|v| v.as_str())
                     {
@@ -1715,14 +1810,15 @@ async fn request_self_hosted_punch_hole_with_nat_hint(
     } else {
         Duration::from_millis(820)
     };
-    let resp = build_cloud_http_client(timeout_dur)
-        .post(url)
-        .timeout(timeout_dur)
-        .header("x-kuku-relay-key", &clean_key)
-        .json(&req_body)
-        .send()
-        .await
-        .map_err(|e| format!("self-hosted punch failed: {e}"))?;
+    let resp = send_private_node_resilient(|client| {
+        client
+            .post(&url)
+            .timeout(timeout_dur)
+            .header("x-kuku-relay-key", &clean_key)
+            .json(&req_body)
+    })
+    .await
+    .map_err(|e| format!("self-hosted punch failed: {e}"))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("自建私有节点密钥错误（Access Key 不匹配）".into());
     }
@@ -2783,19 +2879,6 @@ fn direct_http_client() -> reqwest::Client {
     lock.read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| make_fresh_direct_http_client())
-}
-
-fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
-    let proxy_mode = crate::system_proxy::current_user_proxy_settings().mode;
-    if proxy_mode == crate::system_proxy::NetworkProxyMode::Direct {
-        return direct_http_client();
-    }
-    let is_custom_proxy = proxy_mode == crate::system_proxy::NetworkProxyMode::Custom;
-    if !is_custom_proxy && PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
-        direct_http_client()
-    } else {
-        shared_http_client()
-    }
 }
 
 fn make_ota_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
@@ -14311,5 +14394,239 @@ mod tests {
             "wake must establish a fresh signal WebSocket"
         );
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn self_hosted_signal_reconnects_on_peer_not_registered_and_punch_uses_resilient_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = signal_mesh_test_lock().lock().await;
+        let secret = "kuku_resilient_sh_test_key";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let punch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ws_accepts_srv = Arc::clone(&ws_accepts);
+        let punch_hits_srv = Arc::clone(&punch_hits);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ws_accepts_conn = Arc::clone(&ws_accepts_srv);
+                let punch_hits_conn = Arc::clone(&punch_hits_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /v1/self-hosted/punch") {
+                        punch_hits_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "punched": false,
+                            "observed_ip": "127.0.0.1",
+                            "peer": null,
+                            "host_addrs": ["127.0.0.1:17590"],
+                            "ext": {}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let key = req_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+                        })
+                        .unwrap_or("");
+                    if !first_line.contains("/v1/self-hosted/signal") || key.is_empty() {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let accept = crate::ws::compute_ws_accept_key(key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let conn_num =
+                        ws_accepts_conn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut frag = None;
+                    loop {
+                        while let Ok(Some(frame)) =
+                            crate::ws::try_pop_ws_frame_stateful(&mut buf, &mut frag)
+                        {
+                            if let crate::ws::WsFrame::Text(txt) = frame
+                                && let Ok(SelfHostedSignalEnvelope::RegisterHost { .. }) =
+                                    serde_json::from_str::<SelfHostedSignalEnvelope>(&txt)
+                            {
+                                let reply = if conn_num == 1 {
+                                    // Simulate eviction / unregistered error on first WS -> client must reconnect!
+                                    SelfHostedSignalEnvelope::Error {
+                                        code: "peer_not_registered".into(),
+                                        message: "evicted".into(),
+                                    }
+                                } else {
+                                    SelfHostedSignalEnvelope::Registered {
+                                        peer_code: "123456789".into(),
+                                        observed_ip: "127.0.0.1".into(),
+                                        server_time_ms: 1,
+                                    }
+                                };
+                                let json = serde_json::to_string(&reply).unwrap();
+                                let _ = crate::ws::write_ws_frame(
+                                    &mut stream,
+                                    0x1,
+                                    json.as_bytes(),
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                });
+            }
+        });
+
+        struct DummyShHost;
+        impl crate::server::RemoteHostBackend for DummyShHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("sh-recon-1".into(), "SH Host".into(), "linux".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _pin: Option<&str>) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> std::path::PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<kuku_proto::RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("sh-recon-2".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _target_id: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(
+                &self,
+                _target_id: &str,
+                _pkt: kuku_proto::KrpInputPacket,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let ws_url = format!("ws://127.0.0.1:{port}");
+        register_trusted_self_hosted_ws_urls([ws_url.as_str()]);
+        let shut_tx = spawn_private_node_standby_worker(
+            StandbySelfHostedConfig {
+                ws_url: ws_url.clone(),
+                room_id: "sh-recon-room".into(),
+                access_token: Some(secret.into()),
+            },
+            PrivateNodeAnnounceMeta::default(),
+            Arc::new(DummyShHost),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while ws_accepts.load(std::sync::atomic::Ordering::SeqCst) < 2 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            ws_accepts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "peer_not_registered error must trigger automatic signal WS reconnect"
+        );
+
+        let sh_node = SelfHostedRelayNode {
+            id: "sh-node-test".into(),
+            name: "Test Node".into(),
+            ws_url,
+            access_token: Some(secret.into()),
+            server_pubkey_hex: None,
+            connection_mode: Some("auto".into()),
+            link_mode: None,
+            updated_at_ms: 0,
+        };
+        let punch = request_self_hosted_punch_hole_with_nat_hint(
+            &sh_node,
+            "ctrl-1",
+            "sh-recon-1",
+            vec![],
+            false,
+            0,
+            crate::udp_fast::PeerNatHint::default(),
+        )
+        .await
+        .expect("punch through send_private_node_resilient must succeed");
+        assert!(punch.ok);
+        assert_eq!(punch_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let _ = shut_tx.send(true);
+        srv.abort();
     }
 }

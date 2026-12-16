@@ -1595,6 +1595,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         }
     }
     let _ = fs::remove_file(&uac_ep_path);
+    let _ = fs::remove_file(handoff.join(PRIVACY_BRIDGE_ENDPOINT_FILE));
     let _ = fs::remove_file(handoff.join("prelogin_listening.flag"));
     let _ = fs::remove_file(handoff.join("power_suspended.flag"));
     let _ = fs::remove_file(&yield_flag);
@@ -1957,6 +1958,7 @@ pub fn run_windows_uac_helper() {
     if resolved_sid == 0 || resolved_sid == 0xFFFF_FFFF {
         return;
     }
+    spawn_privacy_bridge_server(resolved_sid);
 
     let mut active_worker: Option<(HANDLE, u32, String)> = None;
     let mut worker_used_on_secure_desk = false;
@@ -1964,6 +1966,7 @@ pub fn run_windows_uac_helper() {
     let mut idle_no_session_ticks: u32 = 0;
 
     loop {
+        reconcile_privacy_bridge_owner_liveness();
         if let Some((h, _pid, _)) = active_worker.as_ref() {
             let alive = unsafe { WaitForSingleObject(*h, 0) == WAIT_TIMEOUT };
             if !alive {
@@ -1997,7 +2000,12 @@ pub fn run_windows_uac_helper() {
                 worker_used_on_secure_desk = false;
                 default_return_ticks = 0;
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let sleep_ms = if ACTIVE_PRIVACY_OWNER_PID.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                120
+            } else {
+                500
+            };
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             continue;
         }
         idle_no_session_ticks = 0;
@@ -2572,6 +2580,253 @@ pub fn uac_bridge_provision_vdd(
     } else {
         Some(Err(String::from_utf8_lossy(&msg).into_owned()))
     }
+}
+
+#[cfg(target_os = "windows")]
+const PRIVACY_BRIDGE_ENDPOINT_FILE: &str = "privacy_bridge_endpoint.json";
+#[cfg(target_os = "windows")]
+const PRIVACY_OP_SET: u8 = 0x01;
+#[cfg(target_os = "windows")]
+const PRIVACY_OP_QUERY: u8 = 0x02;
+#[cfg(target_os = "windows")]
+static ACTIVE_PRIVACY_OWNER_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PrivacyBridgeEndpoint {
+    port: u16,
+    token_hex: String,
+    pid: u32,
+    session_id: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn privacy_bridge_endpoint_path() -> PathBuf {
+    PathBuf::from(HANDOFF_DIR).join(PRIVACY_BRIDGE_ENDPOINT_FILE)
+}
+
+#[cfg(target_os = "windows")]
+fn read_privacy_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
+    let raw = fs::read_to_string(privacy_bridge_endpoint_path()).ok()?;
+    let ep: PrivacyBridgeEndpoint = serde_json::from_str(&raw).ok()?;
+    if ep.port == 0 || !is_pid_alive_win32(ep.pid) {
+        return None;
+    }
+    let tok_vec = kuku_proto::hex_decode_vec(&ep.token_hex).ok()?;
+    let tok: [u8; 32] = tok_vec.try_into().ok()?;
+    Some((ep.port, tok, ep.session_id))
+}
+
+#[cfg(target_os = "windows")]
+fn reconcile_privacy_bridge_owner_liveness() {
+    let owner_pid = ACTIVE_PRIVACY_OWNER_PID.load(std::sync::atomic::Ordering::Acquire);
+    if owner_pid == 0 {
+        return;
+    }
+    if !is_pid_alive_win32(owner_pid) {
+        ACTIVE_PRIVACY_OWNER_PID.store(0, std::sync::atomic::Ordering::Release);
+        let _ = crate::desktop_host::platform::set_privacy_blackout_local_sync(false);
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.privacy",
+            &format!("UIAccess privacy blackout auto-cleared after host pid={owner_pid} exited"),
+        );
+    } else if !crate::desktop_host::platform::is_privacy_blackout_local_active() {
+        ACTIVE_PRIVACY_OWNER_PID.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_privacy_bridge_server(console_sid: u32) {
+    use rand::RngCore;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
+    let mut secret = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret);
+
+    let ep = PrivacyBridgeEndpoint {
+        port: local_addr.port(),
+        token_hex: kuku_proto::hex_encode(&secret),
+        pid: std::process::id(),
+        session_id: console_sid,
+    };
+    let ep_path = privacy_bridge_endpoint_path();
+    if let Some(parent) = ep_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_path = ep_path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&ep) {
+        if fs::write(&tmp_path, &bytes).is_ok() {
+            if fs::rename(&tmp_path, &ep_path).is_err() {
+                let _ = fs::write(&ep_path, &bytes);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::write(&ep_path, &bytes);
+        }
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("kuku-privacy-ipc".into())
+        .spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(400)));
+
+                let mut peer_tok = [0u8; 32];
+                if stream.read_exact(&mut peer_tok).is_err() {
+                    continue;
+                }
+                let diff = peer_tok
+                    .iter()
+                    .zip(secret.iter())
+                    .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
+                if diff != 0 {
+                    continue;
+                }
+
+                let mut hdr = [0u8; 5];
+                if stream.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let op = hdr[0];
+                let plen = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                if plen > 256 {
+                    continue;
+                }
+                let mut payload = vec![0u8; plen];
+                if plen > 0 && stream.read_exact(&mut payload).is_err() {
+                    continue;
+                }
+
+                match op {
+                    PRIVACY_OP_SET => {
+                        if payload.len() < 5 {
+                            let _ = stream.write_all(&[0x00, 0, 0, 0, 0]);
+                            continue;
+                        }
+                        let enabled = payload[0] != 0;
+                        let owner_pid = u32::from_le_bytes([
+                            payload[1], payload[2], payload[3], payload[4],
+                        ]);
+                        let mut owner_sid: u32 = 0;
+                        let same_session = owner_pid != 0
+                            && unsafe { ProcessIdToSessionId(owner_pid, &mut owner_sid) != 0 }
+                            && owner_sid == console_sid
+                            && is_pid_alive_win32(owner_pid);
+
+                        let res = if enabled && !same_session {
+                            Err("privacy blackout caller session mismatch or dead pid".to_owned())
+                        } else if enabled {
+                            ACTIVE_PRIVACY_OWNER_PID.store(owner_pid, Ordering::Release);
+                            let out =
+                                crate::desktop_host::platform::set_privacy_blackout_local_sync(
+                                    true,
+                                );
+                            if out.is_err() {
+                                ACTIVE_PRIVACY_OWNER_PID.store(0, Ordering::Release);
+                            }
+                            out
+                        } else {
+                            ACTIVE_PRIVACY_OWNER_PID.store(0, Ordering::Release);
+                            crate::desktop_host::platform::set_privacy_blackout_local_sync(false)
+                        };
+                        let (tag, msg) = match res {
+                            Ok(()) => (0x01u8, String::new()),
+                            Err(e) => (0x00u8, e),
+                        };
+                        let mb = msg.as_bytes();
+                        let mut rhdr = [0u8; 5];
+                        rhdr[0] = tag;
+                        rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
+                        let _ = stream.write_all(&rhdr);
+                        if !mb.is_empty() {
+                            let _ = stream.write_all(mb);
+                        }
+                    }
+                    PRIVACY_OP_QUERY => {
+                        let active =
+                            crate::desktop_host::platform::is_privacy_blackout_local_active();
+                        let _ = stream.write_all(&[u8::from(active)]);
+                    }
+                    _ => {}
+                }
+            }
+        });
+}
+
+#[cfg(target_os = "windows")]
+pub fn try_set_privacy_blackout_via_uac_helper(enabled: bool) -> Option<Result<bool, String>> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let (port, token, _) = read_privacy_bridge_endpoint()?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(850)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(120)));
+
+    let mut payload = [0u8; 5];
+    payload[0] = u8::from(enabled);
+    payload[1..5].copy_from_slice(&std::process::id().to_le_bytes());
+
+    let mut req_hdr = [0u8; 5];
+    req_hdr[0] = PRIVACY_OP_SET;
+    req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    stream.write_all(&token).ok()?;
+    stream.write_all(&req_hdr).ok()?;
+    stream.write_all(&payload).ok()?;
+
+    let mut rhdr = [0u8; 5];
+    stream.read_exact(&mut rhdr).ok()?;
+    let mlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
+    if mlen > 4096 {
+        return None;
+    }
+    let mut msg = vec![0u8; mlen];
+    if mlen > 0 {
+        stream.read_exact(&mut msg).ok()?;
+    }
+    if rhdr[0] == 0x01 {
+        Some(Ok(true))
+    } else {
+        Some(Err(String::from_utf8_lossy(&msg).into_owned()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_uac_privacy_blackout_active() -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let (port, token, _) = read_privacy_bridge_endpoint()?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
+
+    let req_hdr = [PRIVACY_OP_QUERY, 0, 0, 0, 0];
+    stream.write_all(&token).ok()?;
+    stream.write_all(&req_hdr).ok()?;
+
+    let mut reply = [0u8; 1];
+    stream.read_exact(&mut reply).ok()?;
+    Some(reply[0] != 0)
 }
 
 #[cfg(test)]

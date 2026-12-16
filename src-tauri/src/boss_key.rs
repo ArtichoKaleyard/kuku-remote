@@ -1041,7 +1041,7 @@ mod platform_imp {
 
         #[cfg(target_os = "macos")]
         {
-            let _ = app.show();
+            crate::ensure_macos_regular_and_activate(app);
         }
 
         let mut restored_any = false;

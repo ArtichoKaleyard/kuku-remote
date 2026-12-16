@@ -3211,6 +3211,20 @@ pub(crate) fn plan_win_mft_frame_encode(
     (even_w, even_h, sw_ready_for_hw_retry, need_reinit)
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_reinit_win_mft_for_fps(
+    is_sw_cpu_mft: bool,
+    configured_fps: u32,
+    new_runtime_fps: u32,
+    reinit_attempted_high_fps: bool,
+) -> bool {
+    !is_sw_cpu_mft
+        && !reinit_attempted_high_fps
+        && new_runtime_fps > 60
+        && configured_fps <= 60
+}
+
 #[cfg(target_os = "windows")]
 mod win_mf {
     use std::mem::ManuallyDrop;
@@ -3389,6 +3403,9 @@ mod win_mf {
         cpu_720p_cap: bool,
         initialized_original_sw: bool,
         pending_sw_original_reinit: bool,
+        configured_fps: u32,
+        pending_high_fps_reinit: bool,
+        reinit_attempted_high_fps: bool,
         is_shut_down: bool,
         provides_output_samples: bool,
         input_ring: Vec<(IMFSample, IMFMediaBuffer)>,
@@ -4058,11 +4075,11 @@ mod win_mf {
                 // Try hardware/sync MFT candidates in display-attached + modern-capability order
                 // before falling back to `CLSID_CMS_H264_ENCODER_MFT` (`<=1080p`, with `720p` safety fallback).
                 // If an older secondary hardware MFT (e.g. GCN 1.0 `Radeon 520` VCE 1.0 capped at Level 4.1
-                // `1080p@30fps`) downgrades `accepted_fps` below the requested `60fps` while another GPU MFT
+                // `1080p@30fps`) downgrades `accepted_fps` below the requested high FPS while another GPU MFT
                 // (e.g. `Intel UHD Graphics 630` QuickSync) is available, keep probing for a full-FPS GPU MFT!
                 let mut selected: Option<SelectedMftInstance> = None;
                 let mut fallback_capped_hw: Option<SelectedMftInstance> = None;
-                let desired_hw_fps = hw_nominal_mft_fps.min(60);
+                let desired_hw_fps = hw_nominal_mft_fps.min(144);
 
                 if prefer_hw_mft {
                     match Self::enum_hw_or_sync_h264_mfts() {
@@ -4548,6 +4565,11 @@ mod win_mf {
                     cpu_720p_cap,
                     initialized_original_sw: is_sw_cpu_mft && allow_original_sw,
                     pending_sw_original_reinit: false,
+                    configured_fps: accepted_fps,
+                    pending_high_fps_reinit: false,
+                    reinit_attempted_high_fps: !is_sw_cpu_mft
+                        && hw_runtime_fps > 60
+                        && accepted_fps <= 60,
                     is_shut_down: false,
                     provides_output_samples,
                     input_ring,
@@ -4972,6 +4994,15 @@ mod win_mf {
                 fps,
                 self.bitrate_bps,
             );
+            if super::should_reinit_win_mft_for_fps(
+                self.is_sw_cpu_mft,
+                self.configured_fps,
+                runtime_fps,
+                self.reinit_attempted_high_fps,
+            ) {
+                self.pending_high_fps_reinit = true;
+                self.reinit_attempted_high_fps = true;
+            }
             self.fps = runtime_fps;
         }
 
@@ -5684,7 +5715,7 @@ mod win_mf {
                     self.is_sw_cpu_mft,
                     self.cpu_720p_cap,
                     allow_native_2k,
-                    self.pending_sw_original_reinit,
+                    self.pending_sw_original_reinit || self.pending_high_fps_reinit,
                     self.hw_cooldown_fallback,
                     prefer_hw_now,
                     self.frame_index,
@@ -6137,13 +6168,187 @@ impl LinuxFfmpegCodec {
         matches!(self, Self::HevcNvenc(_) | Self::HevcVaapi | Self::HevcQsv)
     }
 
-    #[cfg(target_os = "linux")]
     const fn is_hardware_accelerated(self) -> bool {
         !matches!(self, Self::Libx264)
     }
 
     const fn output_format(self) -> &'static str {
         if self.is_hevc() { "hevc" } else { "h264" }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_H264_CODEC_ORDER: [LinuxFfmpegCodec; 6] = [
+    LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+    LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::LegacyLlhp),
+    LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::Minimal),
+    LinuxFfmpegCodec::H264Vaapi,
+    LinuxFfmpegCodec::H264Qsv,
+    LinuxFfmpegCodec::Libx264,
+];
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_HEVC_CODEC_ORDER: [LinuxFfmpegCodec; 5] = [
+    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::ModernUll),
+    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::LegacyLlhp),
+    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::Minimal),
+    LinuxFfmpegCodec::HevcVaapi,
+    LinuxFfmpegCodec::HevcQsv,
+];
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_CODEC_DEMOTION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+struct DemotedLinuxCodecEntry {
+    codec: LinuxFfmpegCodec,
+    demoted_at: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CODEC_DEMOTIONS: std::sync::OnceLock<std::sync::Mutex<Vec<DemotedLinuxCodecEntry>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "linux", test))]
+fn prune_expired_linux_demotions(
+    entries: &mut Vec<DemotedLinuxCodecEntry>,
+    now: std::time::Instant,
+) {
+    entries.retain(|entry| {
+        now.saturating_duration_since(entry.demoted_at) < LINUX_CODEC_DEMOTION_COOLDOWN
+    });
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_linux_codec_demotion(
+    entries: &mut Vec<DemotedLinuxCodecEntry>,
+    codec: LinuxFfmpegCodec,
+    now: std::time::Instant,
+) -> bool {
+    if !codec.is_hardware_accelerated() {
+        return false;
+    }
+    prune_expired_linux_demotions(entries, now);
+    if let Some(existing) = entries.iter_mut().find(|e| e.codec == codec) {
+        existing.demoted_at = now;
+    } else {
+        entries.push(DemotedLinuxCodecEntry {
+            codec,
+            demoted_at: now,
+        });
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_codec_demoted_at(
+    entries: &mut Vec<DemotedLinuxCodecEntry>,
+    codec: LinuxFfmpegCodec,
+    now: std::time::Instant,
+) -> bool {
+    if !codec.is_hardware_accelerated() {
+        return false;
+    }
+    prune_expired_linux_demotions(entries, now);
+    entries.iter().any(|e| e.codec == codec)
+}
+
+#[cfg(target_os = "linux")]
+fn demote_linux_ffmpeg_codec(codec: LinuxFfmpegCodec, reason: &str) {
+    if !codec.is_hardware_accelerated() {
+        return;
+    }
+    let lock = LINUX_CODEC_DEMOTIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = lock.lock() {
+        record_linux_codec_demotion(&mut guard, codec, std::time::Instant::now());
+    }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Warn,
+        "video.encoder",
+        &format!(
+            "Linux ffmpeg hardware codec {codec:?} demoted for {}s: {reason}",
+            LINUX_CODEC_DEMOTION_COOLDOWN.as_secs()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_ffmpeg_codec_demoted(codec: LinuxFfmpegCodec) -> bool {
+    if !codec.is_hardware_accelerated() {
+        return false;
+    }
+    let lock = LINUX_CODEC_DEMOTIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    lock.lock()
+        .map(|mut guard| {
+            is_linux_codec_demoted_at(&mut guard, codec, std::time::Instant::now())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxChildAction {
+    Keep,
+    Restart { clear_queue: bool },
+    FailEofBeforeOutput,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn decide_linux_child_action(
+    dst_w: u32,
+    dst_h: u32,
+    cur_w: u32,
+    cur_h: u32,
+    force_keyframe: bool,
+    emitted_from_child: u64,
+    bitrate_changed_significantly: bool,
+    has_stdin: bool,
+    child_eof: bool,
+) -> LinuxChildAction {
+    if child_eof && emitted_from_child == 0 {
+        return LinuxChildAction::FailEofBeforeOutput;
+    }
+    if dst_w != cur_w || dst_h != cur_h || !has_stdin || child_eof {
+        return LinuxChildAction::Restart {
+            clear_queue: force_keyframe || dst_w != cur_w || dst_h != cur_h,
+        };
+    }
+    if emitted_from_child > 0 && (force_keyframe || bitrate_changed_significantly) {
+        return LinuxChildAction::Restart {
+            clear_queue: force_keyframe,
+        };
+    }
+    LinuxChildAction::Keep
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_submit_wait_budget(
+    emitted_from_child: u64,
+    frames_sent: u64,
+    expect_idr: bool,
+) -> std::time::Duration {
+    if emitted_from_child == 0 && frames_sent == 1 {
+        std::time::Duration::from_millis(400)
+    } else if expect_idr {
+        std::time::Duration::from_millis(120)
+    } else {
+        std::time::Duration::from_millis(15)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_no_output_failure_reason(
+    no_output_elapsed: std::time::Duration,
+    persistent_empty_streak: u32,
+) -> Option<&'static str> {
+    if no_output_elapsed >= std::time::Duration::from_millis(3500) {
+        Some("zero output for >= 3.5s")
+    } else if persistent_empty_streak >= 24 {
+        Some("24 consecutive empty polls")
+    } else {
+        None
     }
 }
 
@@ -6723,7 +6928,7 @@ fn parse_annex_b_aus(raw: &[u8], is_hevc: bool) -> Vec<(Vec<u8>, bool)> {
 
 #[cfg(target_os = "linux")]
 mod linux_hw {
-    use super::{LinuxFfmpegCodec, LinuxNvencProfile};
+    use super::LinuxFfmpegCodec;
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -6737,12 +6942,6 @@ mod linux_hw {
     const PROBE_HEIGHT: u32 = 144;
     const PROBE_STDERR_CAP: usize = 512;
     const BITRATE_REINIT_DEBOUNCE: Duration = Duration::from_secs(1);
-
-    struct LinuxEncoderProbeResult {
-        h264_codec: Option<LinuxFfmpegCodec>,
-        hevc_codec: Option<LinuxFfmpegCodec>,
-        vaapi_render_node: Option<String>,
-    }
 
     fn probe_single_codec(
         codec: LinuxFfmpegCodec,
@@ -6878,88 +7077,119 @@ mod linux_hw {
         Ok((false, None))
     }
 
-    fn probe_linux_ffmpeg_encoders() -> &'static LinuxEncoderProbeResult {
-        static PROBE: OnceLock<LinuxEncoderProbeResult> = OnceLock::new();
-        PROBE.get_or_init(|| {
-            let ranked_vaapi_nodes = super::list_ranked_linux_vaapi_render_nodes();
-            let mut vaapi_render_node: Option<String> = None;
-            let mut h264_codec = None;
-            let mut ffmpeg_missing = false;
-            for cand in [
-                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
-                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::LegacyLlhp),
-                LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::Minimal),
-                LinuxFfmpegCodec::H264Vaapi,
-                LinuxFfmpegCodec::H264Qsv,
-                LinuxFfmpegCodec::Libx264,
-            ] {
-                match probe_codec_with_ranked_vaapi_nodes(
-                    cand,
-                    &ranked_vaapi_nodes,
-                    &vaapi_render_node,
-                ) {
-                    Ok((true, chosen_node)) => {
-                        h264_codec = Some(cand);
-                        if chosen_node.is_some() {
-                            vaapi_render_node = chosen_node;
-                        }
-                        break;
-                    }
-                    Ok((false, _)) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        ffmpeg_missing = true;
-                        break;
-                    }
-                    Err(_) => {}
+    struct LinuxProbeCache {
+        ffmpeg_missing: bool,
+        ranked_vaapi_nodes: Option<Vec<String>>,
+        preferred_vaapi_node: Option<String>,
+        logged_initial_summary: bool,
+        results: Vec<(LinuxFfmpegCodec, bool, Option<String>)>,
+    }
+
+    impl LinuxProbeCache {
+        fn new() -> Self {
+            Self {
+                ffmpeg_missing: false,
+                ranked_vaapi_nodes: None,
+                preferred_vaapi_node: None,
+                logged_initial_summary: false,
+                results: Vec::new(),
+            }
+        }
+    }
+
+    fn probe_cached_codec(
+        cache: &mut LinuxProbeCache,
+        cand: LinuxFfmpegCodec,
+    ) -> Option<(LinuxFfmpegCodec, Option<String>)> {
+        if cache.ffmpeg_missing || super::is_linux_ffmpeg_codec_demoted(cand) {
+            return None;
+        }
+        if let Some((_, works, node)) = cache.results.iter().find(|(c, _, _)| *c == cand) {
+            return if *works {
+                Some((cand, node.clone()))
+            } else {
+                None
+            };
+        }
+        if cache.ranked_vaapi_nodes.is_none() {
+            cache.ranked_vaapi_nodes = Some(super::list_ranked_linux_vaapi_render_nodes());
+        }
+        let ranked_nodes = cache.ranked_vaapi_nodes.as_deref().unwrap_or(&[]);
+        match probe_codec_with_ranked_vaapi_nodes(cand, ranked_nodes, &cache.preferred_vaapi_node) {
+            Ok((true, chosen_node)) => {
+                if chosen_node.is_some() {
+                    cache.preferred_vaapi_node = chosen_node.clone();
+                }
+                cache.results.push((cand, true, chosen_node.clone()));
+                Some((cand, chosen_node))
+            }
+            Ok((false, _)) => {
+                cache.results.push((cand, false, None));
+                None
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cache.ffmpeg_missing = true;
+                None
+            }
+            Err(_) => {
+                cache.results.push((cand, false, None));
+                None
+            }
+        }
+    }
+
+    fn select_linux_ffmpeg_encoder(
+        prefer_hevc: bool,
+        hevc_only: bool,
+    ) -> Option<(LinuxFfmpegCodec, Option<String>)> {
+        static PROBE_CACHE: OnceLock<Mutex<LinuxProbeCache>> = OnceLock::new();
+        let lock = PROBE_CACHE.get_or_init(|| Mutex::new(LinuxProbeCache::new()));
+        let mut cache = lock.lock().ok()?;
+        if cache.ffmpeg_missing {
+            return None;
+        }
+
+        let mut selected = None;
+        if prefer_hevc {
+            for cand in super::LINUX_HEVC_CODEC_ORDER {
+                if let Some(hit) = probe_cached_codec(&mut cache, cand) {
+                    selected = Some(hit);
+                    break;
                 }
             }
-
-            let mut hevc_codec = None;
-            if !ffmpeg_missing {
-                for cand in [
-                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::ModernUll),
-                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::LegacyLlhp),
-                    LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::Minimal),
-                    LinuxFfmpegCodec::HevcVaapi,
-                    LinuxFfmpegCodec::HevcQsv,
-                ] {
-                    match probe_codec_with_ranked_vaapi_nodes(
-                        cand,
-                        &ranked_vaapi_nodes,
-                        &vaapi_render_node,
-                    ) {
-                        Ok((true, chosen_node)) => {
-                            hevc_codec = Some(cand);
-                            if vaapi_render_node.is_none() && chosen_node.is_some() {
-                                vaapi_render_node = chosen_node;
-                            }
-                            break;
-                        }
-                        Ok((false, _)) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => {}
-                    }
+        }
+        if selected.is_none() && !hevc_only {
+            for cand in super::LINUX_H264_CODEC_ORDER {
+                if let Some(hit) = probe_cached_codec(&mut cache, cand) {
+                    selected = Some(hit);
+                    break;
                 }
             }
+        }
 
+        if !cache.logged_initial_summary {
+            cache.logged_initial_summary = true;
+            let picked = selected.as_ref().map(|(c, _)| *c);
+            let vaapi_node = selected
+                .as_ref()
+                .and_then(|(_, n)| n.as_ref())
+                .or(cache.preferred_vaapi_node.as_ref())
+                .cloned();
             kuku_proto::record_diag(
-                if h264_codec.is_some() {
+                if picked.is_some() {
                     kuku_proto::DiagLevel::Info
                 } else {
                     kuku_proto::DiagLevel::Warn
                 },
                 "video.encoder",
                 &format!(
-                    "Linux ffmpeg probe finished: h264={h264_codec:?} hevc={hevc_codec:?} vaapi_node={vaapi_render_node:?} (ffmpeg_missing={ffmpeg_missing})"
+                    "Linux ffmpeg probe finished: selected={picked:?} prefer_hevc={prefer_hevc} vaapi_node={vaapi_node:?} (ffmpeg_missing={})",
+                    cache.ffmpeg_missing
                 ),
             );
+        }
 
-            LinuxEncoderProbeResult {
-                h264_codec,
-                hevc_codec,
-                vaapi_render_node,
-            }
-        })
+        selected
     }
 
     struct OutputQueueState {
@@ -7006,7 +7236,13 @@ mod linux_hw {
         rc > 0 && (pfd.revents & libc::POLLIN) != 0
     }
 
-    type SpawnedFfmpegChild = (Child, ChildStdin, JoinHandle<()>, Option<JoinHandle<()>>);
+    struct SpawnedFfmpegChild {
+        child: Child,
+        stdin: ChildStdin,
+        reader_thread: JoinHandle<()>,
+        stderr_thread: Option<JoinHandle<()>>,
+        stderr_rx: Option<std::sync::mpsc::Receiver<String>>,
+    }
 
     fn spawn_ffmpeg_child(
         codec: LinuxFfmpegCodec,
@@ -7039,21 +7275,34 @@ mod linux_hw {
             .stdout
             .take()
             .ok_or_else(|| "ffmpeg stdout pipe unavailable".to_owned())?;
-        let stderr_thread = child.stderr.take().and_then(|stderr| {
-            std::thread::Builder::new()
-                .name("kuku-ffmpeg-err".into())
-                .spawn(move || {
-                    let tail = super::read_stderr_tail_bounded(stderr, PROBE_STDERR_CAP);
-                    if !tail.is_empty() {
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "video.encoder",
-                            &format!("Linux ffmpeg runtime stderr ({codec:?}): {tail}"),
-                        );
-                    }
-                })
-                .ok()
-        });
+        let (stderr_tx, stderr_rx_opt) = match child.stderr.take() {
+            Some(stderr) => {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+                let handle = std::thread::Builder::new()
+                    .name("kuku-ffmpeg-err".into())
+                    .spawn(move || {
+                        let tail = super::read_stderr_tail_bounded(stderr, PROBE_STDERR_CAP);
+                        if !tail.is_empty() {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!("Linux ffmpeg runtime stderr ({codec:?}): {tail}"),
+                            );
+                        }
+                        let _ = tx.send(tail);
+                    })
+                    .ok();
+                (handle, Some(rx))
+            }
+            None => (None, None),
+        };
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.encoder",
+            &format!(
+                "Linux ffmpeg child spawned: codec={codec:?} size={width}x{height} fps={fps} bps={bitrate_bps} vaapi_node={vaapi_render_node:?}"
+            ),
+        );
 
         if let Ok(mut st) = shared.0.lock() {
             st.eof = false;
@@ -7108,7 +7357,13 @@ mod linux_hw {
             })
             .map_err(|e| format!("failed to spawn ffmpeg reader thread: {e}"))?;
 
-        Ok((child, stdin, reader_thread, stderr_thread))
+        Ok(SpawnedFfmpegChild {
+            child,
+            stdin,
+            reader_thread,
+            stderr_thread: stderr_tx,
+            stderr_rx: stderr_rx_opt,
+        })
     }
 
     pub struct VideoToolboxH264Encoder {
@@ -7123,16 +7378,20 @@ mod linux_hw {
         stdin: Option<ChildStdin>,
         reader_thread: Option<JoinHandle<()>>,
         stderr_thread: Option<JoinHandle<()>>,
+        stderr_rx: Option<std::sync::mpsc::Receiver<String>>,
         shared: Arc<(Mutex<OutputQueueState>, Condvar)>,
         nv12_scratch: Vec<u8>,
         frames_sent: u64,
+        emitted_from_child: u64,
         empty_streak: u8,
+        persistent_empty_streak: u32,
+        no_output_since: Option<Instant>,
         last_restarted_at: Instant,
     }
 
     impl Drop for VideoToolboxH264Encoder {
         fn drop(&mut self) {
-            self.shutdown_child(true);
+            let _ = self.shutdown_child_with_diag(true, false);
         }
     }
 
@@ -7159,13 +7418,8 @@ mod linux_hw {
             prefer_hevc: bool,
             _explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
-            let probe = probe_linux_ffmpeg_encoders();
-            let codec = if prefer_hevc {
-                probe.hevc_codec.or(probe.h264_codec)
-            } else {
-                probe.h264_codec
-            }
-            .ok_or_else(|| "No working ffmpeg H.264/HEVC encoder found on Linux".to_owned())?;
+            let (codec, vaapi_render_node) = select_linux_ffmpeg_encoder(prefer_hevc, false)
+                .ok_or_else(|| "No working ffmpeg H.264/HEVC encoder found on Linux".to_owned())?;
 
             let even_w = (width & !1).clamp(16, 4096);
             let even_h = (height & !1).clamp(16, 4096);
@@ -7178,8 +7432,7 @@ mod linux_hw {
                 }),
                 Condvar::new(),
             ));
-            let vaapi_render_node = probe.vaapi_render_node.clone();
-            let (child, stdin, reader_thread, stderr_thread) = spawn_ffmpeg_child(
+            let spawned = spawn_ffmpeg_child(
                 codec,
                 even_w,
                 even_h,
@@ -7198,20 +7451,24 @@ mod linux_hw {
                 fps: eff_fps,
                 bitrate_bps: eff_bps,
                 applied_bitrate_bps: eff_bps,
-                child: Some(child),
-                stdin: Some(stdin),
-                reader_thread: Some(reader_thread),
-                stderr_thread,
+                child: Some(spawned.child),
+                stdin: Some(spawned.stdin),
+                reader_thread: Some(spawned.reader_thread),
+                stderr_thread: spawned.stderr_thread,
+                stderr_rx: spawned.stderr_rx,
                 shared,
                 nv12_scratch: vec![0u8; nv12_len],
                 frames_sent: 0,
+                emitted_from_child: 0,
                 empty_streak: 0,
+                persistent_empty_streak: 0,
+                no_output_since: None,
                 last_restarted_at: Instant::now(),
             })
         }
 
         pub fn supports_hevc() -> bool {
-            probe_linux_ffmpeg_encoders().hevc_codec.is_some()
+            select_linux_ffmpeg_encoder(true, true).is_some()
         }
 
         pub fn is_hevc(&self) -> bool {
@@ -7257,12 +7514,26 @@ mod linux_hw {
             Err("IOSurface zero-copy encode is macOS-only".into())
         }
 
+        fn record_emitted_au(&mut self) {
+            self.empty_streak = 0;
+            self.persistent_empty_streak = 0;
+            self.no_output_since = None;
+            self.emitted_from_child = self.emitted_from_child.saturating_add(1);
+        }
+
         pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
-            self.shared
+            let popped = self
+                .shared
                 .0
                 .lock()
                 .ok()
-                .and_then(|mut st| st.queue.pop_front())
+                .and_then(|mut st| st.queue.pop_front());
+            if let Some(ref au) = popped
+                && !au.0.is_empty()
+            {
+                self.record_emitted_au();
+            }
+            popped
         }
 
         #[allow(clippy::type_complexity)]
@@ -7270,7 +7541,6 @@ mod linux_hw {
             &mut self,
         ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
             if let Some(au) = self.take_pending_output() {
-                self.empty_streak = 0;
                 return Ok(Some(au));
             }
             let eof = self
@@ -7280,7 +7550,15 @@ mod linux_hw {
                 .map(|st| st.eof && st.queue.is_empty())
                 .unwrap_or(false);
             if eof && self.frames_sent > 0 {
-                return Err("ffmpeg encoder child exited unexpectedly".into());
+                let (rc, stderr_tail) = self.shutdown_child_with_diag(true, true);
+                let msg = format!(
+                    "ffmpeg encoder ({:?}) child exited unexpectedly (rc={rc:?}, emitted={}, stderr={stderr_tail:?})",
+                    self.codec, self.emitted_from_child
+                );
+                if self.emitted_from_child == 0 {
+                    super::demote_linux_ffmpeg_codec(self.codec, &msg);
+                }
+                return Err(msg);
             }
             Ok(None)
         }
@@ -7352,6 +7630,21 @@ mod linux_hw {
             self.submit_nv12_frame(None, dst_w, dst_h, force_keyframe)
         }
 
+        fn fail_runtime_encoder(&mut self, reason: &str) -> String {
+            let (rc, stderr_tail) = self.shutdown_child_with_diag(true, true);
+            let msg = format!(
+                "Linux ffmpeg ({:?}) {reason} (rc={rc:?}, frames_sent={}, emitted={}, empty_streak={}, stderr={stderr_tail:?})",
+                self.codec,
+                self.frames_sent,
+                self.emitted_from_child,
+                self.persistent_empty_streak
+            );
+            if self.emitted_from_child == 0 {
+                super::demote_linux_ffmpeg_codec(self.codec, &msg);
+            }
+            msg
+        }
+
         fn submit_nv12_frame(
             &mut self,
             nv12_override: Option<&[u8]>,
@@ -7371,14 +7664,24 @@ mod linux_hw {
                 .map(|st| st.eof)
                 .unwrap_or(self.stdin.is_none());
 
-            if dst_w != self.width
-                || dst_h != self.height
-                || (force_keyframe && self.frames_sent > 0)
-                || bitrate_changed_significantly
-                || self.stdin.is_none()
-                || child_eof
-            {
-                self.restart_child(dst_w, dst_h, force_keyframe || dst_w != self.width || dst_h != self.height)?;
+            match super::decide_linux_child_action(
+                dst_w,
+                dst_h,
+                self.width,
+                self.height,
+                force_keyframe,
+                self.emitted_from_child,
+                bitrate_changed_significantly,
+                self.stdin.is_some(),
+                child_eof,
+            ) {
+                super::LinuxChildAction::FailEofBeforeOutput => {
+                    return Err(self.fail_runtime_encoder("child reached EOF before emitting any frame"));
+                }
+                super::LinuxChildAction::Restart { clear_queue } => {
+                    self.restart_child(dst_w, dst_h, clear_queue)?;
+                }
+                super::LinuxChildAction::Keep => {}
             }
 
             let write_res = {
@@ -7391,25 +7694,33 @@ mod linux_hw {
                     )),
                 }
             };
-            if write_res.is_err() {
+            if let Err(write_err) = write_res {
+                if self.emitted_from_child == 0 {
+                    return Err(self.fail_runtime_encoder(&format!(
+                        "stdin write failed before emitting any frame: {write_err}"
+                    )));
+                }
                 self.restart_child(dst_w, dst_h, true)?;
                 let payload = nv12_override.unwrap_or(&self.nv12_scratch);
                 let stdin = self
                     .stdin
                     .as_mut()
                     .ok_or_else(|| "ffmpeg stdin closed after restart".to_owned())?;
-                stdin
-                    .write_all(payload)
-                    .map_err(|e| format!("ffmpeg stdin write failed after restart: {e}"))?;
+                if let Err(e) = stdin.write_all(payload) {
+                    return Err(self.fail_runtime_encoder(&format!(
+                        "stdin write failed after restart: {e}"
+                    )));
+                }
             }
 
             let expect_idr = self.frames_sent == 0 || force_keyframe;
             self.frames_sent = self.frames_sent.saturating_add(1);
-            let wait_budget = if expect_idr {
-                Duration::from_millis(120)
-            } else {
-                Duration::from_millis(15)
-            };
+            let wait_budget = super::linux_submit_wait_budget(
+                self.emitted_from_child,
+                self.frames_sent,
+                expect_idr,
+            );
+            let no_output_start = *self.no_output_since.get_or_insert_with(Instant::now);
 
             let deadline = Instant::now() + wait_budget;
             let mut guard = self
@@ -7417,13 +7728,16 @@ mod linux_hw {
                 .0
                 .lock()
                 .map_err(|_| "ffmpeg output queue lock poisoned".to_owned())?;
+            let mut saw_eof = false;
+            let mut popped_au = None;
             loop {
                 if let Some(au) = guard.queue.pop_front() {
-                    self.empty_streak = 0;
-                    return Ok(au);
+                    popped_au = Some(au);
+                    break;
                 }
                 if guard.eof {
-                    return Err("ffmpeg encoder closed output before producing frame".into());
+                    saw_eof = true;
+                    break;
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
@@ -7436,8 +7750,12 @@ mod linux_hw {
                     .map_err(|_| "ffmpeg output condvar poisoned".to_owned())?;
                 guard = next_guard;
                 if let Some(au) = guard.queue.pop_front() {
-                    self.empty_streak = 0;
-                    return Ok(au);
+                    popped_au = Some(au);
+                    break;
+                }
+                if guard.eof {
+                    saw_eof = true;
+                    break;
                 }
                 if wait_res.timed_out() {
                     break;
@@ -7445,30 +7763,80 @@ mod linux_hw {
             }
             drop(guard);
 
+            if let Some(au) = popped_au {
+                self.record_emitted_au();
+                return Ok(au);
+            }
+            if saw_eof {
+                return Err(self.fail_runtime_encoder("closed output before producing frame"));
+            }
+
             self.empty_streak = self.empty_streak.saturating_add(1);
-            if self.empty_streak >= 24 {
-                return Err("Linux ffmpeg encoder produced 24 consecutive empty polls".into());
+            self.persistent_empty_streak = self.persistent_empty_streak.saturating_add(1);
+            if let Some(reason) = super::linux_no_output_failure_reason(
+                no_output_start.elapsed(),
+                self.persistent_empty_streak,
+            ) {
+                return Err(self.fail_runtime_encoder(reason));
             }
             Ok((Vec::new(), false, self.width, self.height))
         }
 
-        fn shutdown_child(&mut self, clear_queue: bool) {
+        fn shutdown_child_with_diag(
+            &mut self,
+            clear_queue: bool,
+            error_path: bool,
+        ) -> (Option<i32>, String) {
             drop(self.stdin.take());
+            let mut exit_code = None;
+            let mut exited_on_own = false;
             if let Some(mut child) = self.child.take() {
-                if child.try_wait().ok().flatten().is_none() {
-                    let _ = child.kill();
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_code = status.code();
+                        exited_on_own = true;
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        if let Ok(status) = child.wait() {
+                            exit_code = status.code();
+                        }
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        if let Ok(status) = child.wait() {
+                            exit_code = status.code();
+                        }
+                    }
                 }
-                let _ = child.wait();
             }
             if let Some(h) = self.reader_thread.take() {
                 let _ = h.join();
             }
-            if let Some(h) = self.stderr_thread.take() {
+            let stderr_tail = self
+                .stderr_rx
+                .take()
+                .and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
+                .unwrap_or_default();
+            if let Some(h) = self.stderr_thread.take()
+                && !stderr_tail.is_empty()
+            {
                 let _ = h.join();
             }
             if clear_queue && let Ok(mut st) = self.shared.0.lock() {
                 st.queue.clear();
             }
+            if error_path || (exited_on_own && exit_code != Some(0)) || !stderr_tail.is_empty() {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.encoder",
+                    &format!(
+                        "Linux ffmpeg shutdown diag ({:?}): error_path={error_path} exited_on_own={exited_on_own} rc={exit_code:?} emitted={} stderr={stderr_tail:?}",
+                        self.codec, self.emitted_from_child
+                    ),
+                );
+            }
+            (exit_code, stderr_tail)
         }
 
         fn restart_child(
@@ -7477,8 +7845,8 @@ mod linux_hw {
             height: u32,
             clear_queue: bool,
         ) -> Result<(), String> {
-            self.shutdown_child(clear_queue);
-            let (child, stdin, reader_thread, stderr_thread) = spawn_ffmpeg_child(
+            let _ = self.shutdown_child_with_diag(clear_queue, false);
+            let spawned = spawn_ffmpeg_child(
                 self.codec,
                 width,
                 height,
@@ -7490,11 +7858,13 @@ mod linux_hw {
             self.width = width;
             self.height = height;
             self.applied_bitrate_bps = self.bitrate_bps;
-            self.child = Some(child);
-            self.stdin = Some(stdin);
-            self.reader_thread = Some(reader_thread);
-            self.stderr_thread = stderr_thread;
+            self.child = Some(spawned.child);
+            self.stdin = Some(spawned.stdin);
+            self.reader_thread = Some(spawned.reader_thread);
+            self.stderr_thread = spawned.stderr_thread;
+            self.stderr_rx = spawned.stderr_rx;
             self.frames_sent = 0;
+            self.emitted_from_child = 0;
             self.empty_streak = 0;
             self.last_restarted_at = Instant::now();
             Ok(())
@@ -7654,6 +8024,7 @@ pub struct DualYuv444H264Encoder {
     main_nv12: Vec<u8>,
     aux_nv12: Vec<u8>,
     need_sync_idr: bool,
+    sync_no_output_since: Option<std::time::Instant>,
 }
 
 impl DualYuv444H264Encoder {
@@ -7691,6 +8062,7 @@ impl DualYuv444H264Encoder {
             main_nv12: Vec::new(),
             aux_nv12: Vec::new(),
             need_sync_idr: true,
+            sync_no_output_since: None,
         })
     }
 
@@ -7737,8 +8109,16 @@ impl DualYuv444H264Encoder {
             self.aux_enc
                 .encode_nv12(&self.aux_nv12, out_w, out_h, req_kf || main_is_key)?;
 
+        let sync_start = *self
+            .sync_no_output_since
+            .get_or_insert_with(std::time::Instant::now);
         if main_au.is_empty() || aux_au.is_empty() || (out_w, out_h) != (aux_w, aux_h) {
             self.need_sync_idr = true;
+            if sync_start.elapsed() >= std::time::Duration::from_secs(4) {
+                return Err(
+                    "DualYuv444H264Encoder produced 0 synchronized frames for >= 4s".into(),
+                );
+            }
             return Ok((Vec::new(), false, out_w, out_h));
         }
 
@@ -7750,6 +8130,11 @@ impl DualYuv444H264Encoder {
                 main_is_key = true;
             } else {
                 self.need_sync_idr = true;
+                if sync_start.elapsed() >= std::time::Duration::from_secs(4) {
+                    return Err(
+                        "DualYuv444H264Encoder failed to sync main IDR within 4s".into(),
+                    );
+                }
                 return Ok((Vec::new(), false, out_w, out_h));
             }
         } else if main_is_key && !aux_is_key {
@@ -7760,11 +8145,17 @@ impl DualYuv444H264Encoder {
                 aux_is_key = true;
             } else {
                 self.need_sync_idr = true;
+                if sync_start.elapsed() >= std::time::Duration::from_secs(4) {
+                    return Err(
+                        "DualYuv444H264Encoder failed to sync aux IDR within 4s".into(),
+                    );
+                }
                 return Ok((Vec::new(), false, out_w, out_h));
             }
         }
 
         self.need_sync_idr = false;
+        self.sync_no_output_since = None;
         let is_key = main_is_key && aux_is_key;
         let mut payload = Vec::with_capacity(4 + main_au.len() + aux_au.len());
         payload.extend_from_slice(&(main_au.len() as u32).to_le_bytes());
@@ -8101,6 +8492,16 @@ mod cross_platform_h264_tests {
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((10, 22))), 12);
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((12, 29))), 18);
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((15, 32))), 18);
+
+        assert_eq!(
+            compute_win_mft_ceilings(false, 144, 32_000_000),
+            (144, 144, 32_000_000)
+        );
+        assert!(should_reinit_win_mft_for_fps(false, 60, 120, false));
+        assert!(!should_reinit_win_mft_for_fps(false, 60, 120, true));
+        assert!(!should_reinit_win_mft_for_fps(false, 120, 144, false));
+        assert!(!should_reinit_win_mft_for_fps(false, 60, 60, false));
+        assert!(!should_reinit_win_mft_for_fps(true, 60, 120, false));
     }
 
     #[test]
@@ -8675,6 +9076,91 @@ mod cross_platform_h264_tests {
         empty_aux.extend_from_slice(&3u32.to_le_bytes());
         empty_aux.extend_from_slice(&[1, 2, 3]);
         assert!(parse_dual_yuv444_packet(&empty_aux).is_none());
+    }
+
+    #[test]
+    fn linux_ffmpeg_child_restart_wait_budget_and_demotion_chain() {
+        // 1. Re-latched force_keyframe or bitrate change MUST NOT restart/kill child before emitting Frame #1
+        assert_eq!(
+            decide_linux_child_action(1920, 1080, 1920, 1080, true, 0, true, true, false),
+            LinuxChildAction::Keep
+        );
+        // Once child emitted >= 1 AU, force_keyframe or bitrate change restarts cleanly
+        assert_eq!(
+            decide_linux_child_action(1920, 1080, 1920, 1080, true, 1, false, true, false),
+            LinuxChildAction::Restart { clear_queue: true }
+        );
+        assert_eq!(
+            decide_linux_child_action(1920, 1080, 1920, 1080, false, 1, true, true, false),
+            LinuxChildAction::Restart { clear_queue: false }
+        );
+        // Child EOF before emitting any frame fails fast instead of looping
+        assert_eq!(
+            decide_linux_child_action(1920, 1080, 1920, 1080, false, 0, false, true, true),
+            LinuxChildAction::FailEofBeforeOutput
+        );
+        // Resolution change restarts even when emitted_from_child == 0
+        assert_eq!(
+            decide_linux_child_action(1280, 720, 1920, 1080, false, 0, false, true, false),
+            LinuxChildAction::Restart { clear_queue: true }
+        );
+
+        // 2. Frame #1 wait budget is 400ms (allowing CUDA/NVENC init), subsequent IDR is 120ms, P-frame is 15ms
+        assert_eq!(
+            linux_submit_wait_budget(0, 1, true),
+            std::time::Duration::from_millis(400)
+        );
+        assert_eq!(
+            linux_submit_wait_budget(1, 2, true),
+            std::time::Duration::from_millis(120)
+        );
+        assert_eq!(
+            linux_submit_wait_budget(1, 2, false),
+            std::time::Duration::from_millis(15)
+        );
+
+        // 3. Persistent zero-output fails at >= 3.5s or >= 24 consecutive empty polls
+        assert!(
+            linux_no_output_failure_reason(std::time::Duration::from_millis(3499), 23).is_none()
+        );
+        assert!(
+            linux_no_output_failure_reason(std::time::Duration::from_millis(3500), 1).is_some()
+        );
+        assert!(
+            linux_no_output_failure_reason(std::time::Duration::from_millis(500), 24).is_some()
+        );
+
+        // 4. Runtime demotion cooldown skips failed hardware codecs in fallback order, preserves Libx264, and expires after 300s
+        let mut demotions = Vec::new();
+        let t0 = std::time::Instant::now();
+        assert!(record_linux_codec_demotion(
+            &mut demotions,
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+            t0
+        ));
+        assert!(!record_linux_codec_demotion(
+            &mut demotions,
+            LinuxFfmpegCodec::Libx264,
+            t0
+        ));
+        let next_h264 = LINUX_H264_CODEC_ORDER
+            .iter()
+            .copied()
+            .find(|&c| !is_linux_codec_demoted_at(&mut demotions, c, t0 + std::time::Duration::from_secs(10)));
+        assert_eq!(
+            next_h264,
+            Some(LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::LegacyLlhp))
+        );
+        // After 5-minute cooldown, ModernUll becomes eligible again
+        assert!(!is_linux_codec_demoted_at(
+            &mut demotions,
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+            t0 + LINUX_CODEC_DEMOTION_COOLDOWN
+        ));
+        assert_eq!(
+            LINUX_HEVC_CODEC_ORDER[0],
+            LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::ModernUll)
+        );
     }
 }
 

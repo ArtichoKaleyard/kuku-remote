@@ -182,6 +182,7 @@ import {
   type AddDeviceTab,
   HostKeyChangedModal,
   type HostKeyChangedPromptState,
+  normalizePeerOrHostIdInput,
   PinPromptModal,
   SelfHostedFallbackConsentModal,
   type SelfHostedFallbackPromptState,
@@ -842,14 +843,38 @@ export default function App() {
       if (patch.private !== undefined) {
         privateCloudNodesRef.current = patch.private;
       }
+      const mergeNodePair = (
+        existing: MeshNodeSummary,
+        incoming: MeshNodeSummary
+      ): MeshNodeSummary => {
+        const primary = incoming.online && !existing.online ? incoming : existing;
+        const secondary = primary === incoming ? existing : incoming;
+        return {
+          ...primary,
+          display_name: primary.display_name || secondary.display_name,
+          public_key_hex: primary.public_key_hex || secondary.public_key_hex,
+          krp_port: primary.krp_port > 0 ? primary.krp_port : secondary.krp_port,
+          lan_addrs: primary.lan_addrs.length > 0 ? primary.lan_addrs : secondary.lan_addrs,
+          wan_addrs:
+            (primary.wan_addrs?.length ?? 0) > 0 ? primary.wan_addrs : secondary.wan_addrs,
+          wol_enabled: primary.wol_enabled ?? secondary.wol_enabled,
+          wol_macs: (primary.wol_macs?.length ?? 0) > 0 ? primary.wol_macs : secondary.wol_macs,
+          wol_broadcast_addrs:
+            (primary.wol_broadcast_addrs?.length ?? 0) > 0
+              ? primary.wol_broadcast_addrs
+              : secondary.wol_broadcast_addrs,
+          targets: primary.targets.length > 0 ? primary.targets : secondary.targets,
+          last_seen_ms: Math.max(primary.last_seen_ms, secondary.last_seen_ms),
+        };
+      };
       const merged = new Map<string, MeshNodeSummary>();
       for (const n of officialCloudNodesRef.current) {
-        merged.set(n.device_id, n);
+        const prev = merged.get(n.device_id);
+        merged.set(n.device_id, prev ? mergeNodePair(prev, n) : n);
       }
       for (const n of privateCloudNodesRef.current) {
-        if (!merged.has(n.device_id)) {
-          merged.set(n.device_id, n);
-        }
+        const prev = merged.get(n.device_id);
+        merged.set(n.device_id, prev ? mergeNodePair(prev, n) : n);
       }
       const nextNodes = Array.from(merged.values());
       setCloudNodes((prev) => (isSameJsonArray(prev, nextNodes) ? prev : nextNodes));
@@ -2485,7 +2510,10 @@ export default function App() {
     });
     void listen("agent-host-guard-updated", () => {
       if (isStandaloneSessionRef.current) return;
-      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      void remoteApi
+        .getAgentHostStatus()
+        .then((next) => setAgentHostStatus((prev) => (isSameJsonValue(prev, next) ? prev : next)))
+        .catch(() => {});
     }).then((fn) => {
       unlistenGuard = fn;
     });
@@ -3321,26 +3349,6 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [applyCloudNodeSources, applyHostTargetsUpdate, isStandaloneSession, refreshHosts, selectedHostId, windowView.kind]);
-
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      isStandaloneSession ||
-      windowView.kind !== "main" ||
-      !privateCloud?.enabled ||
-      account?.signed_in
-    ) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void remoteApi
-        .listPrivateCloudPeers()
-        .then((nodes) => applyCloudNodeSources({ private: nodes }))
-        .catch(() => {});
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [applyCloudNodeSources, privateCloud?.enabled, account?.signed_in, isStandaloneSession, windowView.kind]);
 
   const handleScanLan = useCallback(async () => {
     setScanning(true);
@@ -8900,6 +8908,7 @@ export default function App() {
     let lastMidSessionResubAt = 0;
     let pollingBusy = false;
     let delivered = 0;
+    let lastMeasuredFps = 0;
     let windowStart = performance.now();
     let lastFrameAt = performance.now();
     const startedAt = performance.now();
@@ -9084,6 +9093,7 @@ export default function App() {
       const elapsed = now - windowStart;
       if (elapsed >= 1000) {
         const nextFps = Math.round((delivered * 1000) / elapsed);
+        lastMeasuredFps = nextFps;
         setStreamStats((prev) =>
           prev.fps === nextFps && prev.w === w && prev.h === h
             ? prev
@@ -9173,6 +9183,45 @@ export default function App() {
       recordFrameDelivered(w, h);
     };
 
+    const scheduleDrawLatest = (nowDraw: number) => {
+      const desiredFps = Math.max(
+        15,
+        latestQualityConfigRef.current.targetStreamFps ||
+          targetStreamFpsRef.current ||
+          activeTargetRefreshRef.current ||
+          negotiatedFps ||
+          60
+      );
+      const highFpsActive =
+        desiredFps > 60 || lastMeasuredFps > 65 || inSystemPipRef.current;
+      const minGapMs = highFpsActive
+        ? Math.max(3.0, Math.min(4.5, 500 / Math.max(90, desiredFps)))
+        : 10.0;
+      const elapsedSinceLastDraw = nowDraw - lastFrameAt;
+      if (drawScheduled) {
+        if (
+          nowDraw - drawScheduledAt >= 90 ||
+          (highFpsActive && elapsedSinceLastDraw >= minGapMs)
+        ) {
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+          drawScheduled = false;
+          drawScheduledAt = 0;
+          drawLatest();
+        }
+        return;
+      }
+      if (elapsedSinceLastDraw >= minGapMs || inSystemPipRef.current) {
+        drawLatest();
+      } else {
+        drawScheduled = true;
+        drawScheduledAt = nowDraw;
+        rafId = requestAnimationFrame(drawLatest);
+      }
+    };
+
     const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
       if (!h264Decoder) {
         let lastReportedHevc: boolean | null = null;
@@ -9260,24 +9309,7 @@ export default function App() {
             }
             pendingYuv444 = null;
             pendingVideoFrame = { frame, w, h, seq };
-            const nowDraw = performance.now();
-            if (drawScheduled && nowDraw - drawScheduledAt >= 90) {
-              if (rafId) {
-                cancelAnimationFrame(rafId);
-                rafId = 0;
-              }
-              drawScheduled = false;
-              drawScheduledAt = 0;
-              drawLatest();
-            } else if (!drawScheduled) {
-              if (nowDraw - lastFrameAt >= 10.0 || inSystemPipRef.current) {
-                drawLatest();
-              } else {
-                drawScheduled = true;
-                drawScheduledAt = nowDraw;
-                rafId = requestAnimationFrame(drawLatest);
-              }
-            }
+            scheduleDrawLatest(performance.now());
           },
           () => {
             if (!cancelled) {
@@ -9372,24 +9404,7 @@ export default function App() {
             pendingVideoFrame = null;
           }
           pendingYuv444 = { planes, w, h, seq };
-          const nowDraw = performance.now();
-          if (drawScheduled && nowDraw - drawScheduledAt >= 90) {
-            if (rafId) {
-              cancelAnimationFrame(rafId);
-              rafId = 0;
-            }
-            drawScheduled = false;
-            drawScheduledAt = 0;
-            drawLatest();
-          } else if (!drawScheduled) {
-            if (nowDraw - lastFrameAt >= 10.0 || inSystemPipRef.current) {
-              drawLatest();
-            } else {
-              drawScheduled = true;
-              drawScheduledAt = nowDraw;
-              rafId = requestAnimationFrame(drawLatest);
-            }
-          }
+          scheduleDrawLatest(performance.now());
         };
         activeH264DecoderRef.current = h264Decoder;
       }
@@ -9660,19 +9675,7 @@ export default function App() {
         lastVideoPacketAt = nowPerf;
       }
       pendingBuf = buf;
-      if (drawScheduled && nowPerf - drawScheduledAt >= 90) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        drawScheduled = false;
-        drawScheduledAt = 0;
-        drawLatest();
-      } else if (!drawScheduled) {
-        drawScheduled = true;
-        drawScheduledAt = nowPerf;
-        rafId = requestAnimationFrame(drawLatest);
-      }
+      scheduleDrawLatest(nowPerf);
     };
 
     const scheduleFallbackPoll = (delayMs = 8) => {
@@ -16294,13 +16297,15 @@ export default function App() {
           void handleConnect(manualAddr, pinInput);
         }}
         onConnectPeerId={() => {
-          const targetPeer = peerIdInput.trim();
-          if (!targetPeer) return;
+          const targetPeerRaw = peerIdInput.trim();
+          if (!targetPeerRaw) return;
           setAddDeviceModalOpen(false);
-          if (/[.:a-zA-Z]/.test(targetPeer)) {
-            void handleConnect(targetPeer, pinInput || null);
+          const normalizedPeerOrHost = normalizePeerOrHostIdInput(targetPeerRaw);
+          if (!normalizedPeerOrHost && /[.:a-zA-Z]/.test(targetPeerRaw)) {
+            void handleConnect(targetPeerRaw, pinInput || null);
             return;
           }
+          const targetPeer = normalizedPeerOrHost ?? targetPeerRaw;
           const attemptPeer = async (pinVal: string) => {
             setConnecting(true);
             try {
@@ -16843,11 +16848,11 @@ export default function App() {
         onShowToast={showToast}
         onDirectConnectQr={(targetAddrOrId, pinVal) => {
           const cleaned = targetAddrOrId.trim();
-          const digitsOnly = cleaned.replace(/\s+/g, "");
-          if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+          const peerOrHostId = normalizePeerOrHostIdInput(cleaned);
+          if (peerOrHostId) {
             setConnecting(true);
             void remoteApi
-              .connectPrivateCloudPeerId(digitsOnly, pinVal ?? null)
+              .connectPrivateCloudPeerId(peerOrHostId, pinVal ?? null)
               .then((view) => {
                 void refreshSavedBookmarks();
                 return activateConnectedHost(view, undefined, "window");
@@ -17830,14 +17835,14 @@ export default function App() {
   const triggerConnectAssistInput = (partnerIdOrAddr: string, verifyCode: string) => {
     const cleaned = partnerIdOrAddr.trim();
     if (!cleaned) return;
-    const digitsOnly = cleaned.replace(/\s+/g, "");
-    if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+    const peerOrHostId = normalizePeerOrHostIdInput(cleaned);
+    if (peerOrHostId) {
       triggerHapticSafe("light");
       const mySeq = ++connectSeqRef.current;
       setConnecting(true);
       setPendingStageConnect({
         seq: mySeq,
-        label: `ID ${digitsOnly}`,
+        label: `ID ${peerOrHostId}`,
         dest: "window",
       });
       if (isNativeMobilePlatform()) {
@@ -17846,7 +17851,7 @@ export default function App() {
         setActiveSection("stage");
       }
       void remoteApi
-        .connectPrivateCloudPeerId(digitsOnly, verifyCode || null)
+        .connectPrivateCloudPeerId(peerOrHostId, verifyCode || null)
         .then((view) => {
           if (mySeq !== connectSeqRef.current) return;
           setPendingStageConnect(null);
@@ -17862,10 +17867,10 @@ export default function App() {
           if (isPinAuthError(e)) {
             setPinPromptInput("");
             setPinPrompt({
-              label: `ID ${digitsOnly}`,
+              label: `ID ${peerOrHostId}`,
               retryWithPin: (nextPin) => {
                 void remoteApi
-                  .connectPrivateCloudPeerId(digitsOnly, nextPin)
+                  .connectPrivateCloudPeerId(peerOrHostId, nextPin)
                   .then((v) => {
                     void refreshSavedBookmarks();
                     return activateConnectedHost(v, undefined, "window");

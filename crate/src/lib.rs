@@ -135,8 +135,10 @@ pub use mcp_core::{
     build_mcp_tool_definitions, check_json_depth, project_snapshot_coord_to_remote_norm,
 };
 pub use net_profile::{
-    active_network_profile, apply_network_profile, apply_verified_endpoint_directive,
+    LocalNetworkProfileOverride, active_network_profile, apply_network_profile,
+    apply_verified_endpoint_directive, get_local_network_profile_override,
     init_network_profile_cache, refresh_network_profile_from_cloud,
+    set_local_network_profile_override, shared_cloud_network_profile,
 };
 pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,

@@ -368,6 +368,11 @@ struct PendingApprovalSlot {
     tx: tokio::sync::oneshot::Sender<bool>,
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kuku_macos_preflight_screen_capture() -> i32;
+}
+
 #[cfg(target_os = "ios")]
 #[allow(dead_code)]
 unsafe extern "C" {
@@ -1792,6 +1797,7 @@ impl LocalAgentHostBackend {
                 desktop_host::set_privacy_blackout(false);
                 desktop_host::restore_all_display_resolutions();
                 desktop_host::stop_capture();
+                self.clear_cached_desktop_frame();
                 self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = None;
@@ -2181,6 +2187,13 @@ impl LocalAgentHostBackend {
 
     pub fn is_shield_paused(&self) -> bool {
         self.shield_paused.load(Ordering::SeqCst)
+    }
+
+    fn clear_cached_desktop_frame(&self) {
+        if let Ok(mut g) = self.latest_frame.write() {
+            *g = (0, 0, 0, 0, Arc::new(Vec::new()));
+        }
+        self.last_frame_seq.store(0, Ordering::SeqCst);
     }
 
     pub fn push_frame_rgba(&self, width: u32, height: u32, rotation_deg: u16, rgba: Arc<Vec<u8>>) {
@@ -2705,6 +2718,7 @@ impl LocalAgentHostBackend {
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
             if let Ok(mut g) = self.desktop_active_display.write() {
                 *g = None;
@@ -2771,6 +2785,7 @@ impl LocalAgentHostBackend {
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
             if let Ok(mut g) = self.desktop_active_display.write() {
                 *g = None;
@@ -3558,6 +3573,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 ));
             }
         };
+        let action_label = if is_reboot { "reboot" } else { "shutdown" };
         kuku_remote::append_security_audit_record(
             &self.host_data_dir,
             if is_reboot {
@@ -3568,52 +3584,213 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             "rpc",
             Some(&format!("same_account={same_account}")),
         );
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(650));
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                let flag = if is_reboot { "/r" } else { "/s" };
-                let _ = std::process::Command::new("shutdown.exe")
-                    .args([flag, "/t", "2", "/f"])
-                    .creation_flags(0x0800_0000)
-                    .spawn();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let script = if is_reboot {
-                    "tell application \"System Events\" to restart"
-                } else {
-                    "tell application \"System Events\" to shut down"
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "host.power",
+            &format!("[host.power] scheduling remote host {action_label} (same_account={same_account})"),
+        );
+        let _ = std::thread::Builder::new()
+            .name("kuku-host-power".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                // Notify Cloud immediately so the host transitions offline cleanly before poweroff
+                // instead of leaving a ghost online presence until signaling ping timeout.
+                kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                    std::time::Duration::from_millis(250),
+                );
+                let scheduled: bool = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let mut ok = false;
+                        let flag = if is_reboot { "/r" } else { "/s" };
+                        match std::process::Command::new("shutdown.exe")
+                            .args([flag, "/t", "2", "/f"])
+                            .creation_flags(0x0800_0000)
+                            .output()
+                        {
+                            Ok(out) if out.status.success() => {
+                                ok = true;
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Info,
+                                    "host.power",
+                                    &format!("[host.power] Windows shutdown.exe scheduled {action_label}"),
+                                );
+                            }
+                            Ok(out) => {
+                                let detail = String::from_utf8_lossy(&out.stderr)
+                                    .trim()
+                                    .to_owned();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.power",
+                                    &format!(
+                                        "[host.power] Windows shutdown.exe failed (code={:?}, stderr={detail}); trying Win32 fallback",
+                                        out.status.code()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.power",
+                                    &format!("[host.power] failed to spawn shutdown.exe: {e}; trying Win32 fallback"),
+                                );
+                            }
+                        }
+                        if !ok {
+                            ok = fallback_windows_system_power(is_reboot);
+                        }
+                        ok
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mut ok = false;
+                        let script = if is_reboot {
+                            "tell application \"System Events\" to restart"
+                        } else {
+                            "tell application \"System Events\" to shut down"
+                        };
+                        match std::process::Command::new("osascript")
+                            .args(["-e", script])
+                            .output()
+                        {
+                            Ok(out) if out.status.success() => {
+                                ok = true;
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Info,
+                                    "host.power",
+                                    &format!("[host.power] macOS System Events initiated {action_label}"),
+                                );
+                            }
+                            Ok(out) => {
+                                let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.power",
+                                    &format!(
+                                        "[host.power] macOS osascript {action_label} failed (code={:?}, stderr={detail}); trying shutdown fallback",
+                                        out.status.code()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.power",
+                                    &format!("[host.power] macOS osascript spawn failed: {e}; trying shutdown fallback"),
+                                );
+                            }
+                        }
+                        if !ok {
+                            let flag = if is_reboot { "-r" } else { "-h" };
+                            match std::process::Command::new("shutdown")
+                                .args([flag, "now"])
+                                .output()
+                            {
+                                Ok(out) if out.status.success() => {
+                                    ok = true;
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "host.power",
+                                        &format!("[host.power] macOS shutdown {flag} now initiated"),
+                                    );
+                                }
+                                Ok(out) => {
+                                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "host.power",
+                                        &format!(
+                                            "[host.power] macOS shutdown {flag} now failed (code={:?}, stderr={detail})",
+                                            out.status.code()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "host.power",
+                                        &format!("[host.power] macOS shutdown spawn failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                        ok
+                    }
+                    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                    {
+                        let mut ok = false;
+                        let subcmd = if is_reboot { "reboot" } else { "poweroff" };
+                        let dbus_method = if is_reboot {
+                            "org.freedesktop.login1.Manager.Reboot"
+                        } else {
+                            "org.freedesktop.login1.Manager.PowerOff"
+                        };
+                        let shut_flag = if is_reboot { "-r" } else { "-h" };
+                        let attempts: [(&str, &[&str]); 4] = [
+                            ("systemctl", &[subcmd]),
+                            ("loginctl", &[subcmd]),
+                            (
+                                "dbus-send",
+                                &[
+                                    "--system",
+                                    "--print-reply",
+                                    "--dest=org.freedesktop.login1",
+                                    "/org/freedesktop/login1",
+                                    dbus_method,
+                                    "boolean:true",
+                                ],
+                            ),
+                            ("shutdown", &[shut_flag, "now"]),
+                        ];
+                        for (bin, args) in attempts {
+                            match std::process::Command::new(bin).args(args).output() {
+                                Ok(out) if out.status.success() => {
+                                    ok = true;
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "host.power",
+                                        &format!("[host.power] Linux {action_label} initiated via {bin}"),
+                                    );
+                                    break;
+                                }
+                                Ok(out) => {
+                                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "host.power",
+                                        &format!(
+                                            "[host.power] Linux {bin} {subcmd} failed (code={:?}, stderr={detail})",
+                                            out.status.code()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "host.power",
+                                        &format!("[host.power] Linux {bin} spawn failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                        ok
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_os = "android")))))]
+                    {
+                        false
+                    }
                 };
-                let ok = std::process::Command::new("osascript")
-                    .args(["-e", script])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    let flag = if is_reboot { "-r" } else { "-h" };
-                    let _ = std::process::Command::new("shutdown")
-                        .args([flag, "now"])
-                        .spawn();
+                if !scheduled {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.power",
+                        &format!("[host.power] all {action_label} mechanisms failed; restoring signaling state"),
+                    );
+                    kuku_remote::cloud::set_host_power_suspended(false);
                 }
-            }
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            {
-                let subcmd = if is_reboot { "reboot" } else { "poweroff" };
-                let ok = std::process::Command::new("systemctl")
-                    .arg(subcmd)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    let flag = if is_reboot { "-r" } else { "-h" };
-                    let _ = std::process::Command::new("shutdown")
-                        .args([flag, "now"])
-                        .spawn();
-                }
-            }
-        });
+            });
         Ok(if is_reboot {
             "scheduled remote host reboot".into()
         } else {
@@ -4117,6 +4294,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
             if let Ok(mut g) = self.desktop_active_display.write() {
                 *g = None;
             }
@@ -4196,6 +4374,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 });
             if active_matches {
                 desktop_host::stop_capture();
+                self.clear_cached_desktop_frame();
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = None;
                 }
@@ -4356,6 +4535,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 desktop_host::set_cursor_capture_enabled(false);
                 desktop_host::set_privacy_blackout(false);
                 desktop_host::stop_capture();
+                self.clear_cached_desktop_frame();
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = None;
@@ -4626,6 +4806,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return Err(format!("unknown desktop display {target_id}"));
             }
             desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
             return Ok(());
         }
         if target_id != "primary" {
@@ -5417,9 +5598,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                if !desktop_host::permission_status().screen_capture_granted {
-                    #[cfg(target_os = "macos")]
+                #[cfg(target_os = "macos")]
+                if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_frame_seq");
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if !desktop_host::permission_status().screen_capture_granted {
                     return None;
                 }
                 if self.prefer_h264.load(Ordering::Relaxed) && desktop_host::latest_h264_seq() > 0 {
@@ -5462,9 +5647,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                if !desktop_host::permission_status().screen_capture_granted {
-                    #[cfg(target_os = "macos")]
+                #[cfg(target_os = "macos")]
+                if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_rgba_frame");
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if !desktop_host::permission_status().screen_capture_granted {
                     return None;
                 }
                 self.ensure_desktop_display_capture_started(&mon, true);
@@ -5566,7 +5755,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
-            if !desktop_host::permission_status().screen_capture_granted {
+            if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                 handle_macos_screen_capture_denied("latest_video_frame");
                 return None;
             }
@@ -8940,6 +9129,164 @@ pub fn validate_host_permissions(
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn fallback_windows_system_power(is_reboot: bool) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinPowerLuid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinPowerLuidAndAttributes {
+        luid: WinPowerLuid,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct WinPowerTokenPrivileges {
+        privilege_count: u32,
+        privileges: [WinPowerLuidAndAttributes; 1],
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn LookupPrivilegeValueW(
+            lp_system_name: *const u16,
+            lp_name: *const u16,
+            lp_luid: *mut WinPowerLuid,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token_handle: *mut c_void,
+            disable_all_privileges: i32,
+            new_state: *const WinPowerTokenPrivileges,
+            buffer_length: u32,
+            previous_state: *mut c_void,
+            return_length: *mut u32,
+        ) -> i32;
+        fn InitiateSystemShutdownExW(
+            lp_machine_name: *const u16,
+            lp_message: *const u16,
+            dw_timeout: u32,
+            b_force_apps_closed: i32,
+            b_reboot_after_shutdown: i32,
+            dw_reason: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ExitWindowsEx(u_flags: u32, dw_reason: u32) -> i32;
+    }
+
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
+    const EWX_SHUTDOWN: u32 = 0x0000_0001;
+    const EWX_REBOOT: u32 = 0x0000_0002;
+    const EWX_POWEROFF: u32 = 0x0000_0008;
+    const EWX_FORCEIFHUNG: u32 = 0x0000_0010;
+
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut tok,
+        )
+        .is_ok()
+        {
+            let priv_w: Vec<u16> = "SeShutdownPrivilege"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut luid = WinPowerLuid::default();
+            if LookupPrivilegeValueW(std::ptr::null(), priv_w.as_ptr(), &mut luid) != 0 {
+                let tp = WinPowerTokenPrivileges {
+                    privilege_count: 1,
+                    privileges: [WinPowerLuidAndAttributes {
+                        luid,
+                        attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(
+                    tok.0,
+                    0,
+                    &tp,
+                    std::mem::size_of::<WinPowerTokenPrivileges>() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                let priv_err = GetLastError().0;
+                if priv_err != 0 {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.power",
+                        &format!("[host.power] AdjustTokenPrivileges(SeShutdownPrivilege) error={priv_err}"),
+                    );
+                }
+            }
+            let _ = CloseHandle(tok);
+        }
+
+        if InitiateSystemShutdownExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            2,
+            1,
+            i32::from(is_reboot),
+            SHTDN_REASON_FLAG_PLANNED,
+        ) != 0
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.power",
+                &format!(
+                    "[host.power] InitiateSystemShutdownExW scheduled {}",
+                    if is_reboot { "reboot" } else { "shutdown" }
+                ),
+            );
+            return true;
+        }
+        let init_err = GetLastError().0;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "host.power",
+            &format!("[host.power] InitiateSystemShutdownExW failed err={init_err}; trying ExitWindowsEx"),
+        );
+
+        let flags = if is_reboot {
+            EWX_REBOOT | EWX_FORCEIFHUNG
+        } else {
+            EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG
+        };
+        if ExitWindowsEx(flags, SHTDN_REASON_FLAG_PLANNED) != 0 {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.power",
+                &format!(
+                    "[host.power] ExitWindowsEx scheduled {}",
+                    if is_reboot { "reboot" } else { "shutdown" }
+                ),
+            );
+            return true;
+        }
+        let exit_err = GetLastError().0;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "host.power",
+            &format!("[host.power] ExitWindowsEx failed err={exit_err}"),
+        );
+    }
+    false
 }
 
 #[cfg(test)]

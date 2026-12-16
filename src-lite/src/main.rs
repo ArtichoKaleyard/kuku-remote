@@ -31,7 +31,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use remote_session::REMOTE_SCREEN_TAG;
-use state::{short_id, Lang, LiteAppState, LiteMsg, LiteUiPort, Tab};
+use state::{Lang, LiteAppState, LiteMsg, LiteUiPort, Tab};
 
 const DEFAULT_WIDTH: u32 = 1080;
 const DEFAULT_HEIGHT: u32 = 720;
@@ -50,10 +50,13 @@ struct KuKuLiteApp {
     last_tray_listening: Option<bool>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
+    pending_reveal_prefer_hub: bool,
     pending_reopen_main: bool,
     pending_focus_ticks: u8,
     wayland_compositor_session: bool,
     started_hidden: bool,
+    window_hidden: bool,
+    applied_fullscreen: bool,
     user_closed_main_to_quit: bool,
     pending_quit: bool,
     allow_quit: bool,
@@ -62,13 +65,14 @@ struct KuKuLiteApp {
     last_tab: Tab,
     last_main_scroll_offset: f32,
     last_tick_refresh_ms: u64,
+    last_mesh_poll_ms: u64,
     last_perm_poll_ms: u64,
     pending_copy_text: Option<String>,
     scaled_video_cache: video_decoder::ScaledVideoCache,
 }
 
 enum WindowAction {
-    RevealMain,
+    RevealMain { prefer_main_hub: bool },
     Quit,
 }
 
@@ -92,10 +96,13 @@ impl KuKuLiteApp {
             last_tray_listening: None,
             pending_hide_main: false,
             pending_reveal_main: false,
+            pending_reveal_prefer_hub: false,
             pending_reopen_main: false,
             pending_focus_ticks: 0,
             wayland_compositor_session: is_wayland_compositor_session(),
             started_hidden,
+            window_hidden: started_hidden,
+            applied_fullscreen: false,
             user_closed_main_to_quit: false,
             pending_quit: false,
             allow_quit: false,
@@ -104,6 +111,7 @@ impl KuKuLiteApp {
             last_tab: initial_tab,
             last_main_scroll_offset: 0.0,
             last_tick_refresh_ms: now_ms,
+            last_mesh_poll_ms: now_ms,
             last_perm_poll_ms: now_ms,
             pending_copy_text: None,
             scaled_video_cache: video_decoder::ScaledVideoCache::default(),
@@ -199,6 +207,7 @@ impl KuKuLiteApp {
         self.state.zeroize_sensitive_ram();
         self.allow_quit = true;
         self.state.ui_port.mark_quitting();
+        kuku_proto::mark_clean_process_exit(&self.state.backend.data_dir);
     }
 
     fn process_state_msg(&mut self, msg: LiteMsg) -> Option<WindowAction> {
@@ -338,9 +347,87 @@ impl KuKuLiteApp {
                         p.is_elevated
                     ),
                 );
+                let perm_req = ui_service::take_pending_perm_feedback();
+                let lang = self.state.lang;
+                match perm_req {
+                    ui_service::PermRequestKind::None => {}
+                    ui_service::PermRequestKind::Screen => {
+                        if p.screen_capture_granted {
+                            self.state.toast(
+                                lang.pick("录屏权限已就绪", "Screen capture permission granted"),
+                                false,
+                            );
+                        } else {
+                            let msg = if p.platform == "linux" {
+                                lang.pick(
+                                    "录屏权限未就绪：Portal 不可用或未授权桌面共享；请点击授权桌面共享，或安装 Root DRM 预登录服务",
+                                    "Screen permission unavailable: Portal unavailable or desktop share declined; authorize desktop share or install the Root DRM pre-login service",
+                                )
+                            } else {
+                                lang.pick(
+                                    "录屏权限尚未授予，请在系统设置中允许 KuKu Remote Lite",
+                                    "Screen capture permission not granted; allow KuKu Remote Lite in System Settings",
+                                )
+                            };
+                            self.state.toast(msg, true);
+                        }
+                    }
+                    ui_service::PermRequestKind::Accessibility => {
+                        if p.input_control_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "辅助输入控制权限已就绪",
+                                    "Input control permission granted",
+                                ),
+                                false,
+                            );
+                        } else {
+                            let msg = if p.platform == "linux" {
+                                lang.pick(
+                                    "辅助输入权限未就绪：Portal 不可用或未授权输入；请将用户加入 input 组 (sudo usermod -aG input $USER) 并配置 Root DRM 预登录服务",
+                                    "Input control unavailable: RemoteDesktop Portal declined or unavailable; add user to input group (sudo usermod -aG input $USER) and configure the Root DRM pre-login service",
+                                )
+                            } else {
+                                lang.pick(
+                                    "辅助输入权限尚未授予，请在系统辅助功能设置中允许 KuKu Remote Lite",
+                                    "Accessibility / input permission not granted; allow KuKu Remote Lite in System Settings",
+                                )
+                            };
+                            self.state.toast(msg, true);
+                        }
+                    }
+                    ui_service::PermRequestKind::All => {
+                        if p.screen_capture_granted && p.input_control_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "Wayland Portal 录屏与输入权限已授权",
+                                    "Wayland Portal screen & input permissions granted",
+                                ),
+                                false,
+                            );
+                        } else if p.screen_capture_granted {
+                            self.state.toast(
+                                lang.pick(
+                                    "录屏已就绪，但辅助输入权限未就绪：请将用户加入 input 组并配置 Root DRM 预登录服务",
+                                    "Screen ready, but input control unavailable: add user to input group and configure the Root DRM pre-login service",
+                                ),
+                                true,
+                            );
+                        } else {
+                            self.state.toast(
+                                lang.pick(
+                                    "Portal 不可用或未授权桌面共享；可配置 Root DRM 预登录服务",
+                                    "Portal unavailable or desktop share declined; configure the Root DRM pre-login service",
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
                 self.state.permissions = Some(p);
             }
             LiteMsg::DesktopPermissions(Err(err)) => {
+                let _ = ui_service::take_pending_perm_feedback();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "lite.perm",
@@ -568,7 +655,9 @@ impl KuKuLiteApp {
                 let has_pending = pending.is_some();
                 self.state.host_status.pending_approval = pending;
                 if has_pending {
-                    return Some(WindowAction::RevealMain);
+                    return Some(WindowAction::RevealMain {
+                        prefer_main_hub: true,
+                    });
                 }
             }
             LiteMsg::WolReadiness(Ok(rep)) => {
@@ -659,7 +748,11 @@ impl KuKuLiteApp {
                 self.state.set_busy("wake_device", false);
                 self.state.toast(err, true);
             }
-            LiteMsg::ShowMainWindow => return Some(WindowAction::RevealMain),
+            LiteMsg::ShowMainWindow => {
+                return Some(WindowAction::RevealMain {
+                    prefer_main_hub: false,
+                });
+            }
             LiteMsg::RequestExit(_code) => return Some(WindowAction::Quit),
         }
         None
@@ -668,11 +761,12 @@ impl KuKuLiteApp {
     fn drain_messages(&mut self, mut app: Option<&mut AppControl<'_>>) {
         while let Ok(msg) = self.rx.try_recv() {
             match self.process_state_msg(msg) {
-                Some(WindowAction::RevealMain) => {
+                Some(WindowAction::RevealMain { prefer_main_hub }) => {
                     if let Some(ref mut a) = app {
-                        self.reveal_main_window(a);
+                        self.reveal_main_window(a, prefer_main_hub);
                     } else {
                         self.pending_reveal_main = true;
+                        self.pending_reveal_prefer_hub |= prefer_main_hub;
                     }
                 }
                 Some(WindowAction::Quit) => {
@@ -764,9 +858,9 @@ impl KuKuLiteApp {
         let events: Vec<TrayEvent> = tray.events().collect();
         for ev in events {
             match ev {
-                TrayEvent::Clicked => self.reveal_main_window(app),
+                TrayEvent::Clicked => self.reveal_main_window(app, false),
                 TrayEvent::Menu(id) => match id.as_str() {
-                    "show" => self.reveal_main_window(app),
+                    "show" => self.reveal_main_window(app, true),
                     "toggle_host" => {
                         let b = Arc::clone(&self.state.backend);
                         if listening {
@@ -905,6 +999,8 @@ impl KuKuLiteApp {
                 }
 
                 // Live local host pill card
+                let peer_code = kuku_proto::derive_peer_code(&self.state.host_status.host_id);
+                let formatted_peer = kuku_proto::format_peer_code(&peer_code);
                 ui.column()
                     .w_fill()
                     .bg_muted()
@@ -915,7 +1011,13 @@ impl KuKuLiteApp {
                     .children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             if listening {
-                                ui.badge(lang.pick("被控在线", "Hosting On")).success();
+                                if self.state.account.signed_in && self.state.account.cloud_online {
+                                    ui.badge(lang.pick("云端在线", "Cloud Ready")).success();
+                                } else if self.state.account.signed_in {
+                                    ui.badge(lang.pick("仅局域网", "LAN Only")).warning();
+                                } else {
+                                    ui.badge(lang.pick("仅局域网", "LAN Only"));
+                                }
                             } else {
                                 ui.badge(lang.pick("被控暂停", "Host Paused")).warning();
                             }
@@ -927,14 +1029,11 @@ impl KuKuLiteApp {
                                     .mono();
                             }
                         });
-                        ui.text(format!(
-                            "ID: {}",
-                            short_id(&self.state.host_status.host_id)
-                        ))
-                        .text_sm()
-                        .muted()
-                        .mono()
-                        .truncate();
+                        ui.text(format!("ID: {formatted_peer}"))
+                            .text_sm()
+                            .font_semibold()
+                            .mono()
+                            .truncate();
                     });
 
                 // Primary workspace navigation
@@ -1003,9 +1102,20 @@ impl KuKuLiteApp {
                 let acc_label = if self.state.account.signed_in {
                     self.state
                         .account
-                        .email
-                        .clone()
-                        .or_else(|| self.state.account.display_name.clone())
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            self.state
+                                .account
+                                .email
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
                         .unwrap_or_else(|| lang.pick("已登录账号", "Signed in").to_owned())
                 } else {
                     lang.pick("未登录账号", "Not signed in").to_owned()
@@ -1161,6 +1271,23 @@ impl KuKuLiteApp {
                     self.lock_workspace_now();
                 }
 
+                if let Some(ref remote) = self.state.active_remote
+                    && self.state.tab != Tab::Remote
+                    && ui
+                        .button(format!(
+                            "{} ({})",
+                            lang.pick("返回远程画面", "Back to Remote"),
+                            remote.host_name
+                        ))
+                        .icon(IconName::Monitor)
+                        .primary()
+                        .small()
+                        .clicked()
+                {
+                    self.state.tab = Tab::Remote;
+                    self.state.remote_needs_focus = true;
+                }
+
                 match self.state.tab {
                     Tab::Remote => {
                         if ui
@@ -1267,6 +1394,14 @@ impl App for KuKuLiteApp {
             ui.set_appearance(appearance);
         }
 
+        let want_fullscreen = self.state.tab == Tab::Remote
+            && self.state.active_remote.is_some()
+            && self.state.remote_fullscreen;
+        if self.applied_fullscreen != want_fullscreen {
+            self.applied_fullscreen = want_fullscreen;
+            ui.set_fullscreen(want_fullscreen);
+        }
+
         // Emit any queued clipboard / toast actions on the active UI pass
         if let Some(clip) = self.pending_copy_text.take() {
             ui.copy_text(&clip);
@@ -1299,6 +1434,9 @@ impl App for KuKuLiteApp {
 
         if self.state.tab != self.last_tab {
             self.last_main_scroll_offset = 0.0;
+            if self.state.tab == Tab::Remote && self.state.active_remote.is_some() {
+                self.state.remote_needs_focus = true;
+            }
         }
         if self.state.tab == Tab::Service && self.last_tab != Tab::Service {
             #[cfg(feature = "readme-demo")]
@@ -1330,6 +1468,9 @@ impl App for KuKuLiteApp {
                     ui_remote::render_remote_tab(&mut self.state, ui);
                 });
             }
+            self.applied_fullscreen = self.state.tab == Tab::Remote
+                && self.state.active_remote.is_some()
+                && self.state.remote_fullscreen;
         } else {
             let border = ui.theme().border;
             ui.row().fill().children(|ui| {
@@ -1444,6 +1585,7 @@ impl App for KuKuLiteApp {
         if self.pending_hide_main {
             self.pending_hide_main = false;
             self.pending_focus_ticks = 0;
+            self.window_hidden = true;
             if self.wayland_compositor_session {
                 self.state.ui_port.set_window_visibility(false, false);
                 app.close_window(Window::MAIN);
@@ -1467,8 +1609,10 @@ impl App for KuKuLiteApp {
             .as_ref()
             .is_some_and(|inst| inst.activations().count() > 0);
         if app.reopened() || instance_activated || self.pending_reveal_main {
+            let prefer_hub = self.pending_reveal_prefer_hub;
             self.pending_reveal_main = false;
-            self.reveal_main_window(app);
+            self.pending_reveal_prefer_hub = false;
+            self.reveal_main_window(app, prefer_hub);
         }
         self.drain_messages(Some(app));
         if self.pending_quit {
@@ -1480,6 +1624,8 @@ impl App for KuKuLiteApp {
 
         if self.pending_reopen_main && !app.windows().contains(&Window::MAIN) {
             self.pending_reopen_main = false;
+            self.window_hidden = false;
+            self.applied_fullscreen = false;
             self.state.ui_port.set_window_visibility(true, true);
             app.open_window(
                 Window::MAIN,
@@ -1498,6 +1644,8 @@ impl App for KuKuLiteApp {
         {
             self.started_hidden = false;
             self.pending_reopen_main = false;
+            self.window_hidden = false;
+            self.applied_fullscreen = false;
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "lite.tray",
@@ -1556,6 +1704,34 @@ impl App for KuKuLiteApp {
                     true,
                 );
             }
+            let prev_cloud_online = self.state.account.cloud_online;
+            self.state.account = ops::get_account_session(&self.state.backend);
+            let cloud_changed = self.state.account.cloud_online != prev_cloud_online;
+            let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
+            if cloud_changed || periodic_mesh_due {
+                self.last_mesh_poll_ms = now;
+                if self.state.account.signed_in {
+                    let st2 = Arc::clone(&self.state.backend);
+                    self.state.spawn_backend(async move {
+                        LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await)
+                    });
+                    if cloud_changed
+                        && self.state.account.cloud_online
+                        && self.state.official_relays.is_empty()
+                    {
+                        let st3 = Arc::clone(&self.state.backend);
+                        self.state.spawn_backend(async move {
+                            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
+                        });
+                    }
+                }
+                if self.state.private_cloud.enabled {
+                    let st_pc = Arc::clone(&self.state.backend);
+                    self.state.spawn_backend(async move {
+                        LiteMsg::PrivateCloudPeers(ops::list_private_cloud_peers(&st_pc).await)
+                    });
+                }
+            }
             let st = ops::get_agent_host_status_inner(&self.state.backend);
             self.state.apply_host_status(st);
             if self.state.tab == Tab::Service {
@@ -1585,11 +1761,24 @@ impl App for KuKuLiteApp {
 }
 
 impl KuKuLiteApp {
-    fn reveal_main_window(&mut self, app: &mut AppControl<'_>) {
+    fn reveal_main_window(&mut self, app: &mut AppControl<'_>, prefer_main_hub: bool) {
         self.started_hidden = false;
         self.state.ui_port.set_window_visibility(true, true);
-        if app.windows().contains(&Window::MAIN) {
-            if self.wayland_compositor_session {
+        if prefer_main_hub && self.state.active_remote.is_some() {
+            self.state.tab = Tab::Host;
+            if self.state.remote_fullscreen {
+                self.state.remote_fullscreen = false;
+                self.state.remote_hud_hidden = false;
+                self.state.remote_hud_hover_revealed = false;
+                self.state.remote_hud_popover_open = false;
+                self.state.remote_hud_bottom_px = None;
+            }
+        }
+        let has_main = app.windows().contains(&Window::MAIN);
+        let was_hidden = self.window_hidden;
+        self.window_hidden = false;
+        if has_main {
+            if self.wayland_compositor_session && was_hidden {
                 self.pending_reopen_main = true;
                 app.close_window(Window::MAIN);
             } else {
@@ -1599,6 +1788,7 @@ impl KuKuLiteApp {
             }
         } else {
             self.pending_reopen_main = false;
+            self.applied_fullscreen = false;
             app.open_window(
                 Window::MAIN,
                 main_window_options(self.state.dark_mode, self.state.lang),
@@ -1974,6 +2164,29 @@ fn acquire_single_instance_with_relaunch_retry(is_relaunch: bool) -> SingleInsta
     }
 }
 
+fn parse_crash_dialog_arg<I>(args: I) -> Option<Option<std::path::PathBuf>>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--crash-dialog" {
+            let path = it.next().and_then(|next| {
+                let s = next.to_string_lossy();
+                (!next.is_empty() && !s.starts_with('-')).then(|| std::path::PathBuf::from(next))
+            });
+            return Some(path);
+        }
+        if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--crash-dialog=")
+        {
+            let path = (!val.is_empty()).then(|| std::path::PathBuf::from(val));
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
     let mut portable = false;
     let mut data_dir = None;
@@ -2002,6 +2215,35 @@ fn main() -> Result<(), cpui::Error> {
     kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
+    }
+    if let Some(crash_report_path) = parse_crash_dialog_arg(std::env::args_os().skip(1)) {
+        let (cli_portable, cli_data_dir) = parse_portable_cli_args();
+        let _ = kuku_remote::portable::init_portable_runtime(
+            cli_data_dir.as_deref(),
+            cli_portable,
+            cfg!(feature = "portable-default"),
+        );
+        let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+        let disp_ver = kuku_proto::app_display_version();
+        kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+        let summary = match kuku_proto::load_pending_crash_report(
+            crash_report_path.as_deref(),
+            &data_dir,
+        ) {
+            Some(rep) => format!(
+                "suppressed --crash-dialog relaunch in lite shell: id={} kind={} code={:?} summary={}",
+                rep.report_id, rep.crash_kind, rep.signal_or_code, rep.error_summary
+            ),
+            None => format!(
+                "suppressed --crash-dialog relaunch in lite shell: path={}",
+                crash_report_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".to_owned())
+            ),
+        };
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "app.crash_dialog", &summary);
+        return Ok(());
     }
     configure_linux_desktop_env();
     #[cfg(feature = "readme-demo")]
@@ -2083,6 +2325,8 @@ fn main() -> Result<(), cpui::Error> {
                 .appearance(Appearance::Dark);
             let _ = cpui::run(opts, PortableFatalApp { err });
         }
+        let data_dir = kuku_remote_backend::resolve_remote_data_dir();
+        kuku_proto::mark_clean_process_exit(&data_dir);
         drop(instance);
         std::process::exit(1);
     }
@@ -2091,6 +2335,7 @@ fn main() -> Result<(), cpui::Error> {
         kuku_remote_backend::ota_rollback::run_stage0_ota_boot_gate(&data_dir),
         kuku_remote_backend::ota_rollback::Stage0BootAction::ExitAfterRollback
     ) {
+        kuku_proto::mark_clean_process_exit(&data_dir);
         drop(instance);
         return Ok(());
     }
@@ -2159,6 +2404,7 @@ fn main() -> Result<(), cpui::Error> {
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();
     let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !explicit_hidden_boot));
 
+    let clean_exit_data_dir = data_dir.clone();
     let backend = Arc::new(RemoteAppState::with_data_dir(data_dir));
     ui_port.bind_state(Arc::clone(&backend));
     let dyn_ui: Arc<dyn kuku_remote_backend::ui_port::UiPort> = ui_port.clone();
@@ -2172,6 +2418,22 @@ fn main() -> Result<(), cpui::Error> {
     ops::sync_cloud_mesh_registration_inner(&backend);
 
     let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
+    if !lite_state.account.signed_in && lite_state.account.refresh_token.is_some() {
+        let b = Arc::clone(&backend);
+        lite_state.spawn_backend(async move {
+            match ops::refresh_cloud_session(&b).await {
+                Ok(acc) => LiteMsg::AccountUpdated(Ok(acc)),
+                Err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "lite.auth",
+                        &format!("startup refresh_cloud_session failed: {err}"),
+                    );
+                    LiteMsg::RefreshAll
+                }
+            }
+        });
+    }
     let hidden_boot =
         explicit_hidden_boot || (autostart_boot && lite_state.silent_autostart_toggle);
     lite_state
@@ -2184,7 +2446,9 @@ fn main() -> Result<(), cpui::Error> {
     } else {
         cpui::run(options, app)
     };
-    if let Err(ref err) = run_res {
+    if run_res.is_ok() {
+        kuku_proto::mark_clean_process_exit(&clean_exit_data_dir);
+    } else if let Err(ref err) = run_res {
         let msg = format!("cpui event loop failed (hidden_boot={hidden_boot}): {err}");
         kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "app.boot", &msg);
         eprintln!("ERROR: {msg}");
@@ -2196,7 +2460,7 @@ fn main() -> Result<(), cpui::Error> {
 mod tests {
     use super::{
         compute_main_scroll_boost, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
-        parse_x11_display_number, should_quit_when_windowless,
+        parse_crash_dialog_arg, parse_x11_display_number, should_quit_when_windowless,
     };
     use kuku_remote_backend::ops;
 
@@ -2375,5 +2639,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_crash_dialog_arg_handles_path_equals_and_bare_flag() {
+        let as_os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(parse_crash_dialog_arg(as_os(&["--hidden"])), None);
+        assert_eq!(parse_crash_dialog_arg(as_os(&["--crash-dialog"])), Some(None));
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog", "--hidden"])),
+            Some(None)
+        );
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog", "/tmp/pending_123.json"])),
+            Some(Some(std::path::PathBuf::from("/tmp/pending_123.json")))
+        );
+        assert_eq!(
+            parse_crash_dialog_arg(as_os(&["--crash-dialog=/tmp/pending_456.json"])),
+            Some(Some(std::path::PathBuf::from("/tmp/pending_456.json")))
+        );
     }
 }

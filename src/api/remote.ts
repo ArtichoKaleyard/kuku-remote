@@ -181,7 +181,7 @@ function loadReadmeDemoRuntime() {
   return cachedReadmeDemoPromise;
 }
 
-function hasNativeRuntime(): boolean {
+export function hasNativeRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
     ("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
@@ -617,6 +617,7 @@ export const remoteApi = {
           bossKeyShortcut?: string | null;
           bossKeyMuteAudio?: boolean | null;
           bossKeyHideTray?: boolean | null;
+          hideDockWhenInTray?: boolean | null;
           connectionRouteMode?: ConnectionRouteMode | string | null;
           relayTransportMode?: RelayTransportMode | string | null;
           relayDisableDscp?: boolean | null;
@@ -652,6 +653,7 @@ export const remoteApi = {
             : null,
         bossKeyMuteAudio: languageOrPatch.bossKeyMuteAudio ?? null,
         bossKeyHideTray: languageOrPatch.bossKeyHideTray ?? null,
+        hideDockWhenInTray: languageOrPatch.hideDockWhenInTray ?? null,
         connectionRouteMode: languageOrPatch.connectionRouteMode ?? null,
         relayTransportMode: languageOrPatch.relayTransportMode ?? null,
         relayDisableDscp: languageOrPatch.relayDisableDscp ?? null,
@@ -674,6 +676,7 @@ export const remoteApi = {
       bossKeyShortcut: null,
       bossKeyMuteAudio: null,
       bossKeyHideTray: null,
+      hideDockWhenInTray: null,
       connectionRouteMode: null,
       relayTransportMode: null,
       relayDisableDscp: null,
@@ -736,14 +739,45 @@ export const remoteApi = {
         peer_forwarded_count: 0,
         dispatched_peer_ids: [],
         cloud_error: null,
+        tun_active: false,
       };
     }
     if (hasNativeRuntime()) {
-      return invoke<WakeRemoteDeviceResult>("wake_remote_device", {
-        deviceId,
-        macs: opts?.macs?.length ? opts.macs : null,
-        broadcastAddrs: opts?.broadcastAddrs?.length ? opts.broadcastAddrs : null,
-      });
+      const macsArg = opts?.macs?.length ? opts.macs : null;
+      const bcastsArg = opts?.broadcastAddrs?.length ? opts.broadcastAddrs : null;
+      const runAndroidBypass = isAndroidClient();
+      const [rustResult, pluginResultEarly] = await Promise.all([
+        invoke<WakeRemoteDeviceResult>("wake_remote_device", {
+          deviceId,
+          macs: macsArg,
+          broadcastAddrs: bcastsArg,
+        }),
+        runAndroidBypass && macsArg && macsArg.length > 0
+          ? kukuController
+              .sendWolMagicPacket(macsArg, bcastsArg ?? undefined)
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      let pluginResult = pluginResultEarly;
+      if (
+        runAndroidBypass &&
+        !pluginResult &&
+        rustResult.local_packets_sent === 0 &&
+        rustResult.normalized_macs.length > 0
+      ) {
+        pluginResult = await kukuController
+          .sendWolMagicPacket(rustResult.normalized_macs, bcastsArg ?? undefined)
+          .catch(() => null);
+      }
+      const extraSent =
+        pluginResult && pluginResult.boundWifi && pluginResult.sent > 0
+          ? pluginResult.sent
+          : 0;
+      return {
+        ...rustResult,
+        local_packets_sent: rustResult.local_packets_sent + extraSent,
+        tun_active: Boolean(rustResult.tun_active),
+      };
     }
     const { loadWebAuthSession, DEFAULT_CONTROL_REMOTE_URL, getOrCreateWebDeviceIdentity } =
       await import("../web-runtime/webLocalStorage");
@@ -2899,6 +2933,33 @@ export const remoteApi = {
     return invoke<import("../types/remote").DynamicNetworkProfile>("sync_dynamic_network_profile");
   },
 
+  getLocalNetworkProfileOverride(): Promise<import("../types/remote").LocalNetworkProfileOverride> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve({});
+    }
+    return invoke<import("../types/remote").LocalNetworkProfileOverride>(
+      "get_local_network_profile_override"
+    );
+  },
+
+  setLocalNetworkProfileOverride(
+    override: import("../types/remote").LocalNetworkProfileOverride
+  ): Promise<import("../types/remote").DynamicNetworkProfile> {
+    if (!hasNativeRuntime()) {
+      return Promise.reject(
+        new Error("Local network profile override requires native runtime")
+      );
+    }
+    return invoke<import("../types/remote").DynamicNetworkProfile>(
+      "set_local_network_profile_override",
+      {
+        lanAutoBitrateKbps: override.lan_auto_bitrate_kbps ?? null,
+        wanP2pAutoBitrateKbps: override.wan_p2p_auto_bitrate_kbps ?? null,
+        relayAutoBitrateKbps: override.relay_auto_bitrate_kbps ?? null,
+      }
+    );
+  },
+
   checkAppUpdate(): Promise<import("../types/remote").AppUpdateCheckView> {
     return invoke<import("../types/remote").AppUpdateCheckView>("check_app_update");
   },
@@ -3691,6 +3752,47 @@ export const setRemoteClipboardImage = remoteApi.setRemoteClipboardImage;
 export const getRemoteClipboardBundle = remoteApi.getRemoteClipboardBundle;
 export const stageRemoteClipboardFiles = remoteApi.stageRemoteClipboardFiles;
 export const syncRemoteClipboardFilesToLocal = remoteApi.syncRemoteClipboardFilesToLocal;
+
+export interface AndroidWolMagicPacketResult {
+  sent: number;
+  boundWifi: boolean;
+  destinations: string[];
+}
+
+export const kukuController = {
+  async sendWolMagicPacket(
+    macs: string[],
+    broadcastAddrs?: string[]
+  ): Promise<AndroidWolMagicPacketResult> {
+    if (!hasNativeRuntime() || !isAndroidClient() || macs.length === 0) {
+      return { sent: 0, boundWifi: false, destinations: [] };
+    }
+    const raw = await invoke<{
+      sent?: number;
+      boundWifi?: boolean;
+      bound_wifi?: boolean;
+      destinations?: string[];
+    }>("plugin:kuku-controller|sendWolMagicPacket", {
+      macs,
+      broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : [],
+    });
+    return {
+      sent: Number(raw?.sent ?? 0) || 0,
+      boundWifi: Boolean(raw?.boundWifi ?? raw?.bound_wifi),
+      destinations: Array.isArray(raw?.destinations)
+        ? raw.destinations.map((d) => String(d))
+        : [],
+    };
+  },
+};
+
+export function isAndroidClient(): boolean {
+  if (typeof window !== "undefined" && Boolean(window.__KUKU_ANDROID_UI__)) {
+    return true;
+  }
+  if (typeof navigator === "undefined") return false;
+  return /\bAndroid\b/i.test(navigator.userAgent || "");
+}
 
 export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;

@@ -36,12 +36,12 @@ const DATA_HDR_LEN: usize = 24;
 const FIN_WIRE_LEN: usize = 16;
 const MAX_SEG_PAYLOAD: usize = 960;
 const MAX_INBOUND_SEG_PAYLOAD: usize = 1920; // >= 1080B legacy v0.1.8.0081 segments
-const MAX_IN_FLIGHT_SEGS: usize = 64;
+const MAX_IN_FLIGHT_SEGS: usize = 256;
 const MAX_BURST_SEGS_PER_STEP: usize = 16;
 const BURST_PACE_INTERVAL: Duration = Duration::from_millis(1);
-const MAX_TX_BUF_BYTES: usize = 512 * 1024;
+const MAX_TX_BUF_BYTES: usize = 1024 * 1024;
 const MAX_RX_BUF_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OOO_SEGS: usize = 96;
+const MAX_OOO_SEGS: usize = 256;
 const MAX_HOST_UDP_STREAMS: usize = 64;
 pub const HOLE_PUNCH_WIRE_LEN: usize = 20;
 const IDLE_DEAD_TIMEOUT: Duration = Duration::from_secs(35);
@@ -754,7 +754,7 @@ fn spawn_stream_driver(
         let mut next_burst_allowed_at: Option<Instant> = None;
         loop {
             // 1. Drain outbound write buffer into 1280-PMTU-safe 960B segments within window,
-            //    pacing every 16 segments by 1ms when more segments remain queued so a 64-segment
+            //    pacing every 16 segments by 1ms when more segments remain queued so a 256-segment
             //    window never blasts out back-to-back in a single tight syscall burst.
             let can_send_burst_now =
                 next_burst_allowed_at.is_none_or(|deadline| Instant::now() >= deadline);
@@ -2265,5 +2265,51 @@ mod tests {
         assert!(est.rto_ms(0) == base_rto);
         assert!(est.rto_ms(1) >= base_rto * 2 || est.rto_ms(1) == 1_000);
         assert!(est.rto_ms(3) <= 1_000);
+    }
+
+    #[tokio::test]
+    async fn udp_reliable_stream_window_supports_256_inflight_segments_for_large_frames() {
+        const { assert!(MAX_IN_FLIGHT_SEGS >= 256) };
+        const { assert!(MAX_OOO_SEGS >= 256) };
+        const { assert!(MAX_TX_BUF_BYTES >= MAX_IN_FLIGHT_SEGS * MAX_SEG_PAYLOAD) };
+
+        let host_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_addr = host_std.local_addr().unwrap();
+        host_std.set_nonblocking(true).unwrap();
+        let host_sock = Arc::new(UdpSocket::from_std(host_std).unwrap());
+
+        let (acceptor, mut accept_rx) = HostUdpStreamAcceptor::new();
+        let acc_clone = Arc::clone(&acceptor);
+        let sock_clone = Arc::clone(&host_sock);
+        let rx_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock_clone.recv_from(&mut buf).await {
+                acc_clone.handle_datagram(&buf[..n], peer, &sock_clone);
+            }
+        });
+
+        let payload_len = 220 * 1024;
+        let host_task = tokio::spawn(async move {
+            let (mut h_stream, _) = accept_rx.recv().await.expect("accept UDP stream");
+            let mut got = vec![0u8; payload_len];
+            h_stream.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        let mut c_stream = connect_udp_reliable_stream(host_addr, Duration::from_secs(2))
+            .await
+            .expect("client UDP stream connected");
+        let orig: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 31 + 13) & 0xff) as u8)
+            .collect();
+        c_stream.write_all(&orig).await.unwrap();
+        c_stream.shutdown().await.unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(4), host_task)
+            .await
+            .expect("220KB single-frame payload must complete rapidly with 256-seg window")
+            .unwrap();
+        assert_eq!(got, orig);
+        rx_task.abort();
     }
 }

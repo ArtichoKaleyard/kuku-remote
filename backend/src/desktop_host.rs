@@ -2147,6 +2147,9 @@ pub use platform::{
     write_local_clipboard_image,
 };
 
+#[cfg(target_os = "macos")]
+pub use self::platform::activate_app_foreground;
+
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
 /// opening System Settings; no-op on non-macOS platforms.
 pub fn request_screen_capture_tcc_once() {

@@ -1,6 +1,7 @@
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
+import { ChevronDown, Ellipsis, LoaderCircle, Power, RefreshCw, RotateCcw, Search, SearchX, SquareTerminal, Unplug, Webhook, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -11,7 +12,7 @@ import {
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { useEffect, useMemo, useState } from "react";
-import { copyTextSafe, triggerHapticSafe } from "../api/remote";
+import { copyTextSafe, remoteApi, triggerHapticSafe } from "../api/remote";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -49,7 +50,10 @@ import {
   markerCaption,
   markerForDevice,
 } from "../utils/deviceMarker";
-import { dispatchWakeOnLanWithFeedback } from "./BentoDeviceWorkbench";
+import {
+  dispatchWakeOnLanWithFeedback,
+  type WakeOnLanInlineFeedback,
+} from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
@@ -330,18 +334,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
   const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
-    Record<
-      string,
-      {
-        status: "sending" | "sent" | "failed";
-        sentAtMs: number;
-        localPacketsSent?: number;
-        peerForwardedCount?: number;
-        webhookStatus?: number;
-        webhookOnly?: boolean;
-        errorMessage?: string;
-      }
-    >
+    Record<string, WakeOnLanInlineFeedback>
   >({});
   const [wolNowMs, setWolNowMs] = useState<number>(() => Date.now());
   const [, setWebhookRefreshTick] = useState(0);
@@ -349,6 +342,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     deviceId: string;
     displayName: string;
   } | null>(null);
+  const [powerConfirmAction, setPowerConfirmAction] = useState<{
+    action: "reboot" | "shutdown";
+    hostId?: string;
+    targetId?: string;
+    node?: MeshNodeSummary;
+    displayName: string;
+  } | null>(null);
+  const [powerBusy, setPowerBusy] = useState(false);
 
   useEffect(() => {
     const handler = () => setWebhookRefreshTick((n) => n + 1);
@@ -372,6 +373,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
+      if (powerConfirmAction) {
+        if (!powerBusy) {
+          setPowerConfirmAction(null);
+        }
+        return true;
+      }
       if (webhookModalTarget) {
         setWebhookModalTarget(null);
         return true;
@@ -393,7 +400,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, groupModalOpen, mobileDetail, sheetDeleteConfirm, webhookModalTarget]);
+  }, [
+    backHandlerRef,
+    groupModalOpen,
+    mobileDetail,
+    powerBusy,
+    powerConfirmAction,
+    sheetDeleteConfirm,
+    webhookModalTarget,
+  ]);
   const {
     groups: customGroups,
     createGroup,
@@ -511,65 +526,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       ...prev,
       [node.device_id]: { status: "sending", sentAtMs: startedAt },
     }));
-    let capturedLocalSent: number | undefined;
-    let capturedPeerForwarded: number | undefined;
-    let capturedWebhookStatus: number | undefined;
-    let capturedWebhookOnly = false;
-    let capturedFailedMessage: string | undefined;
-    const trackedT = (key: string, params?: Record<string, string | number>) => {
-      if (
-        key === "bento.wolSentSummaryToast" ||
-        key === "bento.wolAndWebhookSentToast" ||
-        key === "bento.wolOkWebhookFailedToast"
-      ) {
-        capturedLocalSent = Number(params?.local ?? 0);
-        capturedPeerForwarded = Number(params?.peers ?? 0);
-        if (key === "bento.wolAndWebhookSentToast") {
-          capturedWebhookStatus = Number(params?.status ?? 0);
-        }
-      } else if (key === "bento.wolWebhookSentToast") {
-        capturedWebhookOnly = true;
-        capturedWebhookStatus = Number(params?.status ?? 0);
-      } else if (
-        key === "bento.wolNoRelayPeerToast" ||
-        key === "bento.wolMissingMacToast" ||
-        key === "bento.wolWebhookFailedToast"
-      ) {
-        capturedFailedMessage = t(key, params);
-      }
-      return t(key, params);
-    };
     try {
-      const ok = await dispatchWakeOnLanWithFeedback({
-        t: trackedT,
+      await dispatchWakeOnLanWithFeedback({
+        t,
         deviceId: node.device_id,
         macs: configuredMacs,
         broadcastAddrs: configuredBcasts,
         onShowToast: (msg) => onShowToast?.(msg),
         onWakeSuccess,
+        onFeedback: (fb) => {
+          setWolNowMs(fb.sentAtMs);
+          setWakeFeedbackByDeviceId((prev) => ({
+            ...prev,
+            [node.device_id]: fb,
+          }));
+        },
       });
-      const finishedAt = Date.now();
-      setWolNowMs(finishedAt);
-      setWakeFeedbackByDeviceId((prev) => ({
-        ...prev,
-        [node.device_id]: ok
-          ? {
-              status: "sent",
-              sentAtMs: finishedAt,
-              localPacketsSent: capturedLocalSent,
-              peerForwardedCount: capturedPeerForwarded,
-              webhookStatus: capturedWebhookStatus,
-              webhookOnly: capturedWebhookOnly,
-            }
-          : {
-              status: "failed",
-              sentAtMs: finishedAt,
-              localPacketsSent: capturedLocalSent ?? 0,
-              peerForwardedCount: capturedPeerForwarded ?? 0,
-              webhookOnly: capturedWebhookOnly,
-              errorMessage: capturedFailedMessage,
-            },
-      }));
     } catch (e) {
       const msg = localizeRemoteError(e, t);
       const finishedAt = Date.now();
@@ -585,6 +557,46 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       onShowToast?.(msg);
     } finally {
       setWakingDeviceId(null);
+    }
+  };
+
+  const handleConfirmPowerControl = async () => {
+    if (!powerConfirmAction || powerBusy) return;
+    setPowerBusy(true);
+    try {
+      let hostId = powerConfirmAction.hostId;
+      let targetId = powerConfirmAction.targetId;
+      if (!hostId && powerConfirmAction.node) {
+        const savedBookmarks = await remoteApi.listSavedBookmarks().catch(() => []);
+        const savedPin =
+          savedBookmarks.find((b) => b.host_id === powerConfirmAction.node?.device_id)
+            ?.security_pin ?? null;
+        const connected = await remoteApi.smartConnectMeshNode(
+          powerConfirmAction.node,
+          savedPin
+        );
+        hostId = connected.host_id;
+        targetId =
+          connected.targets[0]?.id ??
+          powerConfirmAction.node.targets[0]?.id ??
+          "display-0";
+      }
+      if (!hostId) {
+        onShowToast?.(t("bento.deviceOfflineHint"));
+        return;
+      }
+      const msg = await remoteApi.hostPowerControl(
+        hostId,
+        targetId || "display-0",
+        powerConfirmAction.action
+      );
+      onShowToast?.(msg || t("bento.powerCommandSentToast"));
+      setPowerConfirmAction(null);
+      setMobileDetail(null);
+    } catch (e) {
+      onShowToast?.(localizeRemoteError(e, t));
+    } finally {
+      setPowerBusy(false);
     }
   };
 
@@ -2114,6 +2126,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 )
               : true;
           const wakeFeedback = d.kind === "cloud" ? wakeFeedbackByDeviceId[devId] : undefined;
+          const showWolVpnBlockedHint = Boolean(
+            wakeFeedback &&
+              !isOnline &&
+              wakeFeedback.status !== "sending" &&
+              !wakeFeedback.webhookOnly &&
+              wakeFeedback.tunActive &&
+              (wakeFeedback.localPacketsSent ?? 0) === 0
+          );
           const showWolTroubleshootingTip = Boolean(
             wakeFeedback &&
               !isOnline &&
@@ -2246,6 +2266,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   {wakeFeedback.errorMessage || t("hostWol.hostNotConfiguredToast")}
                                 </p>
                               )}
+                              {showWolVpnBlockedHint && (
+                                <p className="font-medium text-amber-600 dark:text-amber-400">
+                                  {t("bento.wolInlineVpnBlockedHint")}
+                                </p>
+                              )}
                               {showWolTroubleshootingTip && (
                                 <p className="text-amber-600 dark:text-amber-400">
                                   {t("bento.wolInlineTroubleshootingTip")}
@@ -2327,6 +2352,74 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </Button>
                         </div>
                       )}
+                      {isOnline &&
+                        isDesktop &&
+                        canControl &&
+                        !isVmDevice &&
+                        (d.kind === "connected" || d.kind === "cloud") &&
+                        (() => {
+                          const requestMobilePowerAction = (action: "reboot" | "shutdown") => {
+                            triggerHapticSafe("medium");
+                            if (
+                              d.kind === "connected" &&
+                              !d.target.capabilities.desktop?.supports_power_control
+                            ) {
+                              onShowToast?.(t("bento.powerUpgradeHostHint"));
+                              return;
+                            }
+                            if (
+                              d.kind === "cloud" &&
+                              liveConnectedForCloud?.targets[0] &&
+                              !liveConnectedForCloud.targets[0].capabilities.desktop
+                                ?.supports_power_control
+                            ) {
+                              onShowToast?.(t("bento.powerUpgradeHostHint"));
+                              return;
+                            }
+                            setPowerConfirmAction({
+                              action,
+                              hostId:
+                                d.kind === "connected"
+                                  ? d.host.host_id
+                                  : liveConnectedForCloud?.host_id,
+                              targetId:
+                                d.kind === "connected"
+                                  ? d.target.id
+                                  : liveConnectedForCloud?.targets[0]?.id ??
+                                    (liveNode ?? d.node).targets[0]?.id ??
+                                    "display-0",
+                              node:
+                                d.kind === "cloud" && !liveConnectedForCloud?.connected
+                                  ? (liveNode ?? d.node)
+                                  : undefined,
+                              displayName: displayTitle,
+                            });
+                          };
+                          return (
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                              <Button
+                                variant="outline"
+                                size="default"
+                                type="button"
+                                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                onClick={() => requestMobilePowerAction("reboot")}
+                              >
+                                <RotateCcw aria-hidden="true" />
+                                <span>{t("bento.toolReboot")}</span>
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="default"
+                                type="button"
+                                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                onClick={() => requestMobilePowerAction("shutdown")}
+                              >
+                                <Power aria-hidden="true" />
+                                <span>{t("bento.toolShutdown")}</span>
+                              </Button>
+                            </div>
+                          );
+                        })()}
                       {!isVmDevice && Boolean(devId) && (
                         <Button
                           variant="outline"
@@ -2566,6 +2659,47 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onSaved={() => setWebhookRefreshTick((n) => n + 1)}
           t={t}
         />
+        <AlertDialog
+          open={Boolean(powerConfirmAction)}
+          onOpenChange={(open) => {
+            if (!open && !powerBusy) setPowerConfirmAction(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {powerConfirmAction?.action === "reboot"
+                  ? t("bento.confirmRebootTitle")
+                  : t("bento.confirmShutdownTitle")}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {powerConfirmAction?.action === "reboot"
+                  ? t("bento.confirmRebootDesc", {
+                      name: powerConfirmAction?.displayName ?? "",
+                    })
+                  : t("bento.confirmShutdownDesc", {
+                      name: powerConfirmAction?.displayName ?? "",
+                    })}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={powerBusy}>
+                {t("bento.cancelBtn")}
+              </AlertDialogCancel>
+              <Button
+                variant="destructive"
+                disabled={powerBusy}
+                onClick={() => void handleConfirmPowerControl()}
+              >
+                {powerBusy
+                  ? "…"
+                  : powerConfirmAction?.action === "reboot"
+                  ? t("bento.toolReboot")
+                  : t("bento.toolShutdown")}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </section>
     </div>
   );

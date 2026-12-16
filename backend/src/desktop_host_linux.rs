@@ -2390,8 +2390,10 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     } else {
         gui && (x11_ok || helper_ok || wayland_capture_ok)
     };
+    let portal_input_active =
+        crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
     let portal_input_ready =
-        portal_active || (portal_probe.remote_desktop_available && portal_tok_saved);
+        portal_input_active || (portal_probe.remote_desktop_available && portal_tok_saved);
     let input_ok = if wayland {
         gui && (portal_input_ready || uinput_ok || helper_ok || cli_input_ok)
     } else {
@@ -2517,19 +2519,59 @@ pub fn permission_status() -> DesktopPermissionStatus {
 pub fn request_permission(kind: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
+        let wants_input = matches!(kind, "accessibility" | "input" | "all");
+        let wants_screen = matches!(kind, "screen" | "capture" | "all");
         if is_wayland_session() && !crate::linux_service::is_linux_prelogin_service_mode() {
+            crate::linux::portal_dbus::invalidate_portal_probe_cache();
             let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
-            if probe.screencast_available
-                && crate::linux::pipewire_dl::PipeWireLib::is_available()
-            {
+            let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
+            if !probe.dbus_reachable || !probe.screencast_available || !pw_ok {
+                tracing::warn!(
+                    kind,
+                    dbus_reachable = probe.dbus_reachable,
+                    screencast_available = probe.screencast_available,
+                    remote_desktop_available = probe.remote_desktop_available,
+                    pipewire_available = pw_ok,
+                    "Wayland Portal/PipeWire unavailable for interactive permission request; \
+                     for input control configure /dev/uinput (sudo usermod -aG input $USER), ydotool, or the Root DRM pre-login service"
+                );
+            } else {
+                if wants_input && !probe.remote_desktop_available {
+                    tracing::warn!(
+                        kind,
+                        "Wayland org.freedesktop.portal.RemoteDesktop is unavailable on this compositor; \
+                         grant /dev/uinput access (sudo usermod -aG input $USER), install ydotool, or install the Root DRM pre-login service for input control"
+                    );
+                }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
-                    tracing::warn!(%err, "Interactive Wayland Portal authorization failed or cancelled");
+                    tracing::warn!(
+                        %err,
+                        kind,
+                        remote_desktop_available = probe.remote_desktop_available,
+                        "Interactive Wayland Portal authorization failed or cancelled"
+                    );
                 } else {
                     invalidate_monitor_cache();
                 }
             }
         }
         let st = permission_status();
+        if wants_screen && !st.screen_capture_granted {
+            tracing::warn!(
+                kind,
+                capture_backend = ?st.capture_backend,
+                hint = ?st.permission_hint,
+                "Linux screen capture permission remains unavailable after request"
+            );
+        }
+        if wants_input && !st.input_control_granted {
+            tracing::warn!(
+                kind,
+                input_backend = ?st.input_backend,
+                hint = ?st.permission_hint,
+                "Linux input control permission remains unavailable after request (requires Wayland RemoteDesktop Portal, /dev/uinput in input group, ydotool, or Root DRM pre-login service)"
+            );
+        }
         match kind {
             "screen" | "capture" => st.screen_capture_granted,
             "accessibility" | "input" => st.input_control_granted,

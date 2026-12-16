@@ -1768,6 +1768,52 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
     }
 }
 
+fn private_cloud_peers_cache() -> &'static std::sync::Mutex<Option<PrivateCloudPeersCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<PrivateCloudPeersCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct PrivateCloudPeersCacheEntry {
+    ws_url: String,
+    access_token: Option<String>,
+    peers: Vec<MeshNodeSummary>,
+}
+
+fn clear_private_cloud_peers_cache() {
+    if let Ok(mut g) = private_cloud_peers_cache().lock() {
+        *g = None;
+    }
+}
+
+fn cached_private_cloud_peers_for(
+    ws_url: &str,
+    access_token: Option<&str>,
+) -> Option<Vec<MeshNodeSummary>> {
+    let g = private_cloud_peers_cache().lock().ok()?;
+    let entry = g.as_ref()?;
+    if entry.ws_url == ws_url && entry.access_token.as_deref() == access_token {
+        Some(entry.peers.clone())
+    } else {
+        None
+    }
+}
+
+fn store_private_cloud_peers_cache(
+    ws_url: &str,
+    access_token: Option<&str>,
+    peers: Vec<MeshNodeSummary>,
+) {
+    if let Ok(mut g) = private_cloud_peers_cache().lock() {
+        *g = Some(PrivateCloudPeersCacheEntry {
+            ws_url: ws_url.to_owned(),
+            access_token: access_token.map(str::to_owned),
+            peers,
+        });
+    }
+}
+
 pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
     if let Ok(mut guard) = state.standby_sh_shutdown.lock()
         && let Some(prev) = guard.take() {
@@ -1776,6 +1822,7 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
     #[cfg(feature = "role-agent")]
     {
         if state.agent_backend.is_lan_only_mode() {
+            clear_private_cloud_peers_cache();
             return;
         }
         let cfg_opt = state
@@ -1784,6 +1831,9 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
             .ok()
             .and_then(|g| g.clone());
         let standby_active = cfg_opt.is_some();
+        if !standby_active {
+            clear_private_cloud_peers_cache();
+        }
         let any_sh = standby_active
             || !state
                 .self_hosted_relays
@@ -1888,6 +1938,7 @@ async fn set_private_cloud_config_inner(
     if let Ok(mut g) = state.standby_sh_config.write() {
         *g = Some(cfg.clone());
     }
+    clear_private_cloud_peers_cache();
     crate::piv_auth::record_standby_updated_now(state);
     if kuku_remote::portable::is_portable_mode() {
         crate::piv_auth::persist_portable_vault_if_writable(state)?;
@@ -1902,6 +1953,7 @@ pub fn clear_private_cloud_config(state: &RemoteAppState) -> PrivateCloudStatusV
     if let Ok(mut g) = state.standby_sh_config.write() {
         *g = None;
     }
+    clear_private_cloud_peers_cache();
     crate::piv_auth::record_standby_updated_now(state);
     if kuku_remote::portable::is_portable_mode() {
         let _ = crate::piv_auth::persist_portable_vault_if_writable(state);
@@ -1915,15 +1967,49 @@ pub fn clear_private_cloud_config(state: &RemoteAppState) -> PrivateCloudStatusV
 pub async fn list_private_cloud_peers(
     state: &RemoteAppState,
 ) -> Result<Vec<MeshNodeSummary>, String> {
+    #[cfg(feature = "role-agent")]
+    if state.agent_backend.is_lan_only_mode() {
+        clear_private_cloud_peers_cache();
+        return Ok(Vec::new());
+    }
     let cfg_opt = state
         .standby_sh_config
         .read()
         .ok()
         .and_then(|g| g.clone());
     let Some(cfg) = cfg_opt else {
+        clear_private_cloud_peers_cache();
         return Ok(Vec::new());
     };
-    kuku_remote::list_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).await
+    match kuku_remote::list_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).await {
+        Ok(peers) => {
+            store_private_cloud_peers_cache(&cfg.ws_url, cfg.access_token.as_deref(), peers.clone());
+            Ok(peers)
+        }
+        Err(err) => {
+            let is_auth_err = err.contains("Access Key 不匹配");
+            if !is_auth_err
+                && let Some(cached) =
+                    cached_private_cloud_peers_for(&cfg.ws_url, cfg.access_token.as_deref())
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "private_cloud.peers",
+                    &format!(
+                        "list_private_node_peers failed transiently ({err}); falling back to {} cached peers",
+                        cached.len()
+                    ),
+                );
+                return Ok(cached);
+            }
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "private_cloud.peers",
+                &format!("list_private_node_peers failed ({err}) with no cached peer snapshot"),
+            );
+            Err(err)
+        }
+    }
 }
 
 fn nic_hash_cache() -> &'static std::sync::Mutex<(std::time::Instant, u64)> {
@@ -2078,6 +2164,7 @@ pub async fn set_agent_security_pin(
 #[cfg(feature = "role-agent")]
 fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_lan_only: bool) {
     if next_lan_only {
+        clear_private_cloud_peers_cache();
         reconfigure_private_cloud_standby(state);
         sync_cloud_mesh_registration_inner(state);
         let _ = state
@@ -2412,6 +2499,24 @@ pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
         .is_some_and(|ch| ch.is_none());
     if needs_cloud_sync {
         sync_cloud_mesh_registration_inner(state);
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let needs_private_standby = !state.agent_backend.is_shield_paused()
+            && !state.agent_backend.is_lan_only_mode()
+            && state
+                .standby_sh_config
+                .read()
+                .ok()
+                .is_some_and(|g| g.is_some())
+            && state
+                .standby_sh_shutdown
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_none());
+        if needs_private_standby {
+            reconfigure_private_cloud_standby(state);
+        }
     }
 }
 
@@ -4380,6 +4485,13 @@ fn sync_ui_patch_to_prefs_v2_ram(
             serde_json::json!(saved.lite_hide_to_tray),
         );
     }
+    if patch.hide_dock_when_in_tray.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "hide_dock_when_in_tray",
+            serde_json::json!(saved.hide_dock_when_in_tray),
+        );
+    }
 }
 
 pub fn sync_ui_preferences_patch(
@@ -4732,6 +4844,8 @@ pub struct WakeRemoteDeviceResult {
     pub peer_forwarded_count: usize,
     pub dispatched_peer_ids: Vec<String>,
     pub cloud_error: Option<String>,
+    #[serde(default)]
+    pub tun_active: bool,
 }
 
 pub async fn wake_remote_device(
@@ -4751,6 +4865,21 @@ pub async fn wake_remote_device(
         && let Some(nodes) = list_cloud_mesh_nodes(state).await.ok()
     {
         target_node = nodes.into_iter().find(|n| n.device_id == clean_device_id);
+    }
+    if target_node.is_none()
+        && let Some(cfg) = state
+            .standby_sh_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    {
+        target_node = cached_private_cloud_peers_for(&cfg.ws_url, cfg.access_token.as_deref())
+            .and_then(|peers| peers.into_iter().find(|n| n.device_id == clean_device_id));
+        if target_node.is_none()
+            && let Some(peers) = list_private_cloud_peers(state).await.ok()
+        {
+            target_node = peers.into_iter().find(|n| n.device_id == clean_device_id);
+        }
     }
 
     let custom_macs = kuku_proto::cloud::normalize_wol_mac_list(&macs.unwrap_or_default());
@@ -4874,6 +5003,7 @@ pub async fn wake_remote_device(
         peer_forwarded_count,
         dispatched_peer_ids,
         cloud_error,
+        tun_active,
     })
 }
 
@@ -5195,5 +5325,59 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_cloud_peers_cache_scopes_by_endpoint_and_clears() {
+        super::clear_private_cloud_peers_cache();
+        assert!(super::cached_private_cloud_peers_for("wss://relay-a.example", Some("k1")).is_none());
+
+        let sample = kuku_proto::cloud::MeshNodeSummary {
+            device_id: "dev-1".to_owned(),
+            user_id: "scope-1".to_owned(),
+            display_name: "Studio PC".to_owned(),
+            os_platform: "windows".to_owned(),
+            node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: None,
+            online: true,
+            krp_port: 17580,
+            lan_addrs: vec!["192.168.1.10:17580".to_owned()],
+            wan_addrs: Vec::new(),
+            wol_enabled: true,
+            wol_macs: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+            wol_broadcast_addrs: Vec::new(),
+            requires_pin: false,
+            targets: Vec::new(),
+            last_seen_ms: 1,
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        super::store_private_cloud_peers_cache("wss://relay-a.example", Some("k1"), vec![sample]);
+
+        let hit = super::cached_private_cloud_peers_for("wss://relay-a.example", Some("k1"))
+            .expect("matching endpoint must hit cache");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].device_id, "dev-1");
+
+        assert!(super::cached_private_cloud_peers_for("wss://relay-b.example", Some("k1")).is_none());
+        assert!(super::cached_private_cloud_peers_for("wss://relay-a.example", Some("k2")).is_none());
+
+        super::clear_private_cloud_peers_cache();
+        assert!(super::cached_private_cloud_peers_for("wss://relay-a.example", Some("k1")).is_none());
+    }
+
+    #[test]
+    fn wake_remote_device_result_serializes_tun_active() {
+        let res = super::WakeRemoteDeviceResult {
+            target_device_id: "dev-1".to_owned(),
+            normalized_macs: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+            local_packets_sent: 0,
+            peer_forwarded_count: 1,
+            dispatched_peer_ids: vec!["peer-2".to_owned()],
+            cloud_error: None,
+            tun_active: true,
+        };
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json.get("tun_active").and_then(|v| v.as_bool()), Some(true));
     }
 }

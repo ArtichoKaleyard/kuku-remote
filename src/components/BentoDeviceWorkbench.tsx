@@ -40,6 +40,7 @@ import type {
   RemoteNodeKind,
   RemoteSystemTelemetry,
   RemoteTargetSummary,
+  WakeRemoteDeviceResult,
 } from "../types/remote";
 import {
   formatBytesHuman,
@@ -192,6 +193,17 @@ export function parseAndNormalizeWolMacInput(raw: string): { valid: string[]; in
   return { valid, invalid };
 }
 
+export interface WakeOnLanInlineFeedback {
+  status: "sending" | "sent" | "failed";
+  sentAtMs: number;
+  localPacketsSent?: number;
+  peerForwardedCount?: number;
+  tunActive?: boolean;
+  webhookStatus?: number;
+  webhookOnly?: boolean;
+  errorMessage?: string;
+}
+
 export async function dispatchWakeOnLanWithFeedback(params: {
   t: (key: string, params?: Record<string, string | number>) => string;
   deviceId: string;
@@ -199,8 +211,9 @@ export async function dispatchWakeOnLanWithFeedback(params: {
   broadcastAddrs?: string[];
   onShowToast: (msg: string) => void;
   onWakeSuccess?: (deviceId: string) => void;
+  onFeedback?: (feedback: WakeOnLanInlineFeedback) => void;
 }): Promise<boolean> {
-  const { t, deviceId, macs, broadcastAddrs, onShowToast, onWakeSuccess } = params;
+  const { t, deviceId, macs, broadcastAddrs, onShowToast, onWakeSuccess, onFeedback } = params;
   const rawWebhook = getDevicePowerWebhook(deviceId);
   const validatedWebhook = rawWebhook?.enabled ? validateDevicePowerWebhook(rawWebhook) : null;
   const activeWebhook = validatedWebhook?.ok ? validatedWebhook.payload : null;
@@ -216,21 +229,37 @@ export async function dispatchWakeOnLanWithFeedback(params: {
       });
       if (whRes.ok) {
         onShowToast(t("bento.wolWebhookSentToast", { status: whRes.status }));
+        onFeedback?.({
+          status: "sent",
+          sentAtMs: Date.now(),
+          webhookStatus: whRes.status,
+          webhookOnly: true,
+        });
         onWakeSuccess?.(deviceId);
         return true;
       }
-      onShowToast(
-        t("bento.wolWebhookFailedToast", {
-          err: `HTTP ${whRes.status}${whRes.responsePreview ? ` · ${whRes.responsePreview}` : ""}`,
-        })
-      );
+      const errMsg = t("bento.wolWebhookFailedToast", {
+        err: `HTTP ${whRes.status}${whRes.responsePreview ? ` · ${whRes.responsePreview}` : ""}`,
+      });
+      onShowToast(errMsg);
+      onFeedback?.({
+        status: "failed",
+        sentAtMs: Date.now(),
+        webhookOnly: true,
+        errorMessage: errMsg,
+      });
       return false;
     } catch (err) {
-      onShowToast(
-        t("bento.wolWebhookFailedToast", {
-          err: localizeRemoteError(err, t),
-        })
-      );
+      const errMsg = t("bento.wolWebhookFailedToast", {
+        err: localizeRemoteError(err, t),
+      });
+      onShowToast(errMsg);
+      onFeedback?.({
+        status: "failed",
+        sentAtMs: Date.now(),
+        webhookOnly: true,
+        errorMessage: errMsg,
+      });
       return false;
     }
   }
@@ -240,24 +269,63 @@ export async function dispatchWakeOnLanWithFeedback(params: {
       macs: macs?.length ? macs : undefined,
       broadcastAddrs: broadcastAddrs?.length ? broadcastAddrs : undefined,
     });
+    const tunActive = Boolean(
+      (res as WakeRemoteDeviceResult & { tun_active?: boolean }).tun_active
+    );
     const wokenMacs = res.normalized_macs.length > 0 ? res.normalized_macs : (macs ?? []);
     const macsText = wokenMacs.join(", ");
     if (wokenMacs.length === 0) {
-      onShowToast(t("bento.wolMissingMacToast"));
+      const errMsg = t("bento.wolMissingMacToast");
+      onShowToast(errMsg);
+      onFeedback?.({
+        status: "failed",
+        sentAtMs: Date.now(),
+        localPacketsSent: 0,
+        peerForwardedCount: 0,
+        tunActive,
+        errorMessage: errMsg,
+      });
       return false;
     }
     if (res.local_packets_sent === 0 && res.peer_forwarded_count === 0) {
       const errSuffix = res.cloud_error ? ` (${res.cloud_error})` : "";
-      onShowToast(t("bento.wolNoRelayPeerToast", { macs: macsText, err: errSuffix }));
+      const errMsg = tunActive
+        ? t("bento.wolNoRelayPeerVpnToast", { macs: macsText, err: errSuffix })
+        : t("bento.wolNoRelayPeerToast", { macs: macsText, err: errSuffix });
+      onShowToast(errMsg);
+      onFeedback?.({
+        status: "failed",
+        sentAtMs: Date.now(),
+        localPacketsSent: 0,
+        peerForwardedCount: 0,
+        tunActive,
+        errorMessage: errMsg,
+      });
       return false;
     }
-    onShowToast(
-      t("bento.wolSentSummaryToast", {
-        macs: macsText,
-        local: res.local_packets_sent,
-        peers: res.peer_forwarded_count,
-      })
-    );
+    if (tunActive && res.local_packets_sent === 0) {
+      onShowToast(
+        t("bento.wolSentVpnWarnToast", {
+          macs: macsText,
+          peers: res.peer_forwarded_count,
+        })
+      );
+    } else {
+      onShowToast(
+        t("bento.wolSentSummaryToast", {
+          macs: macsText,
+          local: res.local_packets_sent,
+          peers: res.peer_forwarded_count,
+        })
+      );
+    }
+    onFeedback?.({
+      status: "sent",
+      sentAtMs: Date.now(),
+      localPacketsSent: res.local_packets_sent,
+      peerForwardedCount: res.peer_forwarded_count,
+      tunActive,
+    });
     onWakeSuccess?.(deviceId);
     return true;
   }
@@ -280,6 +348,9 @@ export async function dispatchWakeOnLanWithFeedback(params: {
   ]);
 
   const wolRes = wolSettled.status === "fulfilled" ? wolSettled.value : null;
+  const tunActive = Boolean(
+    (wolRes as (WakeRemoteDeviceResult & { tun_active?: boolean }) | null)?.tun_active
+  );
   const wolSucceeded = Boolean(
     wolRes && (wolRes.local_packets_sent > 0 || wolRes.peer_forwarded_count > 0)
   );
@@ -315,11 +386,28 @@ export async function dispatchWakeOnLanWithFeedback(params: {
         status: webhookStatus,
       })
     );
+    onFeedback?.({
+      status: "sent",
+      sentAtMs: Date.now(),
+      localPacketsSent: wolRes?.local_packets_sent ?? 0,
+      peerForwardedCount: wolRes?.peer_forwarded_count ?? 0,
+      tunActive,
+      webhookStatus,
+    });
     onWakeSuccess?.(deviceId);
     return true;
   }
   if (webhookSucceeded) {
     onShowToast(t("bento.wolWebhookSentToast", { status: webhookStatus }));
+    onFeedback?.({
+      status: "sent",
+      sentAtMs: Date.now(),
+      localPacketsSent: wolRes?.local_packets_sent ?? 0,
+      peerForwardedCount: wolRes?.peer_forwarded_count ?? 0,
+      tunActive,
+      webhookStatus,
+      webhookOnly: !hasMacs,
+    });
     onWakeSuccess?.(deviceId);
     return true;
   }
@@ -332,6 +420,13 @@ export async function dispatchWakeOnLanWithFeedback(params: {
         err: webhookErr,
       })
     );
+    onFeedback?.({
+      status: "sent",
+      sentAtMs: Date.now(),
+      localPacketsSent: wolRes.local_packets_sent,
+      peerForwardedCount: wolRes.peer_forwarded_count,
+      tunActive,
+    });
     onWakeSuccess?.(deviceId);
     return true;
   }
@@ -340,11 +435,18 @@ export async function dispatchWakeOnLanWithFeedback(params: {
     wolSettled.status === "rejected"
       ? localizeRemoteError(wolSettled.reason, t)
       : wolRes?.cloud_error || "";
-  onShowToast(
-    t("bento.wolWebhookFailedToast", {
-      err: wolErr ? `${webhookErr}; WoL: ${wolErr}` : webhookErr,
-    })
-  );
+  const errMsg = t("bento.wolWebhookFailedToast", {
+    err: wolErr ? `${webhookErr}; WoL: ${wolErr}` : webhookErr,
+  });
+  onShowToast(errMsg);
+  onFeedback?.({
+    status: "failed",
+    sentAtMs: Date.now(),
+    localPacketsSent: wolRes?.local_packets_sent ?? 0,
+    peerForwardedCount: wolRes?.peer_forwarded_count ?? 0,
+    tunActive,
+    errorMessage: errMsg,
+  });
   return false;
 }
 
@@ -488,6 +590,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [guideModalOpen, setGuideModalOpen] = useState(false);
   const [maskIp, setMaskIp] = useState(false);
   const [wolBusy, setWolBusy] = useState(false);
+  const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
+    Record<string, WakeOnLanInlineFeedback>
+  >({});
+  const [wolNowMs, setWolNowMs] = useState<number>(() => Date.now());
   const [webhookActive, setWebhookActive] = useState(() => hasActiveDevicePowerWebhook(routeDeviceId));
   const [, setWebhookRev] = useState(0);
   const [webhookModalTarget, setWebhookModalTarget] = useState<{
@@ -509,6 +615,19 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   }, [routeDeviceId]);
   const [latestChangelog, setLatestChangelog] = useState<PublicChangelogEntry | null>(null);
   const quickSendFileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const now = Date.now();
+    const pendingDelays = Object.values(wakeFeedbackByDeviceId)
+      .filter((entry) => entry.status === "sent" && now - entry.sentAtMs < 12_500)
+      .map((entry) => Math.max(0, 12_500 - (now - entry.sentAtMs)));
+    if (pendingDelays.length === 0) return;
+    const minDelay = Math.min(...pendingDelays);
+    const id = window.setTimeout(() => {
+      setWolNowMs(Date.now());
+    }, minDelay);
+    return () => window.clearTimeout(id);
+  }, [wakeFeedbackByDeviceId, wolNowMs]);
 
   useEffect(() => {
     setSelectedMonitorIdx(0);
@@ -677,18 +796,43 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       onShowToast(t("hostWol.hostNotConfiguredToast"));
       return;
     }
+    const devId = selectedItem.node.device_id;
+    const startedAt = Date.now();
     setWolBusy(true);
+    setWolNowMs(startedAt);
+    setWakeFeedbackByDeviceId((prev) => ({
+      ...prev,
+      [devId]: { status: "sending", sentAtMs: startedAt },
+    }));
     try {
       await dispatchWakeOnLanWithFeedback({
         t,
-        deviceId: selectedItem.node.device_id,
+        deviceId: devId,
         macs: knownWolMacs,
         broadcastAddrs: knownWolBroadcasts,
         onShowToast,
         onWakeSuccess,
+        onFeedback: (fb) => {
+          setWolNowMs(fb.sentAtMs);
+          setWakeFeedbackByDeviceId((prev) => ({
+            ...prev,
+            [devId]: fb,
+          }));
+        },
       });
     } catch (e) {
-      onShowToast(localizeRemoteError(e, t));
+      const msg = localizeRemoteError(e, t);
+      const finishedAt = Date.now();
+      setWolNowMs(finishedAt);
+      setWakeFeedbackByDeviceId((prev) => ({
+        ...prev,
+        [devId]: {
+          status: "failed",
+          sentAtMs: finishedAt,
+          errorMessage: msg,
+        },
+      }));
+      onShowToast(msg);
     } finally {
       setWolBusy(false);
     }
@@ -1001,6 +1145,25 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     isDeviceConnected ? (isTerminalOnly ? t("bento.terminalConnectedTag") : isTransferOnly ? t("bento.transferConnectedTag") : t("bento.deviceConnectedTag")) : t("proHome.statusOnline");
   const showTerminalPreview = isHeadless || isTerminalOnly;
   const wallpaperLabel = t("desk.display", {index:effectiveMonitorIdx+1});
+  const wakeFeedback =
+    selectedItem.kind === "cloud" ? wakeFeedbackByDeviceId[selectedItem.deviceId] : undefined;
+  const showWolTroubleshootingTip = Boolean(
+    wakeFeedback &&
+      !selectedItem.online &&
+      ((wakeFeedback.status === "sent" &&
+        !wakeFeedback.webhookOnly &&
+        ((wakeFeedback.peerForwardedCount ?? 0) === 0 ||
+          wolNowMs - wakeFeedback.sentAtMs >= 12_000)) ||
+        (wakeFeedback.status === "failed" && !wakeFeedback.webhookOnly))
+  );
+  const showWolVpnBlockedHint = Boolean(
+    wakeFeedback &&
+      !selectedItem.online &&
+      wakeFeedback.status !== "sending" &&
+      !wakeFeedback.webhookOnly &&
+      wakeFeedback.tunActive &&
+      (wakeFeedback.localPacketsSent ?? 0) === 0
+  );
   const sendDisabled = !selectedItem.online || Boolean(quickBusyLabel);
 
   return (
@@ -1066,6 +1229,24 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   <MonitorUp />{t("secondDisplay.shortBtn")}
                 </DropdownMenuItem>
               )}
+              {!unavailable && isDesktop && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onSelect={requestReboot}
+                    title={!supportsPowerControl ? t("bento.powerUpgradeHostHint") : undefined}
+                  >
+                    <RotateCcw />{t("bento.toolReboot")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onSelect={requestShutdown}
+                    title={!supportsPowerControl ? t("bento.powerUpgradeHostHint") : undefined}
+                  >
+                    <Power />{t("bento.toolShutdown")}
+                  </DropdownMenuItem>
+                </>
+              )}
               {selectedItem.kind === "connected" && (
                 <DropdownMenuItem variant="destructive" onSelect={() => onDisconnectHost(selectedItem.host.host_id)}>
                   <Unplug />{t("proHome.moreDisconnect")}
@@ -1082,19 +1263,59 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </div>
       </header>
       {unavailable && !isVm && <Alert>
-        <Info/><AlertDescription className="flex flex-row flex-wrap items-center justify-between gap-3">
-          <span>{paused?t("desk.pausedHint"):t("desk.offlineHint")}</span>
-          <div className="flex flex-wrap items-center gap-2">
-            {canWakeOnLan && (
-              <Button size="sm" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
-                {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
-                {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
-              </Button>
-            )}
-            <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+        <Info/><AlertDescription className="flex flex-col gap-2.5">
+          <div className="flex flex-row flex-wrap items-center justify-between gap-3">
+            <span>{paused?t("desk.pausedHint"):t("desk.offlineHint")}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {canWakeOnLan && (
+                <Button size="sm" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
+                  {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
+                  {wolBusy ? t("bento.wolWakingBtn") : t("bento.wolWakeBtn")}
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</Button>
+            </div>
           </div>
+          {wakeFeedback && (
+            <div role="status" className="grid gap-1 rounded-md border bg-background/70 px-3 py-2 text-xs leading-relaxed">
+              {wakeFeedback.status === "sending" ? (
+                <p className="text-muted-foreground">{t("bento.wolInlineSending")}</p>
+              ) : wakeFeedback.status === "sent" ? (
+                <p className="font-medium text-foreground">
+                  {wakeFeedback.webhookOnly
+                    ? t("bento.wolInlineWebhookWaiting", {
+                        status: wakeFeedback.webhookStatus ?? 200,
+                      })
+                    : t("bento.wolInlineSentWaiting", {
+                        local: wakeFeedback.localPacketsSent ?? 0,
+                        peers: wakeFeedback.peerForwardedCount ?? 0,
+                      })}
+                </p>
+              ) : (
+                <p className="font-medium text-destructive">
+                  {wakeFeedback.errorMessage || t("hostWol.hostNotConfiguredToast")}
+                </p>
+              )}
+              {showWolVpnBlockedHint && (
+                <p className="font-medium text-amber-600 dark:text-amber-400">
+                  {t("bento.wolInlineVpnBlockedHint")}
+                </p>
+              )}
+              {showWolTroubleshootingTip && (
+                <p className="text-amber-600 dark:text-amber-400">
+                  {t("bento.wolInlineTroubleshootingTip")}
+                </p>
+              )}
+            </div>
+          )}
         </AlertDescription>
       </Alert>}
+      {selectedItem.online && selectedItem.kind === "cloud" && wakeFeedback?.status === "sent" && (
+        <Alert className="border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+          <Power />
+          <AlertDescription>{t("bento.wolInlineHostOnline")}</AlertDescription>
+        </Alert>
+      )}
       <Card className="ku-device-card">
         <div className="ku-screen">
           <Button className="ku-preview-action" variant="ghost"

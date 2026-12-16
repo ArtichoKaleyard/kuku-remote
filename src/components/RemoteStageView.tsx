@@ -3318,9 +3318,21 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       getSavedDisplaySystemScale(hostId, "", true)?.scalePercent ?? null;
     const effHiDpi =
       savedVirtScale != null ? savedVirtScale > 100 : shouldAutoEnableHiDpi(isMacTarget);
+    const desiredRefresh =
+      targetFpsRef.current > 60
+        ? Math.min(144, Math.max(60, Math.round(targetFpsRef.current)))
+        : 60;
 
     void remoteApi
-      .createRemoteVirtualDisplay(hostId, targetW, targetH, 60, effHiDpi, null, savedVirtScale)
+      .createRemoteVirtualDisplay(
+        hostId,
+        targetW,
+        targetH,
+        desiredRefresh,
+        effHiDpi,
+        null,
+        savedVirtScale
+      )
       .then(async (updatedTargets) => {
         if (autoVddAttemptedEpochRef.current !== epochKey) return;
         const newest =

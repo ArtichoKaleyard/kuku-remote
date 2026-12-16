@@ -1,11 +1,43 @@
 //! Startup Services, OS Permissions, Smart OTA Updates & Diagnostics view for `kuku-remote-lite`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cpui::{IconName, Ui};
 use kuku_remote_backend::ops;
 
 use crate::state::{LiteAppState, LiteMsg};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PermRequestKind {
+    None = 0,
+    Screen = 1,
+    Accessibility = 2,
+    All = 3,
+}
+
+static PENDING_PERM_FEEDBACK: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn mark_pending_perm_feedback(kind: PermRequestKind) {
+    PENDING_PERM_FEEDBACK.store(kind as u8, Ordering::Release);
+}
+
+pub(crate) fn take_pending_perm_feedback() -> PermRequestKind {
+    match PENDING_PERM_FEEDBACK.swap(0, Ordering::AcqRel) {
+        1 => PermRequestKind::Screen,
+        2 => PermRequestKind::Accessibility,
+        3 => PermRequestKind::All,
+        _ => PermRequestKind::None,
+    }
+}
+
+fn cached_update_platform_slot() -> &'static str {
+    static CACHED_UPDATE_SLOT: OnceLock<String> = OnceLock::new();
+    CACHED_UPDATE_SLOT
+        .get_or_init(|| ops::current_update_platform_slot().to_owned())
+        .as_str()
+}
 
 pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -154,9 +186,10 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         {
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
-                                LiteMsg::DesktopPermissions(
-                                    ops::request_desktop_permission("screen".to_owned(), &b).await,
-                                )
+                                let res =
+                                    ops::request_desktop_permission("screen".to_owned(), &b).await;
+                                mark_pending_perm_feedback(PermRequestKind::Screen);
+                                LiteMsg::DesktopPermissions(res)
                             });
                         }
                         if !perm.input_control_granted
@@ -168,10 +201,13 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         {
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
-                                LiteMsg::DesktopPermissions(
-                                    ops::request_desktop_permission("accessibility".to_owned(), &b)
-                                        .await,
+                                let res = ops::request_desktop_permission(
+                                    "accessibility".to_owned(),
+                                    &b,
                                 )
+                                .await;
+                                mark_pending_perm_feedback(PermRequestKind::Accessibility);
+                                LiteMsg::DesktopPermissions(res)
                             });
                         }
                         if !perm.is_elevated
@@ -214,9 +250,10 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             {
                                 let b = Arc::clone(&backend);
                                 state.spawn_backend(async move {
-                                    LiteMsg::DesktopPermissions(
-                                        ops::request_desktop_permission("all".to_owned(), &b).await,
-                                    )
+                                    let res =
+                                        ops::request_desktop_permission("all".to_owned(), &b).await;
+                                    mark_pending_perm_feedback(PermRequestKind::All);
+                                    LiteMsg::DesktopPermissions(res)
                                 });
                             }
                         }
@@ -454,7 +491,7 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 ui.text(format!(
                     "{}: {}  ·  {}: {}",
                     lang.pick("更新槽位", "Update Slot"),
-                    ops::current_update_platform_slot(),
+                    cached_update_platform_slot(),
                     lang.pick("数据目录", "Data Dir"),
                     state.backend.data_dir.display()
                 ))

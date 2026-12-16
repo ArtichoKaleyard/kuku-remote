@@ -31,6 +31,11 @@ static LAST_TRAY_MENU_HASH: AtomicU64 = AtomicU64::new(0);
 static CUSTOM_GUARD_LOGICAL_POS: std::sync::Mutex<Option<(f64, f64)>> =
     std::sync::Mutex::new(None);
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kuku_macos_bump_exclusion_gen();
+}
+
 pub fn set_custom_guard_position(pos: Option<(f64, f64)>) {
     #[cfg(mobile)]
     {
@@ -71,6 +76,21 @@ fn invalidate_tray_menu_cache() {
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
+#[cfg(target_os = "macos")]
+pub(crate) const MENU_ID_HIDE_DOCK_WHEN_IN_TRAY: &str = "tray_hide_dock_when_in_tray";
+#[cfg(target_os = "macos")]
+static HIDE_DOCK_MENU_ITEM: std::sync::Mutex<Option<tauri::menu::CheckMenuItem<tauri::Wry>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn set_hide_dock_when_in_tray_checked(checked: bool) {
+    if let Ok(guard) = HIDE_DOCK_MENU_ITEM.lock()
+        && let Some(ref item) = *guard
+    {
+        let _ = item.set_checked(checked);
+    }
+    invalidate_tray_menu_cache();
+}
 #[cfg(not(mobile))]
 pub(crate) const HOST_GUARD_COLLAPSED_EVENT: &str = "host-guard-collapsed-changed";
 
@@ -117,7 +137,7 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
     {
         #[cfg(target_os = "macos")]
         {
-            let _ = app.show();
+            crate::ensure_macos_regular_and_activate(app);
         }
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.show();
@@ -167,6 +187,10 @@ pub fn hide_main_window(app: &AppHandle, refocus_stage: bool) {
             "main-window-visibility-changed",
             serde_json::json!({ "visible": false }),
         );
+        #[cfg(target_os = "macos")]
+        {
+            crate::sync_macos_dock_visibility(app);
+        }
         if refocus_stage {
             crate::focus_most_recent_stage_window(app);
         }
@@ -286,9 +310,35 @@ fn build_tray_menu(
         CheckMenuItemBuilder::with_id("tray_close_to_tray", "关闭窗口时驻留后台托盘")
             .checked(close_to_tray)
             .build(app)?;
+    #[cfg(target_os = "macos")]
+    let hide_dock_item = {
+        let (hide_dock_on, is_en) = app
+            .try_state::<crate::RemoteAppState>()
+            .map(|st| {
+                let p = kuku_remote_backend::ops::get_ui_preferences(&st);
+                let en = p
+                    .language
+                    .as_deref()
+                    .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+                (p.hide_dock_when_in_tray, en)
+            })
+            .unwrap_or((false, false));
+        let hide_dock_label = if is_en {
+            "Hide Dock Icon When in Tray"
+        } else {
+            "驻留托盘时隐藏程序坞图标"
+        };
+        let item = CheckMenuItemBuilder::with_id(MENU_ID_HIDE_DOCK_WHEN_IN_TRAY, hide_dock_label)
+            .checked(hide_dock_on)
+            .build(app)?;
+        if let Ok(mut guard) = HIDE_DOCK_MENU_ITEM.lock() {
+            *guard = Some(item.clone());
+        }
+        item
+    };
     let quit_item = MenuItemBuilder::with_id("tray_quit", "完全退出 KuKu 远程").build(app)?;
 
-    let menu = MenuBuilder::new(app)
+    let menu_builder = MenuBuilder::new(app)
         .item(&status_item)
         .separator()
         .item(&open_item)
@@ -298,10 +348,10 @@ fn build_tray_menu(
         .item(&settings_item)
         .separator()
         .item(&autostart_item)
-        .item(&close_tray_item)
-        .separator()
-        .item(&quit_item)
-        .build()?;
+        .item(&close_tray_item);
+    #[cfg(target_os = "macos")]
+    let menu_builder = menu_builder.item(&hide_dock_item);
+    let menu = menu_builder.separator().item(&quit_item).build()?;
 
     Ok((menu, tooltip))
 }
@@ -435,6 +485,24 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     refresh_desktop_tray_and_guard(app_handle);
                     let _ = app_handle.emit("agent-host-guard-updated", ());
                 }
+                #[cfg(target_os = "macos")]
+                MENU_ID_HIDE_DOCK_WHEN_IN_TRAY => {
+                    if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {
+                        let next =
+                            !kuku_remote_backend::ops::get_ui_preferences(&st).hide_dock_when_in_tray;
+                        let saved = kuku_remote_backend::ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                hide_dock_when_in_tray: Some(next),
+                                ..Default::default()
+                            },
+                            &st,
+                        );
+                        set_hide_dock_when_in_tray_checked(saved.hide_dock_when_in_tray);
+                        crate::sync_macos_dock_visibility(app_handle);
+                    }
+                    invalidate_tray_menu_cache();
+                    refresh_desktop_tray_and_guard(app_handle);
+                }
                 "tray_quit" => {
                     request_app_quit(app_handle);
                 }
@@ -558,6 +626,18 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
 
             let autostart_on = crate::autostart::is_autostart_enabled();
             let boss_hidden = crate::boss_key::is_boss_hidden();
+            #[cfg(target_os = "macos")]
+            let (hide_dock_on, lang_is_en) = app_clone
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| {
+                    let p = kuku_remote_backend::ops::get_ui_preferences(&st);
+                    let en = p
+                        .language
+                        .as_deref()
+                        .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
+                    (p.hide_dock_when_in_tray, en)
+                })
+                .unwrap_or((false, false));
 
             let tray_hash = {
                 use std::hash::{Hash, Hasher};
@@ -570,6 +650,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 close_to_tray.hash(&mut h);
                 autostart_on.hash(&mut h);
                 boss_hidden.hash(&mut h);
+                #[cfg(target_os = "macos")]
+                {
+                    hide_dock_on.hash(&mut h);
+                    lang_is_en.hash(&mut h);
+                }
                 h.finish().max(1)
             };
             let prev_tray_hash = LAST_TRAY_MENU_HASH.swap(tray_hash, Ordering::SeqCst);
@@ -629,6 +714,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         position_guard_window(&app_clone, &win, target_w, target_h);
                         let _ = win.set_always_on_top(true);
                         let _ = win.show();
+                        #[cfg(target_os = "macos")]
+                        unsafe {
+                            kuku_macos_bump_exclusion_gen();
+                        }
                         #[cfg(target_os = "windows")]
                         if let Ok(hwnd) = win.hwnd() {
                             let raw_hwnd = hwnd.0 as isize;
@@ -654,6 +743,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             position_guard_window(&spawn_app, &existing, target_w, target_h);
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
+                            #[cfg(target_os = "macos")]
+                            unsafe {
+                                kuku_macos_bump_exclusion_gen();
+                            }
                             #[cfg(target_os = "windows")]
                             if let Ok(hwnd) = existing.hwnd() {
                                 let raw_hwnd = hwnd.0 as isize;
@@ -716,7 +809,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 GUARD_COLLAPSED.store(false, Ordering::SeqCst);
                                 #[cfg(target_os = "windows")]
                                 crate::desktop_host::platform::register_host_guard_hwnd(0);
-                                let _ = win.hide();
+                                let _ = win.destroy();
+                                #[cfg(target_os = "macos")]
+                                unsafe {
+                                    kuku_macos_bump_exclusion_gen();
+                                }
                                 let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                                 return;
                             }
@@ -730,6 +827,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             position_guard_window(&spawn_app, &win, live_w, live_h);
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
+                            #[cfg(target_os = "macos")]
+                            unsafe {
+                                kuku_macos_bump_exclusion_gen();
+                            }
                             #[cfg(target_os = "windows")]
                             if let Ok(hwnd) = win.hwnd() {
                                 let raw_hwnd = hwnd.0 as isize;
@@ -747,7 +848,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 #[cfg(target_os = "windows")]
                 crate::desktop_host::platform::register_host_guard_hwnd(0);
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                    let _ = win.hide();
+                    let _ = win.destroy();
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        kuku_macos_bump_exclusion_gen();
+                    }
                 }
                 if was_visible || was_collapsed {
                     let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);

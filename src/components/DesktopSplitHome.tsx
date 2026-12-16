@@ -781,6 +781,57 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const connectForm = <HostForm t={t} peerId={partnerIdInput} changeId={setPartnerIdInput}
     code={partnerCodeInput} changeCode={setPartnerCodeInput} busy={connecting} connect={onConnectAssistInput} />;
 
+  const renderDeviceStatusSub = (item: (typeof myDevices)[number], isControlledSelf: boolean) => {
+    const offlineAgo = !item.online
+      ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
+      : "";
+    return (
+      <div className="kr-pro-dev-cell-sub">
+        <span
+          className={`kr-pro-state-dot ${
+            isControlledSelf
+              ? "controlled"
+              : item.online
+              ? "online"
+              : "offline"
+          }`}
+        />
+        <span>
+          {isControlledSelf
+            ? `${t("proHome.statusOnline")} · ${
+                item.kind === "connected" &&
+                isTerminalOnlyConnected(item.host.host_id, hostSessionScopes)
+                  ? t("bento.terminalConnectedTag")
+                  : item.kind === "connected" &&
+                    isTransferOnlyConnected(item.host.host_id, hostSessionScopes)
+                  ? t("bento.transferConnectedTag")
+                  : t("bento.deviceConnectedTag")
+              }`
+            : item.kind === "cloud" && item.hostDisabled
+            ? t("proHome.statusNoHost")
+            : item.online
+            ? t("proHome.statusOnline")
+            : offlineAgo
+            ? `${t("proHome.statusOffline")} · ${offlineAgo}`
+            : t("proHome.statusOffline")}
+        </span>
+        {item.kind === "connected" && (() => {
+          const chip = resolveHostTransportSummary(t, item.host, {
+            compact: true,
+          });
+          return (
+            <span
+              className={`kr-pro-transport-chip ${chip.tone}`}
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {chip.shortLabel}
+            </span>
+          );
+        })()}
+      </div>
+    );
+  };
+
   return (
     <div className="ku-workspace">
       <input
@@ -866,11 +917,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             paneMode === "device" &&
                             selectedItem?.key === item.key) ||
                           isTerminalFocus(item);
+                        const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
                         return (
                           <Button variant="ghost"
                             key={`${grp.id}:${item.key}`}
                             type="button"
-                            aria-current={selected ? "true" : undefined} className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
+                            aria-current={selected ? "true" : undefined} className={`kr-pro-dev-cell${selected ? " selected" : ""}${
+                              isControlledSelf ? " controlled" : ""
+                            }`}
                             onClick={() => {
                               onChangeSection("devices");
                               setPaneMode("device");
@@ -889,6 +943,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             <DeviceBadge marker={markerForDevice(item)} size={30} />
                             <div className="kr-pro-dev-cell-meta">
                               <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
+                              {renderDeviceStatusSub(item, isControlledSelf)}
                             </div>
                           </Button>
                         );
@@ -919,9 +974,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       selectedItem?.key === item.key) ||
                     isTerminalFocus(item);
                   const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
-                  const offlineAgo = !item.online
-                    ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
-                    : "";
                   return (
                     <Button variant="ghost"
                       key={item.key}
@@ -957,49 +1009,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
                           )}
                         </div>
-                        <div className="kr-pro-dev-cell-sub">
-                          <span
-                            className={`kr-pro-state-dot ${
-                              isControlledSelf
-                                ? "controlled"
-                                : item.online
-                                ? "online"
-                                : "offline"
-                            }`}
-                          />
-                          <span>
-                            {isControlledSelf
-                              ? `${t("proHome.statusOnline")} · ${
-                                  item.kind === "connected" &&
-                                  isTerminalOnlyConnected(item.host.host_id, hostSessionScopes)
-                                    ? t("bento.terminalConnectedTag")
-                                    : item.kind === "connected" &&
-                                      isTransferOnlyConnected(item.host.host_id, hostSessionScopes)
-                                    ? t("bento.transferConnectedTag")
-                                    : t("bento.deviceConnectedTag")
-                                }`
-                              : item.kind === "cloud" && item.hostDisabled
-                              ? t("proHome.statusNoHost")
-                              : item.online
-                              ? t("proHome.statusOnline")
-                              : offlineAgo
-                              ? `${t("proHome.statusOffline")} · ${offlineAgo}`
-                              : t("proHome.statusOffline")}
-                          </span>
-                          {item.kind === "connected" && (() => {
-                            const chip = resolveHostTransportSummary(t, item.host, {
-                              compact: true,
-                            });
-                            return (
-                              <span
-                                className={`kr-pro-transport-chip ${chip.tone}`}
-                                style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
-                              >
-                                {chip.shortLabel}
-                              </span>
-                            );
-                          })()}
-                        </div>
+                        {renderDeviceStatusSub(item, isControlledSelf)}
                       </div>
                     </Button>
                   );

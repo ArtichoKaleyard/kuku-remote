@@ -114,6 +114,14 @@ export function isDeterministicBridgeRejectionError(errMsg: string): boolean {
 }
 
 /**
+ * Returns true when `raw` is a KuKu Remote Host ID (`kcremote-*`) without whitespace, dots, or
+ * port colons, so callers preserve the full ID instead of stripping non-digits.
+ */
+export function isHostDeviceId(raw: string): boolean {
+  return /^kcremote-[a-z0-9_-]+$/i.test(raw.trim());
+}
+
+/**
  * Normalizes a 9-digit Peer ID by stripping all non-digit characters (spaces, dashes, etc.).
  */
 export function normalizePeerCodeDigits(raw: string): string {
@@ -157,18 +165,19 @@ export function resolveWebPeerConnectPlan(opts: {
   preferredSelfHostedRelayId?: string | null;
 }): WebPeerConnectPlan {
   const rawTrimmed = opts.rawPeerId.trim();
-  const cleanCode = normalizePeerCodeDigits(rawTrimmed);
+  const isHostId = isHostDeviceId(rawTrimmed);
+  const cleanCode = isHostId ? "" : normalizePeerCodeDigits(rawTrimmed);
   if (!rawTrimmed && !cleanCode) {
     return { kind: "error", code: "PEER_ID_REQUIRED" };
   }
   if (
     (cleanCode && cleanCode === opts.selfPeerCode) ||
-    rawTrimmed === opts.selfDeviceId.trim()
+    rawTrimmed.toLowerCase() === opts.selfDeviceId.trim().toLowerCase()
   ) {
     return { kind: "error", code: "SELF_CONNECTION_FORBIDDEN" };
   }
 
-  const lookupKey = cleanCode || rawTrimmed;
+  const lookupKey = isHostId ? rawTrimmed : cleanCode || rawTrimmed;
   const standbyNode = privateCloudToSelfHostedNode(opts.privateCloud);
   const activeRelay =
     standbyNode ??

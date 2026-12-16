@@ -190,6 +190,8 @@ pub struct ActiveRemoteSession {
     pub first_click_logged: bool,
     pub first_key_logged: bool,
     pub first_ack_logged: bool,
+    pub prev_command_held: bool,
+    pub prev_shift_held: bool,
     pub last_input_ack_gen: u64,
     pub last_input_reject_note: Option<String>,
 }
@@ -449,7 +451,75 @@ pub async fn connect_self_hosted_peer(
     Ok(session)
 }
 
-async fn connect_by_peer_id(
+pub fn is_kcremote_host_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() > "kcremote-".len()
+        && trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("kcremote-"))
+        && !trimmed.contains('.')
+        && !trimmed.contains(':')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Splits user-entered Peer ID / Host ID into `(cloud_lookup_id, relay_lookup_code)`.
+/// Preserves `kcremote-*` Host IDs verbatim (with hyphens) for Official Cloud resolution
+/// while deriving the 9-digit Peer Code for self-hosted relay and LAN lookup.
+pub fn resolve_peer_lookup_targets(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_kcremote_host_id(trimmed) {
+        Some((trimmed.to_owned(), kuku_proto::derive_peer_code(trimmed)))
+    } else {
+        let clean = kuku_proto::normalize_peer_code(trimmed);
+        if clean.is_empty() {
+            None
+        } else {
+            Some((clean.clone(), clean))
+        }
+    }
+}
+
+/// Returns `true` when quick-connect direct input is a 9-digit Peer Code or `kcremote-*` Host ID
+/// (without `:` or `.`) that should route through `connect_by_peer_id`.
+pub fn is_quick_connect_peer_input(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.contains('.') {
+        return false;
+    }
+    if is_kcremote_host_id(trimmed) {
+        return true;
+    }
+    let compact = kuku_proto::normalize_peer_code(trimmed);
+    compact.len() == 9 && compact.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub async fn connect_quick_peer_id(
+    peer_code_or_host_id: String,
+    pin: Option<String>,
+    preferred_official_node_id: Option<String>,
+    backend: Arc<RemoteAppState>,
+    ui_port: Arc<LiteUiPort>,
+    tx: UnboundedSender<LiteMsg>,
+) -> Result<ActiveRemoteSession, String> {
+    let bm = kuku_remote::SavedHostBookmark::default();
+    connect_by_peer_id(
+        &bm,
+        &peer_code_or_host_id,
+        pin,
+        preferred_official_node_id,
+        backend,
+        ui_port,
+        tx,
+    )
+    .await
+}
+
+pub async fn connect_by_peer_id(
     bm: &kuku_remote::SavedHostBookmark,
     peer_code: &str,
     pin: Option<String>,
@@ -458,31 +528,37 @@ async fn connect_by_peer_id(
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
 ) -> Result<ActiveRemoteSession, String> {
-    let clean_code = kuku_proto::normalize_peer_code(peer_code);
-    if clean_code.is_empty() {
+    let Some((cloud_lookup_id, relay_lookup_code)) = resolve_peer_lookup_targets(peer_code) else {
         return Err("Peer ID is empty".to_owned());
-    }
+    };
+    let is_host_id = is_kcremote_host_id(&cloud_lookup_id);
 
     let (cloud_url, tok) = backend
         .account
         .read()
         .map(|g| (g.cloud_url.clone(), g.access_token.clone()))
         .unwrap_or((None, None));
+    let mut cloud_err: Option<String> = None;
     if let (Some(c_url), Some(c_tok)) = (
         cloud_url.filter(|s| !s.trim().is_empty()),
         tok.filter(|s| !s.trim().is_empty()),
     ) {
         let cloud_client = CloudClient::new(&c_url);
-        if let Ok(matched) = cloud_client.resolve_mesh_peer(&c_tok, &clean_code).await {
-            return connect_mesh_node(
-                matched,
-                pin,
-                preferred_official_node_id,
-                backend,
-                ui_port,
-                tx,
-            )
-            .await;
+        match cloud_client.resolve_mesh_peer(&c_tok, &cloud_lookup_id).await {
+            Ok(matched) => {
+                return connect_mesh_node(
+                    matched,
+                    pin,
+                    preferred_official_node_id,
+                    backend,
+                    ui_port,
+                    tx,
+                )
+                .await;
+            }
+            Err(err) => {
+                cloud_err = Some(err);
+            }
         }
     }
 
@@ -493,7 +569,7 @@ async fn connect_by_peer_id(
                 .next()
         })
     {
-        return connect_self_hosted_peer(relay, clean_code, pin, backend, ui_port, tx).await;
+        return connect_self_hosted_peer(relay, relay_lookup_code, pin, backend, ui_port, tx).await;
     }
 
     let hints: Vec<String> = [bm.addr.trim()]
@@ -509,12 +585,16 @@ async fn connect_by_peer_id(
     .await;
     let host_id_hint = bm.host_id.trim();
     if let Some(p) = lan_peers.into_iter().find(|p| {
-        kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code
+        kuku_proto::derive_peer_code(&p.beacon.host_id) == relay_lookup_code
+            || (is_host_id && p.beacon.host_id.eq_ignore_ascii_case(&cloud_lookup_id))
             || (!host_id_hint.is_empty() && p.beacon.host_id == host_id_hint)
     }) {
         return connect_direct(p.addr, pin, backend, ui_port, tx).await;
     }
 
+    if let Some(err) = cloud_err {
+        return Err(err);
+    }
     Err("No signed-in cloud account, self-hosted relay, or LAN peer found for this Peer ID".to_owned())
 }
 
@@ -540,8 +620,7 @@ pub async fn connect_bookmark(
             bm.addr
                 .trim()
                 .strip_prefix("peer:")
-                .map(kuku_proto::normalize_peer_code)
-                .filter(|c| !c.is_empty())
+                .and_then(|raw| resolve_peer_lookup_targets(raw).map(|(cloud_id, _)| cloud_id))
         })
         .or_else(|| {
             let hid = bm.host_id.trim();
@@ -689,6 +768,8 @@ async fn setup_session_after_connect(
         first_click_logged: false,
         first_key_logged: false,
         first_ack_logged: false,
+        prev_command_held: false,
+        prev_shift_held: false,
         last_input_ack_gen: 0,
         last_input_reject_note: None,
     };
@@ -1244,19 +1325,31 @@ pub fn handle_remote_input(
     }
 
     if !area.focused() {
+        if session.prev_command_held {
+            session.prev_command_held = false;
+            let _ = session.client.send_hid_key(0xE0, false);
+        }
+        if session.prev_shift_held {
+            session.prev_shift_held = false;
+            let _ = session.client.send_hid_key(0xE1, false);
+        }
         return;
     }
 
     let shortcuts = input.shortcuts.clone();
+    let input_command = input.command;
+    let input_shift = input.shift;
     let remote_is_macos = {
         let p = session.host_platform.to_ascii_lowercase();
         p.contains("mac") || p.contains("darwin")
     };
     let space_key_pressed = ui.key_pressed_on(area, Key::Space);
+    let mut ime_committed = false;
 
     if let Some(ime) = ui.ime_on(area) {
         let text = ime.text();
         if !(text.is_empty() || (space_key_pressed && text == " ")) {
+            ime_committed = true;
             if !session.first_key_logged {
                 session.first_key_logged = true;
                 kuku_proto::record_diag(
@@ -1277,6 +1370,8 @@ pub fn handle_remote_input(
     }
 
     let mut handled_named_with_mods: Vec<Key> = Vec::new();
+    let mut shortcut_used_ctrl = ime_committed || shortcuts.iter().any(|sc| sc.mods.ctrl);
+    let mut shortcut_used_shift = ime_committed || shortcuts.iter().any(|sc| sc.mods.shift);
     for sc in &shortcuts {
         if let Some((handled_key, usage, mask)) = dispatch_cpui_shortcut(&session.client, *sc) {
             if !session.first_key_logged {
@@ -1302,19 +1397,66 @@ pub fn handle_remote_input(
         }
         if ui.key_pressed_on(area, key)
             && let Some((usage, mods)) = dispatch_cpui_key(&session.client, key, remote_is_macos)
-            && !session.first_key_logged
         {
-            session.first_key_logged = true;
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "lite.input",
-                &format!(
-                    "first key sent host={} target={} hid=0x{:02x} mods=0x{:02x}",
-                    session.host_id, session.selected_target_id, usage, mods,
-                ),
-            );
+            if (mods & 0x01) != 0 {
+                shortcut_used_ctrl = true;
+            }
+            if (mods & 0x02) != 0 {
+                shortcut_used_shift = true;
+            }
+            if !session.first_key_logged {
+                session.first_key_logged = true;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "lite.input",
+                    &format!(
+                        "first key sent host={} target={} hid=0x{:02x} mods=0x{:02x}",
+                        session.host_id, session.selected_target_id, usage, mods,
+                    ),
+                );
+            }
         }
     }
+
+    // Forward standalone Ctrl (non-macOS) and Shift press/release edges so double-tap Ctrl and
+    // Shift IME toggles reach remote hosts without duplicating modifier-chord shortcuts.
+    if !cfg!(target_os = "macos")
+        && let Some(pressed) = compute_standalone_modifier_edge(
+            input_command,
+            &mut session.prev_command_held,
+            shortcut_used_ctrl,
+        )
+        && let Err(err) = session.client.send_hid_key(0xE0, pressed)
+    {
+        record_input_send_error_throttled("send_hid_ctrl", &err);
+    }
+    if let Some(pressed) = compute_standalone_modifier_edge(
+        input_shift,
+        &mut session.prev_shift_held,
+        shortcut_used_shift,
+    ) && let Err(err) = session.client.send_hid_key(0xE1, pressed)
+    {
+        record_input_send_error_throttled("send_hid_shift", &err);
+    }
+}
+
+pub fn compute_standalone_modifier_edge(
+    held_now: bool,
+    prev_held: &mut bool,
+    consumed_by_chord: bool,
+) -> Option<bool> {
+    if !held_now {
+        if *prev_held {
+            *prev_held = false;
+            return Some(false);
+        }
+        return None;
+    }
+    if !*prev_held && !consumed_by_chord {
+        *prev_held = true;
+        return Some(true);
+    }
+    None
 }
 
 fn mods_to_hid_mask(mods: Mods) -> u8 {
@@ -2040,6 +2182,12 @@ mod tests {
         ctx.input.keys.push(Key::Enter);
         ctx.frame(&mut target, &mut harness);
 
+        // 6. Standalone Shift press + release (IME toggle)
+        ctx.input.shift = true;
+        ctx.frame(&mut target, &mut harness);
+        ctx.input.shift = false;
+        ctx.frame(&mut target, &mut harness);
+
         let mut all_arrived = false;
         for _ in 0..100 {
             // Pump one more viewer frame so ack is polled into `last_input_ack_gen`
@@ -2057,11 +2205,24 @@ mod tests {
             let has_enter_down = packets.iter().any(|(_, p)| {
                 matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0x28, pressed: true, .. })
             });
+            let has_shift_down = packets.iter().any(|(_, p)| {
+                matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0xE1, pressed: true, .. })
+            });
+            let has_shift_up = packets.iter().any(|(_, p)| {
+                matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0xE1, pressed: false, .. })
+            });
             let acked = matches!(
                 harness.session.client.latest_input_ack(),
                 Some((_, ack)) if ack.status == InputAckStatus::Acked
             );
-            if has_left_down && has_right_down && has_left_up && has_enter_down && acked {
+            if has_left_down
+                && has_right_down
+                && has_left_up
+                && has_enter_down
+                && has_shift_down
+                && has_shift_up
+                && acked
+            {
                 all_arrived = true;
                 break;
             }
@@ -2072,7 +2233,7 @@ mod tests {
         let captured = received.lock().unwrap().clone();
         assert!(
             all_arrived,
-            "expected left down+up (normal + single-frame), right click, Enter key, and InputAckStatus::Acked; got packets={captured:?}, ack={:?}",
+            "expected left down+up (normal + single-frame), right click, Enter key, standalone Shift down+up, and InputAckStatus::Acked; got packets={captured:?}, ack={:?}",
             harness.session.client.latest_input_ack()
         );
 
@@ -2080,5 +2241,59 @@ mod tests {
         let _ = stop_tx.send(true);
         drop(rt);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn standalone_modifier_edge_avoids_duplicates_and_releases_cleanly() {
+        let mut held = false;
+        // Standalone press -> hold -> release
+        assert_eq!(compute_standalone_modifier_edge(true, &mut held, false), Some(true));
+        assert!(held);
+        assert_eq!(compute_standalone_modifier_edge(true, &mut held, false), None);
+        assert_eq!(compute_standalone_modifier_edge(false, &mut held, false), Some(false));
+        assert!(!held);
+        assert_eq!(compute_standalone_modifier_edge(false, &mut held, false), None);
+
+        // Same-frame chord suppresses standalone down and avoids spurious up
+        assert_eq!(compute_standalone_modifier_edge(true, &mut held, true), None);
+        assert!(!held);
+        assert_eq!(compute_standalone_modifier_edge(false, &mut held, false), None);
+
+        // Multi-frame chord: press -> chord -> release (even if chord is true on release frame)
+        assert_eq!(compute_standalone_modifier_edge(true, &mut held, false), Some(true));
+        assert_eq!(compute_standalone_modifier_edge(true, &mut held, true), None);
+        assert_eq!(compute_standalone_modifier_edge(false, &mut held, true), Some(false));
+        assert!(!held);
+    }
+
+    #[test]
+    fn kcremote_host_id_preserves_hyphens_for_cloud_and_derives_peer_code_for_relay() {
+        let host_id = "kcremote-a1b2c3d4e5f6";
+        assert!(is_kcremote_host_id(host_id));
+        assert!(is_kcremote_host_id("  KCREMOTE-portable-1234abcd  "));
+        assert!(!is_kcremote_host_id("kcremote-"));
+        assert!(!is_kcremote_host_id("kcremote-host.local"));
+        assert!(!is_kcremote_host_id("kcremote-host:19850"));
+        assert!(!is_kcremote_host_id("384 920 174"));
+
+        let expected_relay = kuku_proto::derive_peer_code(host_id);
+        assert_eq!(
+            resolve_peer_lookup_targets(&format!("  {host_id}  ")),
+            Some((host_id.to_owned(), expected_relay))
+        );
+        assert_eq!(
+            resolve_peer_lookup_targets("384 920 174"),
+            Some(("384920174".to_owned(), "384920174".to_owned()))
+        );
+        assert_eq!(resolve_peer_lookup_targets("   "), None);
+
+        assert!(is_quick_connect_peer_input(host_id));
+        assert!(is_quick_connect_peer_input("384 920 174"));
+        assert!(is_quick_connect_peer_input("384-920-174"));
+        assert!(is_quick_connect_peer_input("384920174"));
+        assert!(!is_quick_connect_peer_input("192.168.1.100:19850"));
+        assert!(!is_quick_connect_peer_input("192.168.1.100"));
+        assert!(!is_quick_connect_peer_input("my-lan-host:19850"));
+        assert!(!is_quick_connect_peer_input("host.local"));
     }
 }

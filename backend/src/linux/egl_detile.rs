@@ -1273,17 +1273,11 @@ pub fn is_egl_detile_available() -> bool {
     {
         return false;
     }
-    let pool = EGL_CONTEXT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut g) = pool.lock() {
-        if g.contains_key("default") {
-            return true;
-        }
-        if let Some(ctx) = EglContextState::open_for_card(None) {
-            g.insert("default".to_owned(), ctx);
-            return true;
-        }
-    }
-    false
+    // Lightweight dlopen + symbol probe only; never initialize a full EGL/GLES2 context
+    // or compile GLSL shaders just to render the Service status badge.
+    lib.gbm_create_device.is_some()
+        || lib.egl_get_platform_display_ext.is_some()
+        || lib.egl_query_devices_ext.is_some()
 }
 
 #[cfg(target_os = "linux")]

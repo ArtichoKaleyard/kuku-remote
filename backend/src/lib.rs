@@ -2380,6 +2380,8 @@ pub struct UiPreferencesView {
     pub host_min_direct_encryption_mode: String,
     #[serde(default)]
     pub lite_hide_to_tray: bool,
+    #[serde(default)]
+    pub hide_dock_when_in_tray: bool,
 }
 
 impl Default for UiPreferencesView {
@@ -2405,6 +2407,7 @@ impl Default for UiPreferencesView {
             allow_wan_p2p_unencrypted: false,
             host_min_direct_encryption_mode: ui_pref_default_host_min_direct_encryption_mode(),
             lite_hide_to_tray: false,
+            hide_dock_when_in_tray: false,
         }
     }
 }
@@ -2431,6 +2434,7 @@ pub struct UiPreferencesPatch<'a> {
     pub allow_wan_p2p_unencrypted: Option<bool>,
     pub host_min_direct_encryption_mode: Option<&'a str>,
     pub lite_hide_to_tray: Option<bool>,
+    pub hide_dock_when_in_tray: Option<bool>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2593,6 +2597,9 @@ pub fn apply_prefs_v2_to_ui_prefs(
     if let Some(v) = f.get("lite_hide_to_tray").and_then(|x| x.value.as_bool()) {
         prefs.lite_hide_to_tray = v;
     }
+    if let Some(v) = f.get("hide_dock_when_in_tray").and_then(|x| x.value.as_bool()) {
+        prefs.hide_dock_when_in_tray = v;
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2679,6 +2686,9 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(hide_to_tray) = patch.lite_hide_to_tray {
         prefs.lite_hide_to_tray = hide_to_tray;
+    }
+    if let Some(hide_dock) = patch.hide_dock_when_in_tray {
+        prefs.hide_dock_when_in_tray = hide_dock;
     }
     apply_ui_preferences_runtime(prefs);
 }
@@ -3035,6 +3045,64 @@ mod tests {
             },
         );
         assert_eq!(cleared_auto.preferred_official_relay_id, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hide_dock_when_in_tray_defaults_false_and_round_trips_via_patch_and_prefs_v2() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-hide-dock-pref-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let default_prefs = UiPreferencesView::default();
+        assert!(!default_prefs.hide_dock_when_in_tray);
+
+        // Legacy JSON omitting `hide_dock_when_in_tray` defaults to `false`
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.hide_dock_when_in_tray);
+
+        // Persist `true` via patch and reload from disk
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                hide_dock_when_in_tray: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.hide_dock_when_in_tray);
+        assert!(load_ui_preferences(&dir).hide_dock_when_in_tray);
+
+        // Persist `false` via patch and verify PrefsV2 round-trip
+        let saved_off = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                hide_dock_when_in_tray: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!saved_off.hide_dock_when_in_tray);
+        assert!(!load_ui_preferences(&dir).hide_dock_when_in_tray);
+
+        let mut prefs_v2 = kuku_proto::SyncPrefsV2Payload::default();
+        prefs_v2.fields.insert(
+            "hide_dock_when_in_tray".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(true),
+                updated_at_ms: 100,
+                rev: 1,
+            },
+        );
+        let mut from_v2 = UiPreferencesView::default();
+        apply_prefs_v2_to_ui_prefs(&mut from_v2, &prefs_v2);
+        assert!(from_v2.hide_dock_when_in_tray);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -239,8 +239,6 @@ pub fn build_portal_stream_info(
 
 #[cfg(target_os = "linux")]
 static PORTAL_PROBE_CACHE: OnceLock<Mutex<(Option<Instant>, PortalProbeInfo)>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static PORTAL_PROBE_REFRESHING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 pub fn invalidate_portal_probe_cache() {
@@ -309,6 +307,25 @@ async fn run_portal_probe_async() -> PortalProbeInfo {
 }
 
 #[cfg(target_os = "linux")]
+fn run_portal_probe_in_helper_thread() -> PortalProbeInfo {
+    let handle = std::thread::Builder::new()
+        .name("kuku-portal-probe".to_owned())
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return PortalProbeInfo::default();
+            };
+            rt.block_on(run_portal_probe_async())
+        });
+    match handle {
+        Ok(jh) => jh.join().unwrap_or_default(),
+        Err(_) => PortalProbeInfo::default(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn probe_portal_desktop_available() -> PortalProbeInfo {
     let cell = PORTAL_PROBE_CACHE.get_or_init(|| Mutex::new((None, PortalProbeInfo::default())));
     if let Ok(g) = cell.lock()
@@ -318,27 +335,14 @@ pub fn probe_portal_desktop_available() -> PortalProbeInfo {
         return g.1.clone();
     }
 
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let prev = cell
-            .lock()
-            .ok()
-            .map(|g| g.1.clone())
-            .unwrap_or_default();
-        if !PORTAL_PROBE_REFRESHING.swap(true, Ordering::AcqRel) {
-            drop(crate::spawn_bg(async {
-                let probed = run_portal_probe_async().await;
-                if let Some(lk) = PORTAL_PROBE_CACHE.get()
-                    && let Ok(mut g) = lk.lock()
-                {
-                    *g = (Some(Instant::now()), probed);
-                }
-                PORTAL_PROBE_REFRESHING.store(false, Ordering::Release);
-            }));
-        }
-        return prev;
-    }
-
-    let probed = block_on_portal_safe(run_portal_probe_async());
+    // Use a dedicated helper OS thread + current_thread Tokio runtime whenever called from a
+    // Tokio thread (e.g. `spawn_blocking` or async worker) so cold/expired probes never return
+    // stale defaults and never panic with "Cannot start a runtime from within a runtime".
+    let probed = if tokio::runtime::Handle::try_current().is_ok() {
+        run_portal_probe_in_helper_thread()
+    } else {
+        block_on_portal_safe(run_portal_probe_async())
+    };
     if let Ok(mut g) = cell.lock() {
         *g = (Some(Instant::now()), probed.clone());
     }

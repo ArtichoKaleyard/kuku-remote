@@ -217,6 +217,7 @@ export interface UiPreferencesView {
   boss_key_shortcut?: string;
   boss_key_mute_audio?: boolean;
   boss_key_hide_tray?: boolean;
+  hide_dock_when_in_tray?: boolean;
   connection_route_mode?: ConnectionRouteMode | string;
   relay_transport_mode?: RelayTransportMode | string;
   relay_disable_dscp?: boolean;
@@ -399,6 +400,7 @@ export interface WakeRemoteDeviceResult {
   peer_forwarded_count: number;
   dispatched_peer_ids: string[];
   cloud_error?: string | null;
+  tun_active?: boolean;
 }
 
 export interface AndroidTargetCapabilities {
@@ -1318,6 +1320,12 @@ export interface DynamicNetworkProfile {
   relay_max_height_px: number;
   multi_viewer_fps_cap: number;
   win_prefer_hw_mft: boolean;
+}
+
+export interface LocalNetworkProfileOverride {
+  lan_auto_bitrate_kbps?: number | null;
+  wan_p2p_auto_bitrate_kbps?: number | null;
+  relay_auto_bitrate_kbps?: number | null;
 }
 
 export interface HotUiBootDescriptor {

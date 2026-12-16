@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cpui::{IconName, Ui};
 use kuku_remote_backend::ops;
 
-use crate::state::{short_id, LiteAppState, LiteMsg};
+use crate::state::{localize_lite_error, short_id, LiteAppState, LiteMsg};
 
 pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -272,11 +272,100 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     } else if !st.supported {
                         ui.badge(lang.pick("不支持被控", "Unsupported")).warning();
                     } else if st.listening && !st.shield_paused {
-                        ui.badge(lang.pick("被控在线 · 就绪", "Hosting Ready")).success();
+                        if state.account.signed_in && state.account.cloud_online {
+                            ui.badge(lang.pick("被控在线 · 云端就绪", "Hosting · Cloud Online"))
+                                .success();
+                        } else if state.account.signed_in {
+                            ui.badge(lang.pick(
+                                "仅局域网就绪（云信令离线）",
+                                "LAN Ready (Cloud Offline)",
+                            ))
+                            .warning();
+                        } else {
+                            ui.badge(lang.pick(
+                                "仅局域网就绪（未登录）",
+                                "LAN Ready (Signed Out)",
+                            ));
+                        }
                     } else {
                         ui.badge(lang.pick("已暂停被控", "Hosting Paused")).warning();
                     }
                 });
+                if allow_host_mode
+                    && st.supported
+                    && st.listening
+                    && !st.shield_paused
+                    && state.account.signed_in
+                    && !state.account.cloud_online
+                {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(8)
+                        .items_center()
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.icon(IconName::Warning)
+                                .size(14)
+                                .text_color(theme.warning);
+                            let detail = state
+                                .account
+                                .cloud_error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| localize_lite_error(lang, s))
+                                .unwrap_or_else(|| {
+                                    lang.pick(
+                                        "云端信令离线，跨网设备暂无法通过识别码连接本机。",
+                                        "Cloud signaling is offline; remote devices cannot reach this host by Peer ID.",
+                                    )
+                                    .to_owned()
+                                });
+                            ui.column().w_fill().min_w(0).children(|ui| {
+                                ui.text(detail).text_sm().muted().truncate();
+                            });
+                            if ui
+                                .button(lang.pick("重连云端", "Reconnect Cloud"))
+                                .icon(IconName::Refresh)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.toast(
+                                    lang.pick(
+                                        "正在重连云端信令...",
+                                        "Reconnecting cloud signaling...",
+                                    ),
+                                    false,
+                                );
+                                state.spawn_backend(async move {
+                                    let has_refresh = b
+                                        .account
+                                        .read()
+                                        .ok()
+                                        .and_then(|g| g.refresh_token.clone())
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                    let res = if has_refresh {
+                                        match ops::refresh_cloud_session(&b).await {
+                                            Ok(acc) => Ok(acc),
+                                            Err(err) => {
+                                                ops::sync_cloud_mesh_registration_inner(&b);
+                                                Err(err)
+                                            }
+                                        }
+                                    } else {
+                                        ops::sync_cloud_mesh_registration_inner(&b);
+                                        Ok(ops::get_account_session(&b))
+                                    };
+                                    LiteMsg::AccountUpdated(res)
+                                });
+                            }
+                        });
+                }
                 if let Some(ref perm) = state.permissions
                     && perm.platform == "linux"
                 {
@@ -309,7 +398,9 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
 
                 // Two-column credential grid
                 ui.row().w_fill().gap(12).children(|ui| {
-                    // Box 1: Host ID & Endpoints
+                    // Box 1: 9-Digit Peer ID, Secondary Host ID & Endpoints
+                    let peer_code = kuku_proto::derive_peer_code(&st.host_id);
+                    let formatted_peer = kuku_proto::format_peer_code(&peer_code);
                     ui.column()
                         .w_fill()
                         .min_w(0)
@@ -318,8 +409,8 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .bg_muted()
                         .rounded_md()
                         .children(|ui| {
-                            ui.row().w_fill().items_center().children(|ui| {
-                                ui.text(lang.pick("本机识别码 (Host ID)", "Host ID"))
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text(lang.pick("本机识别码 (Peer ID)", "Device Peer ID"))
                                     .text_sm()
                                     .muted();
                                 ui.spacer();
@@ -330,18 +421,44 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     .small()
                                     .clicked()
                                 {
-                                    ui.copy_text(&st.host_id);
+                                    ui.copy_text(&peer_code);
                                     state.toast(
-                                        lang.pick("已复制本机 ID", "Host ID copied"),
+                                        lang.pick(
+                                            "已复制 9 位设备识别码",
+                                            "9-digit Peer ID copied",
+                                        ),
                                         false,
                                     );
                                 }
                             });
-                            ui.text(short_id(&st.host_id))
-                                .text_size(18)
+                            ui.text(&formatted_peer)
+                                .text_size(22)
                                 .mono()
                                 .font_bold()
+                                .text_color(theme.accent)
                                 .truncate();
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.column().w_fill().min_w(0).children(|ui| {
+                                    ui.text(format!("Host ID: {}", short_id(&st.host_id)))
+                                        .text_sm()
+                                        .muted()
+                                        .mono()
+                                        .truncate();
+                                });
+                                if ui
+                                    .button(lang.pick("复制 Host ID", "Copy Host ID"))
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    ui.copy_text(&st.host_id);
+                                    state.toast(
+                                        lang.pick("已复制完整 Host ID", "Host ID copied"),
+                                        false,
+                                    );
+                                }
+                            });
                             let lan_str = if st.local_lan_ips.is_empty() {
                                 "-".to_owned()
                             } else {

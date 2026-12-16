@@ -1,25 +1,45 @@
-# KuKu Remote `v0.1.9.007` (2026-12-16)
+# KuKu Remote `v0.1.9.008` (2026-12-16)
 
-**Fix enabling local host control unexpectedly switching duplicated physical Windows monitors to Extend mode & Fix Windows keyhook leak/fullscreen rearm & UDP warning, Kylin Wayland Lite tray reveal & silent exit, and cross-platform Device More-menu Webhook**  
-*修复开启本机被控时误将双物理显示器“复制”模式切为“扩展”模式的问题、修复 Windows 华硕 Win 键重挂短路与 UDP 误报、麒麟 Wayland Lite 托盘与退出、及全端设备更多菜单 Webhook 入口*
+**Fix Linux NVENC 0-Frame Loop, macOS Memory & P2P 120FPS Caps, Add Remote Window Bounds Persistence, macOS Hide-Dock-in-Tray, Lite 15FPS & Local Bitrate Ceiling Overrides**  
+*修复 Linux NVENC 零帧循环、macOS 显存占用与 P2P 120FPS 锁帧，新增远控窗口尺寸记忆、macOS 托盘隐藏程序坞、Lite 15FPS 档位及本地码率上限覆盖*
 
 ### 🐛 Bug Fixes
-- **`windows`**: Fixed an issue on Windows where display enumeration (maybe_uncollapse_cloned_virtual_display_win32) mistook dual physical monitors in Duplicate mode for a collapsed virtual display whenever an unattached indirect/virtual display adapter existed and forced SetDisplayConfig(SDC_TOPOLOGY_EXTEND) (Issue #23). Auto-extend is now strictly limited to actively attached KuKu-managed virtual displays or headless Basic Display + virtual display collapses, with CCD clone detection scoped by (adapter_id, source_id) and indirect/virtual target technology.
-- **`client-and-lite`**: 1. Fix Windows controller WH_KEYBOARD_LL re-arm propagation & telemetry (fb_b3236acd): forward reason="leak" and reason="fullscreen" past cached state checks during leaked DOM keys and 160ms fullscreen settle, add worker-thread foreground executable basename (fg_exe) & swallow-to-steal elapsed telemetry, and suppress the spurious post-drought LAN UDP initial-activation failure warning.
-2. Fix Kylin Wayland / XWayland Lite tray reveal and silent exit (fb_0614460c): persist hide-to-tray preference, close/reopen main window with deferred focus ticks in Wayland compositor sessions (including XWayland), prevent windowless self-quit on silent autostart boot, fall back to opening the main window if tray registration keeps failing, and log/continue on single-instance unavailable errors.
-3. Expose Power Webhook (Smart Plug) directly inside the Device 'More' menu on desktop/Web and the top-level mobile sheet (fb_5b2c9759) for non-VM devices with live enabled-badge refresh and Android Back support.
+- **`full-stack`**: 1. Fix Linux FFmpeg NVENC 0-frame kill-and-respawn loop on initial forced keyframe (fb_ce43ae0e): avoid killing the warming child before first AU output, extend Frame #1 wait budget, log spawn/exit/stderr diagnostics, add runtime hardware-to-software codec demotion, and add a 5s zero-frame encoder watchdog.
+2. Fix Lite unclosable crash-watchdog relaunch loop & Kylin ARM64 Wayland bugs (fb_bd58387d #2, fb_f753c35a): call clean exit markers on all exit paths, intercept --crash-dialog early, switch active remote tab cleanly on tray Show Main Window, cache platform slot probes, make EGL status probe lightweight, fix blocking Portal availability probe, and show actionable permission failure toasts.
+3. Fix Private Cloud peer eviction lies, BBR 720p blurry trap & global policy UX (fb_9d08fb4d): prevent relay HeartbeatAck on evicted peers, add 35s ACK watchdog & resilient HTTP, preserve transient private-cloud snapshots, fix BBR empty_pipe_recovery gating and frontend online-state merge precedence, and clarify read-only global network policy copy with sync toasts.
+4. Fix Windows privacy blackout Z-order leaks (fb_2d3ef3f4): add SetWinEventHook & WM_WINDOWPOSCHANGING instant topmost enforcement plus optional system-service UIAccess (ZBID_UIACCESS) blackout delegation.
+5. Fix feedback textarea IME caret drift, local/remote IME & standalone Ctrl/Shift passthrough, Smooth preset congestion throttling, and Android Wi-Fi-bound VPN-bypass WoL + strengthened 1-tap remote shutdown/reboot (fb_fad9f035, fb_f38589a5).
+- **`full-stack`**: 1. Fix macOS RSS and WindowServer bloat (fb_a921559f): wrap all native ObjC capture FFI and sample queues with @autoreleasepool/work-item draining, free _rgbaBuf and cached frames on teardown, stop 60-240Hz Accessibility IPC and unconditional 2s CPU RGBA readbacks, switch SCStream to NV12 with queueDepth=3 without idle updateConfiguration churn, size headless virtual displays cleanly, and destroy idle host-guard WebViews.
+2. Fix 6fps UDP stall and 60fps caps (fb_1a1498ea, fb_9ba315ff): expand reliable UDP sub-stream window to 256 segments, fix client/server split-brain UDP demotion and QoS 6fps lock-in, and lift frontend 10ms rAF gating, compositor 60fps clamps, Windows MFT 60fps caps/mid-session reinit, and 15ms missed-wakeup sleep.
+3. Fix kcremote-* Host-ID DNS 11001 connect errors & Lite Peer Code/cloud signaling (fb_c85c36d7): route kcremote-* IDs through peer resolution without stripping hyphens across UI, desktop, Web, Lite, and peer-lookup backend; surface 9-digit Peer Code in Lite alongside honest Cloud/LAN signaling status, live 3.5s account sync, and startup expired-session auto-refresh.
+4. Fix gray connected dots in My Devices sidebar (fb_2602d2d1): set connected/controlled dots to green, soften offline dots, and add status dots to grouped rows.
+
+### ✨ Improvements & Architecture
+- **`qos-and-lite`**: 1. Added 15 FPS low-bandwidth preset (15 FPS / 30 FPS / 60 FPS) to KuKu Remote Lite's remote HUD (fb_bd58387d #1).
+2. Added local adaptive bitrate ceiling overrides inside General -> Network Profile settings (fb_9d08fb4d #3) for LAN, WAN P2P, and Relay with safe range clamping, persistence across Cloud syncs without leaking overrides to peers, and 1-click Reset to Cloud Defaults.
+- **`desktop-ux`**: Persist per-device remote stage window size, position, and maximized state with landscape/portrait fallback, multi-monitor work-area clamping, and tab-detach size inheritance; add macOS opt-in 'Hide Dock icon when in tray' toggle (default off) in Settings and menu-bar tray with automatic Dock/focus restoration on window reopen
 
 ### 📋 中文更新说明
-- **[修复 · `windows`]** 修复 Windows 桌面枚举（list_monitors / maybe_uncollapse_cloned_virtual_display_win32）在存在未附着虚拟/间接显示适配器时，误将双物理显示器「复制（Duplicate）」拓扑识别为虚拟屏折叠并强制调用 SetDisplayConfig(SDC_TOPOLOGY_EXTEND) 的问题（Issue #23）：严格限定仅在 KuKu 托管虚拟屏已附着或无头 Basic Display + 已附着虚拟屏折叠场景下才自动展开，且 CCD 共享源判定按 (adapter_id, source_id) 配对并校验间接虚拟输出目标。
-- **[修复 · `client-and-lite`]** 1. 修复 Windows 控制端系统键重挂透传与遥测（fb_b3236acd）：前端漏键恢复与全屏 160ms 二次稳定均改为透传 reason="leak" / "fullscreen" 并绕过缓存短路以真正重挂 WH_KEYBOARD_LL；为 [input.keyhook] 补充后台线程查询前台进程名（fg_exe）及 Win 键吞并后前台切换耗时，同时修复局域网 UDP 激活后降级 TCP 时误报初始激活失败警告的问题。
-2. 修复银河麒麟 Wayland / XWayland 极速版托盘拉起与启动退出缺陷（fb_0614460c）：将“关闭主窗口时最小化到托盘”配置持久化；Wayland 会话（含 XWayland 兼容层）下改用关闭/重建主窗口并附带两帧延迟聚焦重试以适配 ukui-kwin；修复自启静默无窗首帧误退出及单实例锁异常静默退出的问题，并在托盘多次不可用或启动失败时显式兜底拉起窗口与记录诊断日志。
-3. 新增全端设备「更多」菜单直达开机 Webhook（智能插座）配置入口（fb_5b2c9759）：在桌面/Web 端设备工作台与设备管理页「更多」菜单及移动端详情页顶层直接展示“开机 Webhook”配置按钮并实时同步已启用状态与安卓返回栈。
+- **[修复 · `full-stack`]** 1. 修复 Linux 端 NVENC/FFmpeg 首帧强制关键帧 120ms 无限杀进程重开死循环（fb_ce43ae0e）：首帧产出前不再因 force_keyframe 杀死子进程，放大首帧等待预算并记录启动/异常退出码与 stderr，增加硬件编码运行时自动降级链及推流线程 5 秒零帧看门狗。
+2. 修复极速版退出自重启与银河麒麟 ARM64 缺陷（fb_bd58387d #2 / fb_f753c35a）：补全所有退出路径干净退出标记并早期识别拦截 --crash-dialog；修复远程连接中点击托盘「显示主界面」仅闪退全屏的视图切换问题；缓存更新槽位避免每帧外部查询并轻量化 EGL 探测；修复后台阻塞线程探测 Wayland Portal 返回陈旧 false 并增加授权失败提示。
+3. 修复私有云设备丢在线状态、BBR 卡在 720p 模糊及云端网络策略提示（fb_9d08fb4d）：自建中继在 40s 清理后不再伪造心跳确认，客户端增加 35s ACK 超时与代理弹性通道并保留私有云离线前快照；修复 BBR 恢复探测被 !frame_app_limited 卡死的缺陷；明确全局只读云端网络策略文案与同步提示并消除双定时器与官方离线态覆盖。
+4. 修复 Windows 防窥屏漏出输入法与 tip 浮层（fb_2d3ef3f4）：引入 SetWinEventHook 与 WM_WINDOWPOSCHANGING 毫秒级置顶重排，并在系统服务活跃时通过 UIAccess（ZBID_UIACCESS）托管遮罩覆盖高层级输入法窗口。
+5. 修复反馈框输入法漂移左下角、远控端输入法与快捷键、流畅挡位高延迟及安卓 VPN 下 WoL 与远程关机加强（fb_fad9f035 / fb_f38589a5）：移除文本框动态改高；Windows 完整版远控获焦抑制本地输入法且极速版补齐独立 Ctrl/Shift 透传；流畅挡位启用拥塞降载与 720p 上限；安卓端通过物理 Wi-Fi/Ethernet socket 绑定绕过 VPN 拦截并发出警告，新增移动端/桌面端一键远程关机重启入口与关机前秒级离线通知兜底。
+- **[优化 · `qos-and-lite`]** 1. 极速版（KuKu Remote Lite）远程画面工具栏帧率选择新增 15 FPS 省流档位（15 FPS / 30 FPS / 60 FPS）（fb_bd58387d #1）。
+2. 「通用 -> 云端网络策略」开放本机自适应码率上限自定义覆盖（fb_9d08fb4d #3）：支持分别配置内网、公网 P2P 与中继自动码率上限（kbps/Mbps 范围安全钳制），云端同步与对端握手不会覆盖本机自定义值，也不会将本机覆盖透传给对端，并支持一键恢复云端全局默认基线。
+- **[修复 · `full-stack`]** 1. 优化 macOS 内存与 WindowServer 显存占用（fb_a921559f）：为原生采集/权限/编码 FFI 与 GCD 队列补全 @autoreleasepool 并释放 _rgbaBuf 与断连帧缓存；移除 60-240Hz 辅助功能高频检查与无条件 2 秒 CPU 回读，默认切至 NV12 采集与 queueDepth=3、去掉自适应帧率导致的 SCStream 重配置抖动并将无头虚拟屏描述按需减负；闲置时直接销毁 host-guard WebView 并拆分为轻量独立入口。
+2. 修复公网 P2P UDP 卡死 6fps 与设置 120fps 仍被限制在 60fps（fb_1a1498ea / fb_9ba315ff）：将可靠 UDP 子流窗口扩至 256 分片，消除客户端在可靠流传输期间误判 UDP 静默及服务端永久降级锁死，并在可用带宽 >=1.2Mbps 时避免跌至 6fps；同时放开前端 10ms rAF 门限、多屏合成器 60fps 上限、Windows MFT 60fps 探针/局中升帧重配与服务端 15ms 漏唤醒瓶颈。
+3. 修复输入 kcremote-* 设备 ID 报 DNS 11001 错误与 Lite 识别码/云端在线同步（fb_c85c36d7）：全端识别 kcremote-* 设备 ID 并跳过域名直连与去横杠破坏，服务端支持同/跨账号按 Host ID 安全检索；Lite「本机被控」与侧边栏改为主显 9 位数字识别码、诚实区分“云端就绪 / 仅局域网（云信令离线）”、3.5s 轮询实时刷新在线态并支持启动自动续期。
+4. 修复左下角“我的设备”已连接在线设备圆点显示灰色的问题（fb_2602d2d1）：在默认主题下将 .controlled 在线圆点统一设为绿色、离线设为柔和浅灰，并为自定义分组行补齐在线/离线圆点。
+- **[优化 · `desktop-ux`]** 新增远控独立窗口按被控设备持久化记忆窗口尺寸、位置与最大化状态（含横竖屏全局回退、多屏可见区域边界钳位及标签拖拽分离继承原窗口尺寸）；新增 macOS 专属“驻留托盘时隐藏程序坞图标”开关（默认关闭），支持在设置页与顶部菜单栏托盘勾选切换并在重新打开窗口时自动恢复程序坞与前台焦点
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.007.exe.gz`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.007-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.007.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.007-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.007.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.007.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
-- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.007.tar.gz`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.008.exe.gz`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.008-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.008.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.008-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.008.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.008.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
+- **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
+- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.008.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

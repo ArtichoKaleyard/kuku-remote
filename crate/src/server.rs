@@ -3170,6 +3170,15 @@ impl LossPliDedupState {
     }
 }
 
+#[inline]
+fn host_udp_demote_cooldown(strikes: u8, min_first_secs: u64) -> Duration {
+    match strikes {
+        0 | 1 => Duration::from_secs(min_first_secs),
+        2 => Duration::from_secs(60),
+        _ => Duration::from_secs(120),
+    }
+}
+
 /// Tracks sustained Relay UDP QoS degradation (ISP UDP policing / high jitter / loss) over a
 /// `2.5s` window so `server.rs` demotes choppy Relay UDP to multi-lane TCP/WSS without waiting
 /// for complete `1100ms` blackhole silence.
@@ -3178,9 +3187,15 @@ struct RelayUdpQosHealth {
     window_start: Option<Instant>,
     total_acks: u32,
     degraded_acks: u32,
+    healthy_since: Option<Instant>,
 }
 
 impl RelayUdpQosHealth {
+    fn note_healthy_ack(&mut self, now: Instant) -> bool {
+        let since = *self.healthy_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= Duration::from_secs(15)
+    }
+
     fn record_ack_for_link(&mut self, ack: &VideoFrameAck, is_relay: bool, now: Instant) -> bool {
         let start = *self.window_start.get_or_insert(now);
         self.total_acks = self.total_acks.saturating_add(1);
@@ -3221,6 +3236,7 @@ impl RelayUdpQosHealth {
         self.window_start = None;
         self.total_acks = 0;
         self.degraded_acks = 0;
+        self.healthy_since = None;
     }
 }
 
@@ -3259,9 +3275,16 @@ fn process_inbound_video_ack(
             .as_millis() as u64)
             .max(1);
         last_udp_ack_ms.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        if !ack.has_udp_loss_hint()
+            && relay_udp_qos_health.note_healthy_ack(now_ack)
+            && udp_demote_strikes.load(std::sync::atomic::Ordering::Relaxed) > 0
+        {
+            udp_demote_strikes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     let mut triggered_demote = false;
     if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+        relay_udp_qos_health.healthy_since = None;
         let is_dup = last_loss_pli_dedup.check_and_record(from_tcp, now_ack);
         if !is_dup {
             let loss_window_ms = if is_relay { 5_000 } else { 6_000 };
@@ -3283,12 +3306,10 @@ fn process_inbound_video_ack(
                 any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                 first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-                let cooldown = if next_strikes <= 1 {
-                    Some(Duration::from_secs(20))
-                } else {
-                    None
-                };
-                let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo { duration: cooldown });
+                let cooldown = host_udp_demote_cooldown(next_strikes, 20);
+                let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                    duration: Some(cooldown),
+                });
                 last_loss_pli_dedup.reset();
                 relay_udp_qos_health.reset();
                 triggered_demote = true;
@@ -3301,13 +3322,12 @@ fn process_inbound_video_ack(
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
         let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-        let cooldown = if next_strikes <= 1 {
-            Some(Duration::from_secs(25))
-        } else {
-            None
-        };
-        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo { duration: cooldown });
+        let cooldown = host_udp_demote_cooldown(next_strikes, 25);
+        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+            duration: Some(cooldown),
+        });
         last_loss_pli_dedup.reset();
+        relay_udp_qos_health.reset();
         triggered_demote = true;
     }
     let req_kf = ack.requests_keyframe();
@@ -4095,6 +4115,7 @@ impl SharedStreamHub {
             let mut next_tick = tokio::time::Instant::now();
             let mut last_motion_at = Instant::now();
             let mut backlog_stall_since: Option<Instant> = None;
+            let mut worker_no_output_since: Option<Instant> = None;
 
             loop {
                 let cur_rebind_epoch = backend.capture_rebind_epoch(&target_id);
@@ -4361,6 +4382,7 @@ impl SharedStreamHub {
                     enc_err: Option<(u32, u32, String)>,
                     units: Vec<SharedEncodedVideoUnit>,
                     unchanged: bool,
+                    attempted_encode: bool,
                     cap_seq: u32,
                     encode_dur: Option<Duration>,
                     did_static_refinement: bool,
@@ -4381,6 +4403,7 @@ impl SharedStreamHub {
                                         enc_err: None,
                                         units,
                                         unchanged: false,
+                                        attempted_encode: true,
                                         cap_seq: prev_cap_seq,
                                         encode_dur: None,
                                         did_static_refinement: false,
@@ -4393,6 +4416,7 @@ impl SharedStreamHub {
                                         enc_err: Some((0, 0, e)),
                                         units: Vec::new(),
                                         unchanged: false,
+                                        attempted_encode: true,
                                         cap_seq: prev_cap_seq,
                                         encode_dur: None,
                                         did_static_refinement: false,
@@ -4405,6 +4429,7 @@ impl SharedStreamHub {
                             enc_err: None,
                             units: Vec::new(),
                             unchanged: false,
+                            attempted_encode: false,
                             cap_seq: prev_cap_seq,
                             encode_dur: None,
                             did_static_refinement: false,
@@ -4420,6 +4445,7 @@ impl SharedStreamHub {
                                         enc_err: None,
                                         units,
                                         unchanged: false,
+                                        attempted_encode: true,
                                         cap_seq: s,
                                         encode_dur: None,
                                         did_static_refinement: false,
@@ -4432,6 +4458,7 @@ impl SharedStreamHub {
                                         enc_err: Some((w, h, e)),
                                         units: Vec::new(),
                                         unchanged: false,
+                                        attempted_encode: true,
                                         cap_seq: s,
                                         encode_dur: None,
                                         did_static_refinement: false,
@@ -4447,6 +4474,7 @@ impl SharedStreamHub {
                                 enc_err: None,
                                 units: Vec::new(),
                                 unchanged: true,
+                                attempted_encode: false,
                                 cap_seq: s,
                                 encode_dur: None,
                                 did_static_refinement: false,
@@ -4489,6 +4517,7 @@ impl SharedStreamHub {
                                     enc_err: Some((w, h, e)),
                                     units: Vec::new(),
                                     unchanged: false,
+                                    attempted_encode: true,
                                     cap_seq: s,
                                     encode_dur: None,
                                     did_static_refinement: false,
@@ -4502,6 +4531,7 @@ impl SharedStreamHub {
                             enc_err: Some((w, h, "encoder unavailable".into())),
                             units: Vec::new(),
                             unchanged: false,
+                            attempted_encode: true,
                             cap_seq: s,
                             encode_dur: None,
                             did_static_refinement: false,
@@ -4588,6 +4618,7 @@ impl SharedStreamHub {
                                 enc_err: None,
                                 units,
                                 unchanged: false,
+                                attempted_encode: true,
                                 cap_seq: s,
                                 encode_dur: Some(enc_dur),
                                 did_static_refinement: used_static_refinement,
@@ -4597,7 +4628,8 @@ impl SharedStreamHub {
                             encoder: enc_take,
                             enc_err: None,
                             units: Vec::new(),
-                            unchanged: true,
+                            unchanged: false,
+                            attempted_encode: true,
                             cap_seq: s,
                             encode_dur: Some(t_enc.elapsed()),
                             did_static_refinement: used_static_refinement,
@@ -4607,6 +4639,7 @@ impl SharedStreamHub {
                             enc_err: Some((w, h, e)),
                             units: Vec::new(),
                             unchanged: false,
+                            attempted_encode: true,
                             cap_seq: s,
                             encode_dur: None,
                             did_static_refinement: false,
@@ -4621,6 +4654,7 @@ impl SharedStreamHub {
                         enc_err,
                         units,
                         unchanged,
+                        attempted_encode,
                         cap_seq,
                         encode_dur,
                         did_static_refinement,
@@ -4663,6 +4697,7 @@ impl SharedStreamHub {
                                     &format!("h264 encoder error ({err_w}x{err_h}): {err_msg}"),
                                 );
                             }
+                            worker_no_output_since = None;
                             pending_async_polls = 0;
                             pending_static_refinements = 0;
                             last_captured_seq = cap_seq;
@@ -4780,6 +4815,7 @@ impl SharedStreamHub {
                             last_captured_seq = cap_seq;
                         }
                         if !units.is_empty() {
+                            worker_no_output_since = None;
                             let now_done = Instant::now();
                             last_encode_done_at = Some(now_done);
                             if did_static_refinement {
@@ -4820,6 +4856,51 @@ impl SharedStreamHub {
                                 pending_async_polls = 3;
                             } else if cap_seq != prev_cap_seq {
                                 pending_async_polls = 3;
+                            }
+                            if attempted_encode || relatch_force_kf {
+                                let no_out_started =
+                                    *worker_no_output_since.get_or_insert_with(Instant::now);
+                                if no_out_started.elapsed() >= Duration::from_secs(5) {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "video.encoder",
+                                        &format!(
+                                            "shared encode worker produced 0 encoded units for {}ms on {target_id} (consecutive_enc_errors={consecutive_enc_errors}), resetting encoder",
+                                            no_out_started.elapsed().as_millis()
+                                        ),
+                                    );
+                                    worker_no_output_since = None;
+                                    pending_async_polls = 0;
+                                    pending_static_refinements = 0;
+                                    last_captured_seq = cap_seq;
+                                    consecutive_enc_errors =
+                                        consecutive_enc_errors.saturating_add(1);
+                                    encoder = None;
+                                    sw_enc_active = false;
+                                    if consecutive_enc_errors >= 8 {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Error,
+                                            "video.encoder",
+                                            &format!(
+                                                "h264 encoder stalled with 0 output {consecutive_enc_errors} consecutive times on {target_id}, falling back to software stream"
+                                            ),
+                                        );
+                                        let mut guard =
+                                            hub.targets.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(st) = guard.get_mut(&target_id) {
+                                            st.sw_h264_failed = true;
+                                            st.worker_running = false;
+                                            st.shared_ring.clear();
+                                        }
+                                        hub.frame_notify.notify_waiters();
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                    next_tick = tokio::time::Instant::now();
+                                    continue;
+                                }
+                            } else if pending_async_polls == 0 {
+                                worker_no_output_since = None;
                             }
                             if relatch_force_kf {
                                 if let Ok(mut guard) = hub.targets.lock()
@@ -5541,17 +5622,15 @@ async fn serve_krp_ws_stream(
             writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
             writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
             let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
-            *udp_video_demotion = if strikes <= 1 {
-                HostUdpDemotion::Until(now + Duration::from_secs(20))
-            } else {
-                HostUdpDemotion::Permanent
-            };
+            let cooldown = host_udp_demote_cooldown(strikes, 20);
+            *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
             writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "net.udp",
                 &format!(
-                    "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP (strikes={strikes}) and requesting IDR"
+                    "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP for {}s (strikes={strikes}) and requesting IDR",
+                    cooldown.as_secs()
                 ),
             );
         }
@@ -6245,6 +6324,7 @@ async fn serve_krp_ws_stream(
     let mut pending_auth: Option<PendingHandshakeAuth> = None;
     let mut deferred_welcome: Option<KrpRpcMessage> = None;
     let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
+    let never_frame_notify = tokio::sync::Notify::new();
 
     macro_rules! send_ctrl {
         ($item:expr) => {{
@@ -7008,6 +7088,26 @@ async fn serve_krp_ws_stream(
             break;
         }
 
+        let mut loop_moving_fps = target_stream_fps;
+        let mut max_slot_moving_fps = 0u32;
+        let has_backend_frame_notify = backend.frame_notify().is_some();
+        let backend_frame_notified = backend
+            .frame_notify()
+            .unwrap_or(&never_frame_notify)
+            .notified();
+        tokio::pin!(backend_frame_notified);
+        let hub_frame_notified = stream_hub.frame_notify.notified();
+        tokio::pin!(hub_frame_notified);
+        if authenticated
+            && encode_task.is_none()
+            && (subscribed_target.is_some() || !extra_stream_slots.is_empty())
+        {
+            if has_backend_frame_notify {
+                backend_frame_notified.as_mut().enable();
+            }
+            hub_frame_notified.as_mut().enable();
+        }
+
         if authenticated {
             if autonomous_udp_demote_kf.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 last_loss_pli_dedup.reset();
@@ -7276,6 +7376,7 @@ async fn serve_krp_ws_stream(
                 };
                 qos.set_fps_cap(target_stream_fps);
                 let moving_fps = qos.effective_stream_fps(target_stream_fps, is_wan_or_relay);
+                loop_moving_fps = moving_fps;
                 let eff_hw_fps = cadence.effective_fps(moving_fps, wall_now);
                 frame_interval =
                     Duration::from_micros((1_000_000 / eff_hw_fps.max(1) as u64).max(4_500));
@@ -7650,6 +7751,7 @@ async fn serve_krp_ws_stream(
                     let moving_fps = qos
                         .effective_stream_fps(slot_st.max_fps, is_wan_or_relay)
                         .max(1);
+                    max_slot_moving_fps = max_slot_moving_fps.max(moving_fps);
                     let eff_slot_fps = cadence.effective_fps(moving_fps, wall_now).max(1);
                     let slot_interval =
                         Duration::from_micros((1_000_000 / eff_slot_fps as u64).max(4_500));
@@ -7940,11 +8042,18 @@ async fn serve_krp_ws_stream(
                             !s.prev_effective_yuv444 && backend.has_native_h264_ring(&s.target_id)
                         }));
                 let event_driven_video = !any_unnotified_native_ring;
+                let effective_loop_fps = if subscribed_target.is_some() {
+                    loop_moving_fps
+                } else {
+                    max_slot_moving_fps
+                };
                 let poll_dur = if event_driven_video {
                     if cadence.is_still(wall_check) && !post_input_hot {
                         Duration::from_millis(24)
+                    } else if effective_loop_fps > 60 {
+                        frame_interval.clamp(Duration::from_millis(2), Duration::from_millis(6))
                     } else {
-                        Duration::from_millis(15)
+                        frame_interval.clamp(Duration::from_millis(4), Duration::from_millis(12))
                     }
                 } else if post_input_hot {
                     Duration::from_micros(800)
@@ -8387,13 +8496,8 @@ async fn serve_krp_ws_stream(
                     None => std::future::pending().await,
                 }
             }, if authenticated || pending_auth.is_some() => {}
-            _ = async {
-                match backend.frame_notify() {
-                    Some(n) => n.notified().await,
-                    None => std::future::pending().await,
-                }
-            }, if encode_task.is_none() && has_any_stream_sub => {}
-            _ = stream_hub.frame_notify.notified(), if encode_task.is_none() && has_any_stream_sub && any_slot_accepts_hw => {}
+            _ = &mut backend_frame_notified, if has_backend_frame_notify && encode_task.is_none() && has_any_stream_sub => {}
+            _ = &mut hub_frame_notified, if encode_task.is_none() && has_any_stream_sub && any_slot_accepts_hw => {}
             _ = tokio::time::sleep_until(wake_deadline), if encode_task.is_none() => {}
         }
     }
@@ -8506,7 +8610,7 @@ fn build_welcome_message(
         udp_port: None,
         udp_key_hex: None,
         reconnect_ticket,
-        network_profile: Some(crate::net_profile::active_network_profile()),
+        network_profile: Some(crate::net_profile::shared_cloud_network_profile()),
         host_identity_pubkey_hex,
         host_transcript_sig_hex,
         trusted_device_enrolled: trusted_enrolled,
@@ -13942,8 +14046,11 @@ impl VideoQosController {
     }
 
     fn is_fps_dynamic(&self) -> bool {
-        self.dynamic_fps_override
-            .unwrap_or(self.preset == StreamQualityPreset::Auto)
+        self.dynamic_fps_override.unwrap_or(
+            self.preset == StreamQualityPreset::Auto
+                || (self.preset == StreamQualityPreset::Smooth
+                    && (self.is_relay_link || !self.is_lan_link)),
+        )
     }
 
     pub fn set_fps_cap(&mut self, fps_cap: u32) {
@@ -13952,9 +14059,32 @@ impl VideoQosController {
         self.fps_cap = clamped;
         if (!self.peer_supports_ack && !self.is_wan_default) || self.current_fps > clamped {
             self.current_fps = clamped;
-        } else if clamped > prev_cap && !self.peer_supports_ack {
-            self.current_fps = self.current_fps.max(clamped.min(45));
+        } else if clamped > prev_cap {
+            if !self.in_active_congestion
+                && matches!(
+                    self.preset,
+                    StreamQualityPreset::Original | StreamQualityPreset::Ultra
+                )
+            {
+                self.current_fps = self.current_fps.max(clamped);
+            } else if !self.in_active_congestion && self.preset == StreamQualityPreset::Balanced {
+                self.current_fps = self.current_fps.max(clamped.min(90));
+            } else if !self.peer_supports_ack {
+                self.current_fps = self.current_fps.max(clamped.min(45));
+            }
         }
+    }
+
+    #[inline]
+    fn effective_interactive_fps_floor(&self, cap: u32, eff_bps: f64) -> u32 {
+        let base_floor = if eff_bps >= 1_200_000.0 {
+            15
+        } else if eff_bps >= 800_000.0 {
+            10
+        } else {
+            Self::MIN_INTERACTIVE_FPS
+        };
+        base_floor.min(cap).max(1)
     }
 
     pub fn update_source_resolution(&mut self, width: u32, height: u32) {
@@ -14299,11 +14429,41 @@ impl VideoQosController {
         let manual_h_upgraded =
             is_max_height_upgrade(prev_h.unwrap_or(0), self.manual_max_height_px.unwrap_or(0));
         self.quality_tier = match preset {
-            StreamQualityPreset::Original | StreamQualityPreset::Ultra => 0,
-            StreamQualityPreset::Balanced => 1,
-            StreamQualityPreset::Smooth => 2,
-            StreamQualityPreset::Low => 4,
-            StreamQualityPreset::UltraLow => 5,
+            StreamQualityPreset::Original | StreamQualityPreset::Ultra => {
+                self.current_fps = self.fps_cap.clamp(1, 144);
+                self.high_queue_delay_since = None;
+                self.fps_bad_samples = 0;
+                self.last_fps_cut_at = None;
+                0
+            }
+            StreamQualityPreset::Balanced => {
+                self.current_fps = 90.min(self.fps_cap.clamp(1, 144));
+                self.high_queue_delay_since = None;
+                self.fps_bad_samples = 0;
+                self.last_fps_cut_at = None;
+                1
+            }
+            StreamQualityPreset::Smooth => {
+                self.current_fps = 30.min(self.fps_cap.clamp(1, 144));
+                self.high_queue_delay_since = None;
+                self.fps_bad_samples = 0;
+                self.last_fps_cut_at = None;
+                2
+            }
+            StreamQualityPreset::Low => {
+                self.current_fps = 18.min(self.fps_cap.clamp(1, 144));
+                self.high_queue_delay_since = None;
+                self.fps_bad_samples = 0;
+                self.last_fps_cut_at = None;
+                4
+            }
+            StreamQualityPreset::UltraLow => {
+                self.current_fps = 10.min(self.fps_cap.clamp(1, 144));
+                self.high_queue_delay_since = None;
+                self.fps_bad_samples = 0;
+                self.last_fps_cut_at = None;
+                5
+            }
             StreamQualityPreset::Auto => {
                 if (self.manual_max_height_px.is_none() && self.manual_bitrate_bps.is_none())
                     || manual_h_upgraded
@@ -14375,6 +14535,8 @@ impl VideoQosController {
         let current_preset = self.preset;
         let current_max_h = self.manual_max_height_px;
         let keep_kbps = self.manual_bitrate_bps.map(|bps| (bps / 1000).max(1));
+        let was_active_congestion = self.in_active_congestion;
+        let prev_congestion_scale = self.congestion_scale;
 
         if hi_dpi == Some(false) && !applied.hi_dpi {
             let (next_preset, next_max_h) = match current_preset {
@@ -14385,18 +14547,31 @@ impl VideoQosController {
                 other => (other, current_max_h),
             };
             self.apply_quality_preset(next_preset, next_max_h, keep_kbps);
+            if next_preset == current_preset && was_active_congestion {
+                self.in_active_congestion = true;
+                self.congestion_scale = prev_congestion_scale;
+            }
         } else if (applied.hi_dpi || (width > 0 && height > 0))
             && applied.pixel.0.min(applied.pixel.1) >= 480
         {
-            // Promote Retina HiDPI (`hi_dpi == true`) from `Auto -> Ultra` for sharp text,
-            // while keeping manual 1x 2K/4K changes (`applied.hi_dpi == false`) in `Auto` so
-            // `manual_max_height_px` lifts the resolution cap without locking a fixed 20 Mbps WAN rate.
-            let next_preset = if applied.hi_dpi && current_preset == StreamQualityPreset::Auto {
+            // Promote Retina HiDPI (`hi_dpi == true`) from `Auto -> Ultra` for sharp 2K+ text
+            // ONLY when above 1080p and not under active congestion; at 1080p or during congestion,
+            // stay in `Auto` so BBR/1080p caps continue governing bitrate.
+            let next_preset = if applied.hi_dpi
+                && current_preset == StreamQualityPreset::Auto
+                && short_edge > 1080
+                && !was_active_congestion
+                && self.quality_tier < 3
+            {
                 StreamQualityPreset::Ultra
             } else {
                 current_preset
             };
             self.apply_quality_preset(next_preset, Some(short_edge), keep_kbps);
+            if next_preset == current_preset && was_active_congestion {
+                self.in_active_congestion = true;
+                self.congestion_scale = prev_congestion_scale;
+            }
         } else {
             // Restore native `1x` (`(width == 0 || height == 0) && !applied.hi_dpi`) or `< 480p`
             let next_preset = if current_preset == StreamQualityPreset::Original {
@@ -14552,16 +14727,22 @@ impl VideoQosController {
                             })
                             || (emergency && self.quality_tier >= 4));
                     if allow_fps_throttle {
+                        let cur_bps = if self.preset == StreamQualityPreset::Auto {
+                            self.effective_auto_target_bps()
+                        } else {
+                            f64::from(self.estimated_budget_bps())
+                        };
+                        let fps_cap = self.fps_cap.clamp(1, 144);
+                        let interactive_floor =
+                            self.effective_interactive_fps_floor(fps_cap, cur_bps);
                         let tier_fps_cap = match self.quality_tier {
                             0 => 144,
                             1 => 90,
                             2 => 45,
                             3 => 24,
-                            4 => 14,
-                            _ => 6,
+                            4 => 15,
+                            _ => interactive_floor,
                         };
-                        let fps_cap = self.fps_cap.clamp(1, 144);
-                        let interactive_floor = Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1);
                         self.current_fps = self
                             .current_fps
                             .min(tier_fps_cap)
@@ -14902,7 +15083,8 @@ impl VideoQosController {
                 self.in_active_congestion = true;
                 if self.is_fps_dynamic() && self.target_bps < 2_200_000.0 {
                     let fps_cap = self.fps_cap.clamp(1, 144);
-                    let rollback_floor = Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1);
+                    let rollback_floor =
+                        self.effective_interactive_fps_floor(fps_cap, self.target_bps);
                     self.current_fps = self
                         .current_fps
                         .saturating_sub((self.current_fps / 4).max(1))
@@ -15018,12 +15200,13 @@ impl VideoQosController {
                 if !ack.has_udp_loss_hint() && !ack.has_fec_recovered() {
                     self.fec.on_clean_delivery();
                 }
-                if !frame_app_limited || dynamic_screen {
+                let empty_pipe_recovery = self.has_live_rate_control
+                    && self.target_bps < 2_200_000.0
+                    && eff_queue_ms < 10.0
+                    && delay_gradient_ms <= 0.3;
+                if !frame_app_limited || dynamic_screen || empty_pipe_recovery {
                     self.ensure_live_rate_control();
                     let link_ceil = self.auto_link_ceil_bps();
-                    let empty_pipe_recovery = self.target_bps < 2_200_000.0
-                        && eff_queue_ms < 10.0
-                        && delay_gradient_ms <= 0.3;
                     let effective_probe_interval = if empty_pipe_recovery {
                         Duration::from_millis(1200)
                     } else {
@@ -15032,7 +15215,10 @@ impl VideoQosController {
                     let probe_elapsed = self
                         .last_probe_at
                         .is_none_or(|t| now.saturating_duration_since(t) >= effective_probe_interval);
-                    if allow_upward_probe && probe_elapsed && !frame_app_limited {
+                    if allow_upward_probe
+                        && probe_elapsed
+                        && (!frame_app_limited || empty_pipe_recovery || dynamic_screen)
+                    {
                         let probe_raw = if empty_pipe_recovery {
                             (self.target_bps * 1.5).max(self.target_bps + 500_000.0)
                         } else {
@@ -15239,18 +15425,43 @@ impl VideoQosController {
                     }
                 }
             }
+        } else {
+            let cond_congested = eff_queue_ms >= 90.0;
+            if cond_congested {
+                self.congested_streak = self.congested_streak.saturating_add(1);
+            } else {
+                self.congested_streak = 0;
+            }
+            if (cond_congested && self.congested_streak >= 2)
+                || eff_queue_ms >= 180.0
+                || is_live_udp_loss
+            {
+                self.in_active_congestion = true;
+            } else if eff_queue_ms < 25.0 && delay_gradient_ms <= 0.6 {
+                self.in_active_congestion = false;
+            }
         }
 
         // FPS-preserving control: never throttle FPS below fps_cap unless target_bps < 2.2 Mbps
         // OR sustained queue_delay_ms >= 100.0 for >= 1.5s after bitrate reduction.
         if self.is_fps_dynamic() {
-            let interactive_floor = Self::MIN_INTERACTIVE_FPS.min(fps_cap).max(1);
-            let cur_bps = self.effective_auto_target_bps();
+            let is_smooth = self.preset == StreamQualityPreset::Smooth;
+            let eff_cap = if is_smooth { fps_cap.min(30) } else { fps_cap };
+            let cur_bps = if self.preset == StreamQualityPreset::Auto {
+                self.effective_auto_target_bps()
+            } else {
+                f64::from(self.estimated_budget_bps())
+            };
             let sustained_high_q = self
                 .high_queue_delay_since
                 .is_some_and(|s| now.saturating_duration_since(s) >= Duration::from_millis(1500));
+            let interactive_floor = if sustained_high_q || self.in_active_congestion {
+                Self::MIN_INTERACTIVE_FPS.min(eff_cap).max(1)
+            } else {
+                self.effective_interactive_fps_floor(eff_cap, cur_bps)
+            };
             let need_fps_throttle =
-                (self.preset == StreamQualityPreset::Auto && cur_bps < 2_200_000.0)
+                ((self.preset == StreamQualityPreset::Auto || is_smooth) && cur_bps < 2_200_000.0)
                     || sustained_high_q;
 
             if need_fps_throttle {
@@ -15263,30 +15474,30 @@ impl VideoQosController {
                     self.fps_bad_samples = 0;
                     self.last_fps_cut_at = Some(now);
                     let bps_target_fps = if cur_bps < 2_200_000.0 {
-                        ((cur_bps / 2_200_000.0) * f64::from(fps_cap.min(60)))
+                        ((cur_bps / 2_200_000.0) * f64::from(eff_cap.min(60)))
                             .round()
-                            .clamp(f64::from(interactive_floor), f64::from(fps_cap))
+                            .clamp(f64::from(interactive_floor), f64::from(eff_cap))
                             as u32
                     } else {
-                        fps_cap
+                        eff_cap
                     };
                     let delay_target_fps = if eff_queue_ms >= 100.0 {
                         ((f64::from(self.current_fps) * 0.72).floor() as u32)
                             .max(interactive_floor)
                     } else {
-                        fps_cap
+                        eff_cap
                     };
                     let next_fps = if eff_queue_ms >= 100.0 {
                         bps_target_fps
                             .min(delay_target_fps)
-                            .clamp(interactive_floor, self.current_fps.max(interactive_floor))
+                            .clamp(interactive_floor, self.current_fps.clamp(interactive_floor, eff_cap))
                     } else if eff_queue_ms < 45.0 && bps_target_fps > self.current_fps {
                         let step = (bps_target_fps - self.current_fps).min(6);
-                        (self.current_fps + step).clamp(interactive_floor, fps_cap)
+                        (self.current_fps + step).clamp(interactive_floor, eff_cap)
                     } else {
                         bps_target_fps
                             .min(delay_target_fps)
-                            .clamp(interactive_floor, self.current_fps.max(interactive_floor))
+                            .clamp(interactive_floor, self.current_fps.clamp(interactive_floor, eff_cap))
                     };
                     if next_fps > self.current_fps {
                         stepped_up = true;
@@ -15296,14 +15507,16 @@ impl VideoQosController {
             } else if queue_delay_ms < 35.0 && !self.in_active_congestion {
                 self.fps_bad_samples = 0;
                 if allow_upward_probe {
-                    let ramp_ceil = if self.is_relay_link && cur_bps < 9_000_000.0 {
-                        fps_cap.min(60)
+                    let ramp_ceil = if is_smooth {
+                        eff_cap
+                    } else if self.is_relay_link && cur_bps < 9_000_000.0 {
+                        eff_cap.min(60)
                     } else {
-                        fps_cap
+                        eff_cap
                     };
                     if self.current_fps < ramp_ceil {
                         let step = (ramp_ceil - self.current_fps).min(5);
-                        self.current_fps = (self.current_fps + step).min(fps_cap);
+                        self.current_fps = (self.current_fps + step).min(eff_cap);
                         stepped_up = true;
                     }
                 }
@@ -15314,14 +15527,14 @@ impl VideoQosController {
                 self.quick_increase_fps_count = 0;
                 if allow_upward_probe
                     && !self.in_active_congestion
-                    && self.current_fps < 24.min(fps_cap)
+                    && self.current_fps < 24.min(eff_cap)
                     && avg_delay_ms <= self.old_avg_delay_ms + 1.0
                 {
-                    self.current_fps = (self.current_fps + 2).min(24).min(fps_cap);
+                    self.current_fps = (self.current_fps + 2).min(24).min(eff_cap);
                     stepped_up = true;
                 }
             }
-            self.current_fps = self.current_fps.clamp(interactive_floor, fps_cap);
+            self.current_fps = self.current_fps.clamp(interactive_floor, eff_cap);
         }
 
         if stepped_up {
@@ -15504,17 +15717,29 @@ impl VideoQosController {
         let req = requested_fps.clamp(1, 144);
         match self.dynamic_fps_override {
             Some(true) => {
-                if !self.peer_supports_ack && !is_wan_or_relay && self.quality_tier == 0 {
-                    req
+                let cap_req = if self.preset == StreamQualityPreset::Smooth {
+                    req.min(30)
                 } else {
-                    self.current_fps.clamp(1, req)
+                    req
+                };
+                if !self.peer_supports_ack && !is_wan_or_relay && self.quality_tier == 0 {
+                    cap_req
+                } else {
+                    self.current_fps.clamp(1, cap_req)
                 }
             }
             Some(false) => req,
             None => match self.preset {
                 StreamQualityPreset::Original | StreamQualityPreset::Ultra => req,
                 StreamQualityPreset::Balanced => req.min(90),
-                StreamQualityPreset::Smooth => req.min(30),
+                StreamQualityPreset::Smooth => {
+                    let smooth_cap = req.min(30);
+                    if is_wan_or_relay {
+                        self.current_fps.clamp(1, smooth_cap)
+                    } else {
+                        smooth_cap
+                    }
+                }
                 StreamQualityPreset::Low => req.min(18),
                 StreamQualityPreset::UltraLow => req.min(10),
                 StreamQualityPreset::Auto => {
@@ -15816,12 +16041,39 @@ impl VideoQosController {
                 }
             }
         };
+        let is_smooth = matches!(self.preset, StreamQualityPreset::Smooth);
         let effective_low_rtt_lan = is_lan && !is_relay && self.srtt_ms < 15.0;
-        if is_auto && !effective_low_rtt_lan {
-            if self.congestion_scale < 0.999 && self.target_ratio >= 0.95 {
+        if (is_auto || is_smooth) && !effective_low_rtt_lan {
+            if self.congestion_scale < 0.999 && (is_smooth || self.target_ratio >= 0.95) {
                 raw_bps = (f64::from(raw_bps) * self.congestion_scale).round() as u32;
             }
-            if !self.has_live_rate_control
+            if is_smooth {
+                if self.quality_tier > 2 {
+                    let tier_scale = match self.quality_tier {
+                        3 => 0.65,
+                        4 => 0.40,
+                        _ => 0.22,
+                    };
+                    raw_bps = (f64::from(raw_bps) * tier_scale).round() as u32;
+                }
+                let smooth_congested = self.in_active_congestion
+                    || self.congestion_scale < 0.96
+                    || self.quality_tier >= 3
+                    || self.congested_streak >= 1
+                    || self.in_flight.len() >= 3;
+                if smooth_congested {
+                    if let Some(gp) = self.ewma_goodput_bps
+                        && gp >= 150_000.0
+                    {
+                        let gp_cap = (gp * 1.25).round() as u32;
+                        raw_bps = raw_bps.min(gp_cap);
+                    }
+                    if self.has_saturated_btl_bw && self.btl_bw_bps >= 150_000.0 {
+                        let btl_cap = (self.btl_bw_bps * 1.10).round() as u32;
+                        raw_bps = raw_bps.min(btl_cap);
+                    }
+                }
+            } else if !self.has_live_rate_control
                 && self.target_ratio < 0.85
                 && self.in_flight.len() >= 3
                 && let Some(gp) = self.ewma_goodput_bps
@@ -15831,9 +16083,10 @@ impl VideoQosController {
                 raw_bps = raw_bps.min(gp_cap);
             }
         }
-        let min_floor = if is_auto { 220_000 } else { 2_000_000 };
+        let allow_low_floor = is_auto || (is_smooth && !effective_low_rtt_lan);
+        let min_floor = if allow_low_floor { 220_000 } else { 2_000_000 };
         if eff_hevc {
-            let hevc_floor = if is_auto { 180_000 } else { 1_600_000 };
+            let hevc_floor = if allow_low_floor { 180_000 } else { 1_600_000 };
             ((u64::from(raw_bps) * 80) / 100).clamp(hevc_floor, 48_000_000) as u32
         } else if effective_yuv444 {
             let boosted = ((u64::from(raw_bps) * 7) / 5).clamp(u64::from(min_floor), 60_000_000) as u32;
@@ -22505,5 +22758,185 @@ mod tests {
             &mut last_hover,
             t0 + Duration::from_millis(31)
         ));
+    }
+
+    #[test]
+    fn bbr_upward_probe_recovers_from_720p_on_app_limited_desktop_activity() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.has_live_rate_control = true;
+        qos.target_bps = 1_100_000.0;
+        qos.auto_res_cap_px = 720;
+        qos.btl_bw_bps = 1_100_000.0;
+        qos.has_saturated_btl_bw = true;
+        qos.sync_ratio_from_target_bps();
+
+        let t0 = Instant::now();
+        // Establish clean 25ms propagation baseline and simulate app-limited desktop frames
+        // (gap > 1.5 * frame_interval -> `is_app_limited = true`) across > 8s so both
+        // `empty_pipe_recovery` (<2.2 Mbps) and `dynamic_screen` upward probes recover >= 2.5 Mbps
+        // and promote 720p -> 1080p after the 5s promotion dwell.
+        let mut ts = t0;
+        for seq in 1..=16u32 {
+            // Burst of 3 frames within 300ms (`dynamic_screen = true`) every 1.3s
+            for sub in 0..3u32 {
+                ts += Duration::from_millis(100);
+                let s = seq * 10 + sub;
+                qos.record_frame_enqueued(s, 8_192, true, ts);
+                qos.on_ack(
+                    VideoFrameAck {
+                        acked_seq: s,
+                        render_delay_ms: 4,
+                        jitter_ms: 2,
+                        ..Default::default()
+                    },
+                    ts + Duration::from_millis(25),
+                );
+            }
+            ts += Duration::from_millis(1100);
+        }
+
+        assert!(
+            qos.target_bps >= 2_500_000.0,
+            "empty_pipe_recovery / dynamic_screen must probe upward out of <2.2 Mbps trap even when app-limited, got {}",
+            qos.target_bps
+        );
+        assert_eq!(
+            qos.target_max_height(0, false, true, true),
+            1080,
+            "clean link recovery must promote resolution back from blurry 720p to 1080p"
+        );
+    }
+
+    #[test]
+    fn smooth_preset_backs_off_bitrate_and_fps_on_congested_relay_link() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.set_link_topology(true, false);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.apply_quality_preset(StreamQualityPreset::Smooth, None, None);
+
+        // Uncongested Smooth keeps 30fps and 4.5 Mbps on WAN/Relay
+        assert_eq!(qos.effective_stream_fps(60, true), 30);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 4_500_000);
+
+        // Even with dynamic_fps explicitly enabled, Smooth never exceeds 30fps
+        qos.set_dynamic_fps(Some(true));
+        assert!(qos.effective_stream_fps(60, true) <= 30);
+
+        let t0 = Instant::now();
+        // Establish 40ms baseline RTT
+        qos.record_frame_enqueued(1, 16_000, true, t0);
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                render_delay_ms: 6,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(40),
+        );
+
+        // Simulate < 1 Mbps congested relay link (`reported_rx_bps = 600 kbps`, standing queue >= 160ms across 2s)
+        let rx_600k_div8 = (600_000u32 / 8_000) as u16;
+        for step in 2..=12u32 {
+            let sent = t0 + Duration::from_millis(u64::from(step) * 350);
+            qos.record_frame_enqueued(step, 24_000, true, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: step,
+                    render_delay_ms: 10,
+                    jitter_ms: 20,
+                    rx_kbps_div8: rx_600k_div8,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(220),
+            );
+        }
+
+        let congested_bps = qos.target_h264_bitrate_bps(true, false, false);
+        let congested_fps = qos.effective_stream_fps(60, true);
+        assert!(
+            congested_bps < 1_000_000,
+            "Smooth on <1 Mbps congested relay link must back off below 1 Mbps, got {congested_bps}"
+        );
+        assert!(
+            congested_fps < 30,
+            "Smooth on congested relay link must throttle FPS below 30, got {congested_fps}"
+        );
+    }
+
+    #[test]
+    fn apply_display_resolution_qos_does_not_promote_auto_to_ultra_at_1080p_or_congestion() {
+        // 1. 1080p HiDPI in Auto must NOT promote to Ultra (stays in Auto so BBR governs bitrate)
+        let mut qos_1080 = VideoQosController::new_for_link(true);
+        let applied_1080_hi = kuku_proto::AppliedDisplayResolution {
+            logical: (960, 540),
+            pixel: (1920, 1080),
+            hi_dpi: true,
+            scale_percent: None,
+        };
+        qos_1080.apply_display_resolution_qos(1920, 1080, Some(true), &applied_1080_hi);
+        assert_eq!(qos_1080.preset, StreamQualityPreset::Auto);
+        assert_eq!(qos_1080.manual_max_height_px, Some(1080));
+
+        // 2. Active congestion in Auto must NOT promote to Ultra even on 2K HiDPI and preserves congestion state
+        let mut qos_cong = VideoQosController::new_for_link(true);
+        qos_cong.in_active_congestion = true;
+        qos_cong.congestion_scale = 0.72;
+        qos_cong.quality_tier = 3;
+        let applied_2k_hi = kuku_proto::AppliedDisplayResolution {
+            logical: (1280, 720),
+            pixel: (2560, 1440),
+            hi_dpi: true,
+            scale_percent: None,
+        };
+        qos_cong.apply_display_resolution_qos(2560, 1440, Some(true), &applied_2k_hi);
+        assert_eq!(qos_cong.preset, StreamQualityPreset::Auto);
+        assert!(qos_cong.in_active_congestion);
+        assert!((qos_cong.congestion_scale() - 0.72).abs() < 1e-6);
+    }
+
+    #[test]
+    fn host_udp_demote_cooldown_uses_bounded_backoff_and_healthy_preset_reset_clears_6fps() {
+        assert_eq!(host_udp_demote_cooldown(1, 20), Duration::from_secs(20));
+        assert_eq!(host_udp_demote_cooldown(2, 20), Duration::from_secs(60));
+        assert_eq!(host_udp_demote_cooldown(3, 20), Duration::from_secs(120));
+        assert_eq!(host_udp_demote_cooldown(10, 20), Duration::from_secs(120));
+
+        // Healthy >= 1.2 Mbps P2P link must floor at >= 15 FPS even if socket backpressure hits tier 5
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(120);
+        qos.set_dynamic_fps(Some(true));
+        let t0 = Instant::now();
+        for step in 1..=6u32 {
+            qos.record_sent_with_backpressure(
+                step,
+                32_768,
+                Duration::from_millis(140),
+                t0 + Duration::from_millis(u64::from(step) * 700),
+            );
+        }
+        assert!(
+            qos.effective_stream_fps(120, true) >= 15,
+            "healthy >= 1.2 Mbps link must keep FPS >= 15, got {}",
+            qos.effective_stream_fps(120, true)
+        );
+
+        // Switching from degraded 6 FPS Auto into Original / Ultra / Balanced must reset current_fps
+        qos.current_fps = 6;
+        qos.apply_quality_preset(StreamQualityPreset::Original, None, None);
+        assert_eq!(qos.effective_stream_fps(120, true), 120);
+
+        qos.current_fps = 6;
+        qos.apply_quality_preset(StreamQualityPreset::Balanced, None, None);
+        assert_eq!(qos.effective_stream_fps(120, true), 90);
+
+        qos.current_fps = 6;
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, None, None);
+        assert_eq!(qos.effective_stream_fps(144, true), 120);
+        qos.set_fps_cap(144);
+        assert_eq!(qos.effective_stream_fps(144, true), 144);
     }
 }

@@ -65,6 +65,27 @@ export function useBackdropClose(onClose: () => void) {
   };
 }
 
+const KCREMOTE_HOST_ID_RE = /^kcremote-[a-z0-9_-]+$/i;
+const PEER_CODE_DIGITS_RE = /^\d{6,12}$/;
+
+/**
+ * Normalize a direct-entry Peer ID (6-12 digits, whitespace stripped) or `kcremote-*` Host ID.
+ * Returns `null` for IP/host/port inputs containing `.` or `:` or non-host-ID hostnames.
+ */
+export function normalizePeerOrHostIdInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes(".") || trimmed.includes(":")) return null;
+  if (KCREMOTE_HOST_ID_RE.test(trimmed)) return trimmed;
+  const compact = trimmed.replace(/\s+/g, "");
+  if (PEER_CODE_DIGITS_RE.test(compact)) return compact;
+  return null;
+}
+
+/** Whether `raw` is a 6-12 digit Peer ID or `kcremote-*` Host ID that should use peer resolution. */
+export function isPeerOrHostIdInput(raw: string): boolean {
+  return normalizePeerOrHostIdInput(raw) !== null;
+}
+
 interface AddDeviceModalProps {
   open: boolean;
   initialTab?: AddDeviceTab;
@@ -378,7 +399,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const handleSubmitPeerIdOrAddr = () => {
     const trimmed = peerIdInput.trim();
     if (!trimmed || connecting || privateBusy) return;
-    if (/[.:a-zA-Z]/.test(trimmed)) {
+    if (!isPeerOrHostIdInput(trimmed) && /[.:a-zA-Z]/.test(trimmed)) {
       if (onConnectAddr) {
         onConnectAddr(trimmed, pinInput);
       } else {
