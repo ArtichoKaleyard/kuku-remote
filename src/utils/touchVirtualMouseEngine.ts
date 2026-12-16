@@ -6,7 +6,7 @@ import { clientToRemoteNorm, MAX_MOBILE_VIEWPORT_ZOOM, type ViewportTransform } 
  */
 
 export const SILENT_FAB_SIZE_PX = 48;
-export const MOUSE_BODY_WIDTH_PX = 160;
+export const MOUSE_BODY_WIDTH_PX = 104;
 export const MOUSE_BODY_HEIGHT_PX = 120;
 /** Pointer hotspot tip sits 26px to the left of `bodyLeft`. */
 export const CURSOR_TIP_OFFSET_X_PX = -26;
@@ -554,7 +554,11 @@ export function computeVirtualMouseEdgePan(
     (bounds.wrapWidth > 0 && stageWidth > bounds.wrapWidth + 2) ||
     (bounds.wrapHeight > 0 && stageHeight > bounds.wrapHeight + 2);
   if (zoom <= 1.005 && !hasStageOverflow) {
-    return { zoom: 1, panX: 0, panY: 0 };
+    return viewport;
+  }
+
+  if (Math.abs(overflowDxPx) < 1e-6 && Math.abs(overflowDyPx) < 1e-6) {
+    return viewport;
   }
 
   const effZoom = zoom <= 1.005 ? 1 : zoom;
@@ -577,28 +581,33 @@ export function computeVirtualMouseEdgePan(
   let nextPanX = viewport.panX - overflowDxPx / Math.max(1, stageWidth * effZoom);
   let nextPanY = viewport.panY - overflowDyPx / Math.max(1, stageHeight * effZoom);
 
-  // Follow the cursor tip smoothly when zoomed (> 1.005x) or overflowing (cover mode) while keeping
-  // pan strictly inside [0, 1] remote desktop bounds so the canvas never over-pans into black void.
+  // Follow the cursor tip smoothly when zoomed (> 1.005x) or overflowing (cover mode) on the
+  // active overflow axis, while preserving any blank-margin pan on orthogonal stationary axes.
   const clampedBody = clampExpandedMousePos(bodyLeftPx, bodyTopPx, bounds);
   const tipX = clampedBody.leftPx + CURSOR_TIP_OFFSET_X_PX;
   const tipY = clampedBody.topPx + CURSOR_TIP_OFFSET_Y_PX;
   const sx = (tipX - stageLeft) / Math.max(1, stageWidth);
   const sy = (tipY - stageTop) / Math.max(1, stageHeight);
-  const nxUnclamped = 0.5 + (sx - 0.5) / effZoom - nextPanX;
-  const nyUnclamped = 0.5 + (sy - 0.5) / effZoom - nextPanY;
-  if (nxUnclamped > 1) {
-    nextPanX += nxUnclamped - 1;
-  } else if (nxUnclamped < 0) {
-    nextPanX -= 0 - nxUnclamped;
-  }
-  if (nyUnclamped > 1) {
-    nextPanY += nyUnclamped - 1;
-  } else if (nyUnclamped < 0) {
-    nextPanY -= 0 - nyUnclamped;
+
+  if (Math.abs(overflowDxPx) >= 1e-6) {
+    const nxUnclamped = 0.5 + (sx - 0.5) / effZoom - nextPanX;
+    if (nxUnclamped > 1) {
+      nextPanX += nxUnclamped - 1;
+    } else if (nxUnclamped < 0) {
+      nextPanX -= 0 - nxUnclamped;
+    }
+    nextPanX = Math.min(maxPanX, Math.max(minPanX, nextPanX));
   }
 
-  nextPanX = Math.min(maxPanX, Math.max(minPanX, nextPanX));
-  nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
+  if (Math.abs(overflowDyPx) >= 1e-6) {
+    const nyUnclamped = 0.5 + (sy - 0.5) / effZoom - nextPanY;
+    if (nyUnclamped > 1) {
+      nextPanY += nyUnclamped - 1;
+    } else if (nyUnclamped < 0) {
+      nextPanY -= 0 - nyUnclamped;
+    }
+    nextPanY = Math.min(maxPanY, Math.max(minPanY, nextPanY));
+  }
 
   return {
     zoom: effZoom,

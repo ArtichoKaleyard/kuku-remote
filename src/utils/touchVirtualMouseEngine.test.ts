@@ -22,10 +22,13 @@ import {
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
   DEFAULT_TOUCH_VMOUSE_LAYOUT,
+  MOUSE_BODY_HEIGHT_PX,
+  MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
   TOUCH_VMOUSE_ENABLED_KEY,
   TOUCH_VMOUSE_LAYOUT_KEY,
   clampExpandedMousePos,
+  clampMousePanelPos,
   clampSilentButtonPos,
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
@@ -944,10 +947,13 @@ describe("kukuDesktopInput - landscape soft-keyboard occlusion pan & reveal at 1
       `expected ny=0.88 at zoom=3.03 to render inside [28..116px], got ${revealedY}`
     );
 
-    // Verify upgraded 72px hudAllowanceX lets nx=1.0 clear the 68px landscape right toolbar rail:
+    // Verify generous edge blank allowance lets nx=1.0 clear the 68px landscape right toolbar rail:
     const fullBleedClamped = clampViewport({ zoom: 3.03, panX: -0.9, panY: 0 }, 844, 390, 844, 390);
     const rightEdgeX = 844 * (0.5 + 3.03 * (1.0 - 0.5 + fullBleedClamped.panX));
-    assertApprox(rightEdgeX, 844 - 72, 1e-3, "nx=1.0 clears 68px right rail with 72px allowance");
+    assert.ok(
+      rightEdgeX <= 844 - 72 && rightEdgeX >= 844 * 0.5,
+      `expected nx=1.0 to clear 68px right rail with generous margin while staying visible, got ${rightEdgeX}`
+    );
   });
 });
 
@@ -1176,5 +1182,141 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       }),
       "auto"
     );
+  });
+});
+
+describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 ergonomic mouse", () => {
+  it("allows 4-edge blank margins when zoomed and preserves them in settleTouchViewport", () => {
+    for (const zoom of [2.0, 3.03]) {
+      const boxW = 390;
+      const boxH = 220;
+      const wrapW = 390;
+      const wrapH = 844;
+      const maxLeft = clampViewport({ zoom, panX: 0.9, panY: 0 }, boxW, boxH, wrapW, wrapH);
+      const maxRight = clampViewport({ zoom, panX: -0.9, panY: 0 }, boxW, boxH, wrapW, wrapH);
+      const maxTop = clampViewport({ zoom, panX: 0, panY: 1.5 }, boxW, boxH, wrapW, wrapH);
+      const maxBottom = clampViewport({ zoom, panX: 0, panY: -1.5 }, boxW, boxH, wrapW, wrapH);
+
+      const leftEdgeX = boxW * (0.5 + zoom * (0 - 0.5 + maxLeft.panX));
+      const rightEdgeX = boxW * (0.5 + zoom * (1 - 0.5 + maxRight.panX));
+      const topEdgeY = (wrapH - boxH) / 2 + boxH * (0.5 + zoom * (0 - 0.5 + maxTop.panY));
+      const bottomEdgeY = (wrapH - boxH) / 2 + boxH * (0.5 + zoom * (1 - 0.5 + maxBottom.panY));
+
+      assert.ok(leftEdgeX >= 100, `zoom=${zoom}: left edge should leave >=100px blank margin, got ${leftEdgeX}`);
+      assert.ok(rightEdgeX <= wrapW - 100, `zoom=${zoom}: right edge should leave >=100px blank margin, got ${rightEdgeX}`);
+      assert.ok(topEdgeY >= 100, `zoom=${zoom}: top edge should leave >=100px blank margin, got ${topEdgeY}`);
+      assert.ok(bottomEdgeY <= wrapH - 100, `zoom=${zoom}: bottom edge should leave >=100px blank margin, got ${bottomEdgeY}`);
+
+      // Releasing finger must NOT snap any side back toward the edges!
+      const settledLeft = settleTouchViewport(maxLeft, boxW, boxH, wrapW, wrapH, wrapW / 2, wrapH / 2, {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      });
+      const settledTop = settleTouchViewport(maxTop, boxW, boxH, wrapW, wrapH, wrapW / 2, wrapH / 2, {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+      });
+      assert.deepEqual(settledLeft, maxLeft);
+      assert.deepEqual(settledTop, maxTop);
+    }
+  });
+
+  it("allows portrait 1x letterboxed canvas panY up/down and preserves it across settle & vmouse open/move", () => {
+    const wrapW = 390;
+    const wrapH = 844;
+    const boxW = 390;
+    const boxH = 220;
+    const pannedUp = panViewportByPixels(
+      { zoom: 1, panX: 0, panY: 0 },
+      0,
+      -260,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      false
+    );
+    const pannedDown = panViewportByPixels(
+      { zoom: 1, panX: 0, panY: 0 },
+      0,
+      260,
+      boxW,
+      boxH,
+      wrapW,
+      wrapH,
+      false
+    );
+    assert.ok(pannedUp.panY < -0.9, `expected portrait 1x upward pan < -0.9, got ${pannedUp.panY}`);
+    assert.ok(pannedDown.panY > 0.9, `expected portrait 1x downward pan > 0.9, got ${pannedDown.panY}`);
+
+    const settledUp = settleTouchViewport(pannedUp, boxW, boxH, wrapW, wrapH, 195, 422, {
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    });
+    assert.deepEqual(settledUp, pannedUp);
+
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: wrapW,
+      wrapHeight: wrapH,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    const wrapRect = makeRect(0, 0, wrapW, wrapH);
+    const stageRect = makeRect(0, 312, boxW, boxH);
+    const edgeCheck = computeVirtualMouseEdgePan({
+      bodyLeftPx: 180,
+      bodyTopPx: 180,
+      overflowDxPx: 0,
+      overflowDyPx: 0,
+      viewport: pannedUp,
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assert.deepEqual(edgeCheck, pannedUp);
+
+    // Expanding/moving virtual mouse without overflow also preserves zoomed blank-margin pan!
+    const zoomedBlank = { zoom: 2.0, panX: 0.32, panY: 0.72 };
+    const zoomedEdgeZero = computeVirtualMouseEdgePan({
+      bodyLeftPx: 180,
+      bodyTopPx: 280,
+      overflowDxPx: 0,
+      overflowDyPx: 0,
+      viewport: zoomedBlank,
+      bounds,
+      wrapRect,
+      stageRect,
+      cssRotated90: false,
+    });
+    assert.deepEqual(zoomedEdgeZero, zoomedBlank);
+  });
+
+  it("restores 104x120 ergonomic mouse geometry and clamps shell inside glass", () => {
+    assert.equal(MOUSE_BODY_WIDTH_PX, 104);
+    assert.equal(MOUSE_BODY_HEIGHT_PX, 120);
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: 390,
+      wrapHeight: 844,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    const clamped = clampMousePanelPos(999, 999, bounds);
+    assert.equal(clamped.leftPx, 390 - 6 - 104);
+    assert.equal(clamped.topPx, 844 - 34 - 54 - 6 - 120);
   });
 });

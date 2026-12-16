@@ -3684,3 +3684,22 @@ void kuku_ios_set_trackpad_gesture_capture(bool enabled) {
         }
     });
 }
+
+size_t kuku_ios_main_bundle_id(char *out_buf, size_t cap) {
+    if (out_buf == NULL || cap == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (bid == nil || [bid length] == 0) {
+        return 0;
+    }
+    const char *utf8 = [bid UTF8String];
+    if (utf8 == NULL) {
+        return 0;
+    }
+    size_t n = strnlen(utf8, cap - 1);
+    memcpy(out_buf, utf8, n);
+    out_buf[n] = '\0';
+    return n;
+}

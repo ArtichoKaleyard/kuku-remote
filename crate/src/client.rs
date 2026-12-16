@@ -6217,7 +6217,7 @@ impl KrpRemoteClient {
                     target_version,
                     allow_restart,
                 },
-                60,
+                180,
             )
             .await?
         {

@@ -78,6 +78,7 @@ import {
   TERMINAL_STREAM_CHUNKS,
 } from "./terminalTranscript";
 import demoStrings from "./demoStrings.json";
+import { translateDirect } from "../i18n";
 
 const DEMO_EVENT_NAME = "kuku:readme-demo-event";
 
@@ -907,6 +908,21 @@ export async function demoInvoke<T>(
       return { ...agentStatusState } as unknown as T;
     }
 
+    case "begin_mobile_host_antifraud_challenge": {
+      const reqLocale = String(args.locale ?? "").trim().toLowerCase();
+      const targetLocale = !reqLocale || reqLocale.startsWith("zh") ? "zh-CN" : "en-US";
+      return {
+        challenge_id: "demo-mafc-001",
+        stage_seconds: 15,
+        total_stages: 3,
+        required_phrase: translateDirect(targetLocale, "agentShield.mobileAntiFraudPhraseAndroid"),
+        mobile_self_account_only: true,
+      } as unknown as T;
+    }
+
+    case "cancel_mobile_host_antifraud_challenge":
+      return undefined as unknown as T;
+
     case "resume_agent_hosting":
       agentStatusState = { ...agentStatusState, listening: true, shield_paused: false };
       return { ...agentStatusState } as unknown as T;
@@ -1238,6 +1254,7 @@ export async function demoInvoke<T>(
     case "close_ephemeral_tunnel":
       return 0 as unknown as T;
 
+    case "force_official_update_check":
     case "check_app_update":
       return {
         current_version: DEMO_APP_VERSION,

@@ -2658,8 +2658,31 @@ export const remoteApi = {
     });
   },
 
-  resumeAgentHosting(): Promise<AgentHostStatusView> {
-    return invoke<AgentHostStatusView>("resume_agent_hosting");
+  beginMobileHostAntiFraudChallenge(
+    locale?: string
+  ): Promise<import("../types/remote").MobileHostAntiFraudChallengeView> {
+    return invoke<import("../types/remote").MobileHostAntiFraudChallengeView>(
+      "begin_mobile_host_antifraud_challenge",
+      {
+        locale: locale ?? null,
+      }
+    );
+  },
+
+  cancelMobileHostAntiFraudChallenge(): Promise<void> {
+    return invoke("cancel_mobile_host_antifraud_challenge");
+  },
+
+  resumeAgentHosting(opts?: {
+    antifraudChallengeId?: string;
+    antifraudDeclaration?: string;
+    autoRestore?: boolean;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("resume_agent_hosting", {
+      antifraudChallengeId: opts?.antifraudChallengeId ?? null,
+      antifraudDeclaration: opts?.antifraudDeclaration ?? null,
+      autoRestore: opts?.autoRestore ?? false,
+    });
   },
 
   setAgentHostPreferences(opts: {
@@ -3056,6 +3079,10 @@ export const remoteApi = {
 
   checkAppUpdate(): Promise<import("../types/remote").AppUpdateCheckView> {
     return invoke<import("../types/remote").AppUpdateCheckView>("check_app_update");
+  },
+
+  forceOfficialUpdateCheck(): Promise<import("../types/remote").AppUpdateCheckView> {
+    return invoke<import("../types/remote").AppUpdateCheckView>("force_official_update_check");
   },
 
   async downloadAndInstallAppUpdate(): Promise<string> {

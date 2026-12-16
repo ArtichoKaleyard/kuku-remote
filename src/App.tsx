@@ -32,6 +32,7 @@ import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
+  mergeRemoteHostUpdateStatus,
 } from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
@@ -198,7 +199,10 @@ import {
   MobileQrScannerModal,
 } from "./components/QrLoginAndScanModals";
 import { ControlCenterSsoSection } from "./components/ControlCenterSsoSection";
-import { HostAntiFraudConfirmModal } from "./components/HostAntiFraudConfirmModal";
+import {
+  HostAntiFraudConfirmModal,
+  type MobileAntiFraudConfirmProof,
+} from "./components/HostAntiFraudConfirmModal";
 import { WebLoginPersistenceToggle } from "./components/WebLocalStateCard";
 import { QuickExitController } from "./utils/quickExitDetector";
 import {
@@ -976,7 +980,9 @@ export default function App() {
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
   const agentOnlyModeRef = useRef(false);
   agentOnlyModeRef.current = Boolean(agentHostStatus?.agent_only_mode_enabled);
-  const [pendingEnableHostAction, setPendingEnableHostAction] = useState<(() => void) | null>(null);
+  const [pendingEnableHostAction, setPendingEnableHostAction] = useState<
+    ((proof?: MobileAntiFraudConfirmProof) => void) | null
+  >(null);
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const [terminalFullscreen, setTerminalFullscreenState] = useState<boolean>(() =>
     loadTerminalFullscreenPref()
@@ -2554,6 +2560,7 @@ export default function App() {
       return "handled";
     }
     if (pendingEnableHostAction !== null) {
+      void remoteApi.cancelMobileHostAntiFraudChallenge().catch(() => {});
       setPendingEnableHostAction(null);
       return "handled";
     }
@@ -2774,9 +2781,12 @@ export default function App() {
           seq: prev.seq + 1,
         }));
         setActiveSection("settings");
-        setPendingEnableHostAction(() => () => {
+        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
           void remoteApi
-            .resumeAgentHosting()
+            .resumeAgentHosting({
+              antifraudChallengeId: proof?.challengeId,
+              antifraudDeclaration: proof?.declaration,
+            })
             .then((st) => {
               setAgentHostStatus(st);
               showToast(t("agentShield.resumedToast", { port: st.krp_port }));
@@ -2988,17 +2998,21 @@ export default function App() {
       !agentHostStatus?.supported ||
       agentHostStatus.listening ||
       !agentHostStatus.hosting_remembered ||
-      agentHostStatus.remember_hosting_state === false
+      agentHostStatus.remember_hosting_state === false ||
+      (agentHostStatus.mobile_self_account_only !== false && !account?.signed_in)
     ) {
       return;
     }
     mobileHostAutoRestoreTriedRef.current = true;
     if (agentHostStatus.screen_capture_granted && agentHostStatus.input_control_granted) {
-      void remoteApi.resumeAgentHosting().then(setAgentHostStatus).catch(() => {});
+      void remoteApi
+        .resumeAgentHosting({ autoRestore: true })
+        .then(setAgentHostStatus)
+        .catch(() => {});
     } else if (agentHostStatus.input_control_granted && !agentHostStatus.screen_capture_granted) {
       void remoteApi
         .requestAndroidCapturePermission()
-        .then(() => remoteApi.resumeAgentHosting())
+        .then(() => remoteApi.resumeAgentHosting({ autoRestore: true }))
         .then(setAgentHostStatus)
         .catch(() => {});
     }
@@ -3009,6 +3023,8 @@ export default function App() {
     agentHostStatus?.remember_hosting_state,
     agentHostStatus?.screen_capture_granted,
     agentHostStatus?.input_control_granted,
+    agentHostStatus?.mobile_self_account_only,
+    account?.signed_in,
     windowView.kind,
   ]);
 
@@ -6739,7 +6755,7 @@ export default function App() {
       if (!status || !status.host_id) return;
       setRemoteHostUpdateStatusByHost((prev) => ({
         ...prev,
-        [status.host_id]: status,
+        [status.host_id]: mergeRemoteHostUpdateStatus(prev[status.host_id], status),
       }));
       if (status.update_mode === "ui_hot" && status.host_id === activeHostIdRef.current) {
         const ver = (status.latest_version || status.current_version || "").replace(/^v/i, "");
@@ -17087,10 +17103,23 @@ export default function App() {
           })
           .catch((e) => showToast(localizeRemoteError(e, t)))
       }
-      onResumeAgentHost={() =>
-        setPendingEnableHostAction(() => () => {
+      onResumeAgentHost={() => {
+        if (
+          isMobileClient() &&
+          agentHostStatus?.mobile_self_account_only !== false &&
+          !account?.signed_in
+        ) {
+          showToast(t("agentShield.mobileHostLoginRequiredToast"));
+          setAuthMode("login");
+          setAccountModalOpen(true);
+          return;
+        }
+        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
           void remoteApi
-            .resumeAgentHosting()
+            .resumeAgentHosting({
+              antifraudChallengeId: proof?.challengeId,
+              antifraudDeclaration: proof?.declaration,
+            })
             .then((st) => {
               setAgentHostStatus(st);
               showToast(t("agentShield.resumedToast", { port: st.krp_port }));
@@ -17100,8 +17129,8 @@ export default function App() {
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
               showToast(localizeRemoteError(e, t));
             });
-        })
-      }
+        });
+      }}
       onUpdateHostPreferences={(opts) => {
         void remoteApi
           .setAgentHostPreferences(opts)
@@ -18165,6 +18194,7 @@ export default function App() {
         t={t}
         onShowToast={showToast}
         hasActiveRemoteSession={hosts.some((h) => h.connected)}
+        cloudError={account?.cloud_error ?? null}
       />
 
       <AvatarPickerModal
@@ -18631,12 +18661,25 @@ export default function App() {
 
       <HostAntiFraudConfirmModal
         open={pendingEnableHostAction !== null}
+        mobileMode={isMobileClient()}
+        locale={language}
         t={t}
-        onCancel={() => setPendingEnableHostAction(null)}
-        onConfirm={() => {
+        onCancel={(abortedReason, errorMessage) => {
+          setPendingEnableHostAction(null);
+          if (errorMessage) {
+            showToast(localizeRemoteError(errorMessage, t));
+            if (errorMessage.includes("MOBILE_HOST_ACCOUNT_REQUIRED")) {
+              setAuthMode("login");
+              setAccountModalOpen(true);
+            }
+          } else if (abortedReason === "outside" || abortedReason === "switch") {
+            showToast(t("agentShield.mobileAntiFraudAbortedToast"));
+          }
+        }}
+        onConfirm={(proof) => {
           const act = pendingEnableHostAction;
           setPendingEnableHostAction(null);
-          act?.();
+          act?.(proof);
         }}
       />
 
@@ -19095,60 +19138,81 @@ export default function App() {
                 {t(agentHostStatus.listening ? "desk.allowState" : "desk.pauseState")}
               </p>
             )}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 p-3">
-              <div className="min-w-0">
-                <p className="text-xs text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
-                <p className="mt-1 text-xl font-semibold tracking-wide tabular-nums">{formattedLocalCode}</p>
+            {agentHostStatus?.mobile_self_account_only ? (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs leading-5 text-foreground">
+                {t("agentShield.mobileSelfAccountOnlyNotice")}
               </div>
-              <Button type="button" variant="outline" className="h-10"
-                onClick={() => {
-                  const codeTxt = agentHostStatus?.dynamic_token
-                    ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
-                    : "";
-                  const shareTxt = `${t("proHome.assistLocalIdLabel")}: ${
-                    localCodeRaw || agentHostStatus?.host_name || ""
-                  }${codeTxt}`;
-                  void navigator.clipboard?.writeText(shareTxt).catch(() => {});
-                  showToast(t("proHome.assistCopiedToast"));
-                }}
-              >
-                <Copy />{t("desk.copyInvite")}
-              </Button>
-              {!localCodeRaw ? (
-                <p className="w-full text-xs leading-5 text-muted-foreground">{t("proHome.assistNeedPrivateOrLogin")}</p>
-              ) : !account?.signed_in && !privateCloud?.enabled ? (
-                <p className="w-full text-xs leading-5 text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
-              ) : null}
-            </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 p-3">
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
+                  <p className="mt-1 text-xl font-semibold tracking-wide tabular-nums">{formattedLocalCode}</p>
+                </div>
+                <Button type="button" variant="outline" className="h-10"
+                  onClick={() => {
+                    const codeTxt = agentHostStatus?.dynamic_token
+                      ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
+                      : "";
+                    const shareTxt = `${t("proHome.assistLocalIdLabel")}: ${
+                      localCodeRaw || agentHostStatus?.host_name || ""
+                    }${codeTxt}`;
+                    void navigator.clipboard?.writeText(shareTxt).catch(() => {});
+                    showToast(t("proHome.assistCopiedToast"));
+                  }}
+                >
+                  <Copy />{t("desk.copyInvite")}
+                </Button>
+                {!localCodeRaw ? (
+                  <p className="w-full text-xs leading-5 text-muted-foreground">{t("proHome.assistNeedPrivateOrLogin")}</p>
+                ) : !account?.signed_in && !privateCloud?.enabled ? (
+                  <p className="w-full text-xs leading-5 text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
+                ) : null}
+              </div>
+            )}
             {agentHostStatus?.supported && (
               <>
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-xs text-muted-foreground">{t("proHome.assistDynCodeLabel")}</p>
-                    <p className="mt-1 break-all text-sm font-medium tabular-nums">
-                      {agentHostStatus.dynamic_token
-                        ? agentHostStatus.dynamic_token
-                        : (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
-                        ? t("proHome.assistStaticPinActive")
-                        : "— — — —"}
-                    </p>
-                    {Boolean(
-                      agentHostStatus.dynamic_token &&
-                        (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
-                    ) && (
-                      <p className="text-xs text-muted-foreground">{t("proHome.assistDualCredentialSub")}</p>
-                    )}
+                {!agentHostStatus.mobile_self_account_only && (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs text-muted-foreground">{t("proHome.assistDynCodeLabel")}</p>
+                      <p className="mt-1 break-all text-sm font-medium tabular-nums">
+                        {agentHostStatus.dynamic_token
+                          ? agentHostStatus.dynamic_token
+                          : (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
+                          ? t("proHome.assistStaticPinActive")
+                          : "— — — —"}
+                      </p>
+                      {Boolean(
+                        agentHostStatus.dynamic_token &&
+                          (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
+                      ) && (
+                        <p className="text-xs text-muted-foreground">{t("proHome.assistDualCredentialSub")}</p>
+                      )}
+                    </div>
+                    <Button type="button" variant="outline" className="h-10" onClick={() => openSettings()}>
+                      {t("proHome.footerSettings")}
+                    </Button>
                   </div>
-                  <Button type="button" variant="outline" className="h-10" onClick={() => openSettings()}>
-                    {t("proHome.footerSettings")}
-                  </Button>
-                </div>
+                )}
                 <Button type="button" variant={agentHostStatus.listening ? "destructive" : "outline"} className="h-11"
                   onClick={() => {
                     if (!agentHostStatus.listening) {
-                      setPendingEnableHostAction(() => () => {
+                      if (
+                        isMobileClient() &&
+                        agentHostStatus.mobile_self_account_only !== false &&
+                        !account?.signed_in
+                      ) {
+                        showToast(t("agentShield.mobileHostLoginRequiredToast"));
+                        setAuthMode("login");
+                        setAccountModalOpen(true);
+                        return;
+                      }
+                      setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
                         void remoteApi
-                          .resumeAgentHosting()
+                          .resumeAgentHosting({
+                            antifraudChallengeId: proof?.challengeId,
+                            antifraudDeclaration: proof?.declaration,
+                          })
                           .then((st) => {
                             setAgentHostStatus(st);
                             showToast(t("agentShield.resumedToast"));
@@ -19443,9 +19507,12 @@ export default function App() {
           onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
           onToggleLocalHosting={(enable) => {
             if (enable) {
-              setPendingEnableHostAction(() => () => {
+              setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
                 void remoteApi
-                  .resumeAgentHosting()
+                  .resumeAgentHosting({
+                    antifraudChallengeId: proof?.challengeId,
+                    antifraudDeclaration: proof?.declaration,
+                  })
                   .then((st) => {
                     setAgentHostStatus(st);
                     showToast(t("agentShield.resumedToast"));

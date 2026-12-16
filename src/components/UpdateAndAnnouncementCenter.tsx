@@ -2,6 +2,7 @@ import { DecisionDialog } from "./DecisionDialog";
 import { ManualRollbackDialog } from "./OtaRollbackFeedbackDialog";
 import { Bell, Download, ExternalLink, RotateCcw } from "lucide-react";
 import { getAnnouncementContent } from "../utils/announcement";
+import { FORCE_OFFICIAL_UPDATE_EVENT, isForceOfficialUpdateError } from "../utils/errorLocalizer";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useCallback, useEffect, useState } from "react";
@@ -510,6 +511,7 @@ export function StartupUpdateAndAnnouncementPopups({
   t,
   onShowToast,
   hasActiveRemoteSession = false,
+  cloudError = null,
 }: {
   enabled: boolean;
   centerOpen: boolean;
@@ -517,9 +519,11 @@ export function StartupUpdateAndAnnouncementPopups({
   t: (key: string, params?: Record<string, string | number>) => string;
   onShowToast: (msg: string) => void;
   hasActiveRemoteSession?: boolean;
+  cloudError?: string | null;
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
   const [updatePrompt, setUpdatePrompt] = useState<AppUpdateCheckView | null>(null);
+  const [forcedOfficialUpdate, setForcedOfficialUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(null);
   const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
@@ -529,6 +533,31 @@ export function StartupUpdateAndAnnouncementPopups({
   const [popupItem, setPopupItem] = useState<ClientAnnouncementItem | null>(null);
   const [sessionDismissedIds, setSessionDismissedIds] = useState<Set<string>>(() => new Set());
   const [visitedCenter, setVisitedCenter] = useState(false);
+
+  const openForcedOfficialUpdatePrompt = useCallback(() => {
+    void remoteApi
+      .forceOfficialUpdateCheck()
+      .catch(() => remoteApi.checkAppUpdate().catch(() => null))
+      .then((info) => {
+        if (!info || (!info.download_url && !info.has_update)) return;
+        setForcedOfficialUpdate(true);
+        setDismissedUpdateVer(null);
+        setUpdatePrompt(info);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onForce = () => openForcedOfficialUpdatePrompt();
+    window.addEventListener(FORCE_OFFICIAL_UPDATE_EVENT, onForce);
+    return () => window.removeEventListener(FORCE_OFFICIAL_UPDATE_EVENT, onForce);
+  }, [openForcedOfficialUpdatePrompt]);
+
+  useEffect(() => {
+    if (cloudError && isForceOfficialUpdateError(cloudError)) {
+      openForcedOfficialUpdatePrompt();
+    }
+  }, [cloudError, openForcedOfficialUpdatePrompt]);
 
   // A late startup response must not reopen a notice on top of the reader
   // or immediately after it closes. Only explicit acknowledgement persists.
@@ -570,7 +599,7 @@ export function StartupUpdateAndAnnouncementPopups({
     };
   }, [enabled]);
 
-  if (centerOpen || (!enabled && !pendingUiHotVersion)) return null;
+  if ((centerOpen && !forcedOfficialUpdate) || (!enabled && !pendingUiHotVersion && !forcedOfficialUpdate)) return null;
 
   if (pendingUiHotVersion) {
     return (

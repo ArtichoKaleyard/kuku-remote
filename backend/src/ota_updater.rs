@@ -3859,6 +3859,256 @@ pub async fn remote_check_host_self_update(
     })
 }
 
+#[cfg(all(feature = "role-agent", not(target_os = "ios")))]
+#[derive(Debug, Clone, Default)]
+struct RemoteOtaProgressMeta {
+    current_version: String,
+    latest_version: Option<String>,
+    update_mode: String,
+    file_size_bytes: u64,
+}
+
+#[cfg(all(feature = "role-agent", not(target_os = "ios")))]
+struct RemoteOtaForwardingUiPort {
+    inner: Option<std::sync::Arc<dyn crate::ui_port::UiPort>>,
+    meta: std::sync::Arc<std::sync::RwLock<RemoteOtaProgressMeta>>,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>,
+    last_sent: Mutex<(String, u8, std::time::Instant)>,
+}
+
+#[cfg(all(feature = "role-agent", not(target_os = "ios")))]
+impl RemoteOtaForwardingUiPort {
+    fn new(
+        inner: Option<std::sync::Arc<dyn crate::ui_port::UiPort>>,
+        meta: std::sync::Arc<std::sync::RwLock<RemoteOtaProgressMeta>>,
+        progress_tx: tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>,
+    ) -> Self {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(std::time::Instant::now);
+        Self {
+            inner,
+            meta,
+            progress_tx,
+            last_sent: Mutex::new((String::new(), 255, past)),
+        }
+    }
+
+    fn emit_remote_stage(&self, stage: &str, percent: u8, detail: String) {
+        let meta = self
+            .meta
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let _ = self
+            .progress_tx
+            .send(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: meta.current_version,
+                latest_version: meta.latest_version,
+                update_mode: meta.update_mode,
+                stage: stage.to_owned(),
+                percent,
+                file_size_bytes: meta.file_size_bytes,
+                changelog: None,
+                detail,
+            });
+    }
+}
+
+#[cfg(all(feature = "role-agent", not(target_os = "ios")))]
+impl crate::ui_port::UiPort for RemoteOtaForwardingUiPort {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        if let Some(ref inner) = self.inner {
+            inner.emit_json(event, payload.clone());
+        }
+        if event != "app-update-progress" {
+            return;
+        }
+        let stage = payload
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if stage.is_empty() {
+            return;
+        }
+        let raw_pct = payload
+            .get("percent")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(100) as u8;
+        let downloaded = payload
+            .get("downloaded_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = payload
+            .get("total_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut detail = payload
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
+        let mapped_pct: u8 = match stage.as_str() {
+            "checking" => 3,
+            "downloading" => 2u8.saturating_add(((u16::from(raw_pct) * 88) / 100) as u8),
+            "verifying" => 93,
+            "staging" | "applying" => 97,
+            "done" | "applied" | "handoff_ready" => 100,
+            "error" | "failed" => 0,
+            _ => raw_pct,
+        };
+        if stage == "downloading" && total > 0 {
+            let dl_mb = (downloaded as f64) / (1024.0 * 1024.0);
+            let tot_mb = (total as f64) / (1024.0 * 1024.0);
+            if detail.is_empty() {
+                detail = format!("正在下载更新包 ({dl_mb:.1} / {tot_mb:.1} MB)");
+            } else {
+                detail = format!("{detail} ({dl_mb:.1} / {tot_mb:.1} MB)");
+            }
+        }
+
+        let force = matches!(
+            stage.as_str(),
+            "verifying" | "staging" | "applying" | "done" | "applied" | "handoff_ready" | "error" | "failed"
+        );
+        let should_send = if let Ok(mut guard) = self.last_sent.lock() {
+            let now = std::time::Instant::now();
+            let stage_changed = guard.0 != stage;
+            let pct_changed = guard.1 != mapped_pct;
+            let elapsed_ok = now.duration_since(guard.2).as_millis() >= 200;
+            if force || stage_changed || (pct_changed && elapsed_ok) {
+                *guard = (stage.clone(), mapped_pct, now);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if should_send {
+            self.emit_remote_stage(&stage, mapped_pct, detail);
+        }
+    }
+
+    fn request_exit(&self, code: i32) {
+        if let Some(ref inner) = self.inner {
+            inner.request_exit(code);
+        }
+    }
+
+    fn mark_quitting(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.mark_quitting();
+        }
+    }
+
+    fn refresh_tray_and_guard(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.refresh_tray_and_guard();
+        }
+    }
+
+    fn show_main_window(&self, section: Option<&str>) {
+        if let Some(ref inner) = self.inner {
+            inner.show_main_window(section);
+        }
+    }
+
+    fn has_window(&self, label: &str) -> bool {
+        self.inner.as_ref().is_some_and(|u| u.has_window(label))
+    }
+
+    fn is_window_visible(&self, label: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.is_window_visible(label))
+    }
+
+    fn close_or_destroy_all_windows(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.close_or_destroy_all_windows();
+        }
+    }
+
+    fn on_data_dir_ready(&self, data_dir: &Path) {
+        if let Some(ref inner) = self.inner {
+            inner.on_data_dir_ready(data_dir);
+        }
+    }
+
+    fn spawn_app_sso_poller(
+        &self,
+        ticket_id: String,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        expires_at_ms: u64,
+    ) {
+        if let Some(ref inner) = self.inner {
+            inner.spawn_app_sso_poller(ticket_id, shutdown_rx, expires_at_ms);
+        }
+    }
+
+    fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
+        if let Some(ref inner) = self.inner {
+            inner.stop_agent_sessions(stop_all, reason);
+        }
+    }
+
+    fn force_sign_out_state(&self, reason: &str) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.force_sign_out_state(reason))
+    }
+
+    fn broadcast_ota_handoff(&self, new_version: &str, estimated_ms: u32) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|u| u.broadcast_ota_handoff(new_version, estimated_ms))
+    }
+
+    fn stop_host_network_handles(&self) {
+        if let Some(ref inner) = self.inner {
+            inner.stop_host_network_handles();
+        }
+    }
+
+    fn is_lite_shell(&self) -> bool {
+        self.inner.as_ref().is_some_and(|u| u.is_lite_shell())
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_agent_call(
+        &self,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match self.inner {
+            Some(ref inner) => inner.android_agent_call(method, payload),
+            None => Err("Android agent plugin bridge is not registered in this shell".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_install_apk(&self, apk_path: &str) -> Result<(), String> {
+        match self.inner {
+            Some(ref inner) => inner.android_install_apk(apk_path),
+            None => Err("Android APK installer bridge is not registered in this shell".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_open_external_url(&self, url: &str) -> Result<(), String> {
+        match self.inner {
+            Some(ref inner) => inner.android_open_external_url(url),
+            None => Err("无法调用安卓系统浏览器组件".to_owned()),
+        }
+    }
+}
+
 /// Triggers an in-session remote host self-update (`ui_hot` 0ms / `core_silent` <=1.5s handoff /
 /// Tier 3 installer handoff) from a connected controller (`docs/18`).
 #[cfg(feature = "role-agent")]
@@ -3869,6 +4119,7 @@ pub async fn remote_trigger_host_self_update(
     cloud_base_url: String,
     target_version: Option<String>,
     allow_restart: bool,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>>,
 ) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
     if !split_ota_enabled() || is_community_build() {
         let _ = (
@@ -3878,6 +4129,7 @@ pub async fn remote_trigger_host_self_update(
             cloud_base_url,
             target_version,
             allow_restart,
+            progress_tx,
         );
         return Err((
             "remote_ota_unsupported".into(),
@@ -3885,6 +4137,7 @@ pub async fn remote_trigger_host_self_update(
         ));
     }
     if agent_backend.is_shield_paused() {
+        let _ = progress_tx;
         return Err((
             "agent_shield_paused".into(),
             "被控端当前处于隐私暂停状态，拒绝远程自更新".into(),
@@ -3899,6 +4152,7 @@ pub async fn remote_trigger_host_self_update(
             cloud_base_url,
             target_version,
             allow_restart,
+            progress_tx,
         );
         Err((
             "remote_ota_unsupported".into(),
@@ -3908,10 +4162,40 @@ pub async fn remote_trigger_host_self_update(
 
     #[cfg(not(target_os = "ios"))]
     {
+        let has_real_ui = ui.is_some();
         let official_base = resolve_official_update_cloud_base_url(&cloud_base_url);
         let slot = crate::ops::current_update_platform_slot();
         let native_ver = kuku_proto::native_build_version();
         let effective_ver = kuku_proto::app_display_version();
+
+        let progress_meta = std::sync::Arc::new(std::sync::RwLock::new(RemoteOtaProgressMeta {
+            current_version: effective_ver.clone(),
+            latest_version: target_version
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned())
+                .filter(|s| !s.is_empty()),
+            update_mode: "full_installer".to_owned(),
+            file_size_bytes: 0,
+        }));
+        let forwarding_port = progress_tx.map(|ptx| {
+            std::sync::Arc::new(RemoteOtaForwardingUiPort::new(
+                ui.clone(),
+                std::sync::Arc::clone(&progress_meta),
+                ptx,
+            ))
+        });
+        if let Some(ref fwd) = forwarding_port {
+            fwd.emit_remote_stage("checking", 2, "正在检查被控端可用更新...".to_owned());
+        }
+        let forwarded_ui: Option<std::sync::Arc<dyn crate::ui_port::UiPort>> =
+            match forwarding_port {
+                Some(ref fwd) => {
+                    Some(std::sync::Arc::clone(fwd)
+                        as std::sync::Arc<dyn crate::ui_port::UiPort>)
+                }
+                None => ui,
+            };
+
         let info = kuku_remote::CloudClient::new(&official_base)
             .check_smart_app_update(
                 "kuku-remote",
@@ -3954,6 +4238,32 @@ pub async fn remote_trigger_host_self_update(
             ));
         }
 
+        let detected_file_size = match info.update_mode.as_str() {
+            "ui_hot" => info
+                .ota_ui_bundle
+                .as_ref()
+                .map(|b| b.file_size_bytes)
+                .unwrap_or(info.file_size_bytes),
+            "core_silent" => info
+                .ota_core_patch
+                .as_ref()
+                .map(|p| p.file_size_bytes)
+                .unwrap_or(info.file_size_bytes),
+            _ => info.file_size_bytes,
+        };
+        if let Ok(mut meta) = progress_meta.write() {
+            meta.latest_version = Some(clean_latest.clone());
+            meta.update_mode = if info.update_mode.trim().is_empty() {
+                "full_installer".to_owned()
+            } else {
+                info.update_mode.clone()
+            };
+            meta.file_size_bytes = detected_file_size;
+        }
+        if let Some(ref fwd) = forwarding_port {
+            fwd.emit_remote_stage("downloading", 3, "正在准备下载被控端更新...".to_owned());
+        }
+
         let changelog = format_remote_update_changelog(info.target_changelog.as_ref());
 
         // 1. Tier 1: Zero-disconnect `UI OTA`
@@ -3961,7 +4271,7 @@ pub async fn remote_trigger_host_self_update(
             && let Some(ref bundle) = info.ota_ui_bundle
         {
             let applied_ver = download_and_stage_ui_bundle(
-                ui.as_ref(),
+                forwarded_ui.as_ref(),
                 &data_dir,
                 &official_base,
                 bundle,
@@ -3990,6 +4300,10 @@ pub async fn remote_trigger_host_self_update(
                 || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
             if !core_patch_allowed {
                 if !info.download_url.trim().is_empty() {
+                    if let Ok(mut meta) = progress_meta.write() {
+                        meta.update_mode = "full_installer".to_owned();
+                        meta.file_size_bytes = info.file_size_bytes;
+                    }
                     info
                 } else if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
                     .check_latest_release("kuku-remote", slot, &native_ver)
@@ -3997,6 +4311,10 @@ pub async fn remote_trigger_host_self_update(
                     && full_fallback.has_update
                     && !full_fallback.download_url.trim().is_empty()
                 {
+                    if let Ok(mut meta) = progress_meta.write() {
+                        meta.update_mode = "full_installer".to_owned();
+                        meta.file_size_bytes = full_fallback.file_size_bytes;
+                    }
                     full_fallback
                 } else {
                     return Err((
@@ -4011,7 +4329,13 @@ pub async fn remote_trigger_host_self_update(
                         "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
                     ));
                 }
-                let Some(ref ui_port) = ui else {
+                if !has_real_ui {
+                    return Err((
+                        "headless_restart_unsupported".into(),
+                        "无界面宿主模式暂不支持触发重启类自更新".into(),
+                    ));
+                }
+                let Some(ref ui_port) = forwarded_ui else {
                     return Err((
                         "headless_restart_unsupported".into(),
                         "无界面宿主模式暂不支持触发重启类自更新".into(),
@@ -4048,6 +4372,10 @@ pub async fn remote_trigger_host_self_update(
                             && full_fallback.has_update
                             && !full_fallback.download_url.trim().is_empty()
                         {
+                            if let Ok(mut meta) = progress_meta.write() {
+                                meta.update_mode = "full_installer".to_owned();
+                                meta.file_size_bytes = full_fallback.file_size_bytes;
+                            }
                             full_fallback
                         } else {
                             return Err(("ota_apply_failed".to_owned(), core_err));
@@ -4094,7 +4422,7 @@ pub async fn remote_trigger_host_self_update(
         };
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = clean_latest.clone();
-        let ui_for_prog = ui.clone();
+        let ui_for_prog = forwarded_ui.clone();
         let saved = download_verified_ota_artifact_candidates_with_progress(
             &info.download_mirrors,
             &info.download_url,
@@ -4115,6 +4443,17 @@ pub async fn remote_trigger_host_self_update(
         .await
         .map_err(|e| ("ota_download_failed".to_owned(), e))?;
 
+        let saved_len = fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
+        emit_app_update_progress(
+            forwarded_ui.as_deref(),
+            "verifying",
+            &clean_latest,
+            saved_len,
+            saved_len,
+            0,
+            "已完成安装包完整性校验",
+        );
+
         #[cfg(target_os = "windows")]
         {
             if !allow_restart {
@@ -4123,7 +4462,13 @@ pub async fn remote_trigger_host_self_update(
                     "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref ui_port) = ui else {
+            if !has_real_ui {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持静默安装重启".into(),
+                ));
+            }
+            let Some(ref ui_port) = forwarded_ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持静默安装重启".into(),
@@ -4187,7 +4532,7 @@ pub async fn remote_trigger_host_self_update(
         #[cfg(target_os = "macos")]
         {
             let _ = allow_restart;
-            if ui.is_some() {
+            if has_real_ui {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg(&saved)
                     .spawn();
@@ -4212,7 +4557,13 @@ pub async fn remote_trigger_host_self_update(
                     "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
                 ));
             }
-            let Some(ref ui_port) = ui else {
+            if !has_real_ui {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持拉起桌面安装器".into(),
+                ));
+            }
+            let Some(ref ui_port) = forwarded_ui else {
                 return Err((
                     "headless_restart_unsupported".into(),
                     "无界面宿主模式暂不支持拉起桌面安装器".into(),
@@ -4236,7 +4587,9 @@ pub async fn remote_trigger_host_self_update(
         #[cfg(target_os = "android")]
         {
             let _ = allow_restart;
-            if let Some(ref ui_port) = ui {
+            if has_real_ui
+                && let Some(ref ui_port) = forwarded_ui
+            {
                 let _ = ui_port.android_install_apk(&saved.to_string_lossy());
             }
             Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {

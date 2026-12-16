@@ -412,6 +412,8 @@ pub struct AgentHostStatusView {
     pub require_piv_hardware_controller: bool,
     #[serde(default)]
     pub agent_only_mode_enabled: bool,
+    #[serde(default)]
+    pub mobile_self_account_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -620,6 +622,22 @@ pub struct SilentUpgradeBackoffState {
     pub udp_rebind_failures: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct MobileHostAntiFraudChallengeState {
+    pub challenge_id: String,
+    pub required_phrase: String,
+    pub issued_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobileHostAntiFraudChallengeView {
+    pub challenge_id: String,
+    pub stage_seconds: u32,
+    pub total_stages: u32,
+    pub required_phrase: String,
+    pub mobile_self_account_only: bool,
+}
+
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -654,6 +672,7 @@ pub struct RemoteAppState {
     pub ui_preferences: RwLock<UiPreferencesView>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
+    pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
     #[allow(clippy::type_complexity)]
     pub cached_update_check:
         RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
@@ -2074,12 +2093,14 @@ impl RemoteAppState {
 
         #[cfg(feature = "role-agent")]
         if account.lease.is_none()
-            && let Some(ref sh_cfg) = standby_sh_config {
-                let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                if !key.is_empty() {
-                    agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
-                }
+            && !agent_host::is_mobile_self_account_only_enforced(&data_dir)
+            && let Some(ref sh_cfg) = standby_sh_config
+        {
+            let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
+            if !key.is_empty() {
+                agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
             }
+        }
 
         let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
         let clients = Arc::new(Mutex::new(HashMap::new()));
@@ -2123,6 +2144,7 @@ impl RemoteAppState {
             ui_preferences: RwLock::new(ui_prefs_boot),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
+            mobile_host_antifraud_challenge: Mutex::new(None),
             cached_update_check: RwLock::new(None),
             port_mapping,
             piv,

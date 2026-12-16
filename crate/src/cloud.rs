@@ -11425,7 +11425,12 @@ fn spawn_cloud_mesh_agent_inner(
                                                     &format!("signal server error code={code}: {message}"),
                                                 );
                                             }
-                                            if matches!(code.as_str(), "unauthorized" | "register_denied") {
+                                            if matches!(
+                                                code.as_str(),
+                                                "unauthorized"
+                                                    | "register_denied"
+                                                    | "unofficial_client_disconnected"
+                                            ) {
                                                 auth_expired_task.store(true, std::sync::atomic::Ordering::SeqCst);
                                                 let _ = tokio::time::timeout(
                                                     Duration::from_millis(250),

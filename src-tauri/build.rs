@@ -40,7 +40,8 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
 
 fn main() {
     emit_native_build_version();
-    emit_community_build_flag();
+    let unlocked = emit_mobile_host_policy_flags();
+    emit_community_build_flag(unlocked);
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit"),
         Ok("ios") => println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit"),
@@ -52,13 +53,73 @@ fn main() {
     tauri_build::try_build(attrs).expect("tauri_build failed");
 }
 
-fn emit_community_build_flag() {
+fn emit_mobile_host_policy_flags() -> bool {
+    println!("cargo:rerun-if-env-changed=KUKU_UNLOCK_COMMUNITY_MOBILE_HOST");
+    println!("cargo:rerun-if-env-changed=KUKU_CUSTOM_MOBILE_APP_ID");
+    println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
+    println!("cargo:rerun-if-env-changed=KUKU_RELEASE_TAG_SEED");
+    let feature_unlocked = env::var("CARGO_FEATURE_COMMUNITY_UNRESTRICTED_MOBILE_HOST").is_ok();
+    let env_unlocked = matches!(
+        env::var("KUKU_UNLOCK_COMMUNITY_MOBILE_HOST").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let unlocked = feature_unlocked || env_unlocked;
+    if !unlocked {
+        return false;
+    }
+
+    let official_flag = matches!(
+        env::var("KUKU_OFFICIAL_RELEASE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let has_release_seed = env::var("KUKU_RELEASE_TAG_SEED")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if official_flag || has_release_seed {
+        panic!(
+            "SECURITY ERROR: KUKU_UNLOCK_COMMUNITY_MOBILE_HOST / community-unrestricted-mobile-host cannot be enabled in an official release build"
+        );
+    }
+
+    let custom_id = env::var("KUKU_CUSTOM_MOBILE_APP_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if custom_id.is_empty() || !is_valid_custom_reverse_dns_app_id(&custom_id) {
+        panic!(
+            "KUKU_UNLOCK_COMMUNITY_MOBILE_HOST=1 requires KUKU_CUSTOM_MOBILE_APP_ID=<reverse.dns.id> (e.g. org.example.myremote) and must NOT use the official com.kukuvm prefix (got '{custom_id}')"
+        );
+    }
+    true
+}
+
+fn is_valid_custom_reverse_dns_app_id(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "com.kukuvm" || lower.starts_with("com.kukuvm.") {
+        return false;
+    }
+    let parts: Vec<&str> = lower.split('.').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        first.is_ascii_lowercase()
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+fn emit_community_build_flag(force_community: bool) {
     println!("cargo:rerun-if-env-changed=KUKU_COMMUNITY_BUILD");
     println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
     let in_private_monorepo = manifest_dir.join("../oss-overlay").is_dir();
-    let explicit_community = env::var("CARGO_FEATURE_COMMUNITY_BUILD").is_ok()
+    let explicit_community = force_community
+        || env::var("CARGO_FEATURE_COMMUNITY_BUILD").is_ok()
         || matches!(
             env::var("KUKU_COMMUNITY_BUILD").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes" | "YES")

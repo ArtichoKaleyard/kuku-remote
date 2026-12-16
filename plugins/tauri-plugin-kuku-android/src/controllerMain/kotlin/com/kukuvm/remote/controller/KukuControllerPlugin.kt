@@ -26,6 +26,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
 import com.kukuvm.remote.KukuClipboardBridge
+import com.kukuvm.remote.KukuKeyAttestationBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 import com.kukuvm.remote.LanMulticastLockManager
@@ -103,6 +104,7 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         KukuWindowInsetsBridge.attach(activity, webView)
         KukuClipboardBridge.attach(activity)
         LanMulticastLockManager.registerActivity(activity)
+        KukuKeyAttestationBridge.attach(activity)
     }
 
     @Command

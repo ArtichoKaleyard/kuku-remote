@@ -604,8 +604,14 @@ pub fn activate_logged_in_session(
 
 pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
     state.replace_cloud_handle(None);
+    if let Ok(mut ch) = state.mobile_host_antifraud_challenge.lock() {
+        *ch = None;
+    }
     #[cfg(feature = "role-agent")]
     {
+        if crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir) {
+            state.agent_backend.mark_hosting_remembered(false);
+        }
         state.agent_backend.set_bound_user_id(None);
         state.agent_backend.emergency_stop(reason);
     }
@@ -2119,6 +2125,12 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
             .read()
             .ok()
             .is_some_and(|a| a.lease.is_some());
+        if crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir) {
+            if !has_cloud_lease {
+                state.agent_backend.set_bound_user_id(None);
+            }
+            return;
+        }
         if !has_cloud_lease {
             if let Some(ref cfg) = cfg_opt {
                 let key = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
@@ -2393,6 +2405,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
+            mobile_self_account_only: crate::agent_host::is_mobile_platform(current_os_label()),
         }
     }
 }
@@ -3026,8 +3039,143 @@ pub fn stop_all_agent_sessions_inner(
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
+            mobile_self_account_only: crate::agent_host::is_mobile_platform(current_os_label()),
         }
     }
+}
+
+pub fn signed_in_official_account_uid(state: &RemoteAppState) -> Option<String> {
+    let acc = state.account.read().ok()?;
+    if !acc.signed_in {
+        return None;
+    }
+    let lease_uid = acc
+        .lease
+        .as_ref()
+        .map(|l| l.user_id.trim())
+        .filter(|s| !s.is_empty() && !s.starts_with("private:"))?;
+    if acc
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    Some(lease_uid.to_owned())
+}
+
+pub fn canonical_mobile_antifraud_declaration(os_label: &str, locale: Option<&str>) -> String {
+    let clean_loc = locale.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let is_zh = clean_loc.is_empty() || clean_loc.starts_with("zh");
+    let norm_os = os_label.trim().to_ascii_lowercase();
+    if is_zh {
+        return match norm_os.as_str() {
+            "ios" => "我仅自用苹果被控绝不登录他人账号谨防诈骗".to_owned(),
+            "ohos" | "harmonyos" => "我仅自用鸿蒙被控绝不登录他人账号谨防诈骗".to_owned(),
+            _ => "我仅自用安卓被控绝不登录他人账号谨防诈骗".to_owned(),
+        };
+    }
+    match norm_os.as_str() {
+        "ios" => "I only control my own iPhone device".to_owned(),
+        "ohos" | "harmonyos" => "I only control my own Harmony phone".to_owned(),
+        _ => "I only control my own Android phone".to_owned(),
+    }
+}
+
+fn normalize_antifraud_declaration(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+pub fn mobile_antifraud_declaration_matches(typed: &str, expected: &str) -> bool {
+    let exp = normalize_antifraud_declaration(expected);
+    let act = normalize_antifraud_declaration(typed);
+    !exp.is_empty() && act.eq_ignore_ascii_case(&exp)
+}
+
+pub fn begin_mobile_host_antifraud_challenge(
+    locale: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::MobileHostAntiFraudChallengeView, String> {
+    let mobile_self_only =
+        crate::agent_host::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
+    if mobile_self_only && signed_in_official_account_uid(state).is_none() {
+        return Err(
+            "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
+                .into(),
+        );
+    }
+    let phrase = canonical_mobile_antifraud_declaration(current_os_label(), locale.as_deref());
+    let challenge_id = format!("mafc_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    if let Ok(mut guard) = state.mobile_host_antifraud_challenge.lock() {
+        *guard = Some(crate::MobileHostAntiFraudChallengeState {
+            challenge_id: challenge_id.clone(),
+            required_phrase: phrase.clone(),
+            issued_at: std::time::Instant::now(),
+        });
+    }
+    Ok(crate::MobileHostAntiFraudChallengeView {
+        challenge_id,
+        stage_seconds: 15,
+        total_stages: 3,
+        required_phrase: phrase,
+        mobile_self_account_only: mobile_self_only,
+    })
+}
+
+pub fn cancel_mobile_host_antifraud_challenge(state: &RemoteAppState) {
+    if let Ok(mut guard) = state.mobile_host_antifraud_challenge.lock() {
+        *guard = None;
+    }
+}
+
+fn verify_and_consume_mobile_antifraud_challenge(
+    state: &RemoteAppState,
+    challenge_id: Option<&str>,
+    declaration: Option<&str>,
+) -> Result<(), String> {
+    let stored = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| {
+            "MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED: 请完整阅读三段 15 秒反诈警示并输入声明后再开启手机端被控"
+                .to_owned()
+        })?;
+    let given_id = challenge_id.map(str::trim).unwrap_or("");
+    if given_id.is_empty() || given_id != stored.challenge_id {
+        return Err(
+            "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈授权状态已失效，请从第一段重新确认".into(),
+        );
+    }
+    if stored.issued_at.elapsed() < std::time::Duration::from_secs(44) {
+        return Err(
+            "MOBILE_ANTIFRAUD_TIMER_INCOMPLETE: 反诈三段 15 秒阅读倒计时尚未全部完成，请重新开始"
+                .into(),
+        );
+    }
+    let given_decl = declaration.map(str::trim).unwrap_or("");
+    if !mobile_antifraud_declaration_matches(given_decl, &stored.required_phrase) {
+        return Err(
+            "MOBILE_ANTIFRAUD_DECLARATION_MISMATCH: 反诈自用承诺声明填写不完整或不一致，请重新开始"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Disconnects all currently active remote controllers immediately via `SessionKicked`
@@ -3079,33 +3227,46 @@ pub fn resume_agent_hosting_inner(
         )
     ))]
     {
-        let (screen_ok, input_ok) = state.agent_backend.permission_grants();
         let os_lbl = current_os_label();
+        let mobile_self_only =
+            crate::agent_host::is_mobile_self_account_only_for_platform(os_lbl, &state.data_dir);
+        let (screen_ok, input_ok) = state.agent_backend.permission_grants();
         let desktop_terminal_ready = matches!(os_lbl, "macos" | "windows" | "linux")
             && state.agent_backend.status_view().allow_remote_terminal;
         if !desktop_terminal_ready {
             crate::agent_host::validate_host_permissions(os_lbl, screen_ok, input_ok)?;
         }
 
-        let has_standby_cfg = state
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .is_some();
-        let has_account_uid = state
-            .account
-            .read()
-            .ok()
-            .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
-        if let Some(uid) = has_account_uid {
+        let official_uid = signed_in_official_account_uid(state);
+        if mobile_self_only {
+            let Some(uid) = official_uid else {
+                return Err(
+                    "MOBILE_HOST_ACCOUNT_REQUIRED: 手机端被控仅允许登录官方账号后本人自控（不支持未登录或自建直连），请先登录您的账号"
+                        .into(),
+                );
+            };
             state.agent_backend.set_bound_user_id(Some(uid));
-        }
-        if state.agent_backend.bound_account_user_id().is_none()
-            && !state.agent_backend.has_any_active_verification()
-            && !has_standby_cfg
-        {
-            return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
+        } else {
+            let has_standby_cfg = state
+                .standby_sh_config
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some();
+            let has_account_uid = state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+            if let Some(uid) = has_account_uid {
+                state.agent_backend.set_bound_user_id(Some(uid));
+            }
+            if state.agent_backend.bound_account_user_id().is_none()
+                && !state.agent_backend.has_any_active_verification()
+                && !has_standby_cfg
+            {
+                return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
+            }
         }
         let _port = state
             .agent_backend
@@ -3168,6 +3329,38 @@ pub async fn disconnect_active_agent_sessions(
 pub async fn resume_agent_hosting(
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    resume_agent_hosting_with_proof(None, None, false, state).await
+}
+
+pub async fn resume_agent_hosting_with_proof(
+    antifraud_challenge_id: Option<String>,
+    antifraud_declaration: Option<String>,
+    auto_restore: bool,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
+    if crate::agent_host::is_mobile_platform(current_os_label()) {
+        #[cfg(feature = "role-agent")]
+        {
+            let already_active = !state.agent_backend.is_shield_paused();
+            let auto_allowed = auto_restore
+                && state.agent_backend.should_auto_restore_hosting()
+                && (!crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir)
+                    || signed_in_official_account_uid(state).is_some());
+            if !already_active && !auto_allowed {
+                verify_and_consume_mobile_antifraud_challenge(
+                    state,
+                    antifraud_challenge_id.as_deref(),
+                    antifraud_declaration.as_deref(),
+                )?;
+            }
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            let _ = (antifraud_challenge_id, antifraud_declaration, auto_restore);
+        }
+    } else {
+        let _ = (antifraud_challenge_id, antifraud_declaration, auto_restore);
+    }
     resume_agent_hosting_inner(state)
 }
 
@@ -4236,6 +4429,26 @@ async fn check_app_update_inner(
     Ok(view)
 }
 
+pub async fn force_official_update_check(
+    state: &RemoteAppState,
+) -> Result<kuku_remote::AppUpdateCheckView, String> {
+    let slot = current_update_platform_slot();
+    let effective_ver = kuku_proto::app_display_version();
+    let base = official_update_cloud_base_url(state);
+    let mut view = CloudClient::new(&base)
+        .check_latest_release("kuku-remote", slot, "0.0.0.000")
+        .await?;
+    view.current_version = effective_ver.clone();
+    view.has_update = true;
+    view.update_mode = "full_installer".to_owned();
+    view.ota_ui_bundle = None;
+    view.ota_core_patch = None;
+    if let Ok(mut guard) = state.cached_update_check.write() {
+        *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
+    }
+    Ok(view)
+}
+
 pub fn open_platform_external_url(ui: &dyn crate::ui_port::UiPort, clean: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -4378,6 +4591,33 @@ pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     crate::ota_updater::is_non_recoverable_ota_security_error(err)
 }
 
+fn fail_update_and_silent_flash_exit(
+    ui: &Arc<dyn crate::ui_port::UiPort>,
+    data_dir: &std::path::Path,
+    target_version: &str,
+) -> String {
+    let msg = "更新失败".to_owned();
+    crate::ota_updater::emit_app_update_progress(
+        Some(ui.as_ref()),
+        "error",
+        target_version,
+        0,
+        0,
+        0,
+        &msg,
+    );
+    kuku_proto::mark_clean_process_exit(data_dir);
+    ui.mark_quitting();
+    let ui_exit = Arc::clone(ui);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(380));
+        ui_exit.request_exit(1);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::process::exit(1);
+    });
+    msg
+}
+
 async fn download_and_install_app_update_inner(
     ui: Arc<dyn crate::ui_port::UiPort>,
     base: String,
@@ -4410,6 +4650,27 @@ async fn download_and_install_app_update_inner(
             Err(e) => return (Err(e), None),
         },
     };
+
+    let genuine_target = !crate::ota_updater::is_community_build()
+        && crate::agent_host::is_exact_official_mobile_runtime_package(
+            current_os_label(),
+            active_apk_flavor(),
+            &data_dir,
+        );
+    if !genuine_target {
+        crate::ota_updater::emit_app_update_progress(
+            Some(ui.as_ref()),
+            "verifying",
+            &info.latest_version,
+            0,
+            info.file_size_bytes,
+            0,
+            "正在校验更新包...",
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+        let err_msg = fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
+        return (Err(err_msg), None);
+    }
 
     // 1. Tier 1: Sub-second `UI OTA` hot-update (Desktop + Website Android `full`/`agent`, 0 installer!)
     #[cfg(not(any(
@@ -4778,7 +5039,12 @@ async fn download_and_install_app_update_inner(
             let res = match ui.android_install_apk(&saved.to_string_lossy()) {
                 Ok(()) => Ok(saved.to_string_lossy().into_owned()),
                 Err(msg) => {
-                    if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
+                    if msg.contains("UPDATE_INSTALL_FAILED") {
+                        let _ = std::fs::remove_file(&saved);
+                        let err_msg =
+                            fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
+                        return (Err(err_msg), None);
+                    } else if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
                         Err("请先开启「允许来自此来源的应用」权限后再次点击立刻安装".into())
                     } else if open_platform_external_url(ui.as_ref(), info.download_url.trim()).is_ok() {
                         Ok(format!("external_opened:{}", info.download_url.trim()))
@@ -5997,6 +6263,116 @@ mod tests {
         assert_eq!(bm2.addr, "[fd7a:115c::1]:17582");
         assert_eq!(bm2.endpoints.len(), 1);
         assert_eq!(bm2.endpoints[0].addr, "[fd7a:115c::1]:17582");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_host_antifraud_declaration_is_bilingual_and_over_15_chars() {
+        for os in ["android", "ios", "ohos"] {
+            let zh = super::canonical_mobile_antifraud_declaration(os, Some("zh-CN"));
+            let zh_default = super::canonical_mobile_antifraud_declaration(os, None);
+            let en = super::canonical_mobile_antifraud_declaration(os, Some("en-US"));
+            assert_eq!(zh, zh_default);
+            assert!(zh.chars().count() > 15, "zh phrase too short for {os}: {zh}");
+            assert!(en.chars().count() > 15, "en phrase too short for {os}: {en}");
+            assert!(en.is_ascii(), "en phrase must be ASCII for {os}: {en}");
+            assert!(!super::mobile_antifraud_declaration_matches(&zh, &en));
+            assert!(!super::mobile_antifraud_declaration_matches(&en, &zh));
+        }
+        assert!(super::mobile_antifraud_declaration_matches(
+            "  i ONLY  control my own android PHONE ",
+            "I only control my own Android phone"
+        ));
+        assert!(!super::mobile_antifraud_declaration_matches(
+            "I only control my own iPhone device",
+            "I only control my own Android phone"
+        ));
+        assert!(!super::mobile_antifraud_declaration_matches(
+            "",
+            "我仅自用安卓被控绝不登录他人账号谨防诈骗"
+        ));
+    }
+
+    #[test]
+    fn mobile_host_antifraud_challenge_enforces_45s_bilingual_match_and_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-mafc-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        // Without challenge -> rejected
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(&state, None, None).is_err());
+
+        // English challenge issued
+        let ch = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin challenge");
+        assert_eq!(ch.stage_seconds, 15);
+        assert_eq!(ch.total_stages, 3);
+        assert!(ch.required_phrase.is_ascii());
+        assert!(ch.required_phrase.chars().count() > 15);
+
+        // Immediately submitting fails 3x15s countdown gate AND clears stored challenge
+        let err = super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch.challenge_id),
+            Some(&ch.required_phrase),
+        )
+        .unwrap_err();
+        assert!(err.contains("MOBILE_ANTIFRAUD_TIMER_INCOMPLETE"));
+
+        // Cancel clears active challenge
+        let ch2 = super::begin_mobile_host_antifraud_challenge(Some("zh-CN".into()), &state)
+            .expect("begin zh challenge");
+        super::cancel_mobile_host_antifraud_challenge(&state);
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some(&ch2.challenge_id),
+            Some(&ch2.required_phrase),
+        )
+        .is_err());
+
+        // Backdated >= 45s challenge with mismatch fails, and with exact localized text succeeds once
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            *g = Some(crate::MobileHostAntiFraudChallengeState {
+                challenge_id: "mafc_backdated".into(),
+                required_phrase: "I only control my own Android phone".into(),
+                issued_at: std::time::Instant::now() - std::time::Duration::from_secs(46),
+            });
+        }
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some("mafc_backdated"),
+            Some("我仅自用安卓被控绝不登录他人账号谨防诈骗"),
+        )
+        .unwrap_err()
+        .contains("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH"));
+
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            *g = Some(crate::MobileHostAntiFraudChallengeState {
+                challenge_id: "mafc_backdated_ok".into(),
+                required_phrase: "I only control my own Android phone".into(),
+                issued_at: std::time::Instant::now() - std::time::Duration::from_secs(46),
+            });
+        }
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some("mafc_backdated_ok"),
+            Some("i ONLY control my own android phone"),
+        )
+        .is_ok());
+        // Single-use replay is rejected
+        assert!(super::verify_and_consume_mobile_antifraud_challenge(
+            &state,
+            Some("mafc_backdated_ok"),
+            Some("I only control my own Android phone"),
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -41,6 +41,7 @@ import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
+  isRemoteHostOtaIndeterminate,
 } from "../utils/remoteHostOta";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
 import {
@@ -5047,6 +5048,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       const pct = hostSt
                         ? Math.min(100, Math.max(0, Math.round(hostSt.percent || 0)))
                         : 0;
+                      const isIndeterminate = isRemoteHostOtaIndeterminate(
+                        hostSt,
+                        triggeringHostOta
+                      );
                       const tierBg =
                         hostSt?.update_mode === "ui_hot"
                           ? "rgba(34, 197, 94, 0.16)"
@@ -5146,10 +5151,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                   {getRemoteHostOtaStageLabel(hostSt, t)}
                                 </span>
                                 <span style={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
-                                  {pct}%
+                                  {isIndeterminate ? "…" : `${pct}%`}
                                 </span>
                               </div>
                               <div
+                                role="progressbar"
+                                aria-label={t("stage.hostOtaMenuBtn")}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={isIndeterminate ? undefined : pct}
                                 style={{
                                   width: "100%",
                                   height: 4,
@@ -5159,8 +5169,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 }}
                               >
                                 <div
+                                  className={
+                                    isIndeterminate ? "kr-host-ota-bar-indeterminate" : undefined
+                                  }
                                   style={{
-                                    width: `${Math.max(otaActive ? 6 : 0, pct)}%`,
+                                    width: isIndeterminate
+                                      ? "42%"
+                                      : `${Math.max(otaActive ? 6 : 0, pct)}%`,
                                     height: "100%",
                                     borderRadius: 999,
                                     background: otaError
@@ -5168,7 +5183,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       : otaDone
                                       ? "#22c55e"
                                       : "var(--accent-btn-grad)",
-                                    transition: "width 0.16s ease",
+                                    transition: isIndeterminate ? undefined : "width 0.16s ease",
                                   }}
                                 />
                               </div>
@@ -5223,6 +5238,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 disabled={otaActive}
                                 onClick={() => {
                                   setTriggeringHostOta(true);
+                                  onUpdateRemoteHostUpdateStatus?.({
+                                    host_id: activeHost.host_id,
+                                    current_version: hostCurVer,
+                                    latest_version: hostSt?.latest_version ?? null,
+                                    update_mode: hostSt?.update_mode ?? "full_installer",
+                                    stage: "downloading",
+                                    percent: 0,
+                                    file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                    changelog: hostSt?.changelog ?? null,
+                                    detail: t("proHome.updStageDownloading"),
+                                  });
                                   void remoteApi
                                     .triggerRemoteHostUpdate(
                                       activeHost.host_id,
@@ -5232,7 +5258,21 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     .then((st) => {
                                       onUpdateRemoteHostUpdateStatus?.(st);
                                     })
-                                    .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                                    .catch((err) => {
+                                      const msg = localizeRemoteError(err, t);
+                                      onUpdateRemoteHostUpdateStatus?.({
+                                        host_id: activeHost.host_id,
+                                        current_version: hostCurVer,
+                                        latest_version: hostSt?.latest_version ?? null,
+                                        update_mode: hostSt?.update_mode ?? "full_installer",
+                                        stage: "error",
+                                        percent: 0,
+                                        file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                        changelog: hostSt?.changelog ?? null,
+                                        detail: msg,
+                                      });
+                                      onShowToast?.(msg);
+                                    })
                                     .finally(() => setTriggeringHostOta(false));
                                 }}
                               >

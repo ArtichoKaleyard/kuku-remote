@@ -3610,6 +3610,7 @@ export async function webInvoke<T>(
         detail: "",
       } as unknown as T;
 
+    case "force_official_update_check":
     case "check_app_update":
       return {
         current_version: WEB_APP_VERSION,

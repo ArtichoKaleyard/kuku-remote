@@ -1087,6 +1087,12 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
         Err("remote_signout_unsupported".into())
     }
+    /// When `true`, accepts only authenticated same-account controllers (via Ed25519-verified
+    /// `DeviceMeshLease` or active OTA handoff) and disables cross-account assistance / self-hosted
+    /// direct relay hosting.
+    fn enforces_same_account_controller_only(&self) -> bool {
+        false
+    }
     /// Optional pre-connection gate (e.g. host paused via shield switch).
     fn check_connection_allowed(&self) -> Result<(), (String, String)> {
         Ok(())
@@ -1396,6 +1402,17 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         _allow_restart: bool,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
         None
+    }
+    /// Enqueues an asynchronous host self-update trigger with a channel for streaming intermediate
+    /// `KrpRpcMessage::RemoteSelfUpdateStatus` progress frames to the requesting controller.
+    fn enqueue_trigger_remote_self_update_with_progress(
+        &self,
+        session_id: &str,
+        target_version: Option<&str>,
+        allow_restart: bool,
+        _progress_tx: tokio::sync::mpsc::UnboundedSender<KrpRpcMessage>,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
+        self.enqueue_trigger_remote_self_update(session_id, target_version, allow_restart)
     }
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
 }
@@ -9935,6 +9952,43 @@ async fn handle_rpc_text(
                         )
                     });
 
+        if backend.enforces_same_account_controller_only() {
+            if effective_self_hosted && !verified_by_handoff {
+                *authenticated = false;
+                backend.on_security_event(
+                    "auth_mobile_self_hosted_rejected",
+                    session_id,
+                    Some(&format!("client={client_name} platform={client_platform}")),
+                );
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "mobile_self_hosted_disabled".into(),
+                        message: "移动端被控仅支持登录账号后的同账号本人设备自控，不支持自建中继直接控制"
+                            .into(),
+                    }],
+                    true,
+                );
+            }
+            if !same_bound_account && !verified_by_handoff {
+                *authenticated = false;
+                backend.on_security_event(
+                    "auth_mobile_self_account_only_rejected",
+                    session_id,
+                    Some(&format!(
+                        "client={client_name} platform={client_platform} is_lan={is_lan}"
+                    )),
+                );
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "mobile_self_account_only".into(),
+                        message: "为保护设备安全，移动端被控仅允许登录同一账号的本人设备自控，不支持跨账号协助或未登录直接远控"
+                            .into(),
+                    }],
+                    true,
+                );
+            }
+        }
+
         let mut trusted_enrolled = false;
         let mut issue_reconn = trust_this_device.unwrap_or(true);
         let needs_verify = if same_bound_account || verified_by_handoff {
@@ -13467,14 +13521,38 @@ async fn handle_rpc_text(
             target_version,
             allow_restart,
         } => {
-            if let Some(rx) = backend.enqueue_trigger_remote_self_update(
+            let (progress_tx, mut progress_rx) =
+                tokio::sync::mpsc::unbounded_channel::<KrpRpcMessage>();
+            if let Some(mut rx) = backend.enqueue_trigger_remote_self_update_with_progress(
                 session_id,
                 target_version.as_deref(),
                 allow_restart,
+                progress_tx,
             ) {
                 let tx = async_rpc_tx.clone();
                 tokio::spawn(async move {
-                    let msg = match rx.await {
+                    let final_res = loop {
+                        tokio::select! {
+                            biased;
+                            maybe_prog = progress_rx.recv() => {
+                                match maybe_prog {
+                                    Some(prog_msg) => {
+                                        let _ = tx.send((None, vec![prog_msg]));
+                                    }
+                                    None => {
+                                        break rx.await;
+                                    }
+                                }
+                            }
+                            res = &mut rx => {
+                                break res;
+                            }
+                        }
+                    };
+                    while let Ok(prog_msg) = progress_rx.try_recv() {
+                        let _ = tx.send((None, vec![prog_msg]));
+                    }
+                    let msg = match final_res {
                         Ok(Ok(m)) => m,
                         Ok(Err((code, message))) => KrpRpcMessage::Error { code, message },
                         Err(_) => KrpRpcMessage::Error {
@@ -21264,27 +21342,44 @@ mod tests {
                 }));
                 Some(rx)
             }
-            fn enqueue_trigger_remote_self_update(
+            fn enqueue_trigger_remote_self_update_with_progress(
                 &self,
                 _session_id: &str,
                 target_version: Option<&str>,
                 allow_restart: bool,
+                progress_tx: tokio::sync::mpsc::UnboundedSender<KrpRpcMessage>,
             ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
-                    current_version: "0.1.8.0071".into(),
-                    latest_version: Some(target_version.unwrap_or("0.1.8.0072").to_owned()),
-                    update_mode: "core_silent".into(),
-                    stage: if allow_restart {
-                        "downloading".into()
-                    } else {
-                        "idle".into()
-                    },
-                    percent: 15,
-                    file_size_bytes: 1_048_576,
-                    changelog: None,
-                    detail: String::new(),
-                }));
+                let ver = target_version.unwrap_or("0.1.8.0072").to_owned();
+                tokio::spawn(async move {
+                    if allow_restart {
+                        let _ = progress_tx.send(KrpRpcMessage::RemoteSelfUpdateStatus {
+                            current_version: "0.1.8.0071".into(),
+                            latest_version: Some(ver.clone()),
+                            update_mode: "core_silent".into(),
+                            stage: "downloading".into(),
+                            percent: 42,
+                            file_size_bytes: 1_048_576,
+                            changelog: None,
+                            detail: "downloading test chunk".into(),
+                        });
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    let _ = tx.send(Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
+                        current_version: "0.1.8.0071".into(),
+                        latest_version: Some(ver),
+                        update_mode: "core_silent".into(),
+                        stage: if allow_restart {
+                            "handoff_ready".into()
+                        } else {
+                            "idle".into()
+                        },
+                        percent: 100,
+                        file_size_bytes: 1_048_576,
+                        changelog: None,
+                        detail: String::new(),
+                    }));
+                });
                 Some(rx)
             }
         }
@@ -21359,11 +21454,25 @@ mod tests {
             .await
             .expect("trigger_remote_self_update");
         match trig_msg {
-            KrpRpcMessage::RemoteSelfUpdateStatus { stage, .. } => {
-                assert_eq!(stage, "downloading");
+            KrpRpcMessage::RemoteSelfUpdateStatus { stage, percent, .. } => {
+                assert_eq!(stage, "handoff_ready");
+                assert_eq!(percent, 100);
             }
             other => panic!("unexpected trigger reply: {other:?}"),
         }
+        let mut saw_streamed_42 = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let KrpRpcMessage::RemoteSelfUpdateStatus { stage, percent, .. } = ev
+                && stage == "downloading"
+                && percent == 42
+            {
+                saw_streamed_42 = true;
+            }
+        }
+        assert!(
+            saw_streamed_42,
+            "streamed intermediate RemoteSelfUpdateStatus(downloading, 42%) must reach control_events_tx before final reply"
+        );
 
         // 3. SubscribeStream, SetStreamQuality, SetCursorCapture record controller session state
         client.subscribe_stream("primary", 60).await.unwrap();

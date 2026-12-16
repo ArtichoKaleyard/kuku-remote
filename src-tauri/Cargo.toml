@@ -23,6 +23,12 @@ flavor-full = ["role-controller", "role-agent"]
 # 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
 #    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
 community-build = ["kuku-remote-backend/community-build"]
+# 5. Open-source self-compiled mobile build with custom non-com.kukuvm application ID allowing
+#    unauthenticated LAN / self-hosted mobile hosting (forbidden on official builds/bundle IDs).
+community-unrestricted-mobile-host = [
+  "community-build",
+  "kuku-remote-backend/community-unrestricted-mobile-host",
+]
 # Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
 custom-protocol = ["tauri/custom-protocol"]
 

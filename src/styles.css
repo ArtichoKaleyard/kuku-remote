@@ -1241,35 +1241,6 @@ canvas[data-crisp-webkit="1"] {
   color: #fff;
 }
 
-.kr-mouse-body {
-  display: grid;
-  grid-template-columns: repeat(3, 48px);
-  grid-template-rows: repeat(2, 56px);
-  gap: 8px;
-  border-radius: 28px;
-  background: rgb(24 26 34 / 76%);
-  box-shadow: 0 0 0 4px rgb(24 26 34 / 76%);
-  pointer-events: auto;
-}
-.kr-mouse-body > button {
-  display: grid;
-  place-items: center;
-  border: 0;
-  touch-action: none;
-  padding: 0;
-  color: white;
-  background: rgb(255 255 255 / 12%);
-  font: 600 14px/1.5 system-ui, sans-serif;
-  border-radius: 12px;
-}
-.kr-mouse-body > button:first-child { border-top-left-radius: 28px; }
-.kr-mouse-body > button:nth-child(3) { border-top-right-radius: 28px; }
-.kr-mouse-body > button:nth-child(4) { border-bottom-left-radius: 28px; }
-.kr-mouse-body > button:last-child { border-bottom-right-radius: 28px; }
-.kr-mouse-body > button:is([aria-pressed="true"], :active) {
-  color: #14171e;
-  background: #fafafa;
-}
 .kr-stage-main .kr-kuku-wheel-strip { min-width: 48px; }
 .kr-kuku-mouse-circle {
   pointer-events: auto;
@@ -6660,7 +6631,8 @@ canvas[data-crisp-webkit="1"] {
   background: #ef4444;
 }
 
-.kr-stage-transfer-bar-fill.is-indeterminate {
+.kr-stage-transfer-bar-fill.is-indeterminate,
+.kr-host-ota-bar-indeterminate {
   width: 42%;
   animation: kr-transfer-indeterminate 1.15s ease-in-out infinite;
 }

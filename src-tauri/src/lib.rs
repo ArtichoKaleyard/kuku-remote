@@ -2981,10 +2981,15 @@ pub fn run() {
         })
         .setup(move |app| {
             #[cfg(mobile)]
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| resolve_remote_data_dir());
+            let data_dir = {
+                let d = app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| resolve_remote_data_dir());
+                let _ = kuku_remote::portable::init_portable_runtime(Some(&d), false, false);
+                let _ = kuku_remote::session_pop::current_device_session_jkt();
+                d
+            };
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
 
@@ -3682,6 +3687,8 @@ pub fn run() {
             commands::get_agent_host_status,
             commands::stop_all_agent_sessions,
             commands::disconnect_active_agent_sessions,
+            commands::begin_mobile_host_antifraud_challenge,
+            commands::cancel_mobile_host_antifraud_challenge,
             commands::resume_agent_hosting,
             commands::set_agent_host_preferences,
             commands::show_main_app_window,
@@ -3739,6 +3746,7 @@ pub fn run() {
             commands::set_mobile_screen_orientation,
             commands::set_mobile_immersive_system_bars,
             commands::check_app_update,
+            commands::force_official_update_check,
             commands::download_and_install_app_update,
             commands::check_remote_host_update,
             commands::trigger_remote_host_update,

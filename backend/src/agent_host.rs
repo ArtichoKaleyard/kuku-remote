@@ -23,6 +23,159 @@ use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
 const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 const KICKED_RECONNECT_COOLDOWN_MS: u64 = 5_000;
 
+pub fn is_mobile_platform(os_platform: &str) -> bool {
+    matches!(
+        os_platform.trim().to_ascii_lowercase().as_str(),
+        "android" | "ios" | "ohos" | "harmonyos"
+    )
+}
+
+fn is_official_kukuvm_app_id(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "com.kukuvm" || lower.starts_with("com.kukuvm.")
+}
+
+fn runtime_app_id_matches_custom_prefix(actual_app_id: &str, expected_prefix: &str) -> bool {
+    let actual = actual_app_id.trim().to_ascii_lowercase();
+    let expected = expected_prefix.trim().to_ascii_lowercase();
+    if actual.is_empty() || expected.is_empty() || is_official_kukuvm_app_id(&expected) {
+        return false;
+    }
+    if is_official_kukuvm_app_id(&actual) {
+        return false;
+    }
+    actual == expected || actual.starts_with(&format!("{expected}."))
+}
+
+fn read_android_proc_cmdline_package() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(bytes) = fs::read("/proc/self/cmdline") {
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if let Ok(raw) = std::str::from_utf8(&bytes[..end]) {
+                let pkg = raw.split(':').next().unwrap_or("").trim();
+                if !pkg.is_empty() {
+                    return Some(pkg.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_runtime_mobile_app_id(data_dir: &Path) -> Option<String> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kuku_ios_main_bundle_id(out_buf: *mut std::ffi::c_char, cap: usize) -> usize;
+        }
+        let mut buf = [0u8; 256];
+        let n = unsafe { kuku_ios_main_bundle_id(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len()) };
+        if n > 0 && n < buf.len() {
+            if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    if let Some(pkg) = read_android_proc_cmdline_package() {
+        return Some(pkg);
+    }
+
+    let attest_path = data_dir.join("session_hw_attest.json");
+    if let Ok(raw) = fs::read_to_string(&attest_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(pkg) = val
+            .get("package_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(pkg.to_owned());
+    }
+
+    let parts: Vec<String> = data_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+        .collect();
+    for seg in parts {
+        if seg.contains('.') && !seg.starts_with('.') {
+            if is_official_kukuvm_app_id(&seg) {
+                return Some(seg);
+            }
+            if seg
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            {
+                return Some(seg);
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_mobile_self_account_only(
+    os_platform: &str,
+    unlocked_flag: bool,
+    expected_custom_prefix: &str,
+    runtime_app_id: Option<&str>,
+) -> bool {
+    if !is_mobile_platform(os_platform) {
+        return false;
+    }
+    if !unlocked_flag {
+        return true;
+    }
+    let Some(actual) = runtime_app_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !runtime_app_id_matches_custom_prefix(actual, expected_custom_prefix)
+}
+
+pub fn is_mobile_self_account_only_for_platform(os_platform: &str, data_dir: &Path) -> bool {
+    if !is_mobile_platform(os_platform) {
+        return false;
+    }
+    let unlocked = cfg!(feature = "community-unrestricted-mobile-host")
+        || option_env!("KUKU_COMMUNITY_MOBILE_HOST_UNLOCKED") == Some("1");
+    let expected = option_env!("KUKU_EXPECTED_CUSTOM_MOBILE_APP_ID").unwrap_or("");
+    let runtime_pkg = detect_runtime_mobile_app_id(data_dir);
+    evaluate_mobile_self_account_only(os_platform, unlocked, expected, runtime_pkg.as_deref())
+}
+
+pub fn is_mobile_self_account_only_enforced(data_dir: &Path) -> bool {
+    is_mobile_self_account_only_for_platform(crate::current_os_label(), data_dir)
+}
+
+pub(crate) fn expected_official_mobile_app_id(
+    os_platform: &str,
+    apk_flavor: kuku_proto::AndroidApkFlavor,
+) -> Option<&'static str> {
+    match os_platform.trim().to_ascii_lowercase().as_str() {
+        "ios" => Some("com.kukuvm.remote"),
+        "ohos" | "harmonyos" => Some("com.kukuvm.remote.hm"),
+        "android" => Some(apk_flavor.application_id()),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_exact_official_mobile_runtime_package(
+    os_platform: &str,
+    apk_flavor: kuku_proto::AndroidApkFlavor,
+    data_dir: &Path,
+) -> bool {
+    let Some(expected) = expected_official_mobile_app_id(os_platform, apk_flavor) else {
+        return true;
+    };
+    match detect_runtime_mobile_app_id(data_dir) {
+        Some(actual) => actual.trim() == expected,
+        None => true,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -3133,7 +3286,9 @@ impl LocalAgentHostBackend {
         ): ((bool, bool), (bool, bool, Option<String>)) =
             (self.permission_grants(), (false, false, None));
         let now_ms = now_epoch_ms();
-        let dyn_enabled = self.effective_dynamic_token_enabled();
+        let mobile_self_only =
+            is_mobile_self_account_only_for_platform(&self.os_platform, &self.host_data_dir);
+        let dyn_enabled = !mobile_self_only && self.effective_dynamic_token_enabled();
         let (dynamic_token, dynamic_token_expires_at_ms) = if dyn_enabled {
             if let Ok(mut st) = self.dynamic_token_state.lock() {
                 st.ensure_current(now_ms);
@@ -3151,7 +3306,7 @@ impl LocalAgentHostBackend {
             (None, 0)
         };
         let pending_approval = self.current_pending_approval_view();
-        let has_custom_pwd = self.has_static_pin();
+        let has_custom_pwd = !mobile_self_only && self.has_static_pin();
         let wol_state = self
             .wol_config
             .read()
@@ -3183,13 +3338,19 @@ impl LocalAgentHostBackend {
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_default(),
-            requires_pin: self.requires_pin(),
+            requires_pin: if mobile_self_only {
+                false
+            } else {
+                self.requires_pin()
+            },
             has_static_pin: has_custom_pwd,
             has_custom_password: has_custom_pwd,
             dynamic_token_enabled: dyn_enabled,
             dynamic_token,
             dynamic_token_expires_at_ms,
-            manual_approval_enabled: !paused && self.manual_approval_enabled.load(Ordering::SeqCst),
+            manual_approval_enabled: !mobile_self_only
+                && !paused
+                && self.manual_approval_enabled.load(Ordering::SeqCst),
             require_verify_for_same_account: self
                 .require_verify_for_same_account
                 .load(Ordering::SeqCst),
@@ -3254,6 +3415,7 @@ impl LocalAgentHostBackend {
                 .require_piv_hardware_controller
                 .load(Ordering::SeqCst),
             agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
+            mobile_self_account_only: mobile_self_only,
         }
     }
 
@@ -4091,7 +4253,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn allows_manual_approval(&self) -> bool {
+        if self.enforces_same_account_controller_only() {
+            return false;
+        }
         !self.is_shield_paused() && self.manual_approval_enabled.load(Ordering::SeqCst)
+    }
+
+    fn enforces_same_account_controller_only(&self) -> bool {
+        is_mobile_self_account_only_for_platform(&self.os_platform, &self.host_data_dir)
     }
 
     fn enqueue_manual_approval(
@@ -6631,9 +6800,26 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn enqueue_trigger_remote_self_update(
         &self,
+        session_id: &str,
+        target_version: Option<&str>,
+        allow_restart: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<kuku_proto::KrpRpcMessage, (String, String)>>>
+    {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        self.enqueue_trigger_remote_self_update_with_progress(
+            session_id,
+            target_version,
+            allow_restart,
+            tx,
+        )
+    }
+
+    fn enqueue_trigger_remote_self_update_with_progress(
+        &self,
         _session_id: &str,
         target_version: Option<&str>,
         allow_restart: bool,
+        progress_tx: tokio::sync::mpsc::UnboundedSender<kuku_proto::KrpRpcMessage>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<kuku_proto::KrpRpcMessage, (String, String)>>>
     {
         if !self.supports_remote_ota() {
@@ -6657,6 +6843,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 cloud_base_url,
                 target_ver,
                 allow_restart,
+                Some(progress_tx),
             )
             .await;
             let _ = tx.send(res);
@@ -9492,6 +9679,8 @@ mod tests {
     use kuku_proto::{NavActionCode, VideoFrameCodec};
     use kuku_remote::{KrpRemoteClient, LIVE_H264_PACKET_MAGIC};
 
+    static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn temp_staging_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "kuku-agent-host-test-{label}-{}",
@@ -9499,6 +9688,36 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    fn install_signed_test_lease(user_id: &str, device_id: &str, os_platform: &str) {
+        use ed25519_dalek::SigningKey;
+        use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
+
+        let auth_secret = [42u8; 32];
+        let auth_secret_hex = hex_encode(&auth_secret);
+        let auth_pub_hex =
+            hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
+        kuku_remote::set_trusted_cloud_authority_pubkey(Some(&auth_pub_hex));
+
+        let now_ms = now_epoch_ms();
+        let mut lease = DeviceMeshLease {
+            lease_id: format!("lease-{device_id}-{now_ms}"),
+            user_id: user_id.to_owned(),
+            email: "me@kukuvm.com".into(),
+            device_id: device_id.to_owned(),
+            node_kind: RemoteNodeKind::AndroidDevice,
+            apk_flavor: None,
+            display_name: "Test Controller".into(),
+            os_platform: os_platform.to_owned(),
+            public_key_hex: "00".repeat(32),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
+            signature_hex: String::new(),
+        };
+        lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+        kuku_remote::set_active_cloud_lease(Some(lease));
     }
 
     #[test]
@@ -9551,6 +9770,7 @@ mod tests {
 
     #[tokio::test]
     async fn android_host_streams_preencoded_h264_and_files_to_android_or_apple_controller() {
+        let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
         let backend = Arc::new(LocalAgentHostBackend::new(
             "android-phone-a".into(),
             "Xiaomi 15 Pro".into(),
@@ -9560,21 +9780,26 @@ mod tests {
         ));
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
-        let dyn_token = backend
-            .status_view()
-            .dynamic_token
-            .expect("Zero-Trust auto-enables 5m dynamic token when static PIN is unset");
+        let st = backend.status_view();
+        assert!(st.mobile_self_account_only);
+        assert!(
+            st.dynamic_token.is_none(),
+            "official mobile hosts disable 5m dynamic tokens in favor of same-account DeviceMeshLease"
+        );
 
+        install_signed_test_lease("owner-42", "ctrl-ios-42", "ios");
         let cli = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "iPhone / Android Controller",
             "ios",
-            Some(dyn_token),
+            None,
             None,
             Some("owner-42".into()),
         )
         .await
-        .expect("controller should connect to Android phone host");
+        .expect("same-account signed lease controller should connect to Android phone host");
+        kuku_remote::set_active_cloud_lease(None);
+        kuku_remote::set_trusted_cloud_authority_pubkey(None);
 
         // Push a synthetic hardware MediaCodec H.264 IDR access unit on the Android host
         let sample_idr = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x99];
@@ -9612,6 +9837,8 @@ mod tests {
 
     #[tokio::test]
     async fn krp_hello_enforces_same_account_and_emergency_stop_clears_blackout() {
+        let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
+        kuku_remote::set_active_cloud_lease(None);
         let backend = Arc::new(LocalAgentHostBackend::new(
             "agent-2".into(),
             "Test Phone 2".into(),
@@ -9621,19 +9848,9 @@ mod tests {
         ));
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
+        assert!(backend.status_view().mobile_self_account_only);
 
-        // Cross-account caller without PIN triggers host top-right manual approval; host clicking
-        // Reject immediately denies the connection (`manual_rejected`).
-        let backend_reject = Arc::clone(&backend);
-        tokio::spawn(async move {
-            for _ in 0..80 {
-                if let Some(pending) = backend_reject.current_pending_approval_view() {
-                    backend_reject.resolve_manual_approval(&pending.request_id, false);
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
+        // Cross-account caller on an official mobile host is immediately rejected without opening manual approval.
         let err = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "intruder",
@@ -9644,27 +9861,15 @@ mod tests {
         )
         .await
         .err()
-        .expect("cross-account controller rejected on host must fail");
+        .expect("cross-account controller on mobile host must fail");
         assert!(
-            err.contains("manual_rejected") || err.contains("被控端已拒绝"),
+            err.contains("mobile_self_account_only"),
             "unexpected error: {err}"
         );
+        assert!(backend.current_pending_approval_view().is_none());
 
-        // Zero Server-Trust: even a forged same-account caller WITHOUT a signed Cloud lease,
-        // dynamic token, or enrolled Ed25519 key MUST require verification; controller cancelling
-        // immediately clears the host's pending approval banner!
-        let cancel_task = tokio::spawn({
-            let backend_check = Arc::clone(&backend);
-            async move {
-                for _ in 0..80 {
-                    if backend_check.current_pending_approval_view().is_some() {
-                        kuku_remote::cancel_pending_auth(None, Some("agent-2"));
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }
-        });
+        // Zero Server-Trust: forged same-account caller WITHOUT a signed Cloud DeviceMeshLease
+        // is also rejected immediately on official mobile builds without opening manual approval.
         let unenrolled_err = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "forged-same-account",
@@ -9675,37 +9880,26 @@ mod tests {
         )
         .await
         .err()
-        .expect("unenrolled same-account caller without signed lease must not auto-connect");
-        let _ = cancel_task.await;
+        .expect("unenrolled same-account caller without signed lease must not connect");
         assert!(
-            unenrolled_err.contains("connection_cancelled") || unenrolled_err.contains("已取消"),
+            unenrolled_err.contains("mobile_self_account_only"),
             "unexpected error: {unenrolled_err}"
         );
-        for _ in 0..40 {
-            if backend.current_pending_approval_view().is_none() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            backend.current_pending_approval_view().is_none(),
-            "controller cancel must dismiss host pending approval immediately"
-        );
+        assert!(backend.current_pending_approval_view().is_none());
 
-        let dyn_token = backend
-            .status_view()
-            .dynamic_token
-            .expect("dynamic token auto-enabled");
+        install_signed_test_lease("owner-123", "ctrl-mac-123", "macos");
         let ok_cli = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "owner-ctrl",
             "macos",
-            Some(dyn_token),
+            None,
             None,
             Some("owner-123".into()),
         )
         .await
-        .expect("same-account controller with dynamic token should connect");
+        .expect("same-account controller with signed DeviceMeshLease should connect");
+        kuku_remote::set_active_cloud_lease(None);
+        kuku_remote::set_trusted_cloud_authority_pubkey(None);
         assert_eq!(ok_cli.host_id, "agent-2");
 
         backend
@@ -9937,6 +10131,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_lease_same_account_zero_prompt_and_coexisting_credentials() {
+        let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
         use ed25519_dalek::SigningKey;
         use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
 
@@ -11612,5 +11807,117 @@ mod tests {
         assert!(!reloaded.status_view().agent_only_mode_enabled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_self_account_only_policy_and_custom_package_isolation() {
+        // Desktop OS never activates mobile self-account-only lock.
+        assert!(!evaluate_mobile_self_account_only(
+            "macos",
+            false,
+            "",
+            Some("com.kukuvm.remote"),
+        ));
+        assert!(!evaluate_mobile_self_account_only(
+            "windows",
+            false,
+            "",
+            None,
+        ));
+        // Locked mobile builds ALWAYS enforce self-account-only regardless of package id.
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            false,
+            "org.example.custom",
+            Some("org.example.custom.full"),
+        ));
+        // Official com.kukuvm package ID NEVER unlocks even if compile-time unlocked flag is set
+        // (anti-.so-transplant defense).
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "org.example.custom",
+            Some("com.kukuvm.remote.full"),
+        ));
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "com.kukuvm.custom",
+            Some("com.kukuvm.custom.full"),
+        ));
+        // Missing/mismatched runtime package stays locked fail-closed.
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "org.example.custom",
+            None,
+        ));
+        assert!(evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "org.example.custom",
+            Some("org.other.app"),
+        ));
+        // Only matching custom non-com.kukuvm package ID unlocks self-compiled LAN/self-hosted host.
+        assert!(!evaluate_mobile_self_account_only(
+            "android",
+            true,
+            "org.example.custom",
+            Some("org.example.custom.full"),
+        ));
+        assert!(!evaluate_mobile_self_account_only(
+            "ios",
+            true,
+            "org.example.custom",
+            Some("org.example.custom"),
+        ));
+        assert_eq!(
+            expected_official_mobile_app_id("android", kuku_proto::AndroidApkFlavor::Full),
+            Some("com.kukuvm.remote.full")
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("android", kuku_proto::AndroidApkFlavor::Agent),
+            Some("com.kukuvm.remote.agent")
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("android", kuku_proto::AndroidApkFlavor::Controller),
+            Some("com.kukuvm.remote")
+        );
+        assert_eq!(
+            expected_official_mobile_app_id("windows", kuku_proto::AndroidApkFlavor::Full),
+            None
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "kuku-pkg-check-{}",
+            kuku_remote::now_epoch_ms()
+        ));
+        let off_dir = base.join("com.kukuvm.remote.full");
+        let oss_dir = base.join("com.kukuvm.remote.oss");
+        let alt_dir = base.join("org.example.myremote");
+        let _ = std::fs::create_dir_all(&off_dir);
+        let _ = std::fs::create_dir_all(&oss_dir);
+        let _ = std::fs::create_dir_all(&alt_dir);
+        assert!(is_exact_official_mobile_runtime_package(
+            "android",
+            kuku_proto::AndroidApkFlavor::Full,
+            &off_dir
+        ));
+        assert!(!is_exact_official_mobile_runtime_package(
+            "android",
+            kuku_proto::AndroidApkFlavor::Full,
+            &oss_dir
+        ));
+        assert!(!is_exact_official_mobile_runtime_package(
+            "android",
+            kuku_proto::AndroidApkFlavor::Full,
+            &alt_dir
+        ));
+        assert!(is_exact_official_mobile_runtime_package(
+            "windows",
+            kuku_proto::AndroidApkFlavor::Full,
+            &alt_dir
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,6 +3,25 @@ export type TranslateFn = (
   params?: Record<string, string | number>
 ) => string;
 
+export const FORCE_OFFICIAL_UPDATE_EVENT = "kuku:force-official-update";
+
+let lastForceUpdateDispatchMs = 0;
+
+export function isForceOfficialUpdateError(err: unknown): boolean {
+  const raw = String(err ?? "");
+  return /OFFICIAL_CLIENT_REQUIRED|UNOFFICIAL_MOBILE_BLOCKED|LEGACY_MOBILE_DISABLED|MOBILE_VERSION_TOO_OLD|unofficial_client_disconnected|CLIENT_UPDATE_REQUIRED/i.test(
+    raw
+  );
+}
+
+export function triggerForceOfficialUpdateModal(): void {
+  if (typeof window === "undefined") return;
+  const now = Date.now();
+  if (now - lastForceUpdateDispatchMs < 1500) return;
+  lastForceUpdateDispatchMs = now;
+  window.dispatchEvent(new CustomEvent(FORCE_OFFICIAL_UPDATE_EVENT));
+}
+
 function extractCooldownSeconds(raw: string): number | null {
   const m =
     /(?:retry_after_s=|locked_s=|in\s+|after\s+|\u8bf7\s*)(\d{1,4})\s*(?:s|sec|seconds|\u79d2)?/i.exec(
@@ -119,6 +138,34 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
 
   // 2. Host Shield, Routing & Session Lifecycle
+  if (/MOBILE_HOST_ACCOUNT_REQUIRED/i.test(raw)) {
+    return t("errors.mobileHostAccountRequired");
+  }
+  if (/MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED/i.test(raw)) {
+    return t("errors.mobileAntiFraudChallengeRequired");
+  }
+  if (/MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED/i.test(raw)) {
+    return t("errors.mobileAntiFraudChallengeExpired");
+  }
+  if (/MOBILE_ANTIFRAUD_TIMER_INCOMPLETE/i.test(raw)) {
+    return t("errors.mobileAntiFraudTimerIncomplete");
+  }
+  if (/MOBILE_ANTIFRAUD_DECLARATION_MISMATCH/i.test(raw)) {
+    return t("errors.mobileAntiFraudDeclarationMismatch");
+  }
+  if (/mobile_self_hosted_disabled/i.test(raw)) {
+    return t("errors.mobileSelfHostedDisabled");
+  }
+  if (/mobile_self_account_only/i.test(raw)) {
+    return t("errors.mobileSelfAccountOnly");
+  }
+  if (/MOBILE_CROSS_ACCOUNT_FORBIDDEN/i.test(raw)) {
+    return t("errors.mobileCrossAccountForbidden");
+  }
+  if (isForceOfficialUpdateError(raw)) {
+    triggerForceOfficialUpdateModal();
+    return t("errors.mobileVersionTooOldGeneric");
+  }
   if (/AGENT_SHIELD_PAUSED|agent_shield_paused/i.test(raw)) {
     return t("errors.agentShieldPaused");
   }

@@ -112,7 +112,23 @@ plist_set() {
 
 IOS_BUNDLE_ID="com.kukuvm.remote"
 IOS_DISPLAY_NAME="KuKu Remote"
-if [[ "${KUKU_COMMUNITY_BUILD:-0}" == "1" ]] || { [[ "${KUKU_OFFICIAL_RELEASE:-0}" != "1" ]] && [[ ! -d "$REMOTE_DIR/oss-overlay" ]]; }; then
+CUSTOM_MOBILE_ID="${KUKU_CUSTOM_MOBILE_APP_ID:-}"
+CUSTOM_MOBILE_ID_LOWER="$(printf '%s' "$CUSTOM_MOBILE_ID" | tr '[:upper:]' '[:lower:]')"
+if [[ "${KUKU_UNLOCK_COMMUNITY_MOBILE_HOST:-0}" == "1" ]]; then
+  if [[ -z "$CUSTOM_MOBILE_ID" ]] || [[ "$CUSTOM_MOBILE_ID_LOWER" == "com.kukuvm" ]] || [[ "$CUSTOM_MOBILE_ID_LOWER" == com.kukuvm.* ]]; then
+    echo "ERROR: KUKU_UNLOCK_COMMUNITY_MOBILE_HOST=1 requires non-com.kukuvm KUKU_CUSTOM_MOBILE_APP_ID (got '$CUSTOM_MOBILE_ID')" >&2
+    exit 1
+  fi
+  IOS_BUNDLE_ID="$CUSTOM_MOBILE_ID"
+  IOS_DISPLAY_NAME="KuKu Remote Custom"
+elif [[ -n "$CUSTOM_MOBILE_ID" ]]; then
+  if [[ "$CUSTOM_MOBILE_ID_LOWER" == "com.kukuvm" ]] || [[ "$CUSTOM_MOBILE_ID_LOWER" == com.kukuvm.* ]]; then
+    echo "ERROR: KUKU_CUSTOM_MOBILE_APP_ID must not start with com.kukuvm (got '$CUSTOM_MOBILE_ID')" >&2
+    exit 1
+  fi
+  IOS_BUNDLE_ID="$CUSTOM_MOBILE_ID"
+  IOS_DISPLAY_NAME="KuKu Remote OSS"
+elif [[ "${KUKU_COMMUNITY_BUILD:-0}" == "1" ]] || { [[ "${KUKU_OFFICIAL_RELEASE:-0}" != "1" ]] && [[ ! -d "$REMOTE_DIR/oss-overlay" ]]; }; then
   IOS_BUNDLE_ID="com.kukuvm.remote.oss"
   IOS_DISPLAY_NAME="KuKu Remote OSS"
 fi

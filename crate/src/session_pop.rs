@@ -23,6 +23,16 @@ use kuku_proto::{
 use rand::RngCore;
 
 pub const SESSION_POP_KEY_FILENAME: &str = "session_pop.key";
+pub const SESSION_POP_JKT_FILENAME: &str = "session_pop.jkt";
+pub const SESSION_HW_ATTEST_FILENAME: &str = "session_hw_attest.json";
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct StoredHwKeyAttest {
+    #[serde(default)]
+    jkt: String,
+    #[serde(default)]
+    certs_b64: Vec<String>,
+}
 
 #[derive(Clone)]
 struct CachedSessionKey {
@@ -132,7 +142,9 @@ fn ensure_session_key(explicit_dir: Option<&Path>) -> CachedSessionKey {
             // Re-read in case a sibling process (e.g. Tauri vs Lite or KuKuRemoteService) won the race
             load_seed_from_file(&key_path).unwrap_or(fresh_seed)
         };
-        build_cached_from_seed(seed, Some(dir.clone()))
+        let cached = build_cached_from_seed(seed, Some(dir.clone()));
+        sync_jkt_sidecar_file(dir, &cached.jkt);
+        cached
     } else {
         build_cached_from_seed(generate_random_seed(), None)
     };
@@ -146,6 +158,45 @@ fn ensure_session_key(explicit_dir: Option<&Path>) -> CachedSessionKey {
         *guard = Some(fresh.clone());
     }
     fresh
+}
+
+fn sync_jkt_sidecar_file(dir: &Path, jkt: &str) {
+    let jkt_path = dir.join(SESSION_POP_JKT_FILENAME);
+    if fs::read_to_string(&jkt_path)
+        .ok()
+        .is_some_and(|existing| existing.trim() == jkt)
+    {
+        return;
+    }
+    let _ = fs::create_dir_all(dir);
+    let tmp = dir.join(format!("{SESSION_POP_JKT_FILENAME}.tmp.{}", std::process::id()));
+    if fs::write(&tmp, jkt.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, &jkt_path);
+    }
+    let _ = fs::remove_file(&tmp);
+}
+
+fn load_hw_key_certs_for_jkt(source_dir: Option<&PathBuf>, expected_jkt: &str) -> Vec<String> {
+    let Some(dir) = source_dir else {
+        return Vec::new();
+    };
+    let path = dir.join(SESSION_HW_ATTEST_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<StoredHwKeyAttest>(&raw) else {
+        return Vec::new();
+    };
+    if parsed.jkt.trim() != expected_jkt.trim() {
+        return Vec::new();
+    }
+    parsed
+        .certs_b64
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect()
 }
 
 /// Returns the active device session key's 32-char `jkt` thumbprint.
@@ -209,6 +260,8 @@ pub fn build_session_bind_envelope(
         compute_release_build_tag_hex(&derived_key, &native_ver, &os, &arch, &key.jkt)
     });
 
+    let hw_key_certs_b64 = load_hw_key_certs_for_jkt(key.source_dir.as_ref(), &key.jkt);
+
     SessionKeyBindEnvelope {
         alg: SessionKeyAlg::EdDsa,
         pubkey_b64url: base64url_encode_nopad(&key.pubkey_bytes),
@@ -218,7 +271,7 @@ pub fn build_session_bind_envelope(
         arch,
         challenge_nonce: c_nonce,
         challenge_sig_b64url: c_sig,
-        hw_key_certs_b64: Vec::new(),
+        hw_key_certs_b64,
         build_tag_hex,
     }
 }
@@ -288,6 +341,35 @@ mod tests {
         let k2 = ensure_session_key(Some(&tmp));
         assert_eq!(k1.jkt, k2.jkt);
         assert_eq!(k1.pubkey_bytes, k2.pubkey_bytes);
+        assert_eq!(
+            fs::read_to_string(tmp.join(SESSION_POP_JKT_FILENAME))
+                .unwrap()
+                .trim(),
+            k1.jkt
+        );
+
+        let matching_attest = serde_json::json!({
+            "jkt": k1.jkt,
+            "package_name": "com.kukuvm.remote.full",
+            "certs_b64": ["CERT_A", "CERT_B"]
+        });
+        assert_eq!(
+            load_hw_key_certs_for_jkt(Some(&tmp), "wrong_jkt"),
+            Vec::<String>::new()
+        );
+        fs::write(
+            tmp.join(SESSION_HW_ATTEST_FILENAME),
+            serde_json::to_vec(&matching_attest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_hw_key_certs_for_jkt(Some(&tmp), &k1.jkt),
+            vec!["CERT_A".to_owned(), "CERT_B".to_owned()]
+        );
+        assert_eq!(
+            load_hw_key_certs_for_jkt(Some(&tmp), "wrong_jkt"),
+            Vec::<String>::new()
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -5793,6 +5793,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
 
                       {/* Unified Coexisting Auth Policy Banner + Independent Dynamic Code & Custom Password Cards */}
+                      {agentHostStatus.mobile_self_account_only ? (
+                        <Alert
+                          style={{
+                            background: "rgba(245, 158, 11, 0.10)",
+                            borderColor: "rgba(245, 158, 11, 0.36)",
+                          }}
+                        >
+                          <ShieldCheck className="size-4" />
+                          <AlertTitle style={{ fontSize: 12.5, fontWeight: 700 }}>
+                            {t("agentShield.mobileSelfAccountOnlySettingsTitle")}
+                          </AlertTitle>
+                          <AlertDescription style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                            {t("agentShield.mobileSelfAccountOnlySettingsDesc")}
+                          </AlertDescription>
+                        </Alert>
+                      ) : (
+                        <>
                       <div
                         style={{
                           padding: "9px 11px",
@@ -6066,6 +6083,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </AlertDescription>
                           </Alert>
                         )}
+                        </>
+                      )}
 
                       {/* Card 4: Agent-Only Mode (Lock Outbound Control) */}
                       {(() => {

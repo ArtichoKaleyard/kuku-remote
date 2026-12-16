@@ -9798,10 +9798,35 @@ pub async fn disconnect_active_agent_sessions(
 }
 
 #[tauri::command]
+pub async fn begin_mobile_host_antifraud_challenge(
+    locale: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::MobileHostAntiFraudChallengeView, String> {
+    kuku_remote_backend::ops::begin_mobile_host_antifraud_challenge(locale, &state)
+}
+
+#[tauri::command]
+pub async fn cancel_mobile_host_antifraud_challenge(
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ops::cancel_mobile_host_antifraud_challenge(&state);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn resume_agent_hosting(
+    antifraud_challenge_id: Option<String>,
+    antifraud_declaration: Option<String>,
+    auto_restore: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
-    Box::pin(kuku_remote_backend::ops::resume_agent_hosting(&state)).await
+    Box::pin(kuku_remote_backend::ops::resume_agent_hosting_with_proof(
+        antifraud_challenge_id,
+        antifraud_declaration,
+        auto_restore.unwrap_or(false),
+        &state,
+    ))
+    .await
 }
 
 #[tauri::command]
@@ -11236,6 +11261,13 @@ pub async fn check_app_update(
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
     Box::pin(kuku_remote_backend::ops::check_app_update(&state)).await
+}
+
+#[tauri::command]
+pub async fn force_official_update_check(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::AppUpdateCheckView, String> {
+    Box::pin(kuku_remote_backend::ops::force_official_update_check(&state)).await
 }
 
 #[tauri::command]
@@ -13116,6 +13148,7 @@ mod ipc_stack_budget_tests {
                 ret_sz_7::<tauri::WebviewWindow, _, _, _, _, _, St, _>(pull_remote_file_to_local),
             ),
             ("check_app_update", ret_sz_1::<St, _>(check_app_update)),
+            ("force_official_update_check", ret_sz_1::<St, _>(force_official_update_check)),
             (
                 "rollback_last_hot_update",
                 ret_sz_2::<_, St, _>(rollback_last_hot_update),
@@ -13632,6 +13665,7 @@ mod tests {
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             cached_update_check: RwLock::new(None),
+            mobile_host_antifraud_challenge: Mutex::new(None),
             port_mapping,
             piv: Arc::new(kuku_remote_backend::piv_auth::PivSessionController::new_for_data_dir(&dir)),
             ui_port: std::sync::RwLock::new(Arc::new(crate::ui_port::NoopUiPort)),

@@ -76,6 +76,8 @@ def patch_settings():
 
 
 def is_community_android_build() -> bool:
+    if is_unlocked_community_mobile_host():
+        return True
     explicit_comm = os.environ.get("KUKU_COMMUNITY_BUILD", "").strip().lower() in (
         "1",
         "true",
@@ -93,9 +95,47 @@ def is_community_android_build() -> bool:
     return not (REMOTE_ROOT / "oss-overlay").is_dir()
 
 
+def is_unlocked_community_mobile_host() -> bool:
+    return os.environ.get("KUKU_UNLOCK_COMMUNITY_MOBILE_HOST", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def custom_mobile_app_id_prefix() -> str:
+    raw = os.environ.get("KUKU_CUSTOM_MOBILE_APP_ID", "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower == "com.kukuvm" or lower.startswith("com.kukuvm."):
+        raise SystemExit(
+            f"ERROR: KUKU_CUSTOM_MOBILE_APP_ID must not use official prefix 'com.kukuvm' (got '{raw}')"
+        )
+    if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}", lower):
+        raise SystemExit(
+            f"ERROR: KUKU_CUSTOM_MOBILE_APP_ID must be a valid reverse-DNS ID (got '{raw}')"
+        )
+    return raw
+
+
 def patch_app_gradle(flavor: str):
     app_id, app_label = FLAVOR_META[flavor]
-    if is_community_android_build():
+    unlocked_host = is_unlocked_community_mobile_host()
+    custom_prefix = custom_mobile_app_id_prefix()
+    if unlocked_host:
+        if not custom_prefix:
+            raise SystemExit(
+                "ERROR: KUKU_UNLOCK_COMMUNITY_MOBILE_HOST=1 requires KUKU_CUSTOM_MOBILE_APP_ID=<your.org.app>"
+            )
+        suffix = {"controller": "", "agent": ".agent", "full": ".full"}[flavor]
+        app_id = f"{custom_prefix}{suffix}"
+        app_label = f"{app_label} Custom"
+    elif custom_prefix:
+        suffix = {"controller": "", "agent": ".agent", "full": ".full"}[flavor]
+        app_id = f"{custom_prefix}{suffix}"
+        app_label = f"{app_label} OSS"
+    elif is_community_android_build():
         app_id = f"{app_id}.oss"
         app_label = f"{app_label} OSS"
     tauri_build = ANDROID_GEN / "app" / "tauri.build.gradle.kts"
@@ -271,7 +311,12 @@ def patch_build_task():
 def patch_cargo_feature(flavor: str):
     cargo_toml = REMOTE_ROOT / "src-tauri" / "Cargo.toml"
     text = cargo_toml.read_text(encoding="utf-8")
-    feats = f'"flavor-{flavor}", "community-build"' if is_community_android_build() else f'"flavor-{flavor}"'
+    if is_unlocked_community_mobile_host():
+        feats = f'"flavor-{flavor}", "community-unrestricted-mobile-host"'
+    elif is_community_android_build():
+        feats = f'"flavor-{flavor}", "community-build"'
+    else:
+        feats = f'"flavor-{flavor}"'
     updated = re.sub(
         r'default\s*=\s*\[[^\]]*\]',
         f"default = [{feats}]",

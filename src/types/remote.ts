@@ -1085,7 +1085,9 @@ export interface AgentHostStatusView {
   dynamic_token_expires_at_ms?: number;
   manual_approval_enabled?: boolean;
   require_verify_for_same_account?: boolean;
+  require_piv_hardware_controller?: boolean;
   agent_only_mode_enabled?: boolean;
+  mobile_self_account_only?: boolean;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   pending_approvals?: PendingControlApprovalView[];
@@ -1126,6 +1128,14 @@ export interface AgentHostStatusView {
   wol_verified_at_ms?: number;
   wol_verified_macs?: string[];
   wol_verified_os_ready?: boolean;
+}
+
+export interface MobileHostAntiFraudChallengeView {
+  challenge_id: string;
+  stage_seconds: number;
+  total_stages: number;
+  required_phrase: string;
+  mobile_self_account_only: boolean;
 }
 
 export interface LocalWolAdapterInfo {

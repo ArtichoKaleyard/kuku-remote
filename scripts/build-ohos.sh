@@ -110,8 +110,22 @@ for rel in [
     assert isinstance(data, dict), f"{rel} root must be an object"
 
 app_cfg = json.loads((ohos / "AppScope/app.json5").read_text(encoding="utf-8"))["app"]
-assert app_cfg["bundleName"] in ("com.kukuvm.remote.hm", "com.kukuvm.remote.hm.oss"), (
-    "bundleName must be com.kukuvm.remote.hm (official) or com.kukuvm.remote.hm.oss (community)"
+import os
+unlocked_mobile = os.environ.get("KUKU_UNLOCK_COMMUNITY_MOBILE_HOST", "").strip().lower() in ("1", "true", "yes")
+custom_id = os.environ.get("KUKU_CUSTOM_MOBILE_APP_ID", "").strip()
+allowed_bundles = {"com.kukuvm.remote.hm", "com.kukuvm.remote.hm.oss"}
+if unlocked_mobile:
+    assert custom_id and not custom_id.lower().startswith("com.kukuvm"), (
+        f"KUKU_UNLOCK_COMMUNITY_MOBILE_HOST=1 requires non-com.kukuvm KUKU_CUSTOM_MOBILE_APP_ID (got '{custom_id}')"
+    )
+    allowed_bundles.add(custom_id)
+elif custom_id:
+    assert not custom_id.lower().startswith("com.kukuvm"), (
+        f"KUKU_CUSTOM_MOBILE_APP_ID must not start with com.kukuvm (got '{custom_id}')"
+    )
+    allowed_bundles.add(custom_id)
+assert app_cfg["bundleName"] in allowed_bundles, (
+    f"bundleName must be in {sorted(allowed_bundles)} (got '{app_cfg['bundleName']}')"
 )
 mod_cfg = json.loads((ohos / "entry/src/main/module.json5").read_text(encoding="utf-8"))["module"]
 assert set(mod_cfg["deviceTypes"]) == {"phone", "tablet", "2in1"}, "deviceTypes must cover phone, tablet, 2in1"

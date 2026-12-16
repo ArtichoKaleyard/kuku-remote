@@ -100,7 +100,6 @@ import {
 } from "../utils/displaySystemScalePolicy";
 import {
   loadTouchVirtualMouseEnabled,
-  resetZoom1EdgePan,
   saveTouchVirtualMouseEnabled,
 } from "../utils/touchVirtualMouseEngine";
 import {
@@ -7412,24 +7411,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       setTouchVirtualMouseEnabled((prev) => {
                         const next = !prev;
                         saveTouchVirtualMouseEnabled(next);
-                        if (!next) {
-                          const curVp = viewportLiveRef?.current ?? viewport;
-                          if (
-                            curVp.zoom <= 1.005 &&
-                            (Math.abs(curVp.panX) > 0.001 || Math.abs(curVp.panY) > 0.001)
-                          ) {
-                            onApplyMobileViewportPan?.(
-                              resetZoom1EdgePan(
-                                curVp,
-                                effFitW,
-                                effFitH,
-                                effMobileWrapW,
-                                effMobileWrapH
-                              ),
-                              true
-                            );
-                          }
-                        }
                         return next;
                       });
                     }}

@@ -14,8 +14,11 @@ export function isRemoteHostOtaActive(status: RemoteHostUpdateStatus | null | un
     st === "downloading" ||
     st === "verifying" ||
     st === "staging" ||
+    st === "preparing" ||
     st === "applying" ||
+    st === "installing" ||
     st === "handoff" ||
+    st === "handoff_ready" ||
     st === "restarting" ||
     st === "in_progress"
   );
@@ -31,6 +34,32 @@ export function isRemoteHostOtaError(status: RemoteHostUpdateStatus | null | und
   if (!status) return false;
   const st = status.stage.trim().toLowerCase();
   return st === "error" || st === "failed";
+}
+
+export function isRemoteHostOtaIndeterminate(
+  status: RemoteHostUpdateStatus | null | undefined,
+  triggering = false
+): boolean {
+  if (!isRemoteHostOtaActive(status) && !triggering) return false;
+  if (!status) return true;
+  const pct = Number(status.percent ?? 0);
+  return !Number.isFinite(pct) || pct <= 0;
+}
+
+export function mergeRemoteHostUpdateStatus(
+  prev: RemoteHostUpdateStatus | null | undefined,
+  incoming: RemoteHostUpdateStatus
+): RemoteHostUpdateStatus {
+  if (!prev || prev.host_id !== incoming.host_id) {
+    return incoming;
+  }
+  return {
+    ...incoming,
+    current_version: incoming.current_version.trim() || prev.current_version,
+    latest_version: incoming.latest_version ?? prev.latest_version,
+    file_size_bytes: incoming.file_size_bytes > 0 ? incoming.file_size_bytes : prev.file_size_bytes,
+    changelog: incoming.changelog ?? prev.changelog,
+  };
 }
 
 export function hasRemoteHostOtaUpdate(status: RemoteHostUpdateStatus | null | undefined): boolean {
@@ -63,20 +92,26 @@ export function getRemoteHostOtaStageLabel(
   t: TranslateFn
 ): string {
   const st = status.stage.trim().toLowerCase();
+  const cleanDetail = (status.detail ?? "").trim();
   switch (st) {
     case "checking":
-      return t("stage.hostOtaChecking");
+      return cleanDetail || t("stage.hostOtaChecking");
     case "downloading":
-      return t("proHome.updStageDownloading");
+      return cleanDetail || t("proHome.updStageDownloading");
     case "verifying":
-      return t("proHome.updStageVerifying");
+      return cleanDetail || t("proHome.updStageVerifying");
     case "staging":
+    case "preparing":
     case "applying":
+    case "installing":
     case "in_progress":
-      return t("proHome.updStageApplying");
+      return cleanDetail || t("proHome.updStageApplying");
     case "handoff":
+    case "handoff_ready":
     case "restarting":
-      return t("stage.hostOtaStageHandoff");
+      return cleanDetail || t("stage.hostOtaStageHandoff");
+    case "available":
+      return cleanDetail || t("stage.hostOtaUpdatingBtn");
     case "done":
     case "applied":
     case "completed":
@@ -85,9 +120,9 @@ export function getRemoteHostOtaStageLabel(
       return t("proHome.updStageDone");
     case "error":
     case "failed":
-      return status.detail || t("proHome.updStageError");
+      return cleanDetail || t("proHome.updStageError");
     default:
-      return status.detail || t("stage.hostOtaUpToDate");
+      return cleanDetail || t("stage.hostOtaUpToDate");
   }
 }
 

@@ -162,24 +162,25 @@ function computeViewportPanBounds(
     Number.isFinite(bottomObstaclePx) && bottomObstaclePx > 0 ? bottomObstaclePx : 0;
   const safeRightObs =
     Number.isFinite(rightObstaclePx) && rightObstaclePx > 0 ? rightObstaclePx : 0;
+  const effWrapW = wrapWidth > 0 ? wrapWidth : boxWidth;
+  const effWrapH = wrapHeight > 0 ? wrapHeight : boxHeight;
 
-  // Reserve extra edge clearance (~72px X, ~68px Y) whenever zoomed > 1.01x so landscape
-  // right toolbar rail (68px), left edge pills, top menu bar (ny=0), and bottom taskbar/dock (ny=1)
-  // can always pan clear of floating HUD pills and bottom controls.
-  const hudAllowanceX =
+  // Reserve generous 4-side blank margin when zoomed (> 1.01x) so mobile users can pull any
+  // edge/corner clear of notch, bottom toolbar, and floating virtual mouse controls.
+  const edgeBlankX =
     zoom > 1.01
       ? boxWidth > 0
-        ? Math.min(0.18, 72 / (boxWidth * zoom))
-        : 0.08
+        ? Math.max(120, effWrapW * 0.42) / (boxWidth * zoom)
+        : 0.25
       : 0;
-  const hudAllowanceY =
+  const edgeBlankY =
     zoom > 1.01
       ? boxHeight > 0
-        ? Math.min(0.22, 68 / (boxHeight * zoom))
-        : 0.1
+        ? Math.max(120, effWrapH * 0.42) / (boxHeight * zoom)
+        : 0.25
       : 0;
-  const zoomBoundX = (zoom - 1) / (2 * zoom) + hudAllowanceX;
-  const zoomBoundY = (zoom - 1) / (2 * zoom) + hudAllowanceY;
+  const zoomBoundX = (zoom - 1) / (2 * zoom) + edgeBlankX;
+  const zoomBoundY = (zoom - 1) / (2 * zoom) + edgeBlankY;
   const containerBoundX =
     boxWidth > 0 && wrapWidth > boxWidth
       ? Math.max(0, (wrapWidth - boxWidth * 0.35) / (2 * boxWidth * zoom))
@@ -196,15 +197,25 @@ function computeViewportPanBounds(
     boxHeight > 0 && wrapHeight > 0 && boxHeight * zoom > wrapHeight
       ? Math.max(0, (boxHeight * zoom - wrapHeight) / (2 * boxHeight * zoom))
       : 0;
-  const maxPanXBase = Math.min(0.88, Math.max(zoomBoundX, containerBoundX, overflowX));
-  const maxPanYBase = Math.min(0.88, Math.max(zoomBoundY, containerBoundY, overflowY));
+  const maxCapX =
+    boxWidth > 0 && wrapWidth > boxWidth ? Math.min(2.5, Math.max(0.88, containerBoundX)) : 0.88;
+  const maxCapY =
+    boxHeight > 0 && wrapHeight > boxHeight ? Math.min(2.5, Math.max(0.88, containerBoundY)) : 0.88;
+  const maxPanXBase = Math.min(
+    maxCapX,
+    Math.max(zoomBoundX, containerBoundX, overflowX + edgeBlankX)
+  );
+  const maxPanYBase = Math.min(
+    maxCapY,
+    Math.max(zoomBoundY, containerBoundY, overflowY + edgeBlankY)
+  );
 
   let minPanX = -maxPanXBase;
   let maxPanX = maxPanXBase;
   if (safeRightObs > 0 && boxWidth > 0) {
     const leftObstacleAllowanceX = Math.min(0.12, 28 / (boxWidth * zoom));
     minPanX = Math.max(-0.95, -maxPanXBase - (safeRightObs + 18) / (boxWidth * zoom));
-    maxPanX = Math.min(0.88, maxPanXBase + leftObstacleAllowanceX);
+    maxPanX = Math.min(maxCapX, maxPanXBase + leftObstacleAllowanceX);
   }
 
   let minPanY = -maxPanYBase;
@@ -212,7 +223,7 @@ function computeViewportPanBounds(
   if (safeBottomObs > 0 && boxHeight > 0) {
     const topObstacleAllowanceY = Math.min(0.12, 28 / (boxHeight * zoom));
     minPanY = Math.max(-0.95, -maxPanYBase - (safeBottomObs + 18) / (boxHeight * zoom));
-    maxPanY = Math.min(0.88, maxPanYBase + topObstacleAllowanceY);
+    maxPanY = Math.min(maxCapY, maxPanYBase + topObstacleAllowanceY);
   }
 
   return {
@@ -541,39 +552,16 @@ interface PointerBounds {
   previousY: number;
 }
 
-/** Settle a manual pan/pinch without undoing legitimate edge or keyboard clearance. */
+/** Preserve user-positioned letterbox and blank-margin pan without snapping back on lift. */
 export function settleTouchViewport(
   vp: ViewportTransform, width: number, height: number,
   wrapWidth: number, wrapHeight: number, centerX: number, centerY: number,
   insets: { left: number; top: number; right: number; bottom: number }
 ): ViewportTransform {
-  if (vp.zoom <= 1.005) {
-    const hasOverflow =
-      (width > 0 && wrapWidth > 0 && width > wrapWidth + 2) ||
-      (height > 0 && wrapHeight > 0 && height > wrapHeight + 2);
-    if (!hasOverflow) {
-      return DEFAULT_VIEWPORT;
-    }
-    const bounds = computeViewportPanBounds(1, width, height, wrapWidth, wrapHeight);
-    return {
-      zoom: 1,
-      panX: normalizeZero(Math.min(bounds.maxPanX, Math.max(bounds.minPanX, vp.panX))),
-      panY: normalizeZero(Math.min(bounds.maxPanY, Math.max(bounds.minPanY, vp.panY))),
-    };
-  }
-  function axis(current: number, size: number, center: number, low: number, high: number) {
-    const span = size * vp.zoom;
-    if (span <= 0 || low >= high) return current;
-    const a = (high - center) / span - 0.5;
-    const b = (low - center) / span + 0.5;
-    // A letterboxed axis may move inside its spare space, but never past it.
-    return Math.max(Math.min(a, b), Math.min(Math.max(a, b), current));
-  }
-  return {
-    zoom: vp.zoom,
-    panX: axis(vp.panX, width, centerX, insets.left, wrapWidth - insets.right),
-    panY: axis(vp.panY, height, centerY, insets.top, wrapHeight - insets.bottom),
-  };
+  void centerX;
+  void centerY;
+  void insets;
+  return clampViewport(vp, width, height, wrapWidth, wrapHeight);
 }
 
 // Keep the hotspot on glass. Once the actual content boundary is visible, allow

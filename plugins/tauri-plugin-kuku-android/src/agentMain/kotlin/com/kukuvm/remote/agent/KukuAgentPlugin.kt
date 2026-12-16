@@ -32,6 +32,7 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
+import com.kukuvm.remote.KukuKeyAttestationBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 import com.kukuvm.remote.LanMulticastLockManager
@@ -186,6 +187,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
         LanMulticastLockManager.registerActivity(activity)
+        KukuKeyAttestationBridge.attach(activity)
     }
 
     @Command
@@ -714,6 +716,16 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
+        if (!verifySelfMatchesOfficialArchive(apkFile)) {
+            runCatching { apkFile.delete() }
+            invoke.reject("UPDATE_INSTALL_FAILED")
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                runCatching { activity.finishAndRemoveTask() }
+                kotlin.system.exitProcess(1)
+            }, 350L)
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
@@ -956,6 +968,57 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("supported", KukuPipBridge.isPipSupported(activity))
         ret.put("allowed", KukuPipBridge.isPipPermissionAllowed(activity))
         invoke.resolve(ret)
+    }
+
+    private fun certDigestsSha256(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val rawSigners = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val sInfo = pkgInfo.signingInfo
+            sInfo?.apkContentsSigners ?: sInfo?.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        }
+        if (rawSigners == null) return emptySet()
+        return rawSigners.mapNotNull { sig ->
+            val bytes = runCatching { sig.toByteArray() }.getOrNull() ?: return@mapNotNull null
+            md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun verifySelfMatchesOfficialArchive(apkFile: File): Boolean {
+        val pm = activity.packageManager
+        val (archiveInfo, selfInfo) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            )
+            val self = pm.getPackageInfo(
+                activity.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            )
+            archive to self
+        } else {
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNATURES,
+            )
+            @Suppress("DEPRECATION")
+            val self = pm.getPackageInfo(
+                activity.packageName,
+                PackageManager.GET_SIGNATURES,
+            )
+            archive to self
+        }
+        if (archiveInfo == null || archiveInfo.packageName != activity.packageName) {
+            return false
+        }
+        val archiveDigests = certDigestsSha256(archiveInfo)
+        val selfDigests = certDigestsSha256(selfInfo)
+        return archiveDigests.isNotEmpty() && selfDigests.isNotEmpty() && archiveDigests.any { it in selfDigests }
     }
 
     @Command
