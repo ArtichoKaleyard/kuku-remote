@@ -1214,15 +1214,16 @@ impl McpAdapterEngine {
         if is_global_pause_host_id(host_id) {
             self.global_human_paused.store(paused, Ordering::SeqCst);
             self.persist_local_policy();
-            let connected = self.host.list_connected_clients();
+            let connected = if paused {
+                self.host.list_connected_clients()
+            } else {
+                Vec::new()
+            };
             {
                 let mut map = self
                     .triads
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for cli in &connected {
-                    map.entry(cli.host_id.clone()).or_default();
-                }
                 map.entry("__global__".to_owned()).or_default();
                 for (k, entry) in map.iter_mut() {
                     entry.epoch = entry.epoch.saturating_add(1);
@@ -1233,7 +1234,24 @@ impl McpAdapterEngine {
                         } else {
                             McpControlHolder::None
                         };
+                    } else if !paused {
+                        entry.paused = false;
+                        if entry.holder == McpControlHolder::Human {
+                            entry.holder = if entry.mode == McpControlMode::View {
+                                McpControlHolder::None
+                            } else {
+                                McpControlHolder::Agent
+                            };
+                        }
                     }
+                }
+                if !paused {
+                    map.retain(|k, entry| {
+                        k != "__global__"
+                            && (entry.paused
+                                || entry.mode != McpControlMode::View
+                                || entry.holder != McpControlHolder::None)
+                    });
                 }
             }
             if paused {
@@ -1249,22 +1267,49 @@ impl McpAdapterEngine {
             return self.triad_for("__global__");
         }
 
+        let mut cleared_global = false;
+        if !paused && self.global_human_paused.swap(false, Ordering::SeqCst) {
+            cleared_global = true;
+            self.persist_local_policy();
+        }
         {
             let mut map = self
                 .triads
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = map.entry(host_id.to_owned()).or_default();
-            entry.paused = paused;
-            entry.epoch = entry.epoch.saturating_add(1);
-            if paused {
-                entry.holder = McpControlHolder::Human;
-            } else if entry.holder == McpControlHolder::Human {
-                entry.holder = if entry.mode == McpControlMode::View {
-                    McpControlHolder::None
-                } else {
-                    McpControlHolder::Agent
-                };
+            if cleared_global {
+                for (k, entry) in map.iter_mut() {
+                    entry.epoch = entry.epoch.saturating_add(1);
+                    if k == "__global__" || k == host_id {
+                        entry.paused = false;
+                        if entry.holder == McpControlHolder::Human {
+                            entry.holder = if entry.mode == McpControlMode::View {
+                                McpControlHolder::None
+                            } else {
+                                McpControlHolder::Agent
+                            };
+                        }
+                    }
+                }
+                map.retain(|k, entry| {
+                    k != "__global__"
+                        && (entry.paused
+                            || entry.mode != McpControlMode::View
+                            || entry.holder != McpControlHolder::None)
+                });
+            } else {
+                let entry = map.entry(host_id.to_owned()).or_default();
+                entry.paused = paused;
+                entry.epoch = entry.epoch.saturating_add(1);
+                if paused {
+                    entry.holder = McpControlHolder::Human;
+                } else if entry.holder == McpControlHolder::Human {
+                    entry.holder = if entry.mode == McpControlMode::View {
+                        McpControlHolder::None
+                    } else {
+                        McpControlHolder::Agent
+                    };
+                }
             }
         }
         if paused
@@ -1327,17 +1372,19 @@ impl McpAdapterEngine {
                 }
             }
         }
-        if global_paused {
-            for cli in self.host.list_connected_clients() {
-                if seen.insert(cli.host_id.clone()) {
-                    host_ids.push(cli.host_id.clone());
-                }
-            }
-        }
         let mut out = Vec::new();
         for hid in host_ids {
             let (t, rem_ms) = self.effective_triad_and_lease(&hid, false);
-            if t.paused || t.mode != McpControlMode::View || t.holder != McpControlHolder::None {
+            let show_entry = if hid == "__global__" {
+                t.paused
+            } else if global_paused {
+                // Avoid stacking redundant per-host paused banners for idle View-mode hosts
+                // while a global pause banner is already displayed.
+                t.mode != McpControlMode::View
+            } else {
+                t.paused || t.mode != McpControlMode::View || t.holder != McpControlHolder::None
+            };
+            if show_entry {
                 out.push(json!({
                     "host_id": hid,
                     "mode": t.mode,
@@ -9225,5 +9272,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn global_pause_emits_single_global_banner_for_idle_hosts_and_resume_clears_all_stuck_banners() {
+        let dir = std::env::temp_dir().join(format!("kuku-mcp-banner-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = McpAdapterEngine::new(Arc::new(DummyMcpHost { dir: dir.clone() }));
+
+        // Simulate idle View-mode connected/known host + global pause
+        engine.mark_host_bound("host-idle");
+        let _ = engine.ui_set_human_pause("host-idle", true);
+        let _ = engine.ui_set_human_pause("__global__", true);
+
+        // Must emit only "__global__" (not duplicate idle host banner)
+        let states = engine.ui_list_control_states();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["host_id"], "__global__");
+        assert_eq!(states[0]["paused"], true);
+
+        // Resuming "__global__" must clear both "__global__" and any per-host paused entry
+        let resumed = engine.ui_set_human_pause("__global__", false);
+        assert!(!resumed.paused);
+        assert!(!engine.ui_global_human_paused());
+        assert!(engine.ui_list_control_states().is_empty());
+
+        // Re-pause globally and resume via a specific host ID -> also clears global pause cleanly
+        let _ = engine.ui_set_human_pause("__global__", true);
+        let _ = engine.ui_set_human_pause("host-idle", true);
+        assert_eq!(engine.ui_list_control_states().len(), 1);
+        let host_resumed = engine.ui_set_human_pause("host-idle", false);
+        assert!(!host_resumed.paused);
+        assert!(!engine.ui_global_human_paused());
+        assert!(engine.ui_list_control_states().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1524,6 +1524,11 @@ impl App for KuKuLiteApp {
             || self.state.host_status.pending_approval.is_some()
         {
             ui.request_repaint_after(std::time::Duration::from_millis(900));
+        } else if self.state.account.signed_in
+            && !self.state.account.cloud_online
+            && !self.state.host_status.lan_only_mode
+        {
+            ui.request_repaint_after(std::time::Duration::from_millis(1500));
         }
     }
 
@@ -2212,6 +2217,7 @@ fn parse_portable_cli_args() -> (bool, Option<std::path::PathBuf>) {
 
 fn main() -> Result<(), cpui::Error> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
     kuku_remote_backend::ops::mark_lite_edition();
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         std::process::exit(code);
@@ -2341,6 +2347,10 @@ fn main() -> Result<(), cpui::Error> {
     }
     let disp_ver = kuku_proto::app_display_version();
     kuku_proto::init_diagnostic_logger("kuku-remote-lite", &disp_ver, &data_dir);
+    #[cfg(target_os = "windows")]
+    kuku_remote_backend::desktop_host::platform::init_user_data_dir_and_recover_display_overrides(
+        &data_dir,
+    );
     if let Some(ref err) = single_instance_warn {
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
@@ -2417,8 +2427,36 @@ fn main() -> Result<(), cpui::Error> {
     ops::apply_effective_cloud_base_url(&backend);
     ops::sync_cloud_mesh_registration_inner(&backend);
 
+    let lan_only_boot = backend.is_lan_only_mode();
+    let has_cloud_token = backend.account.read().ok().is_some_and(|a| {
+        a.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    });
+    let private_cloud_enabled = backend
+        .standby_sh_config
+        .read()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
+    if !lan_only_boot && !skip_official_network_profile_boot {
+        let boot_cloud_url = backend
+            .account
+            .read()
+            .ok()
+            .and_then(|a| a.cloud_url.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+        rt.spawn(async move {
+            let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+        });
+    }
+
     let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
-    if !lite_state.account.signed_in && lite_state.account.refresh_token.is_some() {
+    if !backend.is_lan_only_mode()
+        && !lite_state.account.signed_in
+        && lite_state.account.refresh_token.is_some()
+    {
         let b = Arc::clone(&backend);
         lite_state.spawn_backend(async move {
             match ops::refresh_cloud_session(&b).await {
@@ -2446,6 +2484,7 @@ fn main() -> Result<(), cpui::Error> {
     } else {
         cpui::run(options, app)
     };
+    kuku_remote_backend::desktop_host::restore_all_display_resolutions();
     if run_res.is_ok() {
         kuku_proto::mark_clean_process_exit(&clean_exit_data_dir);
     } else if let Err(ref err) = run_res {

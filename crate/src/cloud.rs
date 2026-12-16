@@ -3136,11 +3136,49 @@ impl CloudClient {
         &self.base_url
     }
 
+    fn observe_response_clock(resp: reqwest::Response) -> reqwest::Response {
+        if let Some(date_hdr) = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let _ = kuku_proto::calibrate_server_clock_from_http_date(date_hdr);
+        }
+        resp
+    }
+
+    fn attach_session_security_headers(
+        req: reqwest::RequestBuilder,
+        method: &str,
+        path: &str,
+        access_token: Option<&str>,
+        bind_device_id: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let dpop = crate::session_pop::build_http_dpop_token(method, path, access_token);
+        let mut out = req.header(kuku_proto::HEADER_SESSION_DPOP, dpop);
+        if let Some(did) = bind_device_id
+            && let Ok(bind_val) =
+                crate::session_pop::build_session_bind_envelope(did.trim(), None).encode_compact()
+        {
+            out = out.header(kuku_proto::HEADER_SESSION_BIND, bind_val);
+        }
+        out
+    }
+
     /// Executes `build_req` with automatic Windows/OS broken-proxy fallback:
     /// if the system-proxy client fails to connect or times out (e.g. closed local proxy port
     /// left in Windows `Internet Settings`), immediately retries over `direct_http` (`no_proxy()`)
     /// and caches `PREFER_DIRECT_HTTP` so subsequent calls succeed in 0ms without proxy stalls.
     async fn send_resilient<F>(&self, build_req: F) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        self.send_resilient_inner(build_req)
+            .await
+            .map(Self::observe_response_clock)
+    }
+
+    async fn send_resilient_inner<F>(&self, build_req: F) -> Result<reqwest::Response, reqwest::Error>
     where
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
@@ -3290,7 +3328,15 @@ impl CloudClient {
 
     pub async fn register(&self, req: &CloudRegisterRequest) -> Result<CloudLoginResponse, String> {
         let resp = self
-            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/register")).json(req))
+            .send_resilient_with_base(|c, base| {
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/auth/register")).json(req),
+                    "POST",
+                    "/v1/auth/register",
+                    None,
+                    Some(&req.device_id),
+                )
+            })
             .await
             .map_err(|e| format!("cloud register request failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
@@ -3305,7 +3351,15 @@ impl CloudClient {
 
     pub async fn login(&self, req: &CloudLoginRequest) -> Result<CloudLoginResponse, String> {
         let resp = self
-            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/login")).json(req))
+            .send_resilient_with_base(|c, base| {
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/auth/login")).json(req),
+                    "POST",
+                    "/v1/auth/login",
+                    None,
+                    Some(&req.device_id),
+                )
+            })
             .await
             .map_err(|e| format!("cloud login request failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
@@ -3328,7 +3382,15 @@ impl CloudClient {
             device_id: device_id.to_owned(),
         };
         let resp = self
-            .send_resilient_with_base(|c, base| c.post(format!("{base}/v1/auth/refresh")).json(&body))
+            .send_resilient_with_base(|c, base| {
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/auth/refresh")).json(&body),
+                    "POST",
+                    "/v1/auth/refresh",
+                    None,
+                    Some(device_id),
+                )
+            })
             .await
             .map_err(|e| format!("cloud session refresh failed: {}", format_reqwest_error(&e)))?;
         if !resp.status().is_success() {
@@ -4187,8 +4249,23 @@ impl CloudClient {
             ext: kuku_proto::KrpExtBag::new(),
         };
         for attempt in 0..3u8 {
+            let dpop_tok = crate::session_pop::build_http_dpop_token(
+                "POST",
+                "/v1/mesh/relay/session",
+                Some(access_token),
+            );
+            let mut body_attempt = req_body.clone();
+            let _ = body_attempt.ext.insert_checked(
+                kuku_proto::EXT_KEY_SESSION_DPOP,
+                serde_json::Value::String(dpop_tok.clone()),
+            );
             let resp = self
-                .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(&req_body))
+                .send_resilient(|c| {
+                    c.post(&url)
+                        .bearer_auth(access_token)
+                        .header(kuku_proto::HEADER_SESSION_DPOP, &dpop_tok)
+                        .json(&body_attempt)
+                })
                 .await
                 .map_err(|e| format!("open relay session failed: {e}"))?;
             let status = resp.status();
@@ -4357,7 +4434,13 @@ impl CloudClient {
     ) -> Result<CloudAppSsoStartResponse, String> {
         let resp = self
             .send_resilient_with_base(|client, base| {
-                client.post(format!("{base}/v1/auth/app-sso/start")).json(req)
+                Self::attach_session_security_headers(
+                    client.post(format!("{base}/v1/auth/app-sso/start")).json(req),
+                    "POST",
+                    "/v1/auth/app-sso/start",
+                    None,
+                    Some(&req.device_id),
+                )
             })
             .await
             .map_err(|e| format!("App SSO start failed: {}", format_reqwest_error(&e)))?;
@@ -4406,7 +4489,13 @@ impl CloudClient {
     pub async fn qr_create(&self, req: &CloudQrCreateRequest) -> Result<CloudQrCreateResponse, String> {
         let resp = self
             .send_resilient_with_base(|client, base| {
-                client.post(format!("{base}/v1/auth/qr/create")).json(req)
+                Self::attach_session_security_headers(
+                    client.post(format!("{base}/v1/auth/qr/create")).json(req),
+                    "POST",
+                    "/v1/auth/qr/create",
+                    None,
+                    Some(&req.device_id),
+                )
             })
             .await
             .map_err(|e| format!("QR create failed: {e}"))?;
@@ -4491,9 +4580,15 @@ impl CloudClient {
     ) -> Result<MeshNodeSummary, String> {
         let resp = self
             .send_resilient_with_base(|c, base| {
-                c.post(format!("{base}/v1/mesh/devices/register"))
-                    .bearer_auth(access_token)
-                    .json(reg)
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/mesh/devices/register"))
+                        .bearer_auth(access_token)
+                        .json(reg),
+                    "POST",
+                    "/v1/mesh/devices/register",
+                    Some(access_token),
+                    Some(&reg.device_id),
+                )
             })
             .await
             .map_err(|e| format!("register mesh device failed: {e}"))?;
@@ -4533,7 +4628,15 @@ impl CloudClient {
     ) -> Result<CloudDeviceEnrollRedeemResponse, String> {
         let url = format!("{}/v1/mesh/devices/enroll-redeem", self.base_url);
         let resp = self
-            .send_resilient(|c| c.post(&url).json(req))
+            .send_resilient(|c| {
+                Self::attach_session_security_headers(
+                    c.post(&url).json(req),
+                    "POST",
+                    "/v1/mesh/devices/enroll-redeem",
+                    None,
+                    Some(&req.device_id),
+                )
+            })
             .await
             .map_err(|e| format!("redeem enroll token failed: {e}"))?;
         if !resp.status().is_success() {
@@ -6933,6 +7036,50 @@ pub async fn probe_direct_p2p_only_with_self_hosted(
             &res.0,
             res.1,
         );
+        Ok(res.0)
+    })
+    .await
+}
+
+/// Probes ONLY direct LAN / allowed-overlay paths for `lan_only_mode = true` without cloud signaling,
+/// without touching any relay, and without being blocked by a user's global WAN `ForceRelay` setting.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_lan_only_direct_mesh_node(
+    self_user_id: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    node: &MeshNodeSummary,
+    security_pin: Option<String>,
+) -> Result<Arc<crate::client::KrpRemoteClient>, String> {
+    let uid_c = self_user_id.map(str::to_owned);
+    let did_c = self_device_id.to_owned();
+    let dname_c = self_device_name.to_owned();
+    let os_c = self_os.to_owned();
+    let node_c = node.clone();
+
+    Box::pin(async move {
+        let res = tokio::time::timeout(
+            Duration::from_millis(5200),
+            smart_connect_mesh_node_internal(
+                None,
+                None,
+                uid_c.as_deref(),
+                &did_c,
+                &dname_c,
+                &os_c,
+                &node_c,
+                security_pin,
+                None,
+                None,
+                true,
+                false,
+                Some(crate::p2p_config::ConnectionRouteMode::P2pFirst),
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| "LAN-only direct probe timed out".to_owned())??;
         Ok(res.0)
     })
     .await
@@ -10375,16 +10522,29 @@ fn spawn_cloud_mesh_agent_inner(
             if *shutdown_rx.borrow() {
                 break;
             }
-            while *power_suspend_rx.borrow() {
+            if *power_suspend_rx.borrow() {
                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            return;
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "cloud.signal",
+                    "host power suspended; pausing /v1/signal reconnect loop",
+                );
+                while *power_suspend_rx.borrow() {
+                    connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
                         }
+                        _ = power_suspend_rx.changed() => {}
                     }
-                    _ = power_suspend_rx.changed() => {}
                 }
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "cloud.signal",
+                    "host power resumed; unparking /v1/signal reconnect loop",
+                );
             }
             let _ = net_wake_rx.borrow_and_update();
             let mut active_nic_fp =
@@ -10630,7 +10790,12 @@ fn spawn_cloud_mesh_agent_inner(
                             WsFrame::Text(txt) => {
                                 if let Ok(env) = serde_json::from_str::<SignalEnvelope>(&txt) {
                                     match env {
-                                        SignalEnvelope::HeartbeatAck { .. } => {
+                                        SignalEnvelope::HeartbeatAck { server_time_ms } => {
+                                            if server_time_ms > 0 {
+                                                kuku_proto::calibrate_server_clock_from_epoch_ms(
+                                                    server_time_ms,
+                                                );
+                                            }
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
                                         }
                                         SignalEnvelope::Registered {
@@ -11313,6 +11478,11 @@ fn spawn_cloud_mesh_agent_inner(
                         _ = power_suspend_rx.changed() => {
                             if *power_suspend_rx.borrow() {
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Info,
+                                    "cloud.signal",
+                                    "host power suspended; closing active /v1/signal websocket",
+                                );
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
                                     async {

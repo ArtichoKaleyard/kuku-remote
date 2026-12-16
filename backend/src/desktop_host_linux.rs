@@ -3540,7 +3540,7 @@ fn linux_capture_worker_loop() {
             }
         }
 
-        let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 120);
+        let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 144);
         let eff_fps = if using_wayland_grim {
             req_fps.min(20)
         } else {
@@ -3566,7 +3566,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             return false;
         }
         LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
-        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        LINUX_TARGET_FPS.store(fps.clamp(12, 144), Ordering::Relaxed);
         let (lock, cvar) = capture_ctrl();
         let mut spawn_worker = false;
         if let Ok(mut g) = lock.lock() {
@@ -3619,6 +3619,8 @@ pub fn stop_capture() {
 pub fn set_h264_mode(_enabled: bool) {}
 pub fn set_hevc_mode(_enabled: bool) {}
 pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+#[allow(dead_code)]
+pub fn set_h264_quality_bounds(_ratio: f32, _qp_min: u8, _qp_max: u8) {}
 
 pub fn set_max_height(max_h: u32) {
     #[cfg(target_os = "linux")]
@@ -3637,7 +3639,7 @@ pub fn set_max_height(max_h: u32) {
 pub fn set_capture_fps(fps: u32) {
     #[cfg(target_os = "linux")]
     {
-        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        LINUX_TARGET_FPS.store(fps.clamp(12, 144), Ordering::Relaxed);
         let (_, cvar) = capture_ctrl();
         cvar.notify_all();
     }
@@ -3663,7 +3665,7 @@ pub fn wake_capture(wake_fps: u32) {
     {
         LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
         if wake_fps > 0 {
-            LINUX_TARGET_FPS.store(wake_fps.clamp(12, 120), Ordering::Relaxed);
+            LINUX_TARGET_FPS.store(wake_fps.clamp(12, 144), Ordering::Relaxed);
         }
         let (lock, cvar) = capture_ctrl();
         if let Ok(mut g) = lock.lock() {

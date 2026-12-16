@@ -21,6 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   KUKU_OFFICIAL_RELEASE: "1"
+  KUKU_RELEASE_TAG_SEED: ${{ secrets.KUKU_RELEASE_TAG_SEED }}
 
 jobs:
   gate-and-ui:

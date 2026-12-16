@@ -501,26 +501,37 @@ impl ConnectedPeer {
         if ip.is_loopback() {
             return Some(DirectNetwork::Lan);
         }
-        let is_virtual_overlay = match ip {
+        let is_overlay_mesh = match ip {
+            IpAddr::V4(v4) => {
+                crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    || v4.octets()[0] == 26
+                    || (crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
+                        && crate::discovery::find_local_physical_lan_bind_v4(v4).is_none())
+            }
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                segs[0] == 0xfd7a && segs[1] == 0x115c
+            }
+        };
+        if is_overlay_mesh {
+            return Some(DirectNetwork::Overlay);
+        }
+        let is_virtual_other = match ip {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
-                crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
-                    || crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
-                    || o[0] == 26
-                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                (o[0] == 198 && (o[1] == 18 || o[1] == 19))
                     || (o[0] == 172
                         && o[1] == 19
                         && crate::discovery::is_any_tun_adapter_active())
             }
             IpAddr::V6(v6) => {
                 let segs = v6.segments();
-                (segs[0] == 0xfd7a && segs[1] == 0x115c)
-                    || segs[0] == 0xfc00
+                segs[0] == 0xfc00
                     || (segs[0] == 0xfdfe && segs[1] == 0xdcba)
                     || v6.is_unique_local()
             }
         };
-        if is_virtual_overlay {
+        if is_virtual_other {
             return Some(DirectNetwork::Other);
         }
         let is_public = match ip {
@@ -2391,11 +2402,23 @@ pub enum DirectNetwork {
     /// Directly reachable private network without a physical subnet match.
     RoutedLan,
     Wan,
+    /// Virtual overlay mesh network (Tailscale / CGNAT `100.64.0.0/10`, `fd7a:115c::/32`, Radmin `26/8`, virtual NIC).
+    Overlay,
     /// Non-public peer with no evidence of a LAN or recognized overlay.
     Other,
 }
 
 impl DirectNetwork {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::RoutedLan => "routed_lan",
+            Self::Wan => "wan",
+            Self::Overlay => "overlay",
+            Self::Other => "other",
+        }
+    }
+
     pub fn is_lan(self) -> bool {
         matches!(self, Self::Lan | Self::RoutedLan)
     }
@@ -2423,6 +2446,7 @@ pub struct KrpRemoteClient {
     pub trusted_device_enrolled: bool,
     pub host_app_version: Option<String>,
     pub supports_remote_ota: bool,
+    welcome_candidate_addrs: Vec<String>,
     pub policy: RwLock<EntitlementPolicy>,
     pub targets: RwLock<Vec<RemoteTargetSummary>>,
     pub terminals: RwLock<Vec<RemoteTerminalSummary>>,
@@ -2481,12 +2505,24 @@ pub struct KrpRemoteClient {
     prev_rgb565: Mutex<Option<(u32, u32, Vec<u8>)>>,
     active_stream_sub: Mutex<Option<(String, u32, Vec<VideoFrameCodec>)>>,
     #[allow(clippy::type_complexity)]
-    active_quality: Mutex<Option<(String, StreamQualityPreset, Option<u32>, Option<u32>, Option<u32>, Option<bool>, Option<bool>)>>,
+    active_quality: Mutex<
+        Option<(
+            String,
+            StreamQualityPreset,
+            Option<u32>,
+            Option<u32>,
+            Option<u32>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+        )>,
+    >,
     active_cursor_capture: Mutex<Option<(String, bool)>>,
     active_host_cursor_hidden: Mutex<Option<(String, bool)>>,
     auto_clipboard_enabled: AtomicBool,
     has_active_multitouch: AtomicBool,
     has_active_mouse_buttons: AtomicBool,
+    last_dispatched_mouse_buttons: AtomicU8,
     has_active_modifiers: AtomicBool,
     active_file_transfers: std::sync::atomic::AtomicUsize,
 }
@@ -2632,6 +2668,48 @@ fn is_udp_video_demoted_at(demoted_until_ms: u64, now_ms: u64) -> bool {
 #[inline]
 fn should_skip_udp_rebind(demoted_until_ms: u64, now_ms: u64) -> bool {
     demoted_until_ms == u64::MAX || now_ms < demoted_until_ms
+}
+
+#[inline]
+fn update_and_classify_pure_hover_input(
+    packet: &KrpInputPacket,
+    last_dispatched_mouse_buttons: &AtomicU8,
+) -> bool {
+    match packet {
+        KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons,
+            ..
+        } => {
+            let prev = last_dispatched_mouse_buttons.swap(*buttons, Ordering::AcqRel);
+            *buttons == 0 && prev == 0
+        }
+        KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons,
+            ..
+        } => {
+            last_dispatched_mouse_buttons.store(*buttons, Ordering::Release);
+            false
+        }
+        KrpInputPacket::ReleaseAll => {
+            last_dispatched_mouse_buttons.store(0, Ordering::Release);
+            false
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn can_use_udp_fast_path_for_hover(
+    transport_kind: TransportPathKind,
+    udp_active: bool,
+    demoted_until_ms: u64,
+    now_ms: u64,
+) -> bool {
+    transport_kind == TransportPathKind::DirectP2p
+        && udp_active
+        && !should_skip_udp_rebind(demoted_until_ms, now_ms)
 }
 
 #[inline]
@@ -3534,6 +3612,7 @@ impl KrpRemoteClient {
             welcome_host_app_version,
             welcome_supports_remote_ota,
             selected_direct_cipher,
+            welcome_candidate_addrs,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -3551,6 +3630,7 @@ impl KrpRemoteClient {
                 host_app_version,
                 supports_remote_ota,
                 selected_direct_cipher,
+                candidate_addrs,
                 ..
             } => (
                 host_id,
@@ -3568,6 +3648,7 @@ impl KrpRemoteClient {
                 host_app_version,
                 supports_remote_ota,
                 selected_direct_cipher,
+                candidate_addrs,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
@@ -3920,6 +4001,7 @@ impl KrpRemoteClient {
             trusted_device_enrolled: welcome_trusted_enrolled,
             host_app_version: welcome_host_app_version,
             supports_remote_ota: welcome_supports_remote_ota,
+            welcome_candidate_addrs,
             policy: RwLock::new(policy),
             targets: RwLock::new(targets),
             terminals: RwLock::new(Vec::new()),
@@ -3980,6 +4062,7 @@ impl KrpRemoteClient {
             auto_clipboard_enabled: AtomicBool::new(false),
             has_active_multitouch: AtomicBool::new(false),
             has_active_mouse_buttons: AtomicBool::new(false),
+            last_dispatched_mouse_buttons: AtomicU8::new(0),
             has_active_modifiers: AtomicBool::new(false),
             active_file_transfers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -5355,6 +5438,16 @@ impl KrpRemoteClient {
             .store(different_wan, Ordering::Relaxed);
     }
 
+    /// Returns candidate LAN & overlay addresses advertised by the host in `Welcome`.
+    pub fn peer_candidate_addrs(&self) -> &[String] {
+        &self.welcome_candidate_addrs
+    }
+
+    /// Returns the resolved remote socket address observed at transport connect time, if any.
+    pub fn resolved_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer.addr
+    }
+
     /// Recheck the socket peer against current interfaces for the controller HUD.
     /// With HTTP CONNECT the socket terminates at the proxy, so its IP cannot
     /// establish the remote host's network.
@@ -5528,7 +5621,11 @@ impl KrpRemoteClient {
                     }
                     self.frames.prepare_for_resubscribe(expects_hw);
                 }
-                let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
+                let is_lan_or_private = self.is_local_lan_session()
+                    || self.transport_kind == TransportPathKind::SelfHostedRelay;
+                let clamped_fps = self
+                    .cached_policy()
+                    .effective_fps(max_fps, is_lan_or_private);
                 let _ = self
                     .call_rpc(
                         KrpRpcRequest::SubscribeStream {
@@ -5719,15 +5816,31 @@ impl KrpRemoteClient {
         sent
     }
 
-    /// Non-blocking reliable ordered binary input dispatch over `TCP_NODELAY` `high_tx`
-    /// (preserves click/drag/key ordering and enables `try_coalesce_pointer_mouse` coalescing).
+    /// Non-blocking binary input dispatch: routes consecutive pure mouse hover (`!relative`,
+    /// `buttons == 0`, `prev_buttons == 0`) over `DirectP2p` UDP fast-path when active and not
+    /// demoted so WAN TCP loss/HoL never stalls cursor movement, while keeping clicks, drags,
+    /// button press/release transitions, relative deltas, wheel/touch, and keys strictly on
+    /// reliable ordered `TCP_NODELAY` `high_tx`.
     pub fn send_input_now(&self, packet: &KrpInputPacket) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_input_sent_ms.store(now_ms, Ordering::Relaxed);
+        let is_pure_hover =
+            update_and_classify_pure_hover_input(packet, &self.last_dispatched_mouse_buttons);
         let encoded = packet.encode();
+        if is_pure_hover
+            && can_use_udp_fast_path_for_hover(
+                self.transport_kind,
+                self.udp_active.load(Ordering::Relaxed),
+                self.udp_video_demoted_until_ms.load(Ordering::Relaxed),
+                now_ms,
+            )
+            && self.try_send_udp_ctrl_now(&encoded)
+        {
+            return Ok(());
+        }
         self.high_tx
             .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote send channel closed".to_owned())
@@ -5833,7 +5946,11 @@ impl KrpRemoteClient {
             || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB)
             || accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
         self.frames.prepare_for_resubscribe(expects_hw);
-        let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
+        let is_lan_or_private = self.is_local_lan_session()
+            || self.transport_kind == TransportPathKind::SelfHostedRelay;
+        let clamped_fps = self
+            .cached_policy()
+            .effective_fps(max_fps, is_lan_or_private);
         let _ = self
             .call_rpc(
                 KrpRpcRequest::SubscribeStream {
@@ -6022,6 +6139,19 @@ impl KrpRemoteClient {
         target_id: &str,
         auto_launch: bool,
     ) -> Result<(Option<String>, String, bool), String> {
+        self.upload_and_install_package_with_progress(package_path, target_id, auto_launch, None)
+            .await
+    }
+
+    /// Streams a local `.apk` or `.apks` file in 256 KiB chunks with SHA-256 instant deduplication
+    /// and invokes `on_progress(uploaded_bytes, total_bytes)` while preparing, chunking, and committing.
+    pub async fn upload_and_install_package_with_progress(
+        &self,
+        package_path: &Path,
+        target_id: &str,
+        auto_launch: bool,
+        on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+    ) -> Result<(Option<String>, String, bool), String> {
         self.upload_chunked_internal(
             package_path,
             target_id,
@@ -6030,6 +6160,7 @@ impl KrpRemoteClient {
             None,
             None,
             false,
+            on_progress,
         )
         .await
     }
@@ -6257,6 +6388,26 @@ impl KrpRemoteClient {
         remote_file_name: Option<&str>,
         mcp_origin: bool,
     ) -> Result<(String, bool), String> {
+        self.upload_and_push_file_to_with_progress(
+            file_path,
+            target_id,
+            dest_dir,
+            remote_file_name,
+            mcp_origin,
+            None,
+        )
+        .await
+    }
+
+    pub async fn upload_and_push_file_to_with_progress(
+        &self,
+        file_path: &Path,
+        target_id: &str,
+        dest_dir: Option<&str>,
+        remote_file_name: Option<&str>,
+        mcp_origin: bool,
+        on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+    ) -> Result<(String, bool), String> {
         let (_pkg, detail, dedup) = self
             .upload_chunked_internal(
                 file_path,
@@ -6266,6 +6417,7 @@ impl KrpRemoteClient {
                 dest_dir,
                 remote_file_name,
                 mcp_origin,
+                on_progress,
             )
             .await?;
         Ok((detail, dedup))
@@ -6281,6 +6433,7 @@ impl KrpRemoteClient {
         dest_dir: Option<&str>,
         override_file_name: Option<&str>,
         mcp_origin: bool,
+        on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<(Option<String>, String, bool), String> {
         Box::pin(self.upload_chunked_internal_unboxed(
             package_path,
@@ -6290,6 +6443,7 @@ impl KrpRemoteClient {
             dest_dir,
             override_file_name,
             mcp_origin,
+            on_progress,
         ))
         .await
     }
@@ -6304,12 +6458,16 @@ impl KrpRemoteClient {
         dest_dir: Option<&str>,
         override_file_name: Option<&str>,
         mcp_origin: bool,
+        mut on_progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<(Option<String>, String, bool), String> {
         self.active_file_transfers.fetch_add(1, Ordering::Relaxed);
         let _xfer_guard = ActiveFileTransferGuard(&self.active_file_transfers);
         let meta = fs::metadata(package_path)
             .map_err(|e| format!("unable to stat {}: {e}", package_path.display()))?;
         let total_bytes = meta.len();
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0, total_bytes);
+        }
         let file_name = override_file_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -6375,6 +6533,9 @@ impl KrpRemoteClient {
                     )
                     .await?;
                 offset = offset.saturating_add(n as u64);
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(offset, total_bytes);
+                }
             }
         }
 
@@ -6389,6 +6550,9 @@ impl KrpRemoteClient {
                 ..
             } => {
                 if status == "succeeded" || status == "user_confirm_required" {
+                    if let Some(cb) = on_progress {
+                        cb(total_bytes, total_bytes);
+                    }
                     Ok((package_name, detail, dedup_hit))
                 } else {
                     Err(detail)
@@ -6687,9 +6851,36 @@ impl KrpRemoteClient {
         dynamic_fps: Option<bool>,
         yuv444: Option<bool>,
     ) -> Result<(), String> {
+        self.set_stream_quality_with_saver(
+            target_id,
+            preset,
+            max_fps,
+            max_height_px,
+            bitrate_kbps,
+            dynamic_fps,
+            yuv444,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_stream_quality_with_saver(
+        &self,
+        target_id: &str,
+        preset: StreamQualityPreset,
+        max_fps: Option<u32>,
+        max_height_px: Option<u32>,
+        bitrate_kbps: Option<u32>,
+        dynamic_fps: Option<bool>,
+        yuv444: Option<bool>,
+        data_saver: Option<bool>,
+    ) -> Result<(), String> {
         let clean_height = max_height_px.filter(|&h| h > 0).map(|h| h.clamp(720, 4320));
+        let mut eff_saver = data_saver;
         if let Ok(mut q) = self.active_quality.lock() {
             let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
+            eff_saver = data_saver.or_else(|| q.as_ref().and_then(|prev| prev.7));
             *q = Some((
                 target_id.to_owned(),
                 preset,
@@ -6698,11 +6889,19 @@ impl KrpRemoteClient {
                 bitrate_kbps,
                 dynamic_fps,
                 eff_yuv,
+                eff_saver,
             ));
         }
+        let is_lan_or_private =
+            self.is_local_lan_session() || self.transport_kind == TransportPathKind::SelfHostedRelay;
         let clamped_fps = max_fps
             .filter(|&f| f > 0)
-            .map(|f| self.cached_policy().effective_fps(f, !self.via_relay));
+            .map(|f| self.cached_policy().effective_fps(f, is_lan_or_private));
+        let wire_saver = match eff_saver {
+            Some(true) => Some(true),
+            Some(false) if data_saver == Some(false) => Some(false),
+            _ => None,
+        };
         let first_reply = self
             .call_rpc(
                 KrpRpcRequest::SetStreamQuality {
@@ -6713,6 +6912,7 @@ impl KrpRemoteClient {
                     bitrate_kbps,
                     dynamic_fps,
                     yuv444,
+                    data_saver: wire_saver,
                 },
                 5,
             )
@@ -6730,6 +6930,7 @@ impl KrpRemoteClient {
                 let fallback_br = bitrate_kbps.or(Some(45_000));
                 if let Ok(mut q) = self.active_quality.lock() {
                     let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
+                    let prev_saver = eff_saver.or_else(|| q.as_ref().and_then(|prev| prev.7));
                     *q = Some((
                         target_id.to_owned(),
                         StreamQualityPreset::Ultra,
@@ -6738,6 +6939,7 @@ impl KrpRemoteClient {
                         fallback_br,
                         dynamic_fps,
                         eff_yuv,
+                        prev_saver,
                     ));
                 }
                 let retry_res = self
@@ -6750,6 +6952,7 @@ impl KrpRemoteClient {
                             bitrate_kbps: fallback_br,
                             dynamic_fps,
                             yuv444,
+                            data_saver: None,
                         },
                         5,
                     )
@@ -6769,6 +6972,7 @@ impl KrpRemoteClient {
                                 bitrate_kbps: fallback_br,
                                 dynamic_fps,
                                 yuv444: None,
+                                data_saver: None,
                             },
                             5,
                         )
@@ -6778,18 +6982,36 @@ impl KrpRemoteClient {
                 }
             }
             Err(err)
-                if yuv444.is_some()
-                    && (err.contains("unknown field") || err.contains("yuv444")) =>
+                if (yuv444.is_some() || wire_saver.is_some())
+                    && (err.contains("unknown field")
+                        || err.contains("yuv444")
+                        || err.contains("data_saver")) =>
             {
+                let (fb_preset, fb_fps, fb_h, fb_br, fb_yuv) = if eff_saver == Some(true) {
+                    (
+                        if preset == StreamQualityPreset::Auto {
+                            StreamQualityPreset::Smooth
+                        } else {
+                            preset
+                        },
+                        Some(clamped_fps.unwrap_or(30).min(30)),
+                        Some(clean_height.unwrap_or(1080).min(1080)),
+                        Some(bitrate_kbps.unwrap_or(2_200).min(3_500)),
+                        None,
+                    )
+                } else {
+                    (preset, clamped_fps, clean_height, bitrate_kbps, None)
+                };
                 self.call_rpc(
                     KrpRpcRequest::SetStreamQuality {
                         target_id: target_id.to_owned(),
-                        preset,
-                        max_fps: clamped_fps,
-                        max_height_px: clean_height,
-                        bitrate_kbps,
+                        preset: fb_preset,
+                        max_fps: fb_fps,
+                        max_height_px: fb_h,
+                        bitrate_kbps: fb_br,
                         dynamic_fps,
-                        yuv444: None,
+                        yuv444: fb_yuv,
+                        data_saver: None,
                     },
                     5,
                 )
@@ -6838,23 +7060,52 @@ impl KrpRemoteClient {
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        let upgraded_off_official_relay = prev.transport_kind == TransportPathKind::OfficialRelay
+            && self.transport_kind != TransportPathKind::OfficialRelay;
+        let prev_qual = prev.active_quality.lock().ok().and_then(|g| g.clone());
         let sub_opt = prev.active_stream_sub.lock().ok().and_then(|g| g.clone());
         if let Some((tid, max_fps, codecs)) = sub_opt {
+            let lifted_sub_fps = if upgraded_off_official_relay
+                && prev_qual
+                    .as_ref()
+                    .is_some_and(|q| q.5 != Some(false) && q.7 != Some(true))
+            {
+                max_fps.max(144)
+            } else {
+                max_fps
+            };
             let mut seq_rx = self.frames.subscribe_seq();
             if self
-                .subscribe_stream_with_codecs(&tid, max_fps, codecs)
+                .subscribe_stream_with_codecs(&tid, lifted_sub_fps, codecs)
                 .await
                 .is_ok()
             {
                 if want_auto_clipboard {
                     let _ = self.set_auto_clipboard(true).await;
                 }
-                if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)) =
-                    prev.active_quality.lock().ok().and_then(|g| g.clone())
+                if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv, q_saver)) =
+                    prev_qual.clone()
                     && q_tid == tid
                 {
+                    let lifted_q_fps = if upgraded_off_official_relay
+                        && q_dyn != Some(false)
+                        && q_saver != Some(true)
+                    {
+                        q_fps.map(|f| f.max(144))
+                    } else {
+                        q_fps
+                    };
                     let _ = self
-                        .set_stream_quality_full(&tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)
+                        .set_stream_quality_with_saver(
+                            &tid,
+                            preset,
+                            lifted_q_fps,
+                            q_h,
+                            q_br,
+                            q_dyn,
+                            q_yuv,
+                            q_saver,
+                        )
                         .await;
                 }
                 if let Some((ref cc_tid, capture_cursor)) = cursor_opt {
@@ -6884,11 +7135,24 @@ impl KrpRemoteClient {
             if want_auto_clipboard {
                 let _ = self.set_auto_clipboard(true).await;
             }
-            if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)) =
-                prev.active_quality.lock().ok().and_then(|g| g.clone())
-            {
+            if let Some((q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv, q_saver)) = prev_qual {
+                let lifted_q_fps =
+                    if upgraded_off_official_relay && q_dyn != Some(false) && q_saver != Some(true) {
+                        q_fps.map(|f| f.max(144))
+                    } else {
+                        q_fps
+                    };
                 let _ = self
-                    .set_stream_quality_full(&q_tid, preset, q_fps, q_h, q_br, q_dyn, q_yuv)
+                    .set_stream_quality_with_saver(
+                        &q_tid,
+                        preset,
+                        lifted_q_fps,
+                        q_h,
+                        q_br,
+                        q_dyn,
+                        q_yuv,
+                        q_saver,
+                    )
                     .await;
             }
             if let Some((cc_tid, capture_cursor)) = cursor_opt {
@@ -7610,6 +7874,29 @@ impl KrpRemoteClient {
         .await
     }
 
+    /// Downloads a remote file in 256 KiB chunks to `local_dir/<remote_file_name>`, invoking
+    /// `on_progress(written_bytes, total_bytes)` on init, after each chunk, and at completion.
+    pub async fn download_remote_file_to_dir_with_progress<F>(
+        &self,
+        target_id: &str,
+        remote_path: &str,
+        local_dir: &Path,
+        mut on_progress: F,
+    ) -> Result<(String, u64), String>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        Box::pin(self.download_remote_file_unboxed(
+            target_id,
+            remote_path,
+            local_dir,
+            None,
+            false,
+            Some(&mut on_progress),
+        ))
+        .await
+    }
+
     /// Downloads a remote file in 256 KiB chunks directly to an exact `local_file_path` (creating parent dirs) and verifies SHA-256.
     pub async fn download_remote_file_to_path(
         &self,
@@ -7742,6 +8029,10 @@ impl KrpRemoteClient {
         }
         let final_dest = local_dir.join(&safe_name);
         let temp_dest = local_dir.join(format!(".{safe_name}.{transfer_id}.part"));
+
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0, total_bytes);
+        }
 
         let res = async {
             let mut out = fs::File::create(&temp_dest)
@@ -11401,20 +11692,30 @@ mod tests {
             Some(DirectNetwork::Wan)
         );
 
-        // Virtual / SD-WAN / CGNAT / Radmin / ULA overlays must always be DirectNetwork::Other.
+        // Overlay mesh pools (`100.64.0.0/10`, `26.0.0.0/8`, `fd7a:115c::/32`) classify as DirectNetwork::Overlay;
+        // Clash/Fake-IP and generic non-mesh ULAs classify as DirectNetwork::Other.
         for overlay_addr in [
             "100.64.12.9:17582",
             "26.12.34.56:17582",
-            "198.18.0.2:17582",
             "[fd7a:115c:a1e0::12]:17582",
-            "[fd12:3456::1]:17582",
         ] {
             let p = make_peer(overlay_addr, None, false);
             let net = p.classify_direct_network(false, TransportPathKind::DirectP2p);
             assert_eq!(
                 net,
+                Some(DirectNetwork::Overlay),
+                "overlay address {overlay_addr} must classify as DirectNetwork::Overlay"
+            );
+            assert_eq!(net.unwrap().as_str(), "overlay");
+            assert!(!net.unwrap().is_lan());
+        }
+        for other_addr in ["198.18.0.2:17582", "[fd12:3456::1]:17582"] {
+            let p = make_peer(other_addr, None, false);
+            let net = p.classify_direct_network(false, TransportPathKind::DirectP2p);
+            assert_eq!(
+                net,
                 Some(DirectNetwork::Other),
-                "overlay address {overlay_addr} must classify as DirectNetwork::Other"
+                "non-overlay virtual address {other_addr} must classify as DirectNetwork::Other"
             );
             assert!(!net.unwrap().is_lan());
         }
@@ -11429,5 +11730,108 @@ mod tests {
             loopback.classify_direct_network(true, TransportPathKind::OfficialRelay),
             None
         );
+    }
+
+    #[test]
+    fn pure_hover_udp_fast_path_keeps_clicks_drags_releases_and_relative_moves_reliable() {
+        let last_buttons = AtomicU8::new(0);
+        let hover_a = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0,
+            x_or_dx: 100,
+            y_or_dy: 200,
+        };
+        let hover_b = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0,
+            x_or_dx: 120,
+            y_or_dy: 210,
+        };
+        let press_left = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 1,
+            x_or_dx: 120,
+            y_or_dy: 210,
+        };
+        let drag_left = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 1,
+            x_or_dx: 140,
+            y_or_dy: 230,
+        };
+        let rel_move = KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 0,
+            x_or_dx: 4,
+            y_or_dy: -3,
+        };
+
+        assert!(update_and_classify_pure_hover_input(&hover_a, &last_buttons));
+        assert!(update_and_classify_pure_hover_input(&hover_b, &last_buttons));
+        assert!(!update_and_classify_pure_hover_input(&press_left, &last_buttons));
+        assert!(!update_and_classify_pure_hover_input(&drag_left, &last_buttons));
+        // Button release (1 -> 0) MUST stay on reliable TCP, never UDP.
+        assert!(!update_and_classify_pure_hover_input(&hover_a, &last_buttons));
+        // Subsequent hover (0 -> 0) returns to pure-hover UDP eligibility.
+        assert!(update_and_classify_pure_hover_input(&hover_b, &last_buttons));
+        // Relative deltas, ReleaseAll, and keyboard events stay on reliable TCP.
+        assert!(!update_and_classify_pure_hover_input(&rel_move, &last_buttons));
+        assert!(!update_and_classify_pure_hover_input(
+            &KrpInputPacket::HidKey {
+                usb_hid_usage: 0x04,
+                pressed: true,
+                modifiers: 0,
+                lock_flags: 0,
+            },
+            &last_buttons
+        ));
+        assert!(!update_and_classify_pure_hover_input(
+            &KrpInputPacket::ReleaseAll,
+            &last_buttons
+        ));
+        assert!(update_and_classify_pure_hover_input(&hover_a, &last_buttons));
+
+        assert!(can_use_udp_fast_path_for_hover(
+            TransportPathKind::DirectP2p,
+            true,
+            0,
+            1_000
+        ));
+        assert!(!can_use_udp_fast_path_for_hover(
+            TransportPathKind::OfficialRelay,
+            true,
+            0,
+            1_000
+        ));
+        assert!(!can_use_udp_fast_path_for_hover(
+            TransportPathKind::SelfHostedRelay,
+            true,
+            0,
+            1_000
+        ));
+        assert!(!can_use_udp_fast_path_for_hover(
+            TransportPathKind::DirectP2p,
+            false,
+            0,
+            1_000
+        ));
+        assert!(!can_use_udp_fast_path_for_hover(
+            TransportPathKind::DirectP2p,
+            true,
+            5_000,
+            1_000
+        ));
+        assert!(can_use_udp_fast_path_for_hover(
+            TransportPathKind::DirectP2p,
+            true,
+            5_000,
+            5_000
+        ));
+        assert!(!can_use_udp_fast_path_for_hover(
+            TransportPathKind::DirectP2p,
+            true,
+            u64::MAX,
+            9_999_999
+        ));
     }
 }

@@ -118,11 +118,16 @@ import {
 } from "../utils/relayNodeCode";
 import {
   computeToggleLockHideTopBarPatch,
+  loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
+  saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  STAGE_DISPLAY_PREFS_STORAGE_KEY,
+  STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   type DesktopStageWindowMode,
+  type FitWindowDisplayTarget,
   type MacWinKeymapMode,
   type MobileStageOrientationMode,
   type SmartClipboardWindowMinutes,
@@ -213,6 +218,7 @@ interface SettingsCenterViewProps {
     closeToTray?: boolean;
     silentAutostart?: boolean;
     lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
   }) => void;
   onOpenMobileAutostartWizard?: () => void;
@@ -227,6 +233,8 @@ interface SettingsCenterViewProps {
     dynamicTokenEnabled?: boolean;
     manualApprovalEnabled?: boolean;
     requireVerifyForSameAccount?: boolean;
+    lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
   }) => void;
   onSetAgentOnlyMode?: (
     enabled: boolean,
@@ -319,8 +327,8 @@ function formatDynamicTokenDisplay(raw: string): string {
   return clean;
 }
 
-const LAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1500, 60000];
-const WAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1000, 50000];
+const LAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1500, 100000];
+const WAN_BITRATE_KBPS_RANGE: readonly [number, number] = [1000, 80000];
 const RELAY_BITRATE_KBPS_RANGE: readonly [number, number] = [800, 50000];
 
 function formatKbpsAsMbps(kbps?: number | null): string {
@@ -1361,15 +1369,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     async (forcePause?: boolean) => {
       const nextPaused = forcePause !== undefined ? forcePause : !mcpEmergencyPaused;
       try {
-        const states = await remoteApi.getMcpControlStates().catch(() => []);
-        const targetHostIds = Array.from(
-          new Set(["__global__", ...states.map((s) => s.host_id).filter(Boolean)])
-        );
-        await Promise.all(
-          targetHostIds.map((hid) =>
-            remoteApi.setMcpHumanPause(hid, nextPaused).catch(() => null)
-          )
-        );
+        await remoteApi.setMcpHumanPause("__global__", nextPaused).catch(() => null);
         setMcpEmergencyPaused(nextPaused);
         window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
       } catch {
@@ -1655,22 +1655,46 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
+  const [globalDataSaver, setGlobalDataSaver] = useState<boolean>(
+    () => loadStageDisplayPreferencesStore().globalDefault.dataSaver
+  );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
   useEffect(() => {
     const syncPrefs = () => setStagePrefs(loadStageShortcutPreferences());
+    const syncDisplayPrefs = () =>
+      setGlobalDataSaver(loadStageDisplayPreferencesStore().globalDefault.dataSaver);
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
         syncPrefs();
       }
+      if (!ev.key || ev.key === STAGE_DISPLAY_PREFS_STORAGE_KEY) {
+        syncDisplayPrefs();
+      }
     };
     window.addEventListener("storage", onStorage);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, syncDisplayPrefs);
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+      window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, syncDisplayPrefs);
     };
   }, []);
+
+  const handleToggleGlobalDataSaver = useCallback(
+    (checked: boolean) => {
+      const next = Boolean(checked);
+      setGlobalDataSaver(next);
+      saveStageDisplayPreferences(null, { dataSaver: next });
+      onShowToast?.(
+        next
+          ? t("kuku.globalDataSaverEnabledToast")
+          : t("kuku.globalDataSaverDisabledToast")
+      );
+    },
+    [onShowToast, t]
+  );
 
   const updateStagePrefs = useCallback((patch: Partial<StageShortcutPreferences>) => {
     setStagePrefs((prev) => saveStageShortcutPreferences({ ...prev, ...patch }));
@@ -6761,6 +6785,37 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 />
                               </label>
 
+                              <label
+                                style={{
+                                  ...desktopToggleTileStyle,
+                                  marginLeft: 12,
+                                  borderLeft: "2px solid var(--border-subtle)",
+                                  paddingLeft: 12,
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                    {t("kuku.lanAllowOverlayMeshTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.lanAllowOverlayMeshDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
+                                  onCheckedChange={(checked) => {
+                                    const next = checked;
+                                    if (onUpdateHostPreferences) {
+                                      onUpdateHostPreferences({ lanAllowOverlayMesh: next });
+                                    } else {
+                                      void remoteApi
+                                        .setAgentHostPreferences({ lanAllowOverlayMesh: next })
+                                        .then(() => onRefreshAgentStatus());
+                                    }
+                                  }}
+                                />
+                              </label>
+
                               <div
                                 style={{
                                   ...desktopToggleTileStyle,
@@ -7637,6 +7692,40 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                                paddingLeft: 12,
+                                borderLeft: "2px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                  {t("kuku.lanAllowOverlayMeshTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.lanAllowOverlayMeshDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
+                                onCheckedChange={(checked) => {
+                                  const next = checked;
+                                  if (onUpdateHostPreferences) {
+                                    onUpdateHostPreferences({ lanAllowOverlayMesh: next });
+                                  } else {
+                                    void remoteApi
+                                      .setAgentHostPreferences({ lanAllowOverlayMesh: next })
+                                      .then(() => onRefreshAgentStatus());
+                                  }
+                                }}
+                              />
+                            </label>
+
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -8049,10 +8138,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   );
                 })()}
 
-                {(isMacDesktop ||
-                  (!isMobile &&
-                    typeof navigator !== "undefined" &&
-                    /mac/i.test(navigator.platform || navigator.userAgent))) && (
+                {!isMobile &&
+                  (isMacDesktop ||
+                    (typeof navigator !== "undefined" &&
+                      /mac/i.test(navigator.platform || navigator.userAgent))) && (
                   <div
                     style={{
                       display: "flex",
@@ -8066,7 +8155,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                         {t("permCenter.macosFilesTitle")}
                       </div>
@@ -8105,7 +8194,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 className="overflow-visible p-5 shadow-none"
                 style={{ display: "flex", flexDirection: "column", gap: 12 }}
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                   <h3 className="text-sm font-semibold">{t("permCenter.clipFilesSectionTitle")}</h3>
                   <span className={`kr-status-pill ${clipboardFileSyncEnabled ? "online" : ""}`}>
                     {t(clipboardFileSyncEnabled ? "permCenter.clipFilesOnShort" : "permCenter.clipFilesOffShort")}
@@ -8150,7 +8239,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   style={{ display: "flex", flexDirection: "column", gap: 12 }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <div>
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
                       <h3 className="text-sm font-semibold">{t("permCenter.fileScopeTitle")}</h3>
                       <p className="mt-1 text-xs text-muted-foreground" style={{ lineHeight: 1.5 }}>
                         {t("permCenter.fileScopeDesc")}
@@ -8248,7 +8337,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                 </div>
               )}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
                   {t("mobile.meLanguageLabel")}
                 </span>
@@ -8257,7 +8346,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   ariaLabel={t("mobile.meLanguageLabel")}
                   value={language}
                   onChange={(val) => setLanguage(val)}
-                  style={{ width: 170 }}
+                  style={{ width: "min(170px, 100%)" }}
                   options={locales.map((loc) => ({
                     value: loc.code,
                     label: loc.nativeName,
@@ -8942,6 +9031,76 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
+
+                  {!isMobile && (() => {
+                    const currentFitTarget: FitWindowDisplayTarget =
+                      stagePrefs.fitWindowDisplayTarget ?? "physical";
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.fitWindowDisplayTargetTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.fitWindowDisplayTargetDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.fitWindowDisplayTargetTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <Button
+                            type="button"
+                            aria-pressed={currentFitTarget === "physical"}
+                            variant="ghost"
+                            size="sm"
+                            className="ku-pref-choice"
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ fitWindowDisplayTarget: "physical" });
+                            }}
+                          >
+                            {t("stage.fitWindowDisplayTargetPhysical")}
+                          </Button>
+                          <Button
+                            type="button"
+                            aria-pressed={currentFitTarget === "virtual_experimental"}
+                            variant="ghost"
+                            size="sm"
+                            className="ku-pref-choice"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ fitWindowDisplayTarget: "virtual_experimental" });
+                            }}
+                          >
+                            <span>{t("stage.fitWindowDisplayTargetVirtual")}</span>
+                            <Badge
+                              variant="secondary"
+                              style={{ fontSize: 10, padding: "1px 5px", lineHeight: 1.2 }}
+                            >
+                              {t("stage.fitWindowDisplayTargetExperimentalBadge")}
+                            </Badge>
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </Card>
 
                 {!isNativeMobilePlatform && (
@@ -9316,6 +9475,55 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </Card>
                   )}
 
+              <Card
+                id="sec-general-data-saver"
+                data-settings-anchor="sec-general-data-saver"
+                data-flash={flashingAnchor === "sec-general-data-saver" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Activity size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                      <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("kuku.globalDataSaverTitle")}
+                      </span>
+                      {globalDataSaver && (
+                        <Badge variant="secondary">
+                          {t("stage.dataSaverIdleZeroBadge")}
+                        </Badge>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {globalDataSaver
+                        ? t("kuku.globalDataSaverDescOn")
+                        : t("kuku.globalDataSaverDescOff")}
+                    </div>
+                  </div>
+                  <Switch
+                    aria-label={t("kuku.globalDataSaverTitle")}
+                    checked={globalDataSaver}
+                    onCheckedChange={handleToggleGlobalDataSaver}
+                  />
+                </label>
+              </Card>
+
               {(() => {
                 const hasActiveLocalOverride =
                   localNetOverride.lan_auto_bitrate_kbps != null ||
@@ -9335,9 +9543,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     onChange: setLanDraftMbps,
                     placeholder: dynNetProfile
                       ? formatKbpsAsMbps(dynNetProfile.lan_auto_bitrate_kbps)
-                      : "20",
+                      : "50",
                     min: "1.5",
-                    max: "60",
+                    max: "100",
                   },
                   {
                     id: "dyn-net-wan-ceiling",
@@ -9347,9 +9555,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     onChange: setWanDraftMbps,
                     placeholder: dynNetProfile
                       ? formatKbpsAsMbps(dynNetProfile.wan_p2p_auto_bitrate_kbps)
-                      : "12",
+                      : "24",
                     min: "1.0",
-                    max: "50",
+                    max: "80",
                   },
                   {
                     id: "dyn-net-relay-ceiling",
@@ -9359,7 +9567,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     onChange: setRelayDraftMbps,
                     placeholder: dynNetProfile
                       ? formatKbpsAsMbps(dynNetProfile.relay_auto_bitrate_kbps)
-                      : "8",
+                      : "10",
                     min: "0.8",
                     max: "50",
                   },
@@ -9373,7 +9581,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     style={{ display: "flex", flexDirection: "column", gap: 12 }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ flex: "1 1 200px", minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
                             {t("kuku.dynNetTitle")}

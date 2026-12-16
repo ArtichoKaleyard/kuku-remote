@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MobileMouseGestures, readMouseInsets, type GestureFeedback, type MouseSurface, type Point } from "./utils/mobileMouseGestures";
 import {
@@ -124,6 +125,7 @@ import {
   type HostSessionChannel,
   type HostSessionScopeMap,
 } from "./utils/hostSessionScope";
+import { shouldAutoConnectForPortMapping } from "./utils/portMappingAutoConnect";
 import { loadTerminalFullscreenPref, saveTerminalFullscreenPref } from "./utils/terminalFullscreen";
 import { TransferToolsView } from "./components/TransferToolsView";
 import {
@@ -203,6 +205,7 @@ import {
   computeToggleLockHideTopBarPatch,
   cycleNextMacWinKeymapMode,
   loadHostPrivacyPreferencesMap,
+  loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
   resolveHostPrivacyPreferences,
@@ -210,6 +213,8 @@ import {
   saveHostPrivacyPreference,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  STAGE_DISPLAY_PREFS_STORAGE_KEY,
+  STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
@@ -218,6 +223,7 @@ import {
   type MacWinKeymapMode,
   type MobileNativeOrientationCommand,
   type MobileStageOrientationMode,
+  type StageDisplayPreferences,
   type StageShortcutPreferences,
 } from "./utils/stageViewportPreferences";
 import {
@@ -284,10 +290,12 @@ import type {
   StageWindowSummary,
   StageWindowTabsPayload,
   StreamQualityPreset,
+  TransportPathKind,
   UiPreferencesView,
 } from "./types/remote";
 import {
   dedupeBookmarks,
+  isMeteredRelayTransportKind,
   isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
   resolveStreamQualityWire,
@@ -303,20 +311,7 @@ import {
   resolveClipboardAgeMs,
 } from "./utils/smartClipboard";
 
-type ResolveStreamQualityOptionsWithYuv444 = ResolveStreamQualityOptions & {
-  yuv444?: boolean;
-};
-
-type SetRemoteStreamQualityWithYuv444 = (
-  hostId: string,
-  targetId: string,
-  preset: StreamQualityPreset,
-  maxFps?: number | null,
-  maxHeightPx?: number | null,
-  bitrateKbps?: number | null,
-  dynamicFps?: boolean | null,
-  yuv444?: boolean | null
-) => Promise<void>;
+type ResolveStreamQualityOptionsWithYuv444 = ResolveStreamQualityOptions;
 
 function resolveStreamQualityWireWithYuv444(
   preset: StreamQualityPreset,
@@ -325,15 +320,7 @@ function resolveStreamQualityWireWithYuv444(
   wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
   maxHeightPx: number | null;
 } {
-  return (
-    resolveStreamQualityWire as (
-      p: StreamQualityPreset,
-      opts?: ResolveStreamQualityOptionsWithYuv444
-    ) => {
-      wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
-      maxHeightPx: number | null;
-    }
-  )(preset, options);
+  return resolveStreamQualityWire(preset, options);
 }
 
 function setRemoteStreamQualityWithYuv444(
@@ -344,9 +331,10 @@ function setRemoteStreamQualityWithYuv444(
   maxHeightPx?: number | null,
   bitrateKbps?: number | null,
   dynamicFps?: boolean | null,
-  yuv444?: boolean | null
+  yuv444?: boolean | null,
+  dataSaver?: boolean | null
 ): Promise<void> {
-  return (remoteApi.setRemoteStreamQuality as SetRemoteStreamQualityWithYuv444)(
+  return remoteApi.setRemoteStreamQuality(
     hostId,
     targetId,
     preset,
@@ -354,8 +342,36 @@ function setRemoteStreamQualityWithYuv444(
     maxHeightPx,
     bitrateKbps,
     dynamicFps,
-    yuv444
+    yuv444,
+    dataSaver
   );
+}
+
+function resolveRequestedStreamFps(params: {
+  rawDesiredFps: number;
+  autoFpsActive: boolean;
+  dataSaver: boolean;
+  transportKind?: TransportPathKind | string | null;
+  rttMs?: number | null;
+}): number {
+  const { rawDesiredFps, autoFpsActive, dataSaver, transportKind, rttMs } = params;
+  if (!autoFpsActive) {
+    return rawDesiredFps;
+  }
+  if (dataSaver) {
+    return Math.min(rawDesiredFps, 30);
+  }
+  if (isMeteredRelayTransportKind(transportKind)) {
+    const rtt = rttMs ?? 0;
+    if (rtt > 0 && rtt < 50 && !isWebControllerRuntime()) {
+      return Math.min(rawDesiredFps, 90);
+    }
+    if (rtt >= 160) {
+      return Math.min(rawDesiredFps, 30);
+    }
+    return Math.min(rawDesiredFps, 60);
+  }
+  return rawDesiredFps;
 }
 
 function isSameJsonArray<T>(prev: readonly T[], next: readonly T[]): boolean {
@@ -1129,6 +1145,9 @@ export default function App() {
   const [preferYuv444, setPreferYuv444] = useState<boolean>(
     () => initialStageDisplayPrefs.preferYuv444
   );
+  const [dataSaver, setDataSaver] = useState<boolean>(
+    () => initialStageDisplayPrefs.dataSaver
+  );
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [viewerPhysScreen, setViewerPhysScreen] = useState<{ shortPx: number; longPx: number }>(
     () => measureViewerPhysicalScreen()
@@ -1512,6 +1531,7 @@ export default function App() {
   const [pinPrompt, setPinPrompt] = useState<{
     label: string;
     addr?: string;
+    addrDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     meshNode?: MeshNodeSummary;
     meshTargetId?: string;
     meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
@@ -1567,6 +1587,7 @@ export default function App() {
   const [stageTransferProgress, setStageTransferProgress] = useState<{
     active: boolean;
     direction?: "upload" | "download";
+    phase?: "preparing" | "transferring";
     doneCount: number;
     totalCount: number;
     transferredBytes: number;
@@ -1576,6 +1597,77 @@ export default function App() {
     error?: string | null;
   } | null>(null);
   const stageTransferHideTimerRef = useRef<number | null>(null);
+  const activeUploadTransferRef = useRef<{
+    transferId: string;
+    direction: "upload";
+    bytesBeforeFile: number;
+    fileTotalBytes: number;
+    totalBytes: number;
+    doneCount: number;
+    totalCount: number;
+    activeFileName: string;
+  } | null>(null);
+  const taskbarProgressActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || (typeof window !== "undefined" && window.__KUKU_OHOS__)) {
+      return;
+    }
+    try {
+      const win = getCurrentWindow();
+      if (stageTransferProgress?.active) {
+        taskbarProgressActiveRef.current = true;
+        if (
+          stageTransferProgress.transferredBytes === 0 ||
+          stageTransferProgress.phase === "preparing"
+        ) {
+          void win.setProgressBar({ status: ProgressBarStatus.Indeterminate }).catch(() => {});
+        } else {
+          const pct = Math.max(
+            1,
+            Math.min(
+              100,
+              Math.round(
+                (stageTransferProgress.transferredBytes /
+                  Math.max(1, stageTransferProgress.totalBytes)) *
+                  100
+              )
+            )
+          );
+          void win
+            .setProgressBar({ status: ProgressBarStatus.Normal, progress: pct })
+            .catch(() => {});
+        }
+      } else if (stageTransferProgress && !stageTransferProgress.active && stageTransferProgress.error) {
+        taskbarProgressActiveRef.current = true;
+        void win
+          .setProgressBar({ status: ProgressBarStatus.Error, progress: 100 })
+          .catch(() => {});
+      } else if (taskbarProgressActiveRef.current) {
+        taskbarProgressActiveRef.current = false;
+        void win.setProgressBar({ status: ProgressBarStatus.None }).catch(() => {});
+      }
+    } catch {
+      // ignore on web/mobile runtimes
+    }
+  }, [stageTransferProgress]);
+
+  useEffect(() => {
+    return () => {
+      if (!taskbarProgressActiveRef.current) return;
+      taskbarProgressActiveRef.current = false;
+      if (!isTauriRuntime() || (typeof window !== "undefined" && window.__KUKU_OHOS__)) {
+        return;
+      }
+      try {
+        void getCurrentWindow()
+          .setProgressBar({ status: ProgressBarStatus.None })
+          .catch(() => {});
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
   const [activeRemoteFileDrag, setActiveRemoteFileDrag] = useState<{
     files: RemoteClipboardFileItem[];
     hovered: boolean;
@@ -1761,14 +1853,7 @@ export default function App() {
           try {
             const states = await remoteApi.getMcpControlStates().catch(() => []);
             const nextPaused = !states.some((s) => s.paused);
-            const targetHostIds = Array.from(
-              new Set(["__global__", ...states.map((s) => s.host_id).filter(Boolean)])
-            );
-            await Promise.all(
-              targetHostIds.map((hid) =>
-                remoteApi.setMcpHumanPause(hid, nextPaused).catch(() => null)
-              )
-            );
+            await remoteApi.setMcpHumanPause("__global__", nextPaused).catch(() => null);
             window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
           } catch {
             // ignore transient IPC errors
@@ -2118,11 +2203,16 @@ export default function App() {
         setScreenWallConfig(loadScreenWallConfig());
       } else if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
         setStageShortcutPrefs(loadStageShortcutPreferences());
+      } else if (ev.key === STAGE_DISPLAY_PREFS_STORAGE_KEY) {
+        const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
+        setDataSaver(nextDisplayPrefs.dataSaver);
       } else if (ev.key === STAGE_PRIVACY_PREFS_STORAGE_KEY) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
       }
       if (!ev.key) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
+        const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
+        setDataSaver(nextDisplayPrefs.dataSaver);
       }
     };
     const onThemeV2Sync = () => {
@@ -2134,17 +2224,38 @@ export default function App() {
     const onStagePrefsSync = () => {
       setStageShortcutPrefs(loadStageShortcutPreferences());
     };
+    const onStageDisplayPrefsSync = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ hostId: string | null; prefs: StageDisplayPreferences }>
+      ).detail;
+      const curHostId = activeHostIdRef.current;
+      if (!detail || typeof detail.prefs?.dataSaver !== "boolean") {
+        const nextDisplayPrefs = resolveInitialStageDisplayPrefs(curHostId);
+        setDataSaver(nextDisplayPrefs.dataSaver);
+        return;
+      }
+      if (detail.hostId && detail.hostId === curHostId) {
+        setDataSaver(detail.prefs.dataSaver);
+      } else if (!detail.hostId) {
+        const store = loadStageDisplayPreferencesStore();
+        if (!curHostId || !store.byHost[curHostId]) {
+          setDataSaver(detail.prefs.dataSaver);
+        }
+      }
+    };
     const onHostPrivacyPrefsSync = () => {
       setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
     };
     window.addEventListener("storage", onStorage);
     window.addEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
+    window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
     window.addEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
+      window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
       window.removeEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     };
   }, []);
@@ -3475,6 +3586,30 @@ export default function App() {
     }
   }, [showToast]);
 
+  const handleUpdateHostEndpoints = useCallback(
+    async (
+      hostId: string,
+      addAddr?: string | null,
+      removeAddr?: string | null,
+      hostName?: string | null
+    ) => {
+      try {
+        const next = await remoteApi.updateSavedHostEndpoints(
+          hostId,
+          addAddr,
+          removeAddr,
+          hostName
+        );
+        applyBookmarks(next);
+        void handleScanLan();
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+        throw err;
+      }
+    },
+    [applyBookmarks, handleScanLan, showToast, t]
+  );
+
   const startTargetDirect = useCallback(
     (hostId: string, target: RemoteTargetSummary) => {
       showToast(t("hosts.autoStartingToast", { name: target.name }));
@@ -3641,7 +3776,12 @@ export default function App() {
   }, []);
 
   const handleConnect = useCallback(
-    async (addr: string, pin?: string | null, labelOverride?: string) => {
+    async (
+      addr: string,
+      pin?: string | null,
+      labelOverride?: string,
+      dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window"
+    ) => {
       if (!addr.trim()) return;
       if (agentOnlyModeRef.current) {
         showToast(t("errors.agentOnlyModeLocked"));
@@ -3655,9 +3795,9 @@ export default function App() {
         seq: mySeq,
         addr: cleanAddr,
         label: labelOverride?.trim() || cleanAddr,
-        dest: "window",
+        dest,
       });
-      if (isNativeMobilePlatform()) {
+      if (dest === "window" && isNativeMobilePlatform()) {
         selectedHostIdRef.current = null;
         setSelectedHostId(null);
         setSelectedTargetId(null);
@@ -3678,12 +3818,12 @@ export default function App() {
         pendingReconnectRef.current.delete(view.host_id);
         setHasPendingReconnect(pendingReconnectRef.current.size > 0);
         setPendingStageConnect(null);
-        await activateConnectedHost(view, undefined, "window");
+        await activateConnectedHost(view, undefined, dest);
         await refreshSavedBookmarks();
       } catch (err) {
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
-        if (isNativeMobilePlatform()) {
+        if (dest === "window" && isNativeMobilePlatform()) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
         if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
@@ -3693,7 +3833,11 @@ export default function App() {
         if (isPinAuthError(err)) {
           setPinPromptInput("");
           setPinPromptError(null);
-          setPinPrompt({ label: labelOverride?.trim() || cleanAddr, addr: cleanAddr });
+          setPinPrompt({
+            label: labelOverride?.trim() || cleanAddr,
+            addr: cleanAddr,
+            addrDest: dest,
+          });
         } else if (pinPromptRef.current?.livePending) {
           setPinPrompt(null);
           setPinPromptError(null);
@@ -4853,6 +4997,8 @@ export default function App() {
   const activeHostConnected = activeHost?.connected ?? false;
   const activeHostTransport = activeHost?.transport_kind ?? null;
   const activeHostIsRelay = isRelayTransportKind(activeHostTransport);
+  const activeHostIsSelfHostedRelay = activeHostTransport === "self_hosted_relay";
+  const activeHostIsMeteredRelay = isMeteredRelayTransportKind(activeHostTransport);
   const liveTransportKindRef = useRef<string | null>(activeHostTransport);
   useEffect(() => {
     liveTransportKindRef.current = activeHostTransport;
@@ -4965,6 +5111,9 @@ export default function App() {
   const latestQualityWireOptionsRef = useRef<ResolveStreamQualityOptionsWithYuv444>({
     forceNative1To1: forceNative1To1Stream,
     isRelay: activeHostIsRelay,
+    isSelfHostedRelay: activeHostIsSelfHostedRelay,
+    isLan: Boolean(activeHost?.is_lan),
+    dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
     targetWidthPx: activeTargetNativeW,
@@ -4975,6 +5124,9 @@ export default function App() {
   latestQualityWireOptionsRef.current = {
     forceNative1To1: forceNative1To1Stream,
     isRelay: activeHostIsRelay,
+    isSelfHostedRelay: activeHostIsSelfHostedRelay,
+    isLan: Boolean(activeHost?.is_lan),
+    dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
     targetWidthPx: activeTargetNativeW,
@@ -4989,12 +5141,14 @@ export default function App() {
     userStreamFps: number | null;
     targetStreamFps: number;
     preferYuv444: boolean;
+    dataSaver: boolean;
   }>({
     qualityPreset,
     customBitrateMbps,
     userStreamFps,
     targetStreamFps,
     preferYuv444,
+    dataSaver,
   });
   latestQualityConfigRef.current = {
     qualityPreset,
@@ -5002,6 +5156,7 @@ export default function App() {
     userStreamFps,
     targetStreamFps,
     preferYuv444,
+    dataSaver,
   };
   const activeHostIdRef = useRef<string | null>(activeHostId);
   activeHostIdRef.current = activeHostId;
@@ -5248,41 +5403,72 @@ export default function App() {
         window.clearTimeout(stageTransferHideTimerRef.current);
         stageTransferHideTimerRef.current = null;
       }
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        const effRel = remapRelative(item.relativePath, item.fileName);
-        const topSeg = effRel.split("/")[0] || item.fileName;
-        topLevelSet.add(`${baseDir}/${topSeg}`);
-        setStageTransferProgress({
-          active: true,
-          direction: "upload",
-          doneCount: i,
-          totalCount: items.length,
-          transferredBytes,
-          totalBytes,
-          activeFileName: item.fileName,
-          error: null,
-        });
-        if (item.isDir) {
-          await remoteApi.createRemoteDir(host.host_id, target.id, `${baseDir}/${effRel}`);
-          uploadedPaths.push(`${baseDir}/${effRel}`);
-        } else {
-          const subDir = sanitizeSubpathParts(effRel);
-          const destDir = subDir ? `${baseDir}/${subDir}` : baseDir;
-          const leafName = effRel.split("/").pop() || item.fileName;
-          if (leafName !== item.fileName) {
-            // Top-level collision rename: create clean subfolder or stage renamed copy via push
-            const renamedSubDir = `${baseDir}/${topSeg.replace(/\.[^.]+$/, "")}_copy`;
-            await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, renamedSubDir);
-            topLevelSet.delete(`${baseDir}/${topSeg}`);
-            topLevelSet.add(`${renamedSubDir}/${item.fileName}`);
-            uploadedPaths.push(`${renamedSubDir}/${item.fileName}`);
+      try {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          const effRel = remapRelative(item.relativePath, item.fileName);
+          const topSeg = effRel.split("/")[0] || item.fileName;
+          topLevelSet.add(`${baseDir}/${topSeg}`);
+          setStageTransferProgress({
+            active: true,
+            direction: "upload",
+            doneCount: i,
+            totalCount: items.length,
+            transferredBytes,
+            totalBytes,
+            activeFileName: item.fileName,
+            error: null,
+          });
+          if (item.isDir) {
+            activeUploadTransferRef.current = null;
+            await remoteApi.createRemoteDir(host.host_id, target.id, `${baseDir}/${effRel}`);
+            uploadedPaths.push(`${baseDir}/${effRel}`);
           } else {
-            await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, destDir);
-            uploadedPaths.push(`${destDir}/${item.fileName}`);
+            const transferId =
+              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : `up-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
+            activeUploadTransferRef.current = {
+              transferId,
+              direction: "upload",
+              bytesBeforeFile: transferredBytes,
+              fileTotalBytes: Math.max(0, item.sizeBytes),
+              totalBytes,
+              doneCount: i,
+              totalCount: items.length,
+              activeFileName: item.fileName,
+            };
+            const subDir = sanitizeSubpathParts(effRel);
+            const destDir = subDir ? `${baseDir}/${subDir}` : baseDir;
+            const leafName = effRel.split("/").pop() || item.fileName;
+            if (leafName !== item.fileName) {
+              // Top-level collision rename: create clean subfolder or stage renamed copy via push
+              const renamedSubDir = `${baseDir}/${topSeg.replace(/\.[^.]+$/, "")}_copy`;
+              await remoteApi.pushLocalFileToRemote(
+                host.host_id,
+                target.id,
+                item.localPath,
+                renamedSubDir,
+                transferId
+              );
+              topLevelSet.delete(`${baseDir}/${topSeg}`);
+              topLevelSet.add(`${renamedSubDir}/${item.fileName}`);
+              uploadedPaths.push(`${renamedSubDir}/${item.fileName}`);
+            } else {
+              await remoteApi.pushLocalFileToRemote(
+                host.host_id,
+                target.id,
+                item.localPath,
+                destDir,
+                transferId
+              );
+              uploadedPaths.push(`${destDir}/${item.fileName}`);
+            }
+            transferredBytes += Math.max(0, item.sizeBytes);
           }
-          transferredBytes += Math.max(0, item.sizeBytes);
         }
+      } finally {
+        activeUploadTransferRef.current = null;
       }
       setStageTransferProgress({
         active: false,
@@ -5530,22 +5716,48 @@ export default function App() {
         }
         const totalBytes = resolvedFiles.reduce((acc, it) => acc + it.sizeBytes, 0);
         let transferredBytes = 0;
-        for (let i = 0; i < resolvedFiles.length; i += 1) {
-          const item = resolvedFiles[i];
-          setStageTransferProgress({
-            active: true,
-            doneCount: i,
-            totalCount: resolvedFiles.length,
-            transferredBytes,
-            totalBytes,
-            activeFileName: item.fileName,
-            error: null,
-          });
-          await remoteApi.installLocalPackageToRemote(host.host_id, target.id, item.localPath, true);
-          transferredBytes += item.sizeBytes;
+        try {
+          for (let i = 0; i < resolvedFiles.length; i += 1) {
+            const item = resolvedFiles[i];
+            const transferId =
+              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : `apk-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
+            activeUploadTransferRef.current = {
+              transferId,
+              direction: "upload",
+              bytesBeforeFile: transferredBytes,
+              fileTotalBytes: Math.max(0, item.sizeBytes),
+              totalBytes,
+              doneCount: i,
+              totalCount: resolvedFiles.length,
+              activeFileName: item.fileName,
+            };
+            setStageTransferProgress({
+              active: true,
+              direction: "upload",
+              doneCount: i,
+              totalCount: resolvedFiles.length,
+              transferredBytes,
+              totalBytes,
+              activeFileName: item.fileName,
+              error: null,
+            });
+            await remoteApi.installLocalPackageToRemote(
+              host.host_id,
+              target.id,
+              item.localPath,
+              true,
+              transferId
+            );
+            transferredBytes += item.sizeBytes;
+          }
+        } finally {
+          activeUploadTransferRef.current = null;
         }
         setStageTransferProgress({
           active: false,
+          direction: "upload",
           doneCount: resolvedFiles.length,
           totalCount: resolvedFiles.length,
           transferredBytes: totalBytes,
@@ -5556,6 +5768,17 @@ export default function App() {
         scheduleTransferProgressDismiss();
       } catch (err) {
         const msg = localizeRemoteError(err, tFuncRef.current);
+        setStageTransferProgress({
+          active: false,
+          direction: "upload",
+          doneCount: 0,
+          totalCount: prompt.files.length,
+          transferredBytes: 0,
+          totalBytes: 0,
+          activeFileName: "",
+          error: msg,
+        });
+        scheduleTransferProgressDismiss();
         showToast(msg);
       }
     },
@@ -6716,15 +6939,20 @@ export default function App() {
 
             if (nextTarget) {
               const qCfg = latestQualityConfigRef.current;
-              const isRelayReconnect = isRelayTransportKind(reconnectedView.transport_kind);
+              const reconnectTransport = reconnectedView.transport_kind;
+              const isRelayReconnect = isRelayTransportKind(reconnectTransport);
+              const isSelfHostedRelayReconnect = reconnectTransport === "self_hosted_relay";
               const rawFps = Math.max(
                 15,
                 qCfg.targetStreamFps || nextTarget.refresh_rate || 60
               );
-              const reqFps =
-                qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayReconnect)
-                  ? Math.min(rawFps, (reconnectedView.rtt_ms ?? 0) >= 150 ? 30 : 60)
-                  : rawFps;
+              const reqFps = resolveRequestedStreamFps({
+                rawDesiredFps: rawFps,
+                autoFpsActive: qCfg.userStreamFps == null,
+                dataSaver: qCfg.dataSaver,
+                transportKind: reconnectTransport,
+                rttMs: reconnectedView.rtt_ms,
+              });
               const isAndroidOrWin =
                 typeof navigator !== "undefined" &&
                 /(?:Android|Windows)/i.test(navigator.userAgent);
@@ -6753,6 +6981,9 @@ export default function App() {
                     {
                       ...latestQualityWireOptionsRef.current,
                       isRelay: isRelayReconnect,
+                      isSelfHostedRelay: isSelfHostedRelayReconnect,
+                      isLan: Boolean(reconnectedView.is_lan),
+                      dataSaver: qCfg.dataSaver,
                       targetWidthPx: nextTarget.resolution[0] || 0,
                       targetHeightPx: nextTarget.resolution[1] || 0,
                       yuv444: qCfg.preferYuv444,
@@ -6768,7 +6999,8 @@ export default function App() {
                       ? Math.round(qCfg.customBitrateMbps * 1000)
                       : null,
                     qCfg.userStreamFps == null,
-                    qCfg.preferYuv444
+                    qCfg.preferYuv444,
+                    qCfg.dataSaver
                   ).catch(() => {});
                   if (relativeMouseLockedRef.current) {
                     void remoteApi
@@ -9197,18 +9429,21 @@ export default function App() {
           userStreamFps: isDynFps ? null : savedDisplayPrefs.userStreamFps,
           targetStreamFps: resolvedFps,
           preferYuv444: savedDisplayPrefs.preferYuv444,
+          dataSaver: savedDisplayPrefs.dataSaver,
         };
         const savedForce1To1 =
           !isMobileClient() &&
           (savedDisplayPrefs.scaleMode === "actual_1_1" ||
             (savedDisplayPrefs.scaleMode === "custom" &&
               savedDisplayPrefs.customPhysicalScale >= 0.75));
+        const curTransport =
+          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
         latestQualityWireOptionsRef.current = {
           ...latestQualityWireOptionsRef.current,
           forceNative1To1: savedForce1To1,
-          isRelay: isRelayTransportKind(
-            liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
-          ),
+          isRelay: isRelayTransportKind(curTransport),
+          isSelfHostedRelay: curTransport === "self_hosted_relay",
+          dataSaver: savedDisplayPrefs.dataSaver,
           minAutoShortPx: 0,
           yuv444: savedDisplayPrefs.preferYuv444,
         };
@@ -9216,6 +9451,7 @@ export default function App() {
         setTargetStreamFps(isDynFps ? null : savedDisplayPrefs.userStreamFps);
         setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
         setPreferYuv444(savedDisplayPrefs.preferYuv444);
+        setDataSaver(savedDisplayPrefs.dataSaver);
         setLiveYuv444(false);
       }
       setStageStreamHint({ forceNative1To1: false, minAutoShortPx: 0 });
@@ -9814,13 +10050,14 @@ export default function App() {
         qCfg.targetStreamFps || targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
       );
       const autoFpsActive = qCfg.userStreamFps == null;
-      const isRelayPath = isRelayTransportKind(
-        liveTransportKindRef.current ?? hostObj?.transport_kind
-      );
-      const reqFps =
-        autoFpsActive && (isWebControllerRuntime() || isRelayPath)
-          ? Math.min(rawDesiredFps, (hostObj?.rtt_ms ?? 0) >= 150 ? 30 : 60)
-          : rawDesiredFps;
+      const curTransport = liveTransportKindRef.current ?? hostObj?.transport_kind;
+      const reqFps = resolveRequestedStreamFps({
+        rawDesiredFps,
+        autoFpsActive,
+        dataSaver: qCfg.dataSaver,
+        transportKind: curTransport,
+        rttMs: hostObj?.rtt_ms,
+      });
       negotiatedPreferH264 = preferH264;
       negotiatedPreferHevc = preferHevc;
       negotiatedFps = reqFps;
@@ -9849,23 +10086,29 @@ export default function App() {
           }
           const latestQ = latestQualityConfigRef.current;
           const curHostObj = activeHostObjRef.current;
-          const isRelayLatest = isRelayTransportKind(
-            liveTransportKindRef.current ?? curHostObj?.transport_kind
-          );
+          const latestTransport = liveTransportKindRef.current ?? curHostObj?.transport_kind;
+          const isRelayLatest = isRelayTransportKind(latestTransport);
+          const isSelfHostedRelayLatest = latestTransport === "self_hosted_relay";
           const latestAutoFps = latestQ.userStreamFps == null;
           const latestRawFps = Math.max(
             15,
             latestQ.targetStreamFps || targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
           );
-          const latestReqFps =
-            latestAutoFps && (isWebControllerRuntime() || isRelayLatest)
-              ? Math.min(latestRawFps, (curHostObj?.rtt_ms ?? 0) >= 150 ? 30 : 60)
-              : latestRawFps;
+          const latestReqFps = resolveRequestedStreamFps({
+            rawDesiredFps: latestRawFps,
+            autoFpsActive: latestAutoFps,
+            dataSaver: latestQ.dataSaver,
+            transportKind: latestTransport,
+            rttMs: curHostObj?.rtt_ms,
+          });
           const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
             latestQ.qualityPreset,
             {
               ...latestQualityWireOptionsRef.current,
               isRelay: isRelayLatest,
+              isSelfHostedRelay: isSelfHostedRelayLatest,
+              isLan: Boolean(curHostObj?.is_lan),
+              dataSaver: latestQ.dataSaver,
               yuv444: latestQ.preferYuv444,
             }
           );
@@ -9879,7 +10122,8 @@ export default function App() {
               ? Math.round(latestQ.customBitrateMbps * 1000)
               : null,
             latestAutoFps,
-            latestQ.preferYuv444
+            latestQ.preferYuv444,
+            latestQ.dataSaver
           ).catch(() => {});
           if (isHotMonitorSwitch) {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
@@ -9934,45 +10178,75 @@ export default function App() {
     });
 
     let bwWindowStart = performance.now();
+    let bwUiBytes = 0;
     let bwWindowBytes = 0;
+    let bwActiveElapsedMs = 0;
+    let bwPacketCount = 0;
     let lastPktArriveAt = 0;
     let expectedGapMs = 0;
     const enqueueBuffer = (buf: ArrayBuffer) => {
       if (cancelled) return;
       remoteApi.recordSessionTraffic(activeHostId, buf.byteLength);
       const nowPerf = performance.now();
-      bwWindowBytes += buf.byteLength;
-      if (lastPktArriveAt > 0 && buf.byteLength > 20) {
-        const gap = nowPerf - lastPktArriveAt;
-        if (gap >= 2 && gap <= 75) {
-          if (expectedGapMs <= 0) {
-            expectedGapMs = gap;
-          } else {
-            const jitterSample = Math.abs(gap - expectedGapMs);
-            expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
-            liveTelemetryRef.current.jitterEmaMs = Math.round(
-              liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
-            );
-          }
-        } else if (gap > 75) {
-          expectedGapMs = 0;
-          liveTelemetryRef.current.jitterEmaMs = Math.round(
-            liveTelemetryRef.current.jitterEmaMs * 0.8
-          );
-        }
-      }
-      if (buf.byteLength > 20) {
-        lastPktArriveAt = nowPerf;
-      }
       const bwElapsed = nowPerf - bwWindowStart;
       if (bwElapsed >= 1000) {
-        const curKbps = Math.round((bwWindowBytes * 8) / bwElapsed);
-        liveTelemetryRef.current.rxKbps = curKbps;
-        setLiveSpeedKbps((prev) => (Math.abs(prev - curKbps) < 4 && curKbps > 0 ? prev : curKbps));
+        if (bwElapsed >= 2000) {
+          liveTelemetryRef.current.rxKbps = 0;
+          setLiveSpeedKbps((prev) => (prev === 0 ? prev : 0));
+        } else {
+          const ackRxKbps =
+            bwPacketCount >= 3 && bwWindowBytes >= 16_384 && bwActiveElapsedMs >= 120
+              ? Math.round((bwWindowBytes * 8) / bwActiveElapsedMs)
+              : 0;
+          liveTelemetryRef.current.rxKbps = ackRxKbps;
+          const uiKbps = Math.round((bwUiBytes * 8) / bwElapsed);
+          setLiveSpeedKbps((prev) => (Math.abs(prev - uiKbps) < 4 && uiKbps > 0 ? prev : uiKbps));
+        }
         const nextBytes = remoteApi.getSessionTrafficBytes(activeHostId);
         setSessionTrafficBytes((prev) => (prev === nextBytes ? prev : nextBytes));
+        bwUiBytes = 0;
         bwWindowBytes = 0;
+        bwActiveElapsedMs = 0;
+        bwPacketCount = 0;
         bwWindowStart = nowPerf;
+      }
+      bwUiBytes += buf.byteLength;
+      const isVideoPkt = buf.byteLength > 20 && !isRemoteAudioPacket(buf);
+      if (isVideoPkt) {
+        // Post-anchor active-burst goodput:
+        // The first frame arriving after a static-desktop idle pause (`gap > 400ms` or `lastPktArriveAt == 0`)
+        // anchors the burst without adding its unknown pre-arrival bytes or the idle silence gap.
+        // Every subsequent frame in the burst (`gap <= 400ms`, down to 2.5 FPS on slow links) adds exact
+        // bytes and exact unclamped inter-frame elapsed ms — avoiding both static-screen `0 kbps` dilution
+        // and slow-link `80ms`-clamp / Frame-0 IDR fencepost overestimation.
+        if (lastPktArriveAt > 0) {
+          const gap = nowPerf - lastPktArriveAt;
+          if (gap <= 400) {
+            bwWindowBytes += buf.byteLength;
+            bwPacketCount += 1;
+            bwActiveElapsedMs += Math.max(1, gap);
+          }
+          if (gap >= 2 && gap <= 75) {
+            if (expectedGapMs <= 0) {
+              expectedGapMs = gap;
+            } else {
+              const jitterSample = Math.abs(gap - expectedGapMs);
+              expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
+              liveTelemetryRef.current.jitterEmaMs = Math.round(
+                liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
+              );
+            }
+          } else if (gap > 75) {
+            expectedGapMs = 0;
+            liveTelemetryRef.current.jitterEmaMs = Math.round(
+              liveTelemetryRef.current.jitterEmaMs * 0.8
+            );
+          }
+        }
+        lastPktArriveAt = nowPerf;
+        if (bwPacketCount >= 3 && bwWindowBytes >= 16_384 && bwActiveElapsedMs >= 120) {
+          liveTelemetryRef.current.rxKbps = Math.round((bwWindowBytes * 8) / bwActiveElapsedMs);
+        }
       }
       // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) pushed directly over frame_ws (< 1ms latency)
       if (buf.byteLength === 7) {
@@ -10378,17 +10652,16 @@ export default function App() {
                   `mid-session stall auto-recovery streak=${midSessionStallStreak} pkts=${recentPacketsWithoutRender} input=${recentInputWithoutRender}`
                 );
                 const qCfg = latestQualityConfigRef.current;
-                const isRelayPath = isRelayTransportKind(
-                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
-                );
+                const stallTransport =
+                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
                 const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
-                const resubFps =
-                  qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayPath)
-                    ? Math.min(
-                        rawResubFps,
-                        (activeHostObjRef.current?.rtt_ms ?? 0) >= 150 ? 30 : 60
-                      )
-                    : rawResubFps;
+                const resubFps = resolveRequestedStreamFps({
+                  rawDesiredFps: rawResubFps,
+                  autoFpsActive: qCfg.userStreamFps == null,
+                  dataSaver: qCfg.dataSaver,
+                  transportKind: stallTransport,
+                  rttMs: activeHostObjRef.current?.rtt_ms,
+                });
                 subscribedHostInWindowRef.current = activeHostId;
                 activeStreamTargetIdInSessionRef.current = curTid;
                 lastSeqRef.current = 0;
@@ -10404,13 +10677,16 @@ export default function App() {
                   )
                   .then(() => {
                     if (cancelled) return;
+                    const curStallTransport =
+                      liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
                     const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
                       qCfg.qualityPreset,
                       {
                         ...latestQualityWireOptionsRef.current,
-                        isRelay: isRelayTransportKind(
-                          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
-                        ),
+                        isRelay: isRelayTransportKind(curStallTransport),
+                        isSelfHostedRelay: curStallTransport === "self_hosted_relay",
+                        isLan: Boolean(activeHostObjRef.current?.is_lan),
+                        dataSaver: qCfg.dataSaver,
                         yuv444: qCfg.preferYuv444,
                       }
                     );
@@ -10424,7 +10700,8 @@ export default function App() {
                         ? Math.round(qCfg.customBitrateMbps * 1000)
                         : null,
                       qCfg.userStreamFps == null,
-                      qCfg.preferYuv444
+                      qCfg.preferYuv444,
+                      qCfg.dataSaver
                     ).catch(() => {});
                     void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
                   })
@@ -10489,17 +10766,16 @@ export default function App() {
         lastMidSessionResubAt = nowResume;
         lastWakeKeyframeReqAt = nowResume;
         const qCfg = latestQualityConfigRef.current;
-        const isRelayPath = isRelayTransportKind(
-          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
-        );
+        const resumeTransport =
+          liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
         const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
-        const resubFps =
-          qCfg.userStreamFps == null && (isWebControllerRuntime() || isRelayPath)
-            ? Math.min(
-                rawResubFps,
-                (activeHostObjRef.current?.rtt_ms ?? 0) >= 150 ? 30 : 60
-              )
-            : rawResubFps;
+        const resubFps = resolveRequestedStreamFps({
+          rawDesiredFps: rawResubFps,
+          autoFpsActive: qCfg.userStreamFps == null,
+          dataSaver: qCfg.dataSaver,
+          transportKind: resumeTransport,
+          rttMs: activeHostObjRef.current?.rtt_ms,
+        });
         subscribedHostInWindowRef.current = activeHostId;
         activeStreamTargetIdInSessionRef.current = curTid;
         lastSeqRef.current = 0;
@@ -10515,13 +10791,16 @@ export default function App() {
           )
           .then(() => {
             if (cancelled) return;
+            const curResumeTransport =
+              liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
             const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
               qCfg.qualityPreset,
               {
                 ...latestQualityWireOptionsRef.current,
-                isRelay: isRelayTransportKind(
-                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
-                ),
+                isRelay: isRelayTransportKind(curResumeTransport),
+                isSelfHostedRelay: curResumeTransport === "self_hosted_relay",
+                isLan: Boolean(activeHostObjRef.current?.is_lan),
+                dataSaver: qCfg.dataSaver,
                 yuv444: qCfg.preferYuv444,
               }
             );
@@ -10533,7 +10812,8 @@ export default function App() {
               maxHeightPx,
               qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
               qCfg.userStreamFps == null,
-              qCfg.preferYuv444
+              qCfg.preferYuv444,
+              qCfg.dataSaver
             ).catch(() => {});
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           })
@@ -12167,10 +12447,13 @@ export default function App() {
                   activeTargetRefreshRef.current ||
                   60
               );
-              const reqFps =
-                qCfg.userStreamFps == null
-                  ? Math.min(rawFps, (nextView.rtt_ms ?? 0) >= 150 ? 30 : 60)
-                  : rawFps;
+              const reqFps = resolveRequestedStreamFps({
+                rawDesiredFps: rawFps,
+                autoFpsActive: qCfg.userStreamFps == null,
+                dataSaver: qCfg.dataSaver,
+                transportKind: nextView.transport_kind,
+                rttMs: nextView.rtt_ms,
+              });
               const isAndroidOrWin =
                 typeof navigator !== "undefined" &&
                 /(?:Android|Windows)/i.test(navigator.userAgent);
@@ -12538,11 +12821,13 @@ export default function App() {
     activeHostId: string | null;
     activeTargetId: string | null;
     activeHostConnected: boolean;
+    activeHostTransport: TransportPathKind | null;
     activeHostIsRelay: boolean;
     qualityPreset: StreamQualityPreset;
     customBitrateMbps: number | null;
     targetStreamFps: number | null;
     userStreamFps: number | null;
+    dataSaver: boolean;
     forceNative1To1Stream: boolean;
     viewerShort: number;
     viewerLong: number;
@@ -12554,11 +12839,13 @@ export default function App() {
       activeHostId,
       activeTargetId,
       activeHostConnected,
+      activeHostTransport,
       activeHostIsRelay,
       qualityPreset,
       customBitrateMbps,
       targetStreamFps,
       userStreamFps,
+      dataSaver,
       forceNative1To1Stream,
       viewerShort: viewerPhysScreen.shortPx,
       viewerLong: viewerPhysScreen.longPx,
@@ -12570,9 +12857,23 @@ export default function App() {
       !streamShouldRun ||
       !activeHostId ||
       !activeTargetId ||
-      !activeHostConnected ||
-      qualityPreset !== "auto" ||
-      customBitrateMbps != null
+      !activeHostConnected
+    ) {
+      return;
+    }
+    const sameConnectedHost =
+      prevTrigger != null &&
+      prevTrigger.activeHostId === nextTrigger.activeHostId &&
+      prevTrigger.activeHostConnected;
+    const transportChanged =
+      sameConnectedHost && prevTrigger.activeHostTransport !== nextTrigger.activeHostTransport;
+    const dataSaverChanged =
+      sameConnectedHost && prevTrigger.dataSaver !== nextTrigger.dataSaver;
+    const autoQualityActive = qualityPreset === "auto" && customBitrateMbps == null;
+    if (
+      !autoQualityActive &&
+      !(transportChanged && userStreamFps == null) &&
+      !dataSaverChanged
     ) {
       return;
     }
@@ -12582,11 +12883,13 @@ export default function App() {
       prevTrigger.activeHostId === nextTrigger.activeHostId &&
       prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
       prevTrigger.activeHostConnected === nextTrigger.activeHostConnected &&
+      prevTrigger.activeHostTransport === nextTrigger.activeHostTransport &&
       prevTrigger.activeHostIsRelay === nextTrigger.activeHostIsRelay &&
       prevTrigger.qualityPreset === nextTrigger.qualityPreset &&
       prevTrigger.customBitrateMbps === nextTrigger.customBitrateMbps &&
       prevTrigger.targetStreamFps === nextTrigger.targetStreamFps &&
       prevTrigger.userStreamFps === nextTrigger.userStreamFps &&
+      prevTrigger.dataSaver === nextTrigger.dataSaver &&
       prevTrigger.forceNative1To1Stream === nextTrigger.forceNative1To1Stream &&
       prevTrigger.viewerShort === nextTrigger.viewerShort &&
       prevTrigger.viewerLong === nextTrigger.viewerLong &&
@@ -12596,14 +12899,20 @@ export default function App() {
     }
     const rawFps = Math.max(15, targetStreamFps || 60);
     const isDynamicFps = userStreamFps == null;
-    const reqFps =
-      isDynamicFps && (isWebControllerRuntime() || activeHostIsRelay)
-        ? Math.min(rawFps, 60)
-        : rawFps;
+    const reqFps = resolveRequestedStreamFps({
+      rawDesiredFps: rawFps,
+      autoFpsActive: isDynamicFps,
+      dataSaver,
+      transportKind: activeHostTransport,
+      rttMs: activeHostObjRef.current?.rtt_ms,
+    });
     const currentYuv444 = latestQualityConfigRef.current.preferYuv444;
-    const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444("auto", {
+    const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(qualityPreset, {
       forceNative1To1: forceNative1To1Stream,
       isRelay: activeHostIsRelay,
+      isSelfHostedRelay: activeHostIsSelfHostedRelay,
+      isLan: Boolean(activeHostObjRef.current?.is_lan),
+      dataSaver,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
       viewerPhysicalLongPx: viewerPhysScreen.longPx,
       targetWidthPx: latestQualityWireOptionsRef.current.targetWidthPx,
@@ -12617,12 +12926,13 @@ export default function App() {
       wirePreset,
       reqFps,
       maxHeightPx,
-      null,
+      customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
       isDynamicFps,
-      currentYuv444
+      currentYuv444,
+      dataSaver
     )
       .then(() => {
-        if (forceNative1To1Stream && !activeHostIsRelay) {
+        if (forceNative1To1Stream && !activeHostIsMeteredRelay && !dataSaver) {
           void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
         }
       })
@@ -12632,11 +12942,15 @@ export default function App() {
     activeHostId,
     activeTargetId,
     activeHostConnected,
+    activeHostTransport,
     activeHostIsRelay,
+    activeHostIsSelfHostedRelay,
+    activeHostIsMeteredRelay,
     qualityPreset,
     customBitrateMbps,
     targetStreamFps,
     userStreamFps,
+    dataSaver,
     forceNative1To1Stream,
     viewerPhysScreen.shortPx,
     viewerPhysScreen.longPx,
@@ -13069,19 +13383,24 @@ export default function App() {
       preset: StreamQualityPreset,
       customMbps: number | null,
       nextFps?: number | null,
-      nextYuv444?: boolean
+      nextYuv444?: boolean,
+      nextDataSaver?: boolean
     ) => {
       const nextUserFps = nextFps === undefined ? userStreamFps : nextFps;
       const isDynamicFps = nextUserFps == null || nextUserFps <= 0;
       const autoCeilingFps = Math.min(144, Math.max(60, activeTargetRefresh));
-      const isRelayPath = isRelayTransportKind(
-        liveTransportKindRef.current ?? activeHost?.transport_kind
-      );
+      const curTransport = liveTransportKindRef.current ?? activeHost?.transport_kind;
+      const isRelayPath = isRelayTransportKind(curTransport);
+      const isSelfHostedRelayPath = curTransport === "self_hosted_relay";
+      const resolvedDataSaver = nextDataSaver !== undefined ? nextDataSaver : dataSaver;
       const rawFpsVal = isDynamicFps ? autoCeilingFps : nextUserFps;
-      const fpsVal =
-        isDynamicFps && (isWebControllerRuntime() || isRelayPath)
-          ? Math.min(rawFpsVal, 60)
-          : rawFpsVal;
+      const fpsVal = resolveRequestedStreamFps({
+        rawDesiredFps: rawFpsVal,
+        autoFpsActive: isDynamicFps,
+        dataSaver: resolvedDataSaver,
+        transportKind: curTransport,
+        rttMs: activeHost?.rtt_ms,
+      });
       const resolvedUserFps = nextFps === undefined ? userStreamFps : isDynamicFps ? null : nextFps;
       const resolvedYuv444 = nextYuv444 !== undefined ? nextYuv444 : preferYuv444;
       latestQualityConfigRef.current = {
@@ -13090,9 +13409,13 @@ export default function App() {
         userStreamFps: resolvedUserFps,
         targetStreamFps: rawFpsVal,
         preferYuv444: resolvedYuv444,
+        dataSaver: resolvedDataSaver,
       };
       latestQualityWireOptionsRef.current = {
         ...latestQualityWireOptionsRef.current,
+        isRelay: isRelayPath,
+        isSelfHostedRelay: isSelfHostedRelayPath,
+        dataSaver: resolvedDataSaver,
         yuv444: resolvedYuv444,
       };
       setQualityPreset(preset);
@@ -13106,16 +13429,26 @@ export default function App() {
           setLiveYuv444(false);
         }
       }
+      if (nextDataSaver !== undefined) {
+        setDataSaver(resolvedDataSaver);
+        if (resolvedDataSaver) {
+          setLiveYuv444(false);
+        }
+      }
       saveStageDisplayPreferences(activeHost?.host_id ?? activeHostIdRef.current, {
         qualityPreset: preset,
         customBitrateMbps: customMbps,
         userStreamFps: resolvedUserFps,
         preferYuv444: resolvedYuv444,
+        dataSaver: resolvedDataSaver,
       });
       if (!activeHost || !activeTarget) return;
       const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(preset, {
         ...latestQualityWireOptionsRef.current,
         isRelay: isRelayPath,
+        isSelfHostedRelay: isSelfHostedRelayPath,
+        isLan: Boolean(activeHost.is_lan),
+        dataSaver: resolvedDataSaver,
         yuv444: resolvedYuv444,
       });
       void setRemoteStreamQualityWithYuv444(
@@ -13126,21 +13459,41 @@ export default function App() {
         maxHeightPx,
         customMbps != null ? Math.round(customMbps * 1000) : null,
         isDynamicFps,
-        resolvedYuv444
+        resolvedYuv444,
+        resolvedDataSaver
       )
         .then(() => {
-          if (nextYuv444 !== undefined) {
+          if (nextYuv444 !== undefined || nextDataSaver !== undefined) {
             void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
           }
         })
         .catch((err) => showToast(localizeRemoteError(err, t)));
     },
-    [activeHost, activeTarget, activeTargetRefresh, userStreamFps, preferYuv444, showToast, t]
+    [
+      activeHost,
+      activeTarget,
+      activeTargetRefresh,
+      userStreamFps,
+      preferYuv444,
+      dataSaver,
+      showToast,
+      t,
+    ]
   );
 
   const handleTogglePreferYuv444 = useCallback(() => {
     handleApplyStreamQuality(qualityPreset, customBitrateMbps, undefined, !preferYuv444);
   }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, preferYuv444]);
+
+  const handleToggleDataSaver = useCallback(() => {
+    handleApplyStreamQuality(
+      qualityPreset,
+      customBitrateMbps,
+      undefined,
+      undefined,
+      !dataSaver
+    );
+  }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, dataSaver]);
 
   const handleChangeDesktopCursorMode = useCallback(
     (mode: "smart" | "controller" | "locked") => {
@@ -14320,6 +14673,10 @@ export default function App() {
   useEffect(() => {
     if (!portMappingModalOpen) return;
     void refreshPortMappingState();
+  }, [portMappingModalOpen, hosts, refreshPortMappingState]);
+
+  useEffect(() => {
+    if (!portMappingModalOpen) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       void refreshPortMappingState();
@@ -14480,8 +14837,32 @@ export default function App() {
     [applyCloudNodeSources, disconnectHostCleanly, showToast, t]
   );
 
+  const handleConnectTunnelOnly = useCallback(
+    (deviceId: string) => {
+      if (!deviceId.trim()) return;
+      if (isWebControllerRuntime() || agentOnlyModeRef.current || connecting) return;
+      if (hosts.some((h) => h.host_id === deviceId && h.connected)) return;
+      const node = cloudNodes.find((n) => n.device_id === deviceId);
+      if (node) {
+        if (!node.online || node.krp_port <= 0) return;
+        handleConnectCloudMesh(node, node.targets[0]?.id, "none", false);
+        return;
+      }
+      const bm = bookmarks.find((b) => b.host_id === deviceId);
+      if (bm) {
+        void handleConnect(bm.addr, bm.security_pin || null, bm.host_name, "none");
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bookmarks, cloudNodes, connecting, hosts]
+  );
+
   const handleOpenPortMapping = useCallback(
-    (deviceId?: string, prefill?: PortMappingPrefillRequest) => {
+    (
+      deviceId?: string,
+      prefill?: PortMappingPrefillRequest,
+      options?: { autoConnectIfOnline?: boolean }
+    ) => {
       const cleanId =
         (deviceId ?? "").trim() ||
         selectedHostId ||
@@ -14492,24 +14873,34 @@ export default function App() {
       setPortMappingPrefill(prefill ?? null);
       setPortMappingModalOpen(true);
       void refreshPortMappingState();
-    },
-    [hosts, portMappingDevices, refreshPortMappingState, selectedHostId]
-  );
-
-  const handleConnectTunnelOnly = useCallback(
-    (deviceId: string) => {
-      const node = cloudNodes.find((n) => n.device_id === deviceId);
-      if (node) {
-        handleConnectCloudMesh(node, node.targets[0]?.id, "none", false);
-        return;
+      const cloudNode = cloudNodes.find((n) => n.device_id === cleanId) ?? null;
+      const alreadyConnected = hosts.some((h) => h.host_id === cleanId && h.connected);
+      const hasBookmark = bookmarks.some((b) => b.host_id === cleanId);
+      if (
+        shouldAutoConnectForPortMapping({
+          deviceId: cleanId,
+          autoConnectIfOnline: options?.autoConnectIfOnline,
+          isWebRuntime: isWebControllerRuntime(),
+          agentOnlyMode: Boolean(agentOnlyModeRef.current),
+          connecting,
+          alreadyConnected,
+          cloudNode,
+          hasBookmark,
+        })
+      ) {
+        handleConnectTunnelOnly(cleanId);
       }
-      const bm = bookmarks.find((b) => b.host_id === deviceId);
-      if (bm) {
-        void handleConnect(bm.addr, bm.security_pin || null, bm.host_name);
-      }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [bookmarks, cloudNodes]
+    [
+      bookmarks,
+      cloudNodes,
+      connecting,
+      handleConnectTunnelOnly,
+      hosts,
+      portMappingDevices,
+      refreshPortMappingState,
+      selectedHostId,
+    ]
   );
 
   const handleSelectConnectedTarget = (
@@ -15034,6 +15425,7 @@ export default function App() {
     let unlistenDrop: (() => void) | undefined;
     let unlistenClip: (() => void) | undefined;
     let unlistenDragDlProgress: (() => void) | undefined;
+    let unlistenFileTransferProgress: (() => void) | undefined;
 
     const mapNativeDropCoordsToRemoteNorm = (
       physX?: number,
@@ -15133,6 +15525,8 @@ export default function App() {
     });
 
     void listen<{
+      host_id?: string;
+      hostId?: string;
       active?: boolean;
       done_count?: number;
       total_count?: number;
@@ -15142,13 +15536,27 @@ export default function App() {
     }>("remote-drag-download-progress", (ev) => {
       const p = ev.payload;
       if (!p) return;
+      const evHostId = p.host_id ?? p.hostId;
+      if (evHostId && activeHostIdRef.current && evHostId !== activeHostIdRef.current) {
+        return;
+      }
       if (!p.active) {
-        setStageTransferProgress(null);
+        setStageTransferProgress((prev) => {
+          if (!prev) return null;
+          if (prev.error || (prev.stagedLocalPaths && prev.stagedLocalPaths.length > 0)) {
+            return prev;
+          }
+          if (prev.direction === "download" && prev.active) {
+            return null;
+          }
+          return prev;
+        });
         return;
       }
       setStageTransferProgress((prev) => ({
         active: true,
         direction: "download",
+        phase: "transferring",
         doneCount: Number(p.done_count ?? 0) || 0,
         totalCount: Math.max(1, Number(p.total_count ?? 1) || 1),
         transferredBytes: Number(p.transferred_bytes ?? 0) || 0,
@@ -15159,6 +15567,55 @@ export default function App() {
       }));
     }).then((fn) => {
       unlistenDragDlProgress = fn;
+    });
+
+    void listen<{
+      transfer_id?: string;
+      transferId?: string;
+      phase?: string;
+      transferred_bytes?: number;
+      transferredBytes?: number;
+      total_bytes?: number;
+      totalBytes?: number;
+    }>("remote-file-transfer-progress", (ev) => {
+      const p = ev.payload;
+      const tracker = activeUploadTransferRef.current;
+      if (!p || !tracker) return;
+      const evTransferId = p.transfer_id ?? p.transferId;
+      if (!evTransferId || evTransferId !== tracker.transferId) return;
+      const fileTransferred = Math.max(
+        0,
+        Number(p.transferred_bytes ?? p.transferredBytes ?? 0) || 0
+      );
+      const fileTotal = Math.max(
+        tracker.fileTotalBytes,
+        Number(p.total_bytes ?? p.totalBytes ?? 0) || 0
+      );
+      const effectiveTotalBytes = Math.max(
+        tracker.totalBytes,
+        tracker.bytesBeforeFile + fileTotal
+      );
+      const overallTransferred = Math.min(
+        effectiveTotalBytes > 0
+          ? effectiveTotalBytes
+          : tracker.bytesBeforeFile + fileTransferred,
+        tracker.bytesBeforeFile + fileTransferred
+      );
+      const phase =
+        p.phase === "preparing" || p.phase === "transferring" ? p.phase : undefined;
+      setStageTransferProgress((prev) => ({
+        active: true,
+        direction: tracker.direction,
+        ...(phase ? { phase } : prev?.phase ? { phase: prev.phase } : {}),
+        doneCount: tracker.doneCount,
+        totalCount: tracker.totalCount,
+        transferredBytes: overallTransferred,
+        totalBytes: effectiveTotalBytes,
+        activeFileName: tracker.activeFileName,
+        error: null,
+      }));
+    }).then((fn) => {
+      unlistenFileTransferProgress = fn;
     });
 
     void listen<{
@@ -15340,6 +15797,7 @@ export default function App() {
       unlistenDrop?.();
       unlistenClip?.();
       unlistenDragDlProgress?.();
+      unlistenFileTransferProgress?.();
     };
   }, [activeHost?.connected, activeSection, computeLocalClipFingerprint, enqueueLocalClipboardTextWrite, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
 
@@ -15690,6 +16148,8 @@ export default function App() {
       preferYuv444={preferYuv444}
       liveYuv444={liveYuv444}
       onTogglePreferYuv444={handleTogglePreferYuv444}
+      dataSaver={dataSaver}
+      onToggleDataSaver={handleToggleDataSaver}
       sessionTrafficBytes={sessionTrafficBytes}
       liveRttMs={liveRttMs || activeHost?.rtt_ms || 0}
       udpFastActive={udpFastActive}
@@ -16645,7 +17105,12 @@ export default function App() {
       onUpdateHostPreferences={(opts) => {
         void remoteApi
           .setAgentHostPreferences(opts)
-          .then(setAgentHostStatus)
+          .then((st) => {
+            setAgentHostStatus(st);
+            if (opts.lanOnlyMode !== undefined || opts.lanAllowOverlayMesh !== undefined) {
+              void handleScanLan();
+            }
+          })
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onUpdatePortMappingOptions={(opts) => {
@@ -16706,7 +17171,12 @@ export default function App() {
       onUpdateSecurityOptions={(opts) => {
         void remoteApi
           .setAgentSecurityOptions(opts)
-          .then(setAgentHostStatus)
+          .then((st) => {
+            setAgentHostStatus(st);
+            if (opts.lanOnlyMode !== undefined || opts.lanAllowOverlayMesh !== undefined) {
+              void handleScanLan();
+            }
+          })
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onSetAgentOnlyMode={handleSetAgentOnlyMode}
@@ -17768,7 +18238,7 @@ export default function App() {
           if (target.retryWithPin) {
             target.retryWithPin(pin);
           } else if (target.addr) {
-            void handleConnect(target.addr, pin, target.label);
+            void handleConnect(target.addr, pin, target.label, target.addrDest ?? "window");
           } else if (target.meshNode) {
             const n = target.meshNode;
             const dest = target.meshDest ?? "window";
@@ -17913,82 +18383,101 @@ export default function App() {
         t={t}
       />
 
-      {!isMobileUi && mcpControlStates.length > 0 && (
-        <div
-          style={{
-            position: "fixed",
-            top: 12,
-            left: "50%",
-            transform: "translateX(-50%)",
-            zIndex: 75,
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            maxWidth: "min(620px, calc(100vw - 32px))",
-          }}
-        >
-          {mcpControlStates.map((st) => {
-            const matchedHost = hosts.find((h) => h.host_id === st.host_id);
-            const hostLabel =
-              st.host_id === "__global__"
+      {!isMobileUi && mcpControlStates.length > 0 && (() => {
+        const hasGlobalPaused = mcpControlStates.some(
+          (st) => st.host_id === "__global__" && st.paused
+        );
+        const visibleMcpStates = mcpControlStates.filter(
+          (st) =>
+            !(
+              hasGlobalPaused &&
+              st.host_id !== "__global__" &&
+              st.paused &&
+              st.mode === "view"
+            )
+        );
+        if (visibleMcpStates.length === 0) return null;
+        return (
+          <div
+            style={{
+              position: "fixed",
+              top: 12,
+              left: "50%",
+              transform: "translateX(-50%)",
+              zIndex: 75,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              maxWidth: "min(620px, calc(100vw - 32px))",
+            }}
+          >
+            {visibleMcpStates.map((st) => {
+              const matchedHost = hosts.find((h) => h.host_id === st.host_id);
+              const isGlobal = st.host_id === "__global__";
+              const hostLabel = isGlobal
                 ? t("mcpHost.humanPauseTitle")
                 : matchedHost?.host_name || st.host_id;
-            return (
-              <div
-                key={st.host_id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  padding: "7px 12px",
-                  borderRadius: 999,
-                  background: st.paused
-                    ? "rgba(180, 83, 9, 0.94)"
-                    : "rgba(185, 28, 28, 0.94)",
-                  border: "1px solid rgba(255, 255, 255, 0.24)",
-                  color: "#ffffff",
-                  boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {t(st.paused ? "mcpHost.aiBannerPaused" : "mcpHost.aiBannerOperating", {
-                    host: hostLabel,
-                  })}
-                </span>
-                <Button variant="ghost" size="sm"
-                  type="button"
+              const bannerText =
+                isGlobal && st.paused
+                  ? t("mcpHost.aiBannerGlobalPaused")
+                  : t(st.paused ? "mcpHost.aiBannerPaused" : "mcpHost.aiBannerOperating", {
+                      host: hostLabel,
+                    });
+              return (
+                <div
+                  key={st.host_id}
                   style={{
-                    border: "1px solid rgba(255,255,255,0.45)",
-                    background: "rgba(15, 23, 42, 0.45)",
-                    color: "#ffffff",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "7px 12px",
                     borderRadius: 999,
-                    padding: "3px 10px",
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                  }}
-                  onClick={() => {
-                    void remoteApi
-                      .setMcpHumanPause(st.host_id, !st.paused)
-                      .then(() => {
-                        window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
-                        return remoteApi.getMcpControlStates();
-                      })
-                      .then(setMcpControlStates)
-                      .catch(() => {});
+                    background: st.paused
+                      ? "rgba(180, 83, 9, 0.94)"
+                      : "rgba(185, 28, 28, 0.94)",
+                    border: "1px solid rgba(255, 255, 255, 0.24)",
+                    color: "#ffffff",
+                    boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
+                    fontSize: 12,
+                    fontWeight: 600,
                   }}
                 >
-                  {t(st.paused ? "mcpHost.aiResumeBtn" : "mcpHost.aiPauseBtn")}
-                </Button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {bannerText}
+                  </span>
+                  <Button variant="ghost" size="sm"
+                    type="button"
+                    style={{
+                      border: "1px solid rgba(255,255,255,0.45)",
+                      background: "rgba(15, 23, 42, 0.45)",
+                      color: "#ffffff",
+                      borderRadius: 999,
+                      padding: "3px 10px",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                    onClick={() => {
+                      void remoteApi
+                        .setMcpHumanPause(st.host_id, !st.paused)
+                        .then(() => {
+                          window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
+                          return remoteApi.getMcpControlStates();
+                        })
+                        .then(setMcpControlStates)
+                        .catch(() => {});
+                    }}
+                  >
+                    {t(st.paused ? "mcpHost.aiResumeBtn" : "mcpHost.aiPauseBtn")}
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       <WirelessSecondDisplayModal
         open={wirelessSecondDisplayOpen}
@@ -18988,9 +19477,15 @@ export default function App() {
           onUpdateHostPreferences={(opts) => {
             void remoteApi
               .setAgentHostPreferences(opts)
-              .then(setAgentHostStatus)
+              .then((st) => {
+                setAgentHostStatus(st);
+                if (opts.lanOnlyMode !== undefined || opts.lanAllowOverlayMesh !== undefined) {
+                  void handleScanLan();
+                }
+              })
               .catch((e) => showToast(localizeRemoteError(e, t)));
           }}
+          onUpdateHostEndpoints={handleUpdateHostEndpoints}
           onShowToast={showToast}
           pendingConnect={pendingStageConnect}
           onCancelPendingConnect={cancelPendingConnect}
@@ -19012,7 +19507,7 @@ export default function App() {
           onOpenWirelessSecondDisplay={(preferredHostId) =>
             handleOpenWirelessSecondDisplay(preferredHostId)
           }
-          onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
+          onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
           portMappingActiveCountByDevice={portMappingActiveCountByDevice}
           portMappingTotalActiveCount={portMappingTotalActiveCount}
           onWakeSuccess={handleWolWakeSuccess}
@@ -19287,12 +19782,13 @@ export default function App() {
                 })
                 .catch((e) => showToast(localizeRemoteError(e, t)));
             }}
+            onUpdateHostEndpoints={handleUpdateHostEndpoints}
             onShowToast={showToast}
             hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
             onOpenWirelessSecondDisplay={(preferredHostId) =>
               handleOpenWirelessSecondDisplay(preferredHostId)
             }
-            onOpenPortMapping={(devId) => handleOpenPortMapping(devId)}
+            onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
             portMappingActiveCountByDevice={portMappingActiveCountByDevice}
             portMappingTotalActiveCount={portMappingTotalActiveCount}
             onWakeSuccess={handleWolWakeSuccess}

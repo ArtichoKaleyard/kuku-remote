@@ -1206,12 +1206,21 @@ fn duplicate_interactive_session_system_token(
         }
 
         let ui_access: u32 = 1;
-        let _ = SetTokenInformation(
+        if let Err(err) = SetTokenInformation(
             primary_tok,
             TokenUIAccess,
             (&ui_access as *const u32) as *const std::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        ) {
+            let last_err = GetLastError();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "win.service",
+                &format!(
+                    "SetTokenInformation(TokenUIAccess=1) failed for session {console_sid}: {err} (last_err={last_err})"
+                ),
+            );
+        }
         enable_token_privileges(primary_tok);
         Some(primary_tok)
     }

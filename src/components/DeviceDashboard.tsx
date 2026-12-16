@@ -29,6 +29,8 @@ import type {
   RemoteNodeKind,
   RemoteTargetSummary,
   SavedHostBookmark,
+  SavedHostEndpoint,
+  SavedHostEndpointScope,
   TransportPathKind,
 } from "../types/remote";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
@@ -38,7 +40,14 @@ import {
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
-import { isHostOnLan, resolveHostTransportSummary } from "../utils/lanTransport";
+import {
+  inferEndpointScope,
+  isHostOnLan,
+  isLanEndpointAddr,
+  isOverlayMeshAddr,
+  normalizeManualEndpointInput,
+  resolveHostTransportSummary,
+} from "../utils/lanTransport";
 import {
   isTerminalOnlyConnected,
   shouldShowDesktopThumbnail,
@@ -136,12 +145,21 @@ interface DeviceDashboardProps {
   onDisconnectAllHosts?: () => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
+  onUpdateHostEndpoints?: (
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ) => Promise<void> | void;
   onShowToast?: (msg: string) => void;
   deviceMetaMap?: DeviceUserMetaMap;
   onSetDeviceRemark?: (deviceId: string, remark: string) => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
-  onOpenPortMapping?: (deviceId?: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
   onWakeSuccess?: (nodeId: string) => void;
@@ -246,12 +264,22 @@ function isDesktopPeerPlatform(osPlatform: string): boolean {
   );
 }
 
+function endpointScopeLabel(
+  t: (key: string) => string,
+  scope: SavedHostEndpointScope
+): string {
+  if (scope === "local_lan") return t("hosts.endpointScopeLan");
+  if (scope === "overlay_mesh") return t("hosts.endpointScopeOverlay");
+  return t("hosts.endpointScopeCustom");
+}
+
 function transportBadgeText(
   t: (k: string) => string,
   kind: TransportPathKind,
   rttMs: number,
   onlyRtt = false,
-  isLan = false
+  isLan = false,
+  isOverlay = false
 ): string {
   const ms = Math.max(1, rttMs);
   if (onlyRtt) {
@@ -264,6 +292,8 @@ function transportBadgeText(
       ? t("hosts.pathOfficialRelay")
       : isLan
       ? t("hosts.pathLanDirect")
+      : isOverlay
+      ? t("hosts.badgeOverlayShort")
       : t("hosts.pathDirectP2p");
   return `${lbl} · ${ms}ms`;
 }
@@ -310,6 +340,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onDisconnectAllHosts,
     onRemoveCloudDevice,
     onRemoveBookmark,
+    onUpdateHostEndpoints,
     onShowToast,
     deviceMetaMap,
     onSetDeviceRemark,
@@ -333,6 +364,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [mobileDetail, setMobileDetail] = useState<MobileDeviceSheetTarget | null>(null);
   const [sheetDeleteConfirm, setSheetDeleteConfirm] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
+  const [endpointDraft, setEndpointDraft] = useState("");
+  const [endpointBusy, setEndpointBusy] = useState(false);
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -446,6 +479,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         ? target.peer.beacon.host_id
         : target.bookmark.host_id;
     setAliasDraft(deviceMetaMap?.[devKey]?.remark ?? deviceAliases[devKey] ?? "");
+    setEndpointDraft("");
+    setEndpointBusy(false);
     setSheetDeleteConfirm(promptDelete);
     setMobileDetail(target);
   };
@@ -500,7 +535,46 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const cloudNodeIds = new Set(
     cloudNodes.map((n) => n.device_id)
   );
-  const discoveredById = new Map(discovered.map((p) => [p.beacon.host_id, p]));
+  const discoveredById = new Map<string, DiscoveredPeer>();
+  for (const peer of discovered) {
+    const hid = peer.beacon.host_id?.trim();
+    if (!hid) continue;
+    const existing = discoveredById.get(hid);
+    if (!existing || (existing.beacon.krp_port <= 0 && peer.beacon.krp_port > 0)) {
+      discoveredById.set(hid, peer);
+    }
+  }
+  const dedupedBookmarks = dedupeBookmarks(bookmarks);
+  const bookmarksById = new Map(dedupedBookmarks.map((b) => [b.host_id, b]));
+
+  const promoteCloudNodeWithDiscovered = (n: MeshNodeSummary): MeshNodeSummary => {
+    const lanPeer = discoveredById.get(n.device_id);
+    const lanPeerAddr = lanPeer?.addr.trim() ?? "";
+    const lanReachable = Boolean(!n.online && lanPeer && lanPeer.beacon.krp_port > 0);
+    if (lanReachable && lanPeer) {
+      return {
+        ...n,
+        online: true,
+        krp_port: n.krp_port > 0 ? n.krp_port : lanPeer.beacon.krp_port,
+        lan_addrs: lanPeerAddr
+          ? [lanPeerAddr, ...n.lan_addrs.filter((a) => a !== lanPeerAddr)]
+          : n.lan_addrs,
+      };
+    }
+    return n;
+  };
+
+  const isOverlayReachableForCloudNode = (node: MeshNodeSummary): boolean => {
+    if (!node.online) return false;
+    const peer = discoveredById.get(node.device_id);
+    if (peer) {
+      return isOverlayMeshAddr(peer.addr);
+    }
+    return (
+      node.lan_addrs.some(isOverlayMeshAddr) &&
+      !node.lan_addrs.some(isLanEndpointAddr)
+    );
+  };
 
   // Merge connected hosts + unconnected Cloud Mesh nodes cleanly without duplicates
   type HostBucket = "vm" | "desktop" | "phone";
@@ -652,11 +726,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         (n) =>
           !connectedIds.has(n.device_id) &&
           (!selfDeviceId || n.device_id !== selfDeviceId) &&
-          n.device_id !== account?.device_id &&
-          (n.krp_port > 0 ||
-            isDesktopHostNode(n.targets, n.node_kind) ||
-            isDesktopPeerPlatform(n.os_platform) ||
-            isNodeWolConfigured(n))
+          n.device_id !== account?.device_id
+      )
+      .map(promoteCloudNodeWithDiscovered)
+      .filter(
+        (n) =>
+          n.krp_port > 0 ||
+          isDesktopHostNode(n.targets, n.node_kind) ||
+          isDesktopPeerPlatform(n.os_platform) ||
+          isNodeWolConfigured(n)
       )
       .map((node) => ({
         kind: "cloud" as const,
@@ -677,7 +755,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       !cloudNodeIds.has(p.beacon.host_id) &&
       !hiddenKeySet.has(p.beacon.host_id)
   );
-  const unconnectedBookmarks = dedupeBookmarks(bookmarks)
+  const unconnectedBookmarks = dedupedBookmarks
     .filter(
       (bm) =>
         (!selfDeviceId || bm.host_id !== selfDeviceId) &&
@@ -685,6 +763,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         !cloudNodeIds.has(bm.host_id)
     )
     .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  const unconnectedDiscoveredIds = new Set(unconnectedDiscovered.map((p) => p.beacon.host_id));
+  const onlineBookmarkCount = unconnectedBookmarks.filter((bm) => {
+    if (unconnectedDiscoveredIds.has(bm.host_id)) return false;
+    const p = discoveredById.get(bm.host_id);
+    return Boolean(p && p.beacon.krp_port > 0);
+  }).length;
 
   const totalVms = vmHostEntries.reduce(
     (acc, e) => acc + (e.kind === "connected" ? e.host.targets.length : e.node.targets.length),
@@ -709,7 +793,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     }, 0) +
     desktopHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
     phoneHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
-    unconnectedDiscovered.length;
+    unconnectedDiscovered.length +
+    onlineBookmarkCount;
 
   const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
 
@@ -762,6 +847,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     effectiveFilter === "all" || effectiveFilter === "history" || isCustomGroupFilter;
 
   const connectSavedBookmark = (bm: SavedHostBookmark, displayBmName: string) => {
+    const lanPeer = discoveredById.get(bm.host_id);
+    const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+    if (lanPeerAddr) {
+      onConnectAddr(
+        displayBmName,
+        lanPeerAddr,
+        lanPeer?.beacon.requires_pin ?? false,
+        bm.security_pin
+      );
+      return;
+    }
     const peerCode = extractBookmarkPeerCode(bm);
     if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
       if (onConnectPeerId) {
@@ -1225,7 +1321,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       entry.host.transport_kind,
                       entry.host.rtt_ms,
                       isMobile,
-                      isHostOnLan(entry.host)
+                      isHostOnLan(entry.host),
+                      entry.host.direct_network === "overlay" || isOverlayMeshAddr(entry.host.addr)
                     )
                   : entry.node.online
                   ? t("hosts.targetsCount", { count: entry.node.targets.length })
@@ -1258,7 +1355,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                       {discoveredById.has(groupId) && (
-                        <span className="kr-status-pill online">{t("hosts.lanReadyBadge")}</span>
+                        isOverlayMeshAddr(discoveredById.get(groupId)?.addr) ? (
+                          <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
+                        ) : (
+                          <span className="kr-status-pill online">{t("hosts.lanReadyBadge")}</span>
+                        )
                       )}
                       <span className={`kr-status-pill ${onlineCount > 0 ? "online" : "offline"}`}>
                         {t("mobile.hostGroupOnline", { online: onlineCount, total: targets.length })}
@@ -1611,7 +1712,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   type="button"
                                   className="kr-btn"
                                   style={{ gap: 5 }}
-                                  onClick={() => onOpenPortMapping(entry.host.host_id)}
+                                  onClick={() =>
+                                    onOpenPortMapping(entry.host.host_id, {
+                                      autoConnectIfOnline: true,
+                                    })
+                                  }
                                 >
                                   <span>{t("portMapping.entryBtn")}</span>
                                   {renderPortMappingBadge(
@@ -1686,6 +1791,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <span className="kr-show-mobile truncate text-xs text-muted-foreground">{markerCaption(markerForDevice(entry), n.os_platform)}</span>
                           </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {isOverlayReachableForCloudNode(n) && (
+                            <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
+                          )}
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
@@ -1757,7 +1865,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             className="kr-btn"
                             disabled={connecting}
                             style={{ gap: 5 }}
-                            onClick={() => onOpenPortMapping(n.device_id)}
+                            onClick={() =>
+                              onOpenPortMapping(n.device_id, { autoConnectIfOnline: true })
+                            }
                           >
                             <span>{t("portMapping.entryBtn")}</span>
                             {renderPortMappingBadge(
@@ -1953,6 +2063,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <span className="kr-show-mobile truncate text-xs text-muted-foreground">{markerCaption(markerForDevice(entry), n.os_platform)}</span>
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {isOverlayReachableForCloudNode(n) && (
+                              <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
+                            )}
                             <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                               {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                             </span>
@@ -2026,6 +2139,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {displayLanName}
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {isOverlayMeshAddr(p.addr) && (
+                            <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
+                          )}
                           <span className="kr-status-pill online">{t("hosts.discoveredLabel")}</span>
                           <Button variant="ghost" size="sm"
                             type="button"
@@ -2073,7 +2189,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               {filteredUnconnectedBookmarks.map((bm) => {
                 const bmRowKey = `bm:${bm.host_id}`;
                 const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
-                const addrLabel = formatBookmarkAddressLabel(bm);
+                const lanPeer = discoveredById.get(bm.host_id);
+                const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+                const isBmOnline = Boolean(lanPeerAddr);
+                const isBmOverlay = isBmOnline
+                  ? isOverlayMeshAddr(lanPeerAddr)
+                  : isOverlayMeshAddr(bm.addr) ||
+                    Boolean(bm.endpoints?.some((ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)));
+                const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
                 return (
                   <SwipeableDeviceRow
                     key={bm.host_id}
@@ -2100,7 +2223,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {displayBmName}
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
+                          {isBmOverlay && (
+                            <span className="kr-pro-transport-chip p2p">{t("hosts.badgeOverlayShort")}</span>
+                          )}
+                          <span className={`kr-status-pill ${isBmOnline ? "online" : "offline"}`}>
+                            {isBmOnline ? t("hosts.onlineLabel") : t("hosts.bookmarksLabel")}
+                          </span>
                           <Button variant="ghost" size="sm"
                             type="button"
                             className="kr-show-mobile ku-row-more" aria-label={t("desk.mobileManage")}
@@ -2117,8 +2245,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         {addrLabel}{bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
                       </div>
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
-                        <Button variant="outline" size="sm"
-                          className="kr-btn"
+                        <Button variant={isBmOnline ? "default" : "outline"} size="sm"
+                          className={`kr-btn${isBmOnline ? " primary" : ""}`}
                           disabled={connecting}
                           onClick={() => connectSavedBookmark(bm, displayBmName)}
                         >
@@ -2171,10 +2299,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         {/* Unified Device Management & Delete Bottom Sheet */}
         {mobileDetail && (() => {
           const d = mobileDetail;
-          const liveNode =
+          const rawLiveNode =
             d.kind === "cloud"
               ? cloudNodes.find((n) => n.device_id === d.node.device_id) ?? d.node
               : null;
+          const liveNode = rawLiveNode ? promoteCloudNodeWithDiscovered(rawLiveNode) : null;
           const liveConnectedForCloud =
             d.kind === "cloud"
               ? liveHosts.find((h) => h.host_id === d.node.device_id) ?? null
@@ -2187,6 +2316,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               : d.kind === "discovered"
               ? d.peer.beacon.host_id
               : d.bookmark.host_id;
+          const bookmarkLanPeer = d.kind === "bookmark" ? discoveredById.get(d.bookmark.host_id) : undefined;
+          const bookmarkLanAddr =
+            bookmarkLanPeer && bookmarkLanPeer.beacon.krp_port > 0
+              ? bookmarkLanPeer.addr.trim()
+              : "";
+          const matchedBookmark =
+            bookmarksById.get(devId) ?? (d.kind === "bookmark" ? d.bookmark : undefined);
+          const resolvedEndpoints: SavedHostEndpoint[] =
+            matchedBookmark?.endpoints && matchedBookmark.endpoints.length > 0
+              ? matchedBookmark.endpoints
+              : matchedBookmark?.addr?.trim() && !matchedBookmark.addr.trim().startsWith("peer:")
+              ? [{ addr: matchedBookmark.addr.trim(), scope: inferEndpointScope(matchedBookmark.addr) }]
+              : [];
           const originalName =
             d.kind === "connected"
               ? d.host.host_name
@@ -2213,7 +2355,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               ? Boolean(liveConnectedForCloud?.connected || liveNode?.online)
               : d.kind === "discovered"
               ? true
-              : false;
+              : Boolean(bookmarkLanAddr);
           const canControl =
             d.kind === "connected"
               ? true
@@ -2245,10 +2387,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             d.kind === "connected"
               ? `${d.target.resolution[0]}×${d.target.resolution[1]} · ${d.target.refresh_rate}Hz`
               : d.kind === "cloud"
-              ? d.node.os_platform
+              ? (liveNode ?? d.node).os_platform
               : d.kind === "discovered"
               ? `${d.peer.addr} · ${d.peer.beacon.platform}`
-              : formatBookmarkAddressLabel(d.bookmark);
+              : bookmarkLanAddr || formatBookmarkAddressLabel(d.bookmark);
 
           const closeDetail = () => {
             setMobileDetail(null);
@@ -2398,7 +2540,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 onSelectConnectedTarget(d.host, d.target, "stage", false);
                               }
                             } else if (d.kind === "cloud") {
-                              onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                              const targetNode = liveNode ?? d.node;
+                              onConnectCloudNode(targetNode, targetNode.targets[0]?.id, false);
                             } else if (d.kind === "discovered") {
                               onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
                             } else {
@@ -2599,7 +2742,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               onClick={() => {
                                 setMobileDetail(null);
                                 setSheetDeleteConfirm(false);
-                                onOpenPortMapping(devId);
+                                onOpenPortMapping(devId, { autoConnectIfOnline: true });
                               }}
                             >
                               <PortMappingIcon size={15} />
@@ -2653,6 +2796,100 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </div>
                         </CollapsibleContent>
                       </Collapsible>
+                      {onUpdateHostEndpoints && Boolean(devId) && (
+                        <Collapsible className="border-t pt-2" defaultOpen={d.kind === "bookmark" || !isOnline}>
+                          <CollapsibleTrigger asChild>
+                            <Button type="button" variant="ghost" className="group w-full justify-between px-1">
+                              <span>{t("hosts.endpointsTitle")} ({resolvedEndpoints.length})</span>
+                              <ChevronDown className="group-data-[state=open]:rotate-180" aria-hidden="true" />
+                            </Button>
+                          </CollapsibleTrigger>
+                          <CollapsibleContent className="grid gap-2 py-2">
+                            {resolvedEndpoints.length === 0 ? (
+                              <p className="text-xs text-muted-foreground">{t("hosts.endpointsEmpty")}</p>
+                            ) : (
+                              <div className="grid gap-1.5">
+                                {resolvedEndpoints.map((ep) => (
+                                  <div
+                                    key={ep.addr}
+                                    className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5"
+                                  >
+                                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <span className="truncate font-mono text-xs">{ep.addr}</span>
+                                      <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                        {endpointScopeLabel(t, ep.scope)}
+                                      </Badge>
+                                    </div>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      disabled={endpointBusy}
+                                      aria-label={`${t("hosts.endpointRemoveBtn")} ${ep.addr}`}
+                                      onClick={() => {
+                                        if (endpointBusy) return;
+                                        setEndpointBusy(true);
+                                        Promise.resolve(onUpdateHostEndpoints(devId, null, ep.addr))
+                                          .catch(() => {})
+                                          .finally(() => setEndpointBusy(false));
+                                      }}
+                                    >
+                                      <X className="size-3.5" aria-hidden="true" />
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <form
+                              className="flex gap-2"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                if (endpointBusy) return;
+                                const parsed = normalizeManualEndpointInput(endpointDraft);
+                                if (!parsed.ok) {
+                                  if (parsed.reason === "invalid") {
+                                    onShowToast?.(t("hosts.endpointInvalid"));
+                                  }
+                                  return;
+                                }
+                                if (
+                                  resolvedEndpoints.some(
+                                    (ep) => ep.addr.toLowerCase() === parsed.value.toLowerCase()
+                                  )
+                                ) {
+                                  onShowToast?.(t("hosts.endpointDuplicate"));
+                                  return;
+                                }
+                                setEndpointBusy(true);
+                                Promise.resolve(
+                                  onUpdateHostEndpoints(devId, parsed.value, null, originalName)
+                                )
+                                  .then(() => setEndpointDraft(""))
+                                  .catch(() => {})
+                                  .finally(() => setEndpointBusy(false));
+                              }}
+                            >
+                              <Input
+                                className="h-9 min-w-0 flex-1 font-mono text-xs"
+                                value={endpointDraft}
+                                disabled={endpointBusy}
+                                placeholder={t("hosts.endpointInputPlaceholder")}
+                                aria-label={t("hosts.endpointsTitle")}
+                                onChange={(e) => setEndpointDraft(e.target.value)}
+                              />
+                              <Button
+                                type="submit"
+                                variant="outline"
+                                size="sm"
+                                className="h-9 shrink-0"
+                                disabled={endpointBusy || !endpointDraft.trim()}
+                              >
+                                {t("hosts.endpointAddBtn")}
+                              </Button>
+                            </form>
+                          </CollapsibleContent>
+                        </Collapsible>
+                      )}
                       <Collapsible className="border-t pt-2" defaultOpen={!canControl}>
                         <CollapsibleTrigger asChild>
                           <Button type="button" variant="ghost" className="group w-full justify-between px-1">

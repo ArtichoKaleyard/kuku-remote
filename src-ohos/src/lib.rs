@@ -920,6 +920,7 @@ type OhosMeshHostTuple = (
 impl OhosRemoteRuntime {
     pub fn new(meta: OhosHostMetadata) -> Result<Arc<Self>, String> {
         kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+        kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -1628,6 +1629,7 @@ impl OhosRemoteRuntime {
                     .get("displays")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
                 kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+        kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
                 if let Some(dir) = files_dir {
                     let _ = fs::create_dir_all(&dir);
                     init_network_profile_cache(&dir);
@@ -4333,7 +4335,9 @@ impl OhosRemoteRuntime {
                     .to_ascii_lowercase()
                     .as_str()
                 {
-                    "original" => (kuku_proto::StreamQualityPreset::Original, None),
+                    "original" | "lossless" | "native" => {
+                        (kuku_proto::StreamQualityPreset::Original, None)
+                    }
                     "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
                     "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
                     "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
@@ -4356,14 +4360,21 @@ impl OhosRemoteRuntime {
                     .and_then(Value::as_u64)
                     .map(|v| v as u32);
                 let dynamic_fps = args.get("dynamicFps").and_then(Value::as_bool);
+                let yuv444 = args.get("yuv444").and_then(Value::as_bool);
+                let data_saver = args
+                    .get("dataSaver")
+                    .or_else(|| args.get("data_saver"))
+                    .and_then(Value::as_bool);
                 self.get_client(host_id)?
-                    .set_stream_quality_ex(
+                    .set_stream_quality_with_saver(
                         target_id,
                         preset,
                         max_fps,
                         max_height_px,
                         bitrate_kbps,
                         dynamic_fps,
+                        yuv444,
+                        data_saver,
                     )
                     .await?;
                 Ok(Value::Null)
@@ -6028,6 +6039,35 @@ impl OhosRemoteRuntime {
             "get_dynamic_network_profile" => {
                 serde_json::to_value(kuku_remote::active_network_profile())
                     .map_err(|e| e.to_string())
+            }
+            "get_local_network_profile_override" => {
+                serde_json::to_value(kuku_remote::net_profile::get_local_network_profile_override())
+                    .map_err(|e| e.to_string())
+            }
+            "set_local_network_profile_override" => {
+                let lan_auto_bitrate_kbps = args
+                    .get("lanAutoBitrateKbps")
+                    .or_else(|| args.get("lan_auto_bitrate_kbps"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let wan_p2p_auto_bitrate_kbps = args
+                    .get("wanP2pAutoBitrateKbps")
+                    .or_else(|| args.get("wan_p2p_auto_bitrate_kbps"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let relay_auto_bitrate_kbps = args
+                    .get("relayAutoBitrateKbps")
+                    .or_else(|| args.get("relay_auto_bitrate_kbps"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let prof = kuku_remote::net_profile::set_local_network_profile_override(
+                    kuku_remote::LocalNetworkProfileOverride {
+                        lan_auto_bitrate_kbps,
+                        wan_p2p_auto_bitrate_kbps,
+                        relay_auto_bitrate_kbps,
+                    },
+                );
+                serde_json::to_value(prof).map_err(|e| e.to_string())
             }
             "sync_dynamic_network_profile" => {
                 let prof =

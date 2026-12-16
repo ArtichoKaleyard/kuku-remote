@@ -18,6 +18,11 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  isMeteredRelayTransportKind,
+  isRelayTransportKind,
+  resolveStreamQualityWire,
+} from "../types/remote.ts";
+import {
   clampDesktopPullTabLeftPx,
   clampFloatingBallPosition,
   computeNextPinToggleTopBarMode,
@@ -36,6 +41,7 @@ import {
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
   normalizeDesktopStageWindowMode,
+  normalizeFitWindowDisplayTarget,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
@@ -584,5 +590,116 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       JSON.stringify({ mobileAutoVddOnAspectMismatch: "not_bool" })
     );
     assert.equal(loadMobileAutoVddOnAspectMismatch(), false);
+  });
+
+  void it("defaults fitWindowDisplayTarget to physical, normalizes safely, and persists across reloads", () => {
+    const store = installMockWindow();
+    const defaults = loadStageShortcutPreferences();
+    assert.equal(defaults.fitWindowDisplayTarget, "physical");
+
+    assert.equal(normalizeFitWindowDisplayTarget("physical"), "physical");
+    assert.equal(normalizeFitWindowDisplayTarget("virtual_experimental"), "virtual_experimental");
+    assert.equal(normalizeFitWindowDisplayTarget("unknown"), "physical");
+    assert.equal(
+      normalizeFitWindowDisplayTarget(null, "virtual_experimental"),
+      "virtual_experimental"
+    );
+
+    const virtualPrefs = saveStageShortcutPreferences({
+      fitWindowDisplayTarget: "virtual_experimental",
+    });
+    assert.equal(virtualPrefs.fitWindowDisplayTarget, "virtual_experimental");
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "virtual_experimental");
+
+    const backToPhysical = saveStageShortcutPreferences({ fitWindowDisplayTarget: "physical" });
+    assert.equal(backToPhysical.fitWindowDisplayTarget, "physical");
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "physical");
+
+    store.set(
+      "kuku.remote.stagePrefs.v2",
+      JSON.stringify({ fitWindowDisplayTarget: "bogus_target" })
+    );
+    assert.equal(loadStageShortcutPreferences().fitWindowDisplayTarget, "physical");
+  });
+
+  void it("persists global and per-host dataSaver preferences and resolves QoS v3 wire presets", () => {
+    installMockWindow();
+    assert.equal(DEFAULT_STAGE_DISPLAY_PREFS.dataSaver, false);
+    assert.equal(resolveInitialStageDisplayPrefs("host-lan").dataSaver, false);
+
+    // Turning on global Data Saver applies to hosts without a per-host entry
+    saveStageDisplayPreferences(null, { dataSaver: true }, 1000);
+    assert.equal(loadStageDisplayPreferencesStore().globalDefault.dataSaver, true);
+    assert.equal(resolveInitialStageDisplayPrefs(null).dataSaver, true);
+    assert.equal(resolveInitialStageDisplayPrefs("host-new").dataSaver, true);
+
+    // Per-host override can turn Data Saver off on a LAN workstation without altering global default
+    saveStageDisplayPreferences("host-workstation", { dataSaver: false }, 2000);
+    assert.equal(resolveInitialStageDisplayPrefs("host-workstation").dataSaver, false);
+
+    // Metered vs Private Cloud relay transport classification
+    assert.equal(isRelayTransportKind("official_relay"), true);
+    assert.equal(isRelayTransportKind("self_hosted_relay"), true);
+    assert.equal(isRelayTransportKind("direct_p2p"), false);
+    assert.equal(isMeteredRelayTransportKind("official_relay"), true);
+    assert.equal(isMeteredRelayTransportKind("self_hosted_relay"), false);
+    assert.equal(isMeteredRelayTransportKind("direct_p2p"), false);
+    assert.equal(isMeteredRelayTransportKind(null), false);
+
+    // QoS v3 Auto resolution: Data Saver caps at 1080p; otherwise never clamps down to viewerShort
+    assert.deepEqual(resolveStreamQualityWire("auto", { dataSaver: true }), {
+      wirePreset: "auto",
+      maxHeightPx: 1080,
+    });
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        dataSaver: false,
+        viewerPhysicalShortPx: 1440,
+        viewerPhysicalLongPx: 2560,
+        targetWidthPx: 3840,
+        targetHeightPx: 2160,
+        minAutoShortPx: 1440,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: null,
+      }
+    );
+    // forceNative1To1 promotes to "original" on LAN/P2P and Private Cloud, but not on metered Official Relay without 4:4:4
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        forceNative1To1: true,
+        isRelay: true,
+        isSelfHostedRelay: true,
+      }),
+      {
+        wirePreset: "original",
+        maxHeightPx: null,
+      }
+    );
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        forceNative1To1: true,
+        isRelay: true,
+        isSelfHostedRelay: false,
+        yuv444: false,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: null,
+      }
+    );
+    // Explicit remote display resolution adjustment (`minAutoShortPx > 1440`) is preserved even over Official Relay
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
+        isRelay: true,
+        isSelfHostedRelay: false,
+        minAutoShortPx: 2160,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: 2160,
+      }
+    );
   });
 });

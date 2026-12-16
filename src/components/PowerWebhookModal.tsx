@@ -245,9 +245,9 @@ export function PowerWebhookModal({
         if (!testing) onOpenChange(next);
       }}
     >
-      <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-lg" showCloseButton={false}>
+      <DialogContent className="max-h-[calc(100dvh-max(var(--kuku-safe-top,0px),env(safe-area-inset-top,0px))-max(var(--kuku-safe-bottom,0px),env(safe-area-inset-bottom,0px))-28px)] overflow-y-auto sm:max-w-[540px]" showCloseButton={!testing}>
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
+          <DialogTitle className="flex items-center gap-2 pr-8">
             <Webhook className="size-4 shrink-0" aria-hidden="true" />
             <span>{t("powerWebhook.modalTitle")}</span>
           </DialogTitle>
@@ -263,9 +263,9 @@ export function PowerWebhookModal({
           </AlertDescription>
         </Alert>
 
-        <form onSubmit={handleSave} className="grid gap-4">
+        <form onSubmit={handleSave} className="grid min-w-0 gap-4">
           <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
-            <div className="grid gap-0.5">
+            <div className="grid min-w-0 gap-0.5">
               <Label htmlFor="ku-webhook-enabled" className="text-sm font-medium">
                 {t("powerWebhook.enabledLabel")}
               </Label>
@@ -275,6 +275,7 @@ export function PowerWebhookModal({
             </div>
             <Switch
               id="ku-webhook-enabled"
+              className="shrink-0"
               checked={enabled}
               onCheckedChange={(next) => {
                 setEnabledTouched(true);
@@ -283,12 +284,12 @@ export function PowerWebhookModal({
             />
           </div>
 
-          <div className="grid gap-2 rounded-lg border bg-muted/25 p-3">
+          <div className="grid min-w-0 gap-2 rounded-lg border bg-muted/25 p-3">
             <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
               <Zap className="size-3.5 shrink-0 text-amber-500" aria-hidden="true" />
               <span>{t("powerWebhook.presetSectionTitle")}</span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {SMART_PLUG_PRESETS.map((preset) => {
                 const isSelected = selectedPresetId === preset.id;
                 return (
@@ -298,7 +299,7 @@ export function PowerWebhookModal({
                     size="sm"
                     variant={isSelected ? "default" : "outline"}
                     aria-pressed={isSelected}
-                    className="h-auto min-h-8 justify-center px-2 py-1.5 text-center text-xs leading-tight"
+                    className="h-auto min-h-8 min-w-0 justify-center px-2 py-1.5 text-center text-xs leading-tight whitespace-normal break-words"
                     onClick={() => applyPreset(preset)}
                   >
                     {t(preset.labelKey)}
@@ -313,33 +314,33 @@ export function PowerWebhookModal({
             )}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="grid gap-1.5">
+          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_8.5rem]">
+            <div className="grid min-w-0 gap-1.5">
               <Label htmlFor="ku-webhook-trigger-mode">{t("powerWebhook.triggerModeLabel")}</Label>
               <Select
                 value={triggerMode}
                 onValueChange={(v) => setTriggerMode(v as PowerWebhookTriggerMode)}
               >
-                <SelectTrigger id="ku-webhook-trigger-mode" className="w-full">
+                <SelectTrigger id="ku-webhook-trigger-mode" className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent position="popper">
                   <SelectItem value="wol_and_webhook">{t("powerWebhook.modeWolAndWebhook")}</SelectItem>
                   <SelectItem value="webhook_only">{t("powerWebhook.modeWebhookOnly")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
-            <div className="grid gap-1.5">
+            <div className="grid min-w-0 gap-1.5">
               <Label htmlFor="ku-webhook-method">{t("powerWebhook.methodLabel")}</Label>
               <Select
                 value={method}
                 onValueChange={(v) => setMethod(v as PowerWebhookMethod)}
               >
-                <SelectTrigger id="ku-webhook-method" className="w-full">
+                <SelectTrigger id="ku-webhook-method" className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent position="popper">
                   <SelectItem value="POST">POST</SelectItem>
                   <SelectItem value="GET">GET</SelectItem>
                   <SelectItem value="PUT">PUT</SelectItem>
@@ -348,11 +349,12 @@ export function PowerWebhookModal({
             </div>
           </div>
 
-          <div className="grid gap-1.5">
+          <div className="grid min-w-0 gap-1.5">
             <Label htmlFor="ku-webhook-url">{t("powerWebhook.urlLabel")}</Label>
             <Input
               id="ku-webhook-url"
               type="url"
+              className="min-w-0"
               value={url}
               placeholder={t("powerWebhook.urlPlaceholder")}
               onChange={(e) => {
@@ -372,12 +374,12 @@ export function PowerWebhookModal({
             />
           </div>
 
-          <div className="grid gap-1.5">
+          <div className="grid min-w-0 gap-1.5">
             <Label htmlFor="ku-webhook-headers">{t("powerWebhook.headersLabel")}</Label>
             <Textarea
               id="ku-webhook-headers"
               rows={2}
-              className="font-mono text-xs"
+              className="min-w-0 font-mono text-xs"
               value={headersText}
               placeholder={t("powerWebhook.headersPlaceholder")}
               onChange={(e) => {
@@ -389,12 +391,12 @@ export function PowerWebhookModal({
           </div>
 
           {method !== "GET" && (
-            <div className="grid gap-1.5">
+            <div className="grid min-w-0 gap-1.5">
               <Label htmlFor="ku-webhook-body">{t("powerWebhook.bodyLabel")}</Label>
               <Textarea
                 id="ku-webhook-body"
                 rows={3}
-                className="font-mono text-xs"
+                className="min-w-0 font-mono text-xs"
                 value={body}
                 placeholder={t("powerWebhook.bodyPlaceholder")}
                 onChange={(e) => {
@@ -456,7 +458,7 @@ export function PowerWebhookModal({
                 </Button>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <Button
                 type="button"
                 variant="outline"

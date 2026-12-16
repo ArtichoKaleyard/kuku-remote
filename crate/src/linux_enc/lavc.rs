@@ -318,7 +318,7 @@ pub(crate) mod imp {
             let mut ctx_guard = AvCtxGuard { rt, ptr: raw_ctx };
 
             let eff_fps = fps.clamp(5, 144);
-            let eff_bps = i64::from(bitrate_bps.clamp(150_000, 60_000_000));
+            let eff_bps = i64::from(bitrate_bps.clamp(150_000, 100_000_000));
             let gop = i64::from(eff_fps.saturating_mul(10).clamp(120, 600));
             let bufsize = (eff_bps / 2).max(150_000);
 
@@ -721,7 +721,7 @@ pub(crate) mod imp {
             let even_w = (params.width & !1).clamp(16, 4096);
             let even_h = (params.height & !1).clamp(16, 4096);
             let eff_fps = params.fps.clamp(5, 144);
-            let eff_bps = params.bitrate_bps.clamp(150_000, 60_000_000);
+            let eff_bps = params.bitrate_bps.clamp(150_000, 100_000_000);
 
             let (avctx, nv_prof) = open_avcodec_context(
                 rt,
@@ -988,8 +988,8 @@ pub(crate) mod imp {
         }
 
         fn set_bitrate_live(&mut self, bitrate_bps: u32) -> Result<(), String> {
-            let eff = bitrate_bps.clamp(150_000, 60_000_000);
-            if eff.abs_diff(self.bitrate_bps) < 15_000 {
+            let eff = bitrate_bps.clamp(150_000, 100_000_000);
+            if eff.abs_diff(self.bitrate_bps) < 50_000 {
                 return Ok(());
             }
             self.bitrate_bps = eff;

@@ -34,6 +34,7 @@ import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
+import com.kukuvm.remote.LanMulticastLockManager
 import java.io.File
 import java.lang.ref.WeakReference
 
@@ -90,7 +91,7 @@ class AgentFrameArgs {
 
 @InvokeArg
 class AgentBitrateArgs {
-    var bitrateBps: Int = 1_500_000
+    var bitrateBps: Int = 12_000_000
 }
 
 @InvokeArg
@@ -184,6 +185,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         com.kukuvm.remote.KukuClipboardBridge.attach(activity)
         KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
+        LanMulticastLockManager.registerActivity(activity)
     }
 
     @Command

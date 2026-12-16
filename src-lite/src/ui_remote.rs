@@ -15,10 +15,19 @@ use crate::state::{short_id, ConnectMode, DeviceFilter, Lang, LiteAppState, Lite
 pub(crate) const HUD_FPS_OPTIONS: [(u32, &str); 3] =
     [(15u32, "15 FPS"), (30u32, "30 FPS"), (60u32, "60 FPS")];
 
-pub(crate) fn stream_quality_max_height_px(preset: StreamQualityPreset) -> Option<u32> {
+pub(crate) fn stream_quality_max_height_px(
+    preset: StreamQualityPreset,
+    data_saver: bool,
+) -> Option<u32> {
     match preset {
         StreamQualityPreset::Smooth => Some(720),
-        _ => None,
+        StreamQualityPreset::Balanced => Some(1080),
+        // `kuku-remote-lite` decodes H.264 strictly in software via single-threaded OpenH264:
+        // cap `Auto` at `1440p` (`1080p` under Data Saver) to prevent 4K/5K 100 Mbps CPU starvation
+        // on Win7 / Kylin ARM64 / UOS 20 while keeping 1080p/2K displays 1:1 native; `Ultra` and
+        // `Original` remain unscaled (`None`) when explicitly selected by the user.
+        StreamQualityPreset::Auto => Some(if data_saver { 1080 } else { 1440 }),
+        _ => data_saver.then_some(1080),
     }
 }
 
@@ -1049,6 +1058,12 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                                 &peer.beacon.host_id,
                                             )),
                                             updated_at_ms: kuku_remote::now_epoch_ms(),
+                                            endpoints: kuku_remote::merge_bookmark_endpoints(
+                                                &[],
+                                                &peer.addr,
+                                                &peer.beacon.candidate_addrs,
+                                                kuku_remote::now_epoch_ms(),
+                                            ),
                                         };
                                         match ops::upsert_bookmark(bm, &backend) {
                                             Ok(list) => {
@@ -1197,6 +1212,7 @@ struct HudBarActions {
     codec_or_fps_changed: bool,
     quality_changed: bool,
     yuv444_changed: bool,
+    data_saver_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
     display_popover_open: bool,
@@ -1247,6 +1263,7 @@ fn render_hud_bar(
                     Some(DirectNetwork::Lan) => lang.pick("局域网 P2P · 同子网", "LAN P2P · Same subnet"),
                     Some(DirectNetwork::RoutedLan) => lang.pick("局域网 P2P · 跨子网", "LAN P2P · Routed"),
                     Some(DirectNetwork::Wan) => lang.pick("公网 P2P", "WAN P2P"),
+                    Some(DirectNetwork::Overlay) => lang.pick("虚拟组网 P2P", "Overlay P2P"),
                     Some(DirectNetwork::Other) => lang.pick("跨网 P2P", "Off-LAN P2P"),
                     None => lang.pick("P2P · 未确认", "P2P · Unknown"),
                 },
@@ -1582,12 +1599,18 @@ fn render_hud_bar(
             }
 
             if session.codec_pref == CodecPref::AutoH264 {
-                let yuv_label = if session.yuv444_enabled && session.live_yuv444 {
+                let eff_yuv444 = session.yuv444_enabled && !session.data_saver;
+                let yuv_label = if eff_yuv444 && session.live_yuv444 {
                     "4:4:4 ✓"
                 } else {
                     "4:4:4"
                 };
-                let yuv_tip = if session.yuv444_enabled {
+                let yuv_tip = if session.data_saver && session.yuv444_enabled {
+                    lang.pick(
+                        "省流模式下已自动暂停 4:4:4（点击退出省流并恢复 4:4:4）",
+                        "4:4:4 paused by Data Saver (click to disable Saver & resume 4:4:4)",
+                    )
+                } else if eff_yuv444 {
                     lang.pick(
                         "已开启 YUV 4:4:4 无损色度（点击切回 4:2:0）",
                         "YUV 4:4:4 full chroma enabled (click to switch to 4:2:0)",
@@ -1599,15 +1622,48 @@ fn render_hud_bar(
                     )
                 };
                 let btn = ui.button(yuv_label).small().tooltip(yuv_tip);
-                let resp = if session.yuv444_enabled {
+                let resp = if eff_yuv444 {
                     btn.primary()
                 } else {
                     btn.outline()
                 };
                 if resp.clicked() {
-                    session.yuv444_enabled = !session.yuv444_enabled;
+                    if session.data_saver {
+                        session.data_saver = false;
+                        session.yuv444_enabled = true;
+                        out.data_saver_changed = true;
+                    } else {
+                        session.yuv444_enabled = !session.yuv444_enabled;
+                    }
                     out.yuv444_changed = true;
                 }
+            }
+
+            let saver_label = if session.data_saver {
+                lang.pick("省流 ✓", "Saver ✓")
+            } else {
+                lang.pick("省流", "Saver")
+            };
+            let saver_tip = if session.data_saver {
+                lang.pick(
+                    "省流模式已开启：优先保清晰度、限制帧率并暂停 4:4:4（点击关闭）",
+                    "Data Saver active: preserves text clarity while capping FPS & pausing 4:4:4 (click to disable)",
+                )
+            } else {
+                lang.pick(
+                    "开启省流模式（优先保证文字清晰度，自动收敛帧率与流量）",
+                    "Enable Data Saver (preserves text clarity while reducing FPS & traffic)",
+                )
+            };
+            let saver_btn = ui.button(saver_label).small().tooltip(saver_tip);
+            let saver_resp = if session.data_saver {
+                saver_btn.primary()
+            } else {
+                saver_btn.outline()
+            };
+            if saver_resp.clicked() {
+                session.data_saver = !session.data_saver;
+                out.data_saver_changed = true;
             }
 
             if ui.select(&mut session.max_fps, &HUD_FPS_OPTIONS).changed() {
@@ -1758,6 +1814,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         codec_or_fps_changed: false,
         quality_changed: false,
         yuv444_changed: false,
+        data_saver_changed: false,
         refresh_display_modes: false,
         apply_display: None,
         display_popover_open: false,
@@ -1938,6 +1995,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         || hud_out.codec_or_fps_changed
         || hud_out.quality_changed
         || hud_out.yuv444_changed
+        || hud_out.data_saver_changed
     {
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
@@ -1945,28 +2003,39 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         let codecs = session.codec_pref.codecs();
         let quality = session.quality_preset;
         let yuv444 = session.yuv444_enabled;
+        let data_saver = session.data_saver;
         let resubscribe = hud_out.target_changed || hud_out.codec_or_fps_changed;
         state.rt.spawn(async move {
             if resubscribe {
                 let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
             }
-            let max_height_px = stream_quality_max_height_px(quality);
+            let max_height_px = stream_quality_max_height_px(quality, data_saver);
             let _ = cli
-                .set_stream_quality_full(
+                .set_stream_quality_with_saver(
                     &tid,
                     quality,
                     Some(fps),
                     max_height_px,
                     None,
                     None,
-                    Some(yuv444),
+                    Some(yuv444 && !data_saver),
+                    Some(data_saver),
                 )
                 .await;
             let _ = cli.request_keyframe();
         });
-        if hud_out.yuv444_changed {
+        if hud_out.data_saver_changed && !hud_out.yuv444_changed {
             state.toast(
-                if session.yuv444_enabled {
+                if session.data_saver {
+                    lang.pick("已开启省流模式", "Data Saver mode enabled")
+                } else {
+                    lang.pick("已关闭省流模式", "Data Saver mode disabled")
+                },
+                false,
+            );
+        } else if hud_out.yuv444_changed {
+            state.toast(
+                if session.yuv444_enabled && !session.data_saver {
                     lang.pick("已开启 YUV 4:4:4 高清色度模式", "YUV 4:4:4 chroma mode enabled")
                 } else {
                     lang.pick("已切回 YUV 4:2:0 标准色度模式", "Switched to YUV 4:2:0 mode")
@@ -2022,11 +2091,34 @@ mod tests {
         use super::stream_quality_max_height_px;
         use kuku_proto::StreamQualityPreset;
 
-        assert_eq!(stream_quality_max_height_px(StreamQualityPreset::Smooth), Some(720));
-        assert_eq!(stream_quality_max_height_px(StreamQualityPreset::Balanced), None);
-        assert_eq!(stream_quality_max_height_px(StreamQualityPreset::Ultra), None);
-        assert_eq!(stream_quality_max_height_px(StreamQualityPreset::Original), None);
-        assert_eq!(stream_quality_max_height_px(StreamQualityPreset::Auto), None);
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Smooth, false),
+            Some(720)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Balanced, false),
+            Some(1080)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Auto, false),
+            Some(1440)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Auto, true),
+            Some(1080)
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Ultra, false),
+            None
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Original, false),
+            None
+        );
+        assert_eq!(
+            stream_quality_max_height_px(StreamQualityPreset::Original, true),
+            Some(1080)
+        );
     }
 
     #[test]

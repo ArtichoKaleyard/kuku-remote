@@ -10,7 +10,19 @@
  */
 import { logDiag } from "./diagLogger.ts";
 
-const MAX_IN_FLIGHT_HW_DECODES = 4;
+const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
+const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
+
+/**
+ * Resolves the hardware `VideoDecoder` in-flight depth (`2` on Desktop to shave ~33ms of queue
+ * latency on Windows/macOS/Linux; `4` on Android so MediaCodec 2-frame DPB pools never starve).
+ */
+export function getMaxInFlightHwDecodes(): number {
+  if (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent)) {
+    return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
+  }
+  return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
+}
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 
@@ -2137,13 +2149,14 @@ export class HardwareH264StreamDecoder {
     }
 
     this.lastFedSeq = seq;
-    // Cap in-flight hardware `VideoDecoder` depth at 4 chunks (`MAX_IN_FLIGHT_HW_DECODES = 4`)
-    // so Android MediaCodec 2-frame DPB pools can run without starving while preventing stacked
+    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
+    // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
+    // so MediaCodec 2-frame DPB pools can run without starving) while preventing stacked
     // multi-lane Relay / UDP burst waits from overwhelming GPU surface pools.
     const MAX_PENDING_JS_CHUNKS = 18;
     if (
       !isKey &&
-      (this.pendingChunks.length > 0 || qSize >= MAX_IN_FLIGHT_HW_DECODES)
+      (this.pendingChunks.length > 0 || qSize >= maxInFlightHwDecodes)
     ) {
       if (this.pendingChunks.length >= MAX_PENDING_JS_CHUNKS) {
         const wedgedDrought =
@@ -2192,13 +2205,14 @@ export class HardwareH264StreamDecoder {
   }
 
   private drainPendingChunks() {
+    const maxInFlightHwDecodes = getMaxInFlightHwDecodes();
     while (
       !this.disposed &&
       !this.waitingForKey &&
       this.pendingChunks.length > 0 &&
       this.decoder &&
       this.decoder.state === "configured" &&
-      this.decoder.decodeQueueSize < MAX_IN_FLIGHT_HW_DECODES
+      this.decoder.decodeQueueSize < maxInFlightHwDecodes
     ) {
       const next = this.pendingChunks.shift()!;
       if (

@@ -2938,6 +2938,7 @@ fn apply_windows_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     ui.close_or_destroy_all_windows();
     // Relaunch directly from the current user-session process so the new version opens immediately
@@ -3151,6 +3152,7 @@ fn apply_macos_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new("/usr/bin/open");
     cmd.args(["-n"])
@@ -3358,6 +3360,7 @@ fn relaunch_linux_user_session_and_exit(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     if let Some(exe) = relaunch_exe {
         let mut cmd = std::process::Command::new(exe);
@@ -3602,6 +3605,7 @@ fn apply_linux_core_patch_in_place(
     crate::thread_guard::execute_global_ordered_shutdown(400);
     ui.mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::restore_all_display_resolutions();
     crate::desktop_host::release_single_instance_mutex();
     let mut cmd = std::process::Command::new(&target_bin);
     cmd.arg("--ota-relaunch");
@@ -4128,6 +4132,7 @@ pub async fn remote_trigger_host_self_update(
             let lower_name = saved.to_string_lossy().to_ascii_lowercase();
             if lower_name.ends_with(".exe") {
                 prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 4_500).await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if launch_windows_installer_elevated_or_direct(&saved, "/S") {
                     ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
@@ -4155,6 +4160,7 @@ pub async fn remote_trigger_host_self_update(
                     "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{relaunch_quoted}\" --ota-relaunch --handoff"
                 );
                 prepare_pre_installer_handoff(ui_port.as_ref(), &clean_latest, 5_000).await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if launch_windows_installer_elevated_or_direct(Path::new("cmd.exe"), &chain) {
                     ui_port.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);

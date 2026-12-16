@@ -134,6 +134,7 @@ interface WorkerHostSession {
   hostPlatform: string;
   addr: string;
   viaRelay: boolean;
+  isSelfHostedRelay: boolean;
   transportKind: TransportPathKind;
   rttMs: number;
   policy: EntitlementPolicy;
@@ -1403,12 +1404,17 @@ async function connectKrpSessionOverWire(
                 ? "http_poll"
                 : wireTransportMode;
 
+          const isSelfHostedRelay =
+            opts.transportKind === "self_hosted_relay" ||
+            /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(opts.wsUrl);
+
           const sess: WorkerHostSession = {
             hostId,
             hostName,
             hostPlatform,
             addr: opts.wsUrl,
             viaRelay: opts.viaRelay,
+            isSelfHostedRelay,
             transportKind: opts.transportKind,
             rttMs,
             policy: d.policy as EntitlementPolicy,
@@ -1697,13 +1703,17 @@ async function dispatchWorkerRpc(
       const sess = requireSession(String(params.hostId ?? ""));
       const targetId = String(params.targetId ?? "");
       const rawMaxFps = Number(params.maxFps ?? 60);
-      const maxFps = sess.viaRelay
-        ? sess.wireTransportMode === "http_poll"
+      const isSelfHostedRelay =
+        sess.isSelfHostedRelay || /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(sess.addr);
+      const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
+      const maxFps =
+        sess.wireTransportMode === "http_poll"
           ? Math.min(rawMaxFps, 24)
-          : sess.rttMs >= 160 || sess.wireTransportMode !== "wss"
-            ? Math.min(rawMaxFps, 30)
-            : Math.min(rawMaxFps, 60)
-        : rawMaxFps;
+          : isMeteredRelay
+            ? sess.rttMs >= 160 || sess.wireTransportMode !== "wss"
+              ? Math.min(rawMaxFps, 30)
+              : Math.min(rawMaxFps, 60)
+            : rawMaxFps;
       const preferH264 = Boolean(params.preferH264);
       const preferHevc = Boolean(params.preferHevc);
       const acceptedCodecs: string[] = [];
@@ -1713,13 +1723,14 @@ async function dispatchWorkerRpc(
       }
       acceptedCodecs.push("ZlibRgb565Delta", "ZlibRgb565", "ZlibRgba", "RawRgba");
       sess.streamSubscribed = true;
-      // Pre-tune fallback HTTP long-poll or severely degraded relay links BEFORE `subscribe_stream`
-      // emits a huge IDR, without clobbering viewer-screen-aware 2K/4K `set_stream_quality` on healthy WSS/H2 relays.
+      // Pre-tune fallback HTTP long-poll or severely degraded metered relay links BEFORE `subscribe_stream`
+      // emits a huge IDR, without clobbering Private Cloud (`self_hosted_relay`) or healthy 2K/4K WSS relays.
       const subSeverelyDegraded =
         sess.wireTransportMode === "http_poll" ||
-        (sess.qosSessionState === "degraded" &&
+        (isMeteredRelay &&
+          sess.qosSessionState === "degraded" &&
           (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120));
-      if (sess.viaRelay && !sess.hasExplicitQuality && subSeverelyDegraded) {
+      if ((isMeteredRelay || sess.wireTransportMode === "http_poll") && !sess.hasExplicitQuality && subSeverelyDegraded) {
         const isPoll = sess.wireTransportMode === "http_poll";
         sendSealedJson(wasm, sess, {
           method: "set_stream_quality",
@@ -1803,6 +1814,11 @@ async function dispatchWorkerRpc(
       let effDynamicFps =
         typeof params.dynamicFps === "boolean" ? params.dynamicFps : undefined;
       const yuv444 = typeof params.yuv444 === "boolean" ? params.yuv444 : null;
+      const dataSaver =
+        typeof params.dataSaver === "boolean" ? params.dataSaver : undefined;
+      const isSelfHostedRelay =
+        sess.isSelfHostedRelay || /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(sess.addr);
+      const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
       const requestedHiRes =
         userLockedHigh ||
         (effMaxHeight != null && (effMaxHeight >= 1440 || effMaxHeight === 0));
@@ -1810,14 +1826,20 @@ async function dispatchWorkerRpc(
         sess.qosSessionState === "degraded" &&
         (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120);
 
-      if (sess.viaRelay && !userLockedHigh && yuv444 !== true && effBitrate == null) {
-        if (sess.wireTransportMode === "http_poll") {
-          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
-          effMaxHeight =
-            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 900) : 900;
-          effBitrate = 1600;
-          effDynamicFps = true;
-        } else if (severelyDegraded) {
+      if (dataSaver === true) {
+        effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
+        effMaxHeight =
+          effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1080) : 1080;
+        effBitrate = effBitrate != null ? Math.min(effBitrate, 2000) : 2000;
+        effDynamicFps = true;
+      } else if (sess.viaRelay && sess.wireTransportMode === "http_poll" && !userLockedHigh && effBitrate == null) {
+        effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
+        effMaxHeight =
+          effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 900) : 900;
+        effBitrate = 1600;
+        effDynamicFps = true;
+      } else if (isMeteredRelay && !userLockedHigh && yuv444 !== true && effBitrate == null) {
+        if (severelyDegraded) {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           const capH = requestedHiRes || preset === "balanced" ? 1080 : 900;
           effMaxHeight =
@@ -1825,25 +1847,39 @@ async function dispatchWorkerRpc(
           effBitrate = requestedHiRes ? 3200 : preset === "balanced" ? 2600 : 2000;
           effDynamicFps = true;
         } else if (requestedHiRes) {
-          // Preserve requested >=1440p (`2K` / `4K` / `Original`) resolution & host BWE bitrate curve
-          // on steady relays even when baseline geographic `rttMs >= 80`.
           if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
             effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           } else if (sess.rttMs >= 110) {
             effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
+          } else {
+            effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 60) : 60;
           }
           effDynamicFps = effDynamicFps ?? true;
         } else if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
           const capH = preset === "balanced" || effMaxHeight === 1080 ? 1080 : 900;
-          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, capH) : capH;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, capH) : capH;
           effBitrate = capH >= 1080 ? 2800 : 2000;
           effDynamicFps = true;
-        } else if (sess.rttMs >= 80) {
+        } else if (sess.rttMs >= 110) {
           effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
-          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, 1080) : 1080;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1080) : 1080;
           effBitrate = 4000;
           effDynamicFps = true;
+        } else {
+          // Healthy official `wss` relay (`rttMs < 110`): raise cap to 10_000 kbps / 60 FPS / 1440p.
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 60) : 60;
+          effMaxHeight =
+            effMaxHeight != null && effMaxHeight > 0 ? Math.min(effMaxHeight, 1440) : 1440;
+          effBitrate =
+            preset === "smooth"
+              ? 4500
+              : preset === "balanced"
+                ? 8000
+                : 10_000;
+          effDynamicFps = effDynamicFps ?? true;
         }
       }
 
@@ -1857,6 +1893,7 @@ async function dispatchWorkerRpc(
           bitrate_kbps: effBitrate,
           ...(typeof effDynamicFps === "boolean" ? { dynamic_fps: effDynamicFps } : {}),
           ...(typeof yuv444 === "boolean" ? { yuv444 } : {}),
+          ...(typeof dataSaver === "boolean" ? { data_saver: Boolean(dataSaver) } : {}),
         },
       });
       return null;

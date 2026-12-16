@@ -52,6 +52,7 @@ import { KukuLogo } from "./Icons";
 import {
   formatCleanPeerAddr,
   isHostOnLan,
+  isOverlayMeshAddr,
   resolveHostTransportSummary,
 } from "../utils/lanTransport";
 import { localizeRemoteError } from "../utils/errorLocalizer";
@@ -492,7 +493,10 @@ export interface BentoDeviceHomeViewProps {
   onInstallApkQuick: () => void;
   onLaunchAndroidApp: (hostId: string, target: RemoteTargetSummary, pkg: string) => void;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
-  onOpenPortMapping?: (deviceId?: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
@@ -1373,6 +1377,11 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {supportsTerminal && !isHeadless && <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
             <SquareTerminal />{t("bento.toolOpenTerminal")}<ChevronRight />
           </Button>}
+          {onOpenPortMapping && <Button variant="ghost" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
+            <Network />{t("portMapping.entryBtn")}
+            {morePorts > 0 && <Badge variant="secondary">{morePorts}</Badge>}
+            <ChevronRight />
+          </Button>}
           {isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
             <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
           </Button>}
@@ -1472,7 +1481,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             </>}
             {supportsSecondDisplay && onOpenWirelessSecondDisplay && <Button variant="outline" disabled={!selectedItem.online}
               onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}><MonitorUp />{t("secondDisplay.shortBtn")}</Button>}
-            {onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId)}>
+            {onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
               <Network />{t("portMapping.entryBtn")}{morePorts>0 && <Badge variant="secondary">{morePorts}</Badge>}</Button>}
           </div>
           <Separator className="my-4" />
@@ -1611,6 +1620,8 @@ export function WorkbenchDeviceManagerView({
   onOpenGroupModal,
   onToggleFavorite,
   onSetRemark,
+  onOpenPortMapping,
+  portMappingActiveCountByDevice,
   canDeleteDevice,
   onRequestDeleteDevice,
   onWakeDevice,
@@ -1629,6 +1640,11 @@ export function WorkbenchDeviceManagerView({
   onOpenGroupModal: () => void;
   onToggleFavorite: (deviceId: string) => void;
   onSetRemark: (deviceId: string, currentRemark: string, rawTitle: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
+  portMappingActiveCountByDevice?: Record<string, number>;
   canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
   onWakeDevice?: (item: WorkbenchDeviceItem) => void;
@@ -1691,6 +1707,13 @@ export function WorkbenchDeviceManagerView({
         <span className="truncate">{item.displayTitle}</span>
       </Button>
     );
+    const overlayTag =
+      item.kind === "cloud" &&
+      item.online &&
+      item.node.lan_addrs.length > 0 &&
+      item.node.lan_addrs.every((a) => isOverlayMeshAddr(a))
+        ? t("hosts.badgeOverlayShort")
+        : null;
     const state = (
       <div className="flex min-w-0 flex-col gap-0.5" title={help}>
         <span className="ku-status">
@@ -1698,6 +1721,7 @@ export function WorkbenchDeviceManagerView({
         </span>
         {ago && <span className="pl-3.5 text-xs text-muted-foreground">{ago}</span>}
         {item.kind === "connected" && help && <span className="truncate pl-3.5 text-xs text-muted-foreground">{help}</span>}
+        {overlayTag && <span className="truncate pl-3.5 text-xs text-muted-foreground">{overlayTag}</span>}
       </div>
     );
     const action = (
@@ -1750,6 +1774,21 @@ export function WorkbenchDeviceManagerView({
             <Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
           <DropdownMenuItem disabled={!item.online} onSelect={()=>onOpenTransfer(item)}>
             <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
+          {onOpenPortMapping && Boolean(item.deviceId) && (
+            <DropdownMenuItem
+              onSelect={() =>
+                onOpenPortMapping(item.deviceId, { autoConnectIfOnline: true })
+              }
+            >
+              <Network />
+              <span className="flex-1 truncate">{t("portMapping.entryBtn")}</span>
+              {(portMappingActiveCountByDevice?.[item.deviceId] ?? 0) > 0 && (
+                <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
+                  {portMappingActiveCountByDevice?.[item.deviceId]}
+                </Badge>
+              )}
+            </DropdownMenuItem>
+          )}
           {onRequestDeleteDevice && (!canDeleteDevice || canDeleteDevice(item)) && <>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={()=>onRequestDeleteDevice(item)}>
@@ -1873,7 +1912,10 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay: () => void;
   onInstallApk: () => void;
   onOpenSettings: () => void;
-  onOpenPortMapping?: (deviceId?: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
   portMappingTotalActiveCount?: number;
   portMappingActiveCountByDevice?: Record<string, number>;
 }) {
@@ -1909,7 +1951,7 @@ export function WorkbenchToolboxView({
         { id: "security", title: t("desk.securityTools"), desc: t("desk.manageAccess"),
           icon: ShieldCheck, onClick: onOpenSettings, disabled: false },
         { id: "ports", title: t("portMapping.entryBtn"), desc: t("desk.mapPorts"),
-          icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId), disabled: false },
+          icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId, { autoConnectIfOnline: Boolean(selectedItem?.deviceId) }), disabled: false },
       ],
     },
   ];

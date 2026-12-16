@@ -100,7 +100,7 @@ use kuku_remote::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use kuku_remote::SavedHostBookmark;
+pub use kuku_remote::{SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope};
 
 pub const AUTHORIZED_SESSION_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -372,6 +372,8 @@ pub struct AgentHostStatusView {
     pub trusted_controller_count: usize,
     #[serde(default)]
     pub lan_only_mode: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub lan_allow_overlay_mesh: bool,
     #[serde(default)]
     pub guard_banner_mode: String,
     #[serde(default)]
@@ -673,6 +675,28 @@ impl RemoteAppState {
     pub fn set_ui_port(&self, port: Arc<dyn ui_port::UiPort>) {
         if let Ok(mut g) = self.ui_port.write() {
             *g = port;
+        }
+    }
+
+    pub fn is_lan_only_mode(&self) -> bool {
+        #[cfg(feature = "role-agent")]
+        {
+            self.agent_backend.is_lan_only_mode()
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_lan_allow_overlay_mesh(&self) -> bool {
+        #[cfg(feature = "role-agent")]
+        {
+            self.agent_backend.is_lan_allow_overlay_mesh()
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            true
         }
     }
     pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
@@ -2857,6 +2881,7 @@ pub fn is_stage_remote_window_label(label: &str) -> bool {
 /// process was launched as a headless helper and should exit immediately.
 pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

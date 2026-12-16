@@ -9,12 +9,85 @@ import type {
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
 
 /**
- * Canonical 3-tier transport classification (`docs/08` §5.1):
- * - `"lan"`   : Direct local LAN (`192.168.x.x` / `10.x.x.x` / `172.16..31.x.x` / `.local` / LAN IPv6)
- * - `"p2p"`   : Cross-network direct peer-to-peer (`udp://` NAT hole-punch, public IPv6/IPv4, SD-WAN)
- * - `"relay"` : Encrypted relay (`official_relay` or `self_hosted_relay`)
+ * Canonical 4-tier transport classification (`docs/08` §5.1):
+ * - `"lan"`     : Direct local LAN (`192.168.x.x` / `10.x.x.x` / `172.16..31.x.x` / `.local` / LAN IPv6)
+ * - `"overlay"` : Direct peer-to-peer over virtual overlay mesh (Tailscale `100.64.0.0/10` / `fd7a:115c::/32`, WireGuard, ZeroTier)
+ * - `"p2p"`     : Cross-network direct peer-to-peer (`udp://` NAT hole-punch, public IPv6/IPv4, SD-WAN)
+ * - `"relay"`   : Encrypted relay (`official_relay` or `self_hosted_relay`)
  */
-export type TransportTier = "lan" | "p2p" | "relay";
+export type TransportTier = "lan" | "overlay" | "p2p" | "relay";
+export type HostTransportTier = TransportTier;
+
+function extractNormalizedAddrHost(rawAddr: string | undefined | null): string | null {
+  if (!rawAddr) return null;
+  const trimmed = rawAddr.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (
+    trimmed === "relay" ||
+    trimmed === "cloud-relay" ||
+    trimmed === "self-hosted-relay" ||
+    trimmed.startsWith("relay://") ||
+    trimmed.includes("/v1/relay") ||
+    trimmed.includes("/v1/self-relay") ||
+    trimmed.includes("kukuvm.com")
+  ) {
+    return null;
+  }
+  const withoutScheme = trimmed
+    .replace(/^udp:\/\//, "")
+    .replace(/^tcp:\/\//, "")
+    .replace(/^wss?:\/\//, "")
+    .replace(/^https?:\/\//, "");
+  const authority = (withoutScheme.split(/[/?]/)[0] ?? "").trim();
+  if (!authority) return null;
+
+  let host = authority;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end > 1) {
+      host = host.slice(1, end);
+    }
+  } else {
+    const lastColon = host.lastIndexOf(":");
+    if (lastColon > 0 && host.indexOf(":") === lastColon) {
+      host = host.slice(0, lastColon);
+    }
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx > 0) {
+    host = host.slice(0, zoneIdx);
+  }
+  if (host.startsWith("::ffff:")) {
+    const mappedV4 = host.slice("::ffff:".length);
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(mappedV4)) {
+      return mappedV4;
+    }
+  }
+  return host;
+}
+
+/**
+ * Returns true when `rawAddr` belongs to a known virtual overlay mesh subnet
+ * (Tailscale IPv4 CGNAT `100.64.0.0/10` or Tailscale IPv6 `fd7a:115c::/32`).
+ */
+export function isOverlayMeshAddr(rawAddr: string | undefined | null): boolean {
+  const host = extractNormalizedAddrHost(rawAddr);
+  if (!host) return false;
+  const m100 = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m100) {
+    const second = Number(m100[1]);
+    if (second >= 64 && second <= 127) {
+      return true;
+    }
+  }
+  return host.startsWith("fd7a:115c:");
+}
+
+export function inferEndpointScope(addr: string): "local_lan" | "overlay_mesh" | "custom" {
+  if (isLanEndpointAddr(addr)) return "local_lan";
+  if (isOverlayMeshAddr(addr)) return "overlay_mesh";
+  return "custom";
+}
 
 function isPrivateIpv4Host(host: string): boolean {
   if (
@@ -55,51 +128,8 @@ function isPrivateIpv4Host(host: string): boolean {
  * arbitrary `fc00::/7` / `fd00::/8` ULA prefixes return false unless verified via `host.is_lan === true`.
  */
 export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
-  if (!rawAddr) return false;
-  const trimmed = rawAddr.trim().toLowerCase();
-  if (!trimmed) return false;
-  if (
-    trimmed === "relay" ||
-    trimmed === "cloud-relay" ||
-    trimmed === "self-hosted-relay" ||
-    trimmed.startsWith("relay://") ||
-    trimmed.includes("/v1/relay") ||
-    trimmed.includes("/v1/self-relay") ||
-    trimmed.includes("kukuvm.com")
-  ) {
-    return false;
-  }
-  const withoutScheme = trimmed
-    .replace(/^udp:\/\//, "")
-    .replace(/^tcp:\/\//, "")
-    .replace(/^wss?:\/\//, "")
-    .replace(/^https?:\/\//, "");
-  const authority = (withoutScheme.split(/[/?]/)[0] ?? "").trim();
-  if (!authority) return false;
-
-  let host = authority;
-  if (host.startsWith("[")) {
-    const end = host.indexOf("]");
-    if (end > 1) {
-      host = host.slice(1, end);
-    }
-  } else {
-    const lastColon = host.lastIndexOf(":");
-    if (lastColon > 0 && host.indexOf(":") === lastColon) {
-      host = host.slice(0, lastColon);
-    }
-  }
-  const zoneIdx = host.indexOf("%");
-  if (zoneIdx > 0) {
-    host = host.slice(0, zoneIdx);
-  }
-  if (host.startsWith("::ffff:")) {
-    const mappedV4 = host.slice("::ffff:".length);
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(mappedV4)) {
-      return isPrivateIpv4Host(mappedV4);
-    }
-  }
-
+  const host = extractNormalizedAddrHost(rawAddr);
+  if (!host) return false;
   if (
     host === "localhost" ||
     host === "::1" ||
@@ -108,10 +138,7 @@ export function isLanEndpointAddr(rawAddr: string | undefined | null): boolean {
   ) {
     return true;
   }
-  if (isPrivateIpv4Host(host)) {
-    return true;
-  }
-  return false;
+  return isPrivateIpv4Host(host);
 }
 
 /**
@@ -134,7 +161,11 @@ export function isHostOnLan(
   if (!host || host.transport_kind !== "direct_p2p") {
     return false;
   }
-  if (host.direct_network === "other" || host.direct_network === "wan") {
+  if (
+    host.direct_network === "other" ||
+    host.direct_network === "wan" ||
+    host.direct_network === "overlay"
+  ) {
     return false;
   }
   if (host.direct_network === "lan" || host.direct_network === "routed_lan") {
@@ -165,8 +196,9 @@ export function isHostDirectWanP2p(
 }
 
 /**
- * Classifies a connected host session into one of the three distinct transport tiers:
- * `"lan"` (LAN direct), `"p2p"` (WAN P2P direct), or `"relay"` (Official / Self-Hosted relay).
+ * Classifies a connected host session into one of the four distinct transport tiers:
+ * `"lan"` (LAN direct), `"overlay"` (virtual overlay mesh P2P), `"p2p"` (WAN P2P direct),
+ * or `"relay"` (Official / Self-Hosted relay).
  */
 export function resolveHostTransportTier(
   host:
@@ -182,7 +214,10 @@ export function resolveHostTransportTier(
 ): TransportTier {
   if (!host) return "relay";
   if (host.transport_kind === "direct_p2p") {
-    return isHostOnLan(host) ? "lan" : "p2p";
+    if (host.direct_network === "overlay") return "overlay";
+    if (isHostOnLan(host)) return "lan";
+    if (!host.direct_network && isOverlayMeshAddr(host.addr)) return "overlay";
+    return "p2p";
   }
   return "relay";
 }
@@ -250,6 +285,17 @@ export function resolveHostTransportSummary(
     return {
       tier: "lan",
       tone: "lan",
+      label: `${base}${rttSuffix}`,
+      shortLabel,
+      peerAddr: formatCleanPeerAddr(host.addr),
+    };
+  }
+  if (tier === "overlay") {
+    const shortLabel = t("hosts.badgeOverlayShort");
+    const base = compact ? shortLabel : t("stage.badgeOverlayDirect");
+    return {
+      tier: "overlay",
+      tone: "p2p",
       label: `${base}${rttSuffix}`,
       shortLabel,
       peerAddr: formatCleanPeerAddr(host.addr),
@@ -327,6 +373,7 @@ function directNetworkLabel(
   switch (host.direct_network) {
     case "lan": return t("stage.badgeSameSubnetDirect");
     case "routed_lan": return t("stage.badgeRoutedLanDirect");
+    case "overlay": return t("stage.badgeOverlayDirect");
     case "wan": return t("stage.badgeWanDirect");
     case "other": return t("stage.badgeOffLanDirect");
     case null: return t("stage.badgeUnknownDirect");
@@ -371,6 +418,160 @@ export function formatHostEncryptionShortLabel(
   return formatEncryptionSuffix(t, tier, host.effective_encryption_mode)?.short ?? null;
 }
 
+export type NormalizedManualEndpointResult =
+  | { ok: true; value: string }
+  | { ok: false; reason: "empty" | "invalid" };
+
+function isStrictIpv4Literal(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((seg) => {
+    if (!/^\d{1,3}$/.test(seg)) return false;
+    const n = Number(seg);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isStrictIpv6Literal(host: string): boolean {
+  if (!host.includes(":") || !/^[0-9a-fA-F:]+$/.test(host)) return false;
+  const dbl = host.split("::");
+  if (dbl.length > 2) return false;
+  const left = dbl[0] ? dbl[0].split(":") : [];
+  const right = dbl[1] ? dbl[1].split(":") : [];
+  if (dbl.length === 1 && left.length !== 8) return false;
+  if (dbl.length === 2 && left.length + right.length >= 8) return false;
+  return [...left, ...right].every((g) => /^[0-9a-fA-F]{1,4}$/.test(g));
+}
+
+/**
+ * Validates and canonicalizes a user-entered direct endpoint (`ip`, `ip:port`, `[ipv6]:port`,
+ * `hostname[:port]`, optionally prefixed with `udp://` or `tcp://`), defaulting `:17582`.
+ */
+export function normalizeManualEndpointInput(raw: string): NormalizedManualEndpointResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "empty" };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("peer:") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower.startsWith("ws://") ||
+    lower.startsWith("wss://") ||
+    (lower.includes("://") && !lower.startsWith("udp://") && !lower.startsWith("tcp://"))
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+  const stripped =
+    lower.startsWith("udp://") || lower.startsWith("tcp://")
+      ? trimmed.slice(6).trim()
+      : trimmed;
+  if (!stripped || /[/?#]/.test(stripped)) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  let hostPart = stripped;
+  let port = 17582;
+
+  if (stripped.startsWith("[")) {
+    const closeIdx = stripped.indexOf("]");
+    if (closeIdx <= 1) return { ok: false, reason: "invalid" };
+    const inner = stripped.slice(1, closeIdx);
+    const tail = stripped.slice(closeIdx + 1);
+    if (!isStrictIpv6Literal(inner)) return { ok: false, reason: "invalid" };
+    if (tail) {
+      if (!tail.startsWith(":")) return { ok: false, reason: "invalid" };
+      const pStr = tail.slice(1);
+      if (!/^\d{1,5}$/.test(pStr)) return { ok: false, reason: "invalid" };
+      const pNum = Number(pStr);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+        return { ok: false, reason: "invalid" };
+      }
+      port = pNum;
+    }
+    return { ok: true, value: `[${inner.toLowerCase()}]:${port}` };
+  }
+
+  if (stripped.includes("]")) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  const firstColon = stripped.indexOf(":");
+  const lastColon = stripped.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    // Bare IPv6 without port
+    if (!isStrictIpv6Literal(stripped)) return { ok: false, reason: "invalid" };
+    return { ok: true, value: `[${stripped.toLowerCase()}]:${port}` };
+  }
+
+  if (lastColon !== -1) {
+    hostPart = stripped.slice(0, lastColon);
+    const pStr = stripped.slice(lastColon + 1);
+    if (!/^\d{1,5}$/.test(pStr)) return { ok: false, reason: "invalid" };
+    const pNum = Number(pStr);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      return { ok: false, reason: "invalid" };
+    }
+    port = pNum;
+  }
+
+  if (
+    !hostPart ||
+    hostPart.startsWith(".") ||
+    hostPart.endsWith(".") ||
+    hostPart.includes("..") ||
+    !/^[a-zA-Z0-9._-]+$/.test(hostPart) ||
+    !/[a-zA-Z0-9]/.test(hostPart)
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  const allNumericDotted = hostPart
+    .split(".")
+    .every((seg) => seg.length > 0 && /^\d+$/.test(seg));
+  if (allNumericDotted && !isStrictIpv4Literal(hostPart)) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  return { ok: true, value: `${hostPart.toLowerCase()}:${port}` };
+}
+
+export function formatHostEncryptionDetail(
+  t: TranslateFn,
+  host?:
+    | Pick<
+        ConnectedHostView,
+        "addr" | "transport_kind" | "is_lan" | "direct_network" | "effective_encryption_mode"
+      >
+    | {
+        addr?: string | null;
+        transport_kind?: TransportPathKind | null;
+        is_lan?: boolean | null;
+        direct_network?: DirectNetwork | null;
+        effective_encryption_mode?: DirectCipherMode | null;
+      }
+    | null
+): string {
+  const tier = resolveHostTransportTier(host);
+  if (tier === "relay") {
+    return t("proHome.telemEncryptionFullVal");
+  }
+  switch (host?.effective_encryption_mode) {
+    case "weak":
+      return t("proHome.telemEncryptionWeakVal");
+    case "none":
+      return t("proHome.telemEncryptionNoneVal");
+    case "full":
+      return t("proHome.telemEncryptionFullVal");
+    default:
+      return t("proHome.telemEncryptionNegotiatedVal");
+  }
+}
+
 export function resolveStageTransportBadge(
   t: TranslateFn,
   host: Pick<
@@ -402,12 +603,13 @@ export function resolveStageTransportBadge(
 
   const path = directNetworkLabel(t, host);
   if (path) {
+    const mappedTone = tier === "overlay" ? "p2p" : tier;
     return withEnc({
       label: udpFastActive ? `${path} · UDP` : path,
       tooltip: udpFastActive
         ? t("stage.transportTooltipDirectUdp", { path, addr: cleanAddr })
         : t("stage.transportTooltipDirect", { path, addr: cleanAddr }),
-      tone: tier,
+      tone: mappedTone,
     });
   }
 
@@ -418,6 +620,17 @@ export function resolveStageTransportBadge(
         ? t("stage.transportTooltipLanUdp", { addr: cleanAddr })
         : t("stage.transportTooltipLan", { addr: cleanAddr }),
       tone: "lan",
+    });
+  }
+
+  if (tier === "overlay") {
+    const overlayPath = t("stage.badgeOverlayDirect");
+    return withEnc({
+      label: udpFastActive ? t("stage.badgeOverlayUdp") : overlayPath,
+      tooltip: udpFastActive
+        ? t("stage.transportTooltipDirectUdp", { path: overlayPath, addr: cleanAddr })
+        : t("stage.transportTooltipDirect", { path: overlayPath, addr: cleanAddr }),
+      tone: "p2p",
     });
   }
 
@@ -466,6 +679,10 @@ export function formatStageConnectionMode(
   const tier = resolveHostTransportTier(host);
   if (tier === "lan") {
     return udpFastActive ? t("kuku.signalDualChannelLanUdp") : t("stage.transportLanDirect");
+  }
+  if (tier === "overlay") {
+    const overlayPath = t("stage.badgeOverlayDirect");
+    return udpFastActive ? t("kuku.signalDualChannelDirectUdp", { path: overlayPath }) : overlayPath;
   }
   if (tier === "p2p") {
     return udpFastActive ? t("kuku.signalDualChannelP2pUdp") : t("stage.transportDirect");

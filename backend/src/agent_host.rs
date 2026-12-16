@@ -33,6 +33,7 @@ fn default_port_mapping_scope() -> String {
 
 fn normalize_port_mapping_scope_lossy(raw: &str) -> String {
     match raw.trim() {
+        "lan_private_only" => "lan_private_only".to_owned(),
         "loopback_only" => "loopback_only".to_owned(),
         "disabled" => "disabled".to_owned(),
         _ => "routable".to_owned(),
@@ -51,7 +52,7 @@ pub fn normalize_guard_banner_mode(raw: &str) -> String {
     }
 }
 
-fn collect_clean_local_lan_ips() -> Vec<String> {
+fn collect_clean_local_lan_ips(allow_overlay: bool) -> Vec<String> {
     let mut out = Vec::new();
     for raw in detect_local_lan_ips(0) {
         let ip_opt = raw
@@ -62,7 +63,7 @@ fn collect_clean_local_lan_ips() -> Vec<String> {
         if let Some(ip) = ip_opt
             && !ip.is_loopback()
             && !ip.is_unspecified()
-            && kuku_remote::is_lan_only_allowed_ip(ip)
+            && kuku_remote::is_lan_only_allowed_ip_with_policy(ip, allow_overlay)
         {
             let s = ip.to_string();
             if !out.contains(&s) {
@@ -142,6 +143,8 @@ pub struct PersistedHostSecuritySettings {
     pub mcp_allow_gui_input: bool,
     #[serde(default)]
     pub lan_only_mode: bool,
+    #[serde(default = "default_true")]
+    pub lan_allow_overlay_mesh: bool,
     #[serde(default = "default_guard_banner_mode")]
     pub guard_banner_mode: String,
     #[serde(default = "default_true")]
@@ -275,6 +278,7 @@ impl Default for PersistedHostSecuritySettings {
             mcp_allow_screen_capture: false,
             mcp_allow_gui_input: false,
             lan_only_mode: false,
+            lan_allow_overlay_mesh: true,
             guard_banner_mode: default_guard_banner_mode(),
             allow_port_mapping: true,
             port_mapping_scope: default_port_mapping_scope(),
@@ -514,6 +518,7 @@ pub struct LocalAgentHostBackend {
     require_verify_for_same_account: AtomicBool,
     agent_only_mode_enabled: AtomicBool,
     lan_only_mode: AtomicBool,
+    lan_allow_overlay_mesh: AtomicBool,
     guard_banner_mode: RwLock<String>,
     self_hosted_enforced: AtomicBool,
     trusted_controllers: kuku_remote::TrustedControllerVault,
@@ -799,6 +804,7 @@ impl LocalAgentHostBackend {
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
             agent_only_mode_enabled: AtomicBool::new(saved_sec.agent_only_mode_enabled),
             lan_only_mode: AtomicBool::new(saved_sec.lan_only_mode),
+            lan_allow_overlay_mesh: AtomicBool::new(saved_sec.lan_allow_overlay_mesh),
             guard_banner_mode: RwLock::new(normalize_guard_banner_mode(
                 &saved_sec.guard_banner_mode,
             )),
@@ -1367,6 +1373,7 @@ impl LocalAgentHostBackend {
             mcp_allow_screen_capture: self.mcp_allow_screen_capture.load(Ordering::SeqCst),
             mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
             lan_only_mode: self.lan_only_mode.load(Ordering::SeqCst),
+            lan_allow_overlay_mesh: self.lan_allow_overlay_mesh.load(Ordering::SeqCst),
             guard_banner_mode: self.current_guard_banner_mode(),
             allow_port_mapping: self.allow_port_mapping.load(Ordering::SeqCst),
             port_mapping_scope: self.current_port_mapping_scope(),
@@ -1540,11 +1547,12 @@ impl LocalAgentHostBackend {
         let validated_scope = match port_mapping_scope {
             Some(ref raw) => match raw.trim() {
                 "routable" => Some("routable".to_owned()),
+                "lan_private_only" => Some("lan_private_only".to_owned()),
                 "loopback_only" => Some("loopback_only".to_owned()),
                 "disabled" => Some("disabled".to_owned()),
                 other => {
                     return Err(format!(
-                        "INVALID_ARGUMENT: invalid port_mapping_scope '{other}'; expected 'routable', 'loopback_only', or 'disabled'"
+                        "INVALID_ARGUMENT: invalid port_mapping_scope '{other}'; expected 'routable', 'lan_private_only', 'loopback_only', or 'disabled'"
                     ));
                 }
             },
@@ -1658,6 +1666,10 @@ impl LocalAgentHostBackend {
         self.lan_only_mode.load(Ordering::SeqCst)
     }
 
+    pub fn is_lan_allow_overlay_mesh(&self) -> bool {
+        self.lan_allow_overlay_mesh.load(Ordering::SeqCst)
+    }
+
     pub fn current_guard_banner_mode(&self) -> String {
         self.guard_banner_mode
             .read()
@@ -1666,20 +1678,31 @@ impl LocalAgentHostBackend {
             .unwrap_or_else(default_guard_banner_mode)
     }
 
-    /// Updates `lan_only_mode` and/or `guard_banner_mode`, persists `host_security.json`,
-    /// refreshes guard UI visibility, and returns `(prev_lan_only, next_lan_only)`.
-    pub fn set_lan_only_and_guard_banner_options(
+    /// Updates `lan_only_mode`, `lan_allow_overlay_mesh`, and/or `guard_banner_mode`, persists
+    /// `host_security.json`, refreshes guard UI visibility, and returns
+    /// `(prev_lan_only, next_lan_only, prev_allow_overlay, next_allow_overlay)`.
+    pub fn set_lan_only_and_guard_banner_options_with_overlay(
         &self,
         lan_only_mode: Option<bool>,
         guard_banner_mode: Option<&str>,
-    ) -> (bool, bool) {
+        lan_allow_overlay_mesh: Option<bool>,
+    ) -> (bool, bool, bool, bool) {
         let prev_lan_only = self.lan_only_mode.load(Ordering::SeqCst);
         let mut next_lan_only = prev_lan_only;
+        let prev_allow_overlay = self.lan_allow_overlay_mesh.load(Ordering::SeqCst);
+        let mut next_allow_overlay = prev_allow_overlay;
         let mut changed = false;
         if let Some(v) = lan_only_mode {
             next_lan_only = v;
             if prev_lan_only != v {
                 self.lan_only_mode.store(v, Ordering::SeqCst);
+                changed = true;
+            }
+        }
+        if let Some(v) = lan_allow_overlay_mesh {
+            next_allow_overlay = v;
+            if prev_allow_overlay != v {
+                self.lan_allow_overlay_mesh.store(v, Ordering::SeqCst);
                 changed = true;
             }
         }
@@ -1698,24 +1721,49 @@ impl LocalAgentHostBackend {
                 "host_lan_guard_options_updated",
                 "local_ui",
                 Some(&format!(
-                    "lan_only={} guard_banner_mode={}",
+                    "lan_only={} lan_allow_overlay={} guard_banner_mode={}",
                     next_lan_only,
+                    next_allow_overlay,
                     self.current_guard_banner_mode()
                 )),
             );
         }
         self.notify_guard_ui_changed();
-        (prev_lan_only, next_lan_only)
+        (
+            prev_lan_only,
+            next_lan_only,
+            prev_allow_overlay,
+            next_allow_overlay,
+        )
+    }
+
+    /// Updates `lan_only_mode` and/or `guard_banner_mode`, persists `host_security.json`,
+    /// refreshes guard UI visibility, and returns `(prev_lan_only, next_lan_only)`.
+    pub fn set_lan_only_and_guard_banner_options(
+        &self,
+        lan_only_mode: Option<bool>,
+        guard_banner_mode: Option<&str>,
+    ) -> (bool, bool) {
+        let (prev_lan, next_lan, _, _) = self.set_lan_only_and_guard_banner_options_with_overlay(
+            lan_only_mode,
+            guard_banner_mode,
+            None,
+        );
+        (prev_lan, next_lan)
     }
 
     /// Immediately disconnects any currently active non-LAN (`!is_lan`) controller sessions and
     /// rejects any pending non-LAN manual approvals while keeping existing LAN sessions intact.
     pub fn disconnect_non_lan_controllers(&self, reason: &str) -> usize {
+        let allow_overlay = self.is_lan_allow_overlay_mesh();
         let mut rejected_pending = false;
         if let Ok(mut pending) = self.pending_approvals.lock() {
             let mut idx = 0;
             while idx < pending.len() {
-                if !kuku_remote::is_lan_only_allowed_peer_desc(&pending[idx].view.peer_addr) {
+                if !kuku_remote::is_lan_only_allowed_peer_desc_with_policy(
+                    &pending[idx].view.peer_addr,
+                    allow_overlay,
+                ) {
                     let slot = pending.remove(idx);
                     let _ = slot.tx.send(false);
                     rejected_pending = true;
@@ -1729,7 +1777,10 @@ impl LocalAgentHostBackend {
             let mut removed = Vec::new();
             list.retain(|s| {
                 let is_lan = !s.is_relay
-                    && (s.is_lan || kuku_remote::is_lan_only_allowed_peer_desc(&s.peer_addr));
+                    && (kuku_remote::is_lan_only_allowed_peer_desc_with_policy(
+                        &s.peer_addr,
+                        allow_overlay,
+                    ) || (s.is_lan && !kuku_remote::is_overlay_peer_desc(&s.peer_addr)));
                 if is_lan {
                     true
                 } else {
@@ -1749,7 +1800,15 @@ impl LocalAgentHostBackend {
             return 0;
         }
 
-        kuku_remote::rotate_host_reconnect_secret_epoch();
+        if let Ok(mut tk) = self.targeted_kicked_sessions.write() {
+            let msg = ("lan_only_policy".to_owned(), reason.to_owned());
+            for sid in &removed_ids {
+                tk.insert(sid.clone(), msg.clone());
+            }
+        }
+        if became_empty {
+            kuku_remote::rotate_host_reconnect_secret_epoch();
+        }
         let now_ms = now_epoch_ms();
         let expire_at = now_ms.saturating_add(KICKED_RECONNECT_COOLDOWN_MS);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
@@ -1785,7 +1844,6 @@ impl LocalAgentHostBackend {
         if let Ok(mut g) = self.last_disconnect_reason.write() {
             *g = Some(reason.to_owned());
         }
-        self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.kick_notify.notify_waiters();
 
         if became_empty {
@@ -2509,6 +2567,14 @@ impl LocalAgentHostBackend {
                     let hint = beacon_self
                         .bound_account_user_id()
                         .map(|u| account_hint_for_user(&u));
+                    let mut candidate_addrs = detect_local_lan_ips(port);
+                    if beacon_self.is_lan_only_mode() && !beacon_self.is_lan_allow_overlay_mesh() {
+                        candidate_addrs.retain(|a| {
+                            kuku_remote::parse_endpoint_ip(a)
+                                .is_some_and(|ip| kuku_remote::is_lan_only_allowed_ip_with_policy(ip, false))
+                        });
+                    }
+                    candidate_addrs.truncate(8);
                     LanDiscoveryBeacon {
                         protocol_version: 1,
                         host_id: beacon_self.host_id.clone(),
@@ -2519,6 +2585,7 @@ impl LocalAgentHostBackend {
                         target_count: targets.len(),
                         running_count: if beacon_self.is_shield_paused() { 0 } else { targets.len() },
                         account_id_hint: hint,
+                        candidate_addrs,
                     }
                 }),
                 shutdown_rx,
@@ -3159,8 +3226,11 @@ impl LocalAgentHostBackend {
             host_identity_pubkey_hex: self.host_identity_key.as_ref().map(|k| k.pubkey_hex()),
             trusted_controller_count: self.trusted_controllers.list_active(now_ms).len(),
             lan_only_mode: self.is_lan_only_mode(),
+            lan_allow_overlay_mesh: self.is_lan_allow_overlay_mesh(),
             guard_banner_mode: self.current_guard_banner_mode(),
-            local_lan_ips: collect_clean_local_lan_ips(),
+            local_lan_ips: collect_clean_local_lan_ips(
+                !self.is_lan_only_mode() || self.is_lan_allow_overlay_mesh(),
+            ),
             allow_port_mapping: self.allow_port_mapping.load(Ordering::SeqCst),
             port_mapping_scope: self.current_port_mapping_scope(),
             active_port_mapping_streams: self.active_port_mapping_streams.load(Ordering::Relaxed),
@@ -3465,6 +3535,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         match self.current_port_mapping_scope().as_str() {
             "disabled" => "disabled",
             "loopback_only" => "loopback_only",
+            "lan_private_only" => "lan_private_only",
             _ => "routable",
         }
     }
@@ -4134,6 +4205,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         LocalAgentHostBackend::is_lan_only_mode(self)
     }
 
+    fn allow_overlay_lan_direct(&self) -> bool {
+        LocalAgentHostBackend::is_lan_allow_overlay_mesh(self)
+    }
+
+    fn advertised_candidate_addrs(&self) -> Vec<String> {
+        let port = self.krp_port.load(Ordering::SeqCst);
+        if port == 0 || self.shield_paused.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let mut addrs = detect_local_lan_ips(port);
+        addrs.truncate(8);
+        addrs
+    }
+
     fn session_kick_epoch(&self) -> u64 {
         self.session_kick_epoch.load(Ordering::SeqCst)
     }
@@ -4489,9 +4574,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) {
         self.controller_connect_gen.fetch_add(1, Ordering::AcqRel);
         let now = now_epoch_ms();
+        let allow_overlay = self.is_lan_allow_overlay_mesh();
         let is_lan = !is_relay
             && (kuku_remote::is_endpoint_on_local_lan(peer_desc, false)
-                || kuku_remote::is_lan_only_allowed_peer_desc(peer_desc));
+                || kuku_remote::is_lan_only_allowed_peer_desc_with_policy(
+                    peer_desc,
+                    allow_overlay,
+                ));
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
             client_name: if client_name.trim().is_empty() {
@@ -6015,16 +6104,32 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
-            if android_jni_bridge::try_update_bitrate_jni(bitrate_bps.min(i32::MAX as u32) as i32) {
+            let clamped_bps = bitrate_bps.clamp(400_000, 50_000_000);
+            if android_jni_bridge::try_update_bitrate_jni(clamped_bps as i32) {
                 return;
             }
             let _ = self.call_android_agent_plugin(
                 "setH264Bitrate",
-                serde_json::json!({ "bitrateBps": bitrate_bps }),
+                serde_json::json!({ "bitrateBps": clamped_bps }),
             );
         }
         #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios")))]
         let _ = bitrate_bps;
+    }
+
+    fn set_h264_quality_bounds(
+        &self,
+        _target_id: &str,
+        ratio: f32,
+        h264_qp_min: u8,
+        h264_qp_max: u8,
+    ) {
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_h264_quality_bounds(ratio, h264_qp_min, h264_qp_max);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (ratio, h264_qp_min, h264_qp_max);
     }
 
     fn set_h264_fps(&self, _target_id: &str, fps: u32) {
@@ -11018,6 +11123,33 @@ mod tests {
             reloaded.set_lan_only_and_guard_banner_options(Some(false), Some("always_silent"));
         assert!(!reloaded.is_lan_only_mode());
         assert_eq!(reloaded.current_guard_banner_mode(), "always_silent");
+        assert!(reloaded.is_lan_allow_overlay_mesh());
+
+        // Toggling lan_allow_overlay_mesh=false under lan_only_mode evicts overlay peers while keeping physical LAN.
+        reloaded.on_controller_connected(
+            "sess-lan-stay",
+            "LAN Laptop",
+            "macos",
+            "192.168.1.24:54321",
+            false,
+        );
+        reloaded.on_controller_connected(
+            "sess-ts-evict",
+            "Tailscale Peer",
+            "linux",
+            "100.64.5.6:54321",
+            false,
+        );
+        let (_, next_lan2, prev_ov, next_ov) = reloaded
+            .set_lan_only_and_guard_banner_options_with_overlay(Some(true), None, Some(false));
+        assert!(next_lan2 && prev_ov && !next_ov);
+        assert!(!RemoteHostBackend::allow_overlay_lan_direct(&reloaded));
+        let evicted_ov = reloaded.disconnect_non_lan_controllers("lan_overlay_disabled");
+        assert_eq!(evicted_ov, 1);
+        let after_ov = reloaded.status_view();
+        assert!(!after_ov.lan_allow_overlay_mesh);
+        assert_eq!(after_ov.active_controllers.len(), 1);
+        assert_eq!(after_ov.active_controllers[0].session_id, "sess-lan-stay");
 
         let _ = fs::remove_dir_all(&dir);
     }

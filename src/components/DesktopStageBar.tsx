@@ -64,6 +64,7 @@ import {
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionDetail,
   formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
@@ -157,6 +158,8 @@ export interface DesktopStageBarProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  dataSaver?: boolean;
+  onToggleDataSaver?: () => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -432,6 +435,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    dataSaver = false,
+    onToggleDataSaver,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
@@ -1177,27 +1182,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         // Fallback for older hosts: lock stream spatial ceiling to match requested resolution
         onDisplayResolutionApplied?.();
         const shortEdge = reqW > 0 && reqH > 0 ? Math.min(reqW, reqH) : null;
-        void (
-          remoteApi.setRemoteStreamQuality as (
-            hostId: string,
-            targetId: string,
-            preset: StreamQualityPreset,
-            maxFps?: number | null,
-            maxHeightPx?: number | null,
-            bitrateKbps?: number | null,
-            dynamicFps?: boolean | null,
-            yuv444?: boolean | null
-          ) => Promise<void>
-        )(
-          activeHost.host_id,
-          activeTarget.id,
-          shortEdge ? "ultra" : "auto",
-          targetFps,
-          shortEdge,
-          customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
-          fpsAuto,
-          preferYuv444
-        ).catch(() => {});
+        void remoteApi
+          .setRemoteStreamQuality(
+            activeHost.host_id,
+            activeTarget.id,
+            shortEdge ? "ultra" : "auto",
+            targetFps,
+            shortEdge,
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            fpsAuto,
+            preferYuv444,
+            dataSaver
+          )
+          .catch(() => {});
       })
       .finally(() => setSwitchingDisplayRes(false));
   };
@@ -1490,12 +1487,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
 
   const yuv444StatusBadge = preferYuv444
-    ? liveYuv444
+    ? dataSaver
+      ? t("stage.yuv444PausedByDataSaverBadge")
+      : liveYuv444
       ? t("stage.yuv444ActiveBadge")
       : t("stage.yuv444FallbackBadge")
     : null;
 
-  const qualityBadgeLabel =
+  const baseQualityBadgeLabel =
     qualityPreset === "original"
       ? t("stage.proQualityOriginalShort")
       : qualityPreset === "p4k" || qualityPreset === "ultra"
@@ -1510,6 +1509,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         qualityPreset === "ultra_low"
       ? "720P"
       : t("stage.proQualityAutoShort");
+
+  const qualityBadgeLabel = dataSaver
+    ? `${baseQualityBadgeLabel} · ${t("stage.dataSaverShortBadge")}`
+    : baseQualityBadgeLabel;
 
   const isWebRuntime = isWebControllerRuntime();
   const hostMonitors = activeHost?.targets ?? [];
@@ -2688,6 +2691,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       {showHudStats && liveSpeedKbps > 1 && (
                         <span className="kr-pro-hud-speed">· {liveSpeedText}</span>
                       )}
+                      {dataSaver && (
+                        <>
+                          <span className="kr-pro-hud-sep">·</span>
+                          <span
+                            className="kr-pro-hud-metric"
+                            style={{
+                              padding: "0 5px",
+                              borderRadius: 999,
+                              background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                              color: "var(--accent-text, #38bdf8)",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                            }}
+                            title={t("stage.dataSaverHintOn")}
+                          >
+                            {t("stage.dataSaverShortBadge")}
+                          </span>
+                        </>
+                      )}
                     </span>
                   )}
                   <span className="kr-pro-timer-wrap">
@@ -2790,7 +2812,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemEncryption")}</span>
-                        <strong>{t("proHome.telemEncryptionVal")}</strong>
+                        <strong>{formatHostEncryptionDetail(t, activeHost)}</strong>
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnType")}</span>
@@ -2894,7 +2916,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}${
                             yuv444StatusBadge ? ` (${yuv444StatusBadge})` : ""
                           }`,
-                          `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
+                          `${t("proHome.telemEncryption")}: ${formatHostEncryptionDetail(t, activeHost)}`,
                           `${t("proHome.telemConnType")}: ${connModeText}`,
                           ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
                           ...(p2pAddrText ? [`${t("proHome.telemP2pAddr")}: ${p2pAddrText}`] : []),
@@ -3723,7 +3745,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   {/* 1. Stream Quality & FPS */}
                   <TabsContent forceMount value="picture" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
-                      <span>{t("stage.proSectionStream")}</span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>{t("stage.proSectionStream")}</span>
+                        {dataSaver && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                              color: "var(--accent-text, #38bdf8)",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {t("stage.dataSaverShortBadge")}
+                          </span>
+                        )}
+                      </span>
                       <Button variant="ghost" size="xs"
                         type="button"
                         className={`kr-pro-mini-toggle${showHudStats ? " active" : ""}`}
@@ -4103,6 +4141,69 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                     )}
 
+                    {onToggleDataSaver && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div className="kr-pro-inline-row">
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <span>{t("stage.dataSaverToggle")}</span>
+                            {dataSaver && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                                  color: "var(--accent-text, #38bdf8)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {t("stage.dataSaverIdleZeroBadge")}
+                              </span>
+                            )}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            type="button"
+                            aria-label="toggle-data-saver"
+                            disabled={!isTargetRunning}
+                            className={`kr-pro-mini-toggle${dataSaver ? " active" : ""}`}
+                            onClick={onToggleDataSaver}
+                          >
+                            {dataSaver ? "ON" : "OFF"}
+                          </Button>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: "var(--text-muted)",
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {dataSaver ? t("stage.dataSaverHintOn") : t("stage.dataSaverHintOff")}
+                        </span>
+                        {dataSaver && preferYuv444 && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--accent-text, #38bdf8)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {t("stage.yuv444PausedByDataSaverHint")}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {onTogglePreferYuv444 && (() => {
                       const supportsYuv444 = Boolean(activeTarget?.capabilities.media?.supports_yuv444);
                       return (
@@ -4124,10 +4225,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                     fontSize: 10,
                                     padding: "1px 6px",
                                     borderRadius: 999,
-                                    background: liveYuv444
+                                    background: dataSaver
+                                      ? "var(--accent-soft, rgba(14, 165, 233, 0.16))"
+                                      : liveYuv444
                                       ? "rgba(34, 197, 94, 0.16)"
                                       : "rgba(245, 158, 11, 0.16)",
-                                    color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                                    color: dataSaver
+                                      ? "var(--accent-text, #38bdf8)"
+                                      : liveYuv444
+                                      ? "#22c55e"
+                                      : "#f59e0b",
                                     fontWeight: 600,
                                   }}
                                 >

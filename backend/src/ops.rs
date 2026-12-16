@@ -354,16 +354,22 @@ async fn sign_in_pioneer_account_inner(
             targets,
             ext: kuku_proto::KrpExtBag::new(),
         };
-        let handle = spawn_cloud_mesh_agent(
-            url.clone(),
-            res.access_token.clone(),
-            reg,
-            res.policy.clone(),
-            host_backend,
-        );
-        let initial_online = handle.is_online();
-        let initial_err = handle.last_error();
-        state.replace_cloud_handle(Some(handle));
+        let (initial_online, initial_err) = if !state.is_lan_only_mode() {
+            let handle = spawn_cloud_mesh_agent(
+                url.clone(),
+                res.access_token.clone(),
+                reg,
+                res.policy.clone(),
+                host_backend,
+            );
+            let on = handle.is_online();
+            let err = handle.last_error();
+            state.replace_cloud_handle(Some(handle));
+            (on, err)
+        } else {
+            state.replace_cloud_handle(None);
+            (false, None)
+        };
 
         AccountSessionView {
             signed_in: true,
@@ -513,7 +519,7 @@ pub fn activate_logged_in_session(
         )))]
         let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
-        if !res.access_token.is_empty() {
+        if !res.access_token.is_empty() && !state.is_lan_only_mode() {
             let (wol_enabled, wol_macs, wol_broadcast_addrs) = {
                 #[cfg(feature = "role-agent")]
                 {
@@ -855,12 +861,13 @@ pub async fn set_remote_stream_quality(
     bitrate_kbps: Option<u32>,
     dynamic_fps: Option<bool>,
     yuv444: Option<bool>,
+    data_saver: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<(), String> {
     let client = crate::get_client(state, host_id)?;
     let (parsed, eff_height) = parse_stream_quality_preset_arg(preset, max_height_px);
     client
-        .set_stream_quality_full(
+        .set_stream_quality_with_saver(
             target_id,
             parsed,
             max_fps,
@@ -868,6 +875,7 @@ pub async fn set_remote_stream_quality(
             bitrate_kbps,
             dynamic_fps,
             yuv444,
+            data_saver,
         )
         .await
 }
@@ -886,7 +894,29 @@ pub fn live_cloud_mesh_nodes_snapshot(state: &RemoteAppState) -> Option<Vec<Mesh
     (cur_rev > 0).then_some(nodes)
 }
 
+pub fn load_cached_mesh_peers(state: &RemoteAppState) -> Vec<MeshNodeSummary> {
+    if kuku_remote::portable::is_portable_mode() || kuku_remote::portable::is_read_only_portable() {
+        return Vec::new();
+    }
+    std::fs::read(state.data_dir.join("mesh_peers_cache.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<MeshNodeSummary>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNodeSummary>, String> {
+    if state.is_lan_only_mode() {
+        let mut cached = load_cached_mesh_peers(state);
+        if cached.is_empty()
+            && let Some(live) = live_cloud_mesh_nodes_snapshot(state)
+        {
+            cached = live;
+        }
+        for node in &mut cached {
+            node.online = false;
+        }
+        return Ok(cached);
+    }
     let (url_opt, token_opt) = state
         .account
         .read()
@@ -1150,8 +1180,22 @@ pub fn upsert_bookmark(
             .write()
             .map_err(|_| "bookmarks lock poisoned".to_owned())?;
         if let Some(existing) = g.iter_mut().find(|b| b.host_id == bookmark.host_id) {
+            let mut combined = existing.endpoints.clone();
+            combined.extend(bookmark.endpoints.iter().cloned());
+            bookmark.endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                &combined,
+                &bookmark.addr,
+                &[],
+                now_ms,
+            );
             *existing = bookmark;
         } else {
+            bookmark.endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                &bookmark.endpoints,
+                &bookmark.addr,
+                &[],
+                now_ms,
+            );
             g.push(bookmark);
         }
         g.clone()
@@ -1163,8 +1207,8 @@ pub fn upsert_bookmark(
 
 /// Records or updates a saved bookmark upon a successful connection, deduplicating ONLY by
 /// `host_id` (never evicting unrelated hosts when DHCP `addr` collides), preserving existing
-/// non-empty `security_pin`, `host_identity_pubkey_hex`, and `peer_code` when omitted, and
-/// persisting `updated_at_ms` + `peer_code` to disk.
+/// non-empty `security_pin`, `host_identity_pubkey_hex`, `peer_code`, and `endpoints`, and
+/// persisting `updated_at_ms` + `peer_code` + `endpoints` to disk.
 pub fn record_connected_host_bookmark(
     state: &RemoteAppState,
     host_id: &str,
@@ -1173,6 +1217,31 @@ pub fn record_connected_host_bookmark(
     peer_code: Option<&str>,
     security_pin: Option<&str>,
     host_identity_pubkey_hex: Option<&str>,
+) -> Vec<crate::SavedHostBookmark> {
+    record_connected_host_bookmark_with_candidates(
+        state,
+        host_id,
+        host_name,
+        addr,
+        peer_code,
+        security_pin,
+        host_identity_pubkey_hex,
+        &[],
+    )
+}
+
+/// Like [`record_connected_host_bookmark`], also merging `extra_candidate_addrs` (such as
+/// `Welcome.candidate_addrs` or discovered LAN/Tailscale endpoints) into `SavedHostBookmark.endpoints`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_connected_host_bookmark_with_candidates(
+    state: &RemoteAppState,
+    host_id: &str,
+    host_name: &str,
+    addr: &str,
+    peer_code: Option<&str>,
+    security_pin: Option<&str>,
+    host_identity_pubkey_hex: Option<&str>,
+    extra_candidate_addrs: &[String],
 ) -> Vec<crate::SavedHostBookmark> {
     let clean_hid = host_id.trim();
     if clean_hid.is_empty() {
@@ -1234,6 +1303,16 @@ pub fn record_connected_host_bookmark(
                     .map(|c| kuku_proto::normalize_peer_code(&c))
                     .filter(|c| !c.is_empty())
             });
+            let existing_endpoints = existing
+                .as_ref()
+                .map(|b| b.endpoints.as_slice())
+                .unwrap_or(&[]);
+            let merged_endpoints = kuku_remote::vault::merge_bookmark_endpoints(
+                existing_endpoints,
+                &resolved_addr,
+                extra_candidate_addrs,
+                now_ms,
+            );
             let mut updated = crate::SavedHostBookmark {
                 host_id: clean_hid.to_owned(),
                 host_name: resolved_name,
@@ -1242,6 +1321,7 @@ pub fn record_connected_host_bookmark(
                 host_identity_pubkey_hex: resolved_pk,
                 peer_code: resolved_code,
                 updated_at_ms: now_ms,
+                endpoints: merged_endpoints,
             };
             kuku_remote::vault::backfill_saved_host_bookmark_peer_code(&mut updated);
 
@@ -1261,6 +1341,198 @@ pub fn record_connected_host_bookmark(
         );
     }
     list
+}
+
+/// Adds and/or removes explicit endpoint addresses on a host bookmark (`host_id`),
+/// validating addresses with default port `:17582`, upserting an entry when adding
+/// to a non-bookmarked cloud/discovered `host_id`, and persisting `hosts.json`.
+pub fn update_saved_host_endpoints_inner(
+    host_id: &str,
+    add_addr: Option<&str>,
+    remove_addr: Option<&str>,
+    host_name: Option<&str>,
+    state: &RemoteAppState,
+) -> Result<Vec<crate::SavedHostBookmark>, String> {
+    let clean_hid = host_id.trim();
+    if clean_hid.is_empty() {
+        return Err("host_id is required".to_owned());
+    }
+    let add_norm = match add_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let norm = kuku_remote::vault::normalize_direct_endpoint_candidate(raw)
+                .ok_or_else(|| format!("invalid endpoint address: {raw}"))?;
+            Some(norm)
+        }
+        None => None,
+    };
+    let remove_clean = remove_addr.map(str::trim).filter(|s| !s.is_empty());
+    let remove_norm = remove_clean.and_then(kuku_remote::vault::normalize_direct_endpoint_candidate);
+    let hint_name = host_name.map(str::trim).filter(|s| !s.is_empty());
+    let now_ms = kuku_remote::now_epoch_ms().max(2);
+
+    let mut mutated = false;
+    let list = {
+        let mut g = state
+            .bookmarks
+            .write()
+            .map_err(|_| "bookmarks lock poisoned".to_owned())?;
+        if let Some(bm) = g.iter_mut().find(|b| b.host_id == clean_hid) {
+            if let Some(rem) = remove_clean {
+                let rem_lower = rem.to_ascii_lowercase();
+                let rem_no_scheme = if rem_lower.starts_with("udp://") || rem_lower.starts_with("tcp://") {
+                    rem[6..].trim()
+                } else {
+                    rem
+                };
+                bm.endpoints.retain(|ep| {
+                    !ep.addr.eq_ignore_ascii_case(rem)
+                        && !ep.addr.eq_ignore_ascii_case(rem_no_scheme)
+                        && !remove_norm
+                            .as_deref()
+                            .is_some_and(|n| ep.addr.eq_ignore_ascii_case(n))
+                });
+                if bm.addr.eq_ignore_ascii_case(rem)
+                    || bm.addr.eq_ignore_ascii_case(rem_no_scheme)
+                    || remove_norm
+                        .as_deref()
+                        .is_some_and(|n| bm.addr.eq_ignore_ascii_case(n))
+                {
+                    if let Some(first_ep) = bm.endpoints.first() {
+                        bm.addr = first_ep.addr.clone();
+                    } else if let Some(ref code) = bm.peer_code {
+                        bm.addr = format!("peer:{code}");
+                    } else {
+                        bm.addr.clear();
+                    }
+                }
+                mutated = true;
+            }
+            if let Some(ref add) = add_norm {
+                let extra = [add.clone()];
+                bm.endpoints =
+                    kuku_remote::vault::merge_bookmark_endpoints(&bm.endpoints, "", &extra, 0);
+                if (bm.addr.trim().is_empty()
+                    || bm.addr.trim().to_ascii_lowercase().starts_with("peer:"))
+                    && let Some(first_ep) = bm.endpoints.first()
+                {
+                    bm.addr = first_ep.addr.clone();
+                }
+                mutated = true;
+            }
+            if mutated {
+                bm.updated_at_ms = now_ms;
+            }
+        } else if let Some(ref add) = add_norm {
+            let extra = [add.clone()];
+            let endpoints = kuku_remote::vault::merge_bookmark_endpoints(&[], add, &extra, 0);
+            let derived_code = (!clean_hid.starts_with("direct-") && !clean_hid.starts_with("peer-"))
+                .then(|| kuku_proto::derive_peer_code(clean_hid))
+                .filter(|c| !c.is_empty());
+            let resolved_name = hint_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| clean_hid.to_owned());
+            let mut created = crate::SavedHostBookmark {
+                host_id: clean_hid.to_owned(),
+                host_name: resolved_name,
+                addr: add.clone(),
+                security_pin: None,
+                host_identity_pubkey_hex: None,
+                peer_code: derived_code,
+                updated_at_ms: now_ms,
+                endpoints,
+            };
+            kuku_remote::vault::backfill_saved_host_bookmark_peer_code(&mut created);
+            g.push(created);
+            mutated = true;
+        }
+        g.clone()
+    };
+    if mutated {
+        crate::piv_auth::record_bookmark_timestamp(state, clean_hid, now_ms);
+        crate::persist_bookmarks_in_state(state)?;
+    }
+    Ok(list)
+}
+
+/// Collects known physical LAN (and permitted overlay mesh) unicast discovery hints from saved
+/// bookmarks, active clients, authorized leases, live cloud nodes, standby private cloud, and the
+/// persisted offline mesh cache (capped at 48 hints).
+pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
+    const MAX_UNICAST_HINTS: usize = 48;
+    let lan_only = state.is_lan_only_mode();
+    let allow_overlay = !lan_only || state.is_lan_allow_overlay_mesh();
+    let mut hints: Vec<String> = Vec::new();
+    let mut push_hint = |raw: &str| {
+        if hints.len() >= MAX_UNICAST_HINTS {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !allow_overlay && kuku_remote::is_overlay_peer_desc(trimmed) {
+            return;
+        }
+        if !hints.iter().any(|h| h == trimmed) {
+            hints.push(trimmed.to_owned());
+        }
+    };
+    if let Ok(bms) = state.bookmarks.read() {
+        for b in bms.iter() {
+            push_hint(&b.addr);
+            for ep in &b.endpoints {
+                push_hint(&ep.addr);
+            }
+        }
+    }
+    if let Ok(clients) = state.clients.lock() {
+        for c in clients.values() {
+            push_hint(&c.addr);
+        }
+    }
+    if let Ok(leases) = state.authorized_leases.read() {
+        for l in leases.values() {
+            if let Some(ref addr) = l.direct_addr {
+                push_hint(addr);
+            }
+            if let Some(ref node) = l.mesh_node {
+                for addr in &node.lan_addrs {
+                    push_hint(addr);
+                }
+            }
+        }
+    }
+    if let Ok(ch) = state.cloud_handle.lock()
+        && let Some(ref handle) = *ch
+    {
+        let (_, nodes) = handle.latest_nodes();
+        for node in &nodes {
+            for addr in &node.lan_addrs {
+                push_hint(addr);
+            }
+        }
+    }
+    let sh_cfg_opt = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(cfg) = sh_cfg_opt
+        && let Some(peers) =
+            kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
+    {
+        for peer in &peers {
+            for addr in &peer.lan_addrs {
+                push_hint(addr);
+            }
+        }
+    }
+    for peer in load_cached_mesh_peers(state) {
+        for addr in &peer.lan_addrs {
+            push_hint(addr);
+        }
+    }
+    hints
 }
 
 pub fn remove_bookmark(
@@ -2101,6 +2373,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
             lan_only_mode: false,
+            lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
@@ -2163,14 +2436,27 @@ pub async fn set_agent_security_pin(
 }
 
 #[cfg(feature = "role-agent")]
-fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_lan_only: bool) {
+fn apply_lan_only_transition_with_overlay(
+    state: &RemoteAppState,
+    prev_lan_only: bool,
+    next_lan_only: bool,
+    prev_allow_overlay: bool,
+    next_allow_overlay: bool,
+) {
     if next_lan_only {
-        clear_private_cloud_peers_cache();
-        reconfigure_private_cloud_standby(state);
-        sync_cloud_mesh_registration_inner(state);
-        let _ = state
-            .agent_backend
-            .disconnect_non_lan_controllers("lan_only_mode_enabled");
+        if !prev_lan_only {
+            clear_private_cloud_peers_cache();
+            reconfigure_private_cloud_standby(state);
+            sync_cloud_mesh_registration_inner(state);
+        }
+        if !prev_lan_only || (prev_allow_overlay && !next_allow_overlay) {
+            let reason = if !prev_lan_only {
+                "lan_only_mode_enabled"
+            } else {
+                "lan_overlay_disabled"
+            };
+            let _ = state.agent_backend.disconnect_non_lan_controllers(reason);
+        }
         state.agent_backend.notify_guard_ui_changed();
     } else if prev_lan_only {
         reconfigure_private_cloud_standby(state);
@@ -2179,6 +2465,7 @@ fn apply_lan_only_transition(state: &RemoteAppState, prev_lan_only: bool, next_l
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn set_agent_security_options(
     dynamic_token_enabled: Option<bool>,
     manual_approval_enabled: Option<bool>,
@@ -2186,6 +2473,7 @@ pub async fn set_agent_security_options(
     lan_only_mode: Option<bool>,
     guard_banner_mode: Option<String>,
     require_piv_hardware_controller: Option<bool>,
+    lan_allow_overlay_mesh: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
     Box::pin(async move {
@@ -2198,6 +2486,7 @@ pub async fn set_agent_security_options(
                 lan_only_mode,
                 guard_banner_mode,
                 require_piv_hardware_controller,
+                lan_allow_overlay_mesh,
                 state,
             );
             Err("agent host role is not enabled in this edition".into())
@@ -2214,14 +2503,24 @@ pub async fn set_agent_security_options(
                     .agent_backend
                     .set_require_piv_hardware_controller(req_piv);
             }
-            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
-                let (prev_lan, next_lan) = state
+            if lan_only_mode.is_some()
+                || guard_banner_mode.is_some()
+                || lan_allow_overlay_mesh.is_some()
+            {
+                let (prev_lan, next_lan, prev_overlay, next_overlay) = state
                     .agent_backend
-                    .set_lan_only_and_guard_banner_options(
+                    .set_lan_only_and_guard_banner_options_with_overlay(
                         lan_only_mode,
                         guard_banner_mode.as_deref(),
+                        lan_allow_overlay_mesh,
                     );
-                apply_lan_only_transition(state, prev_lan, next_lan);
+                apply_lan_only_transition_with_overlay(
+                    state,
+                    prev_lan,
+                    next_lan,
+                    prev_overlay,
+                    next_overlay,
+                );
             }
             Ok(state.agent_backend.status_view())
         }
@@ -2389,11 +2688,21 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     apply_effective_cloud_base_url(state);
     #[cfg(feature = "role-agent")]
     if state.agent_backend.is_lan_only_mode() {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "cloud.signal",
+            "sync_cloud_mesh_registration skipped: lan_only_mode=true",
+        );
         state.replace_cloud_handle(None);
         return;
     }
     let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
     let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "cloud.signal",
+            "sync_cloud_mesh_registration skipped: missing cloud_url, access_token, or lease",
+        );
         return;
     };
     #[cfg(feature = "role-agent")]
@@ -2473,6 +2782,17 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
             Some(requires_pin),
             Some(targets),
         );
+        if !existing_handle.is_online() {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.signal",
+                &format!(
+                    "sync_cloud_mesh_registration waking offline handle krp_port={krp_port} has_host_backend={}",
+                    host_backend.is_some()
+                ),
+            );
+            existing_handle.reconnect_now();
+        }
         return;
     }
 
@@ -2496,14 +2816,33 @@ pub fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     let fast_initial_register = state
         .startup_handoff_armed
         .load(std::sync::atomic::Ordering::SeqCst);
-    if let Ok(handle) = kuku_remote::cloud::spawn_cloud_mesh_agent_with_options(
+    let has_host_backend = host_backend.is_some();
+    match kuku_remote::cloud::spawn_cloud_mesh_agent_with_options(
         url,
         tok,
         reg,
         host_backend,
         fast_initial_register,
     ) {
-        state.replace_cloud_handle(Some(handle));
+        Ok(handle) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.signal",
+                &format!(
+                    "spawned CloudMeshHandle krp_port={krp_port} has_host_backend={has_host_backend}"
+                ),
+            );
+            state.replace_cloud_handle(Some(handle));
+        }
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "cloud.signal",
+                &format!(
+                    "failed to spawn CloudMeshHandle krp_port={krp_port} has_host_backend={has_host_backend}: {err}"
+                ),
+            );
+        }
     }
 }
 
@@ -2667,6 +3006,7 @@ pub fn stop_all_agent_sessions_inner(
             host_identity_pubkey_hex: None,
             trusted_controller_count: 0,
             lan_only_mode: false,
+            lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
@@ -2883,6 +3223,30 @@ pub async fn set_agent_host_preferences(
     guard_banner_mode: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    set_agent_host_preferences_with_overlay(
+        remember_hosting_state,
+        launch_at_login,
+        close_to_tray,
+        silent_autostart,
+        lan_only_mode,
+        guard_banner_mode,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_agent_host_preferences_with_overlay(
+    remember_hosting_state: Option<bool>,
+    launch_at_login: Option<bool>,
+    close_to_tray: Option<bool>,
+    silent_autostart: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
+    lan_allow_overlay_mesh: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
     Box::pin(async move {
         if let Some(autostart) = launch_at_login {
             let _ = crate::autostart::set_autostart_enabled(autostart)?;
@@ -2894,14 +3258,24 @@ pub async fn set_agent_host_preferences(
                 close_to_tray,
                 silent_autostart,
             );
-            if lan_only_mode.is_some() || guard_banner_mode.is_some() {
-                let (prev_lan, next_lan) = state
+            if lan_only_mode.is_some()
+                || guard_banner_mode.is_some()
+                || lan_allow_overlay_mesh.is_some()
+            {
+                let (prev_lan, next_lan, prev_overlay, next_overlay) = state
                     .agent_backend
-                    .set_lan_only_and_guard_banner_options(
+                    .set_lan_only_and_guard_banner_options_with_overlay(
                         lan_only_mode,
                         guard_banner_mode.as_deref(),
+                        lan_allow_overlay_mesh,
                     );
-                apply_lan_only_transition(state, prev_lan, next_lan);
+                apply_lan_only_transition_with_overlay(
+                    state,
+                    prev_lan,
+                    next_lan,
+                    prev_overlay,
+                    next_overlay,
+                );
             }
             state.ui_port().refresh_tray_and_guard();
             Ok(state.agent_backend.status_view())
@@ -2914,6 +3288,7 @@ pub async fn set_agent_host_preferences(
                 silent_autostart,
                 lan_only_mode,
                 guard_banner_mode,
+                lan_allow_overlay_mesh,
             );
             Ok(get_agent_host_status_inner(state))
         }
@@ -3564,6 +3939,7 @@ async fn rollback_last_hot_update_inner(
                 crate::thread_guard::execute_global_ordered_shutdown(400);
                 ui.mark_quitting();
                 kuku_proto::mark_clean_process_exit(&data_dir);
+                crate::desktop_host::restore_all_display_resolutions();
                 crate::desktop_host::release_single_instance_mutex();
                 ui.close_or_destroy_all_windows();
                 crate::ota_rollback::relaunch_restored_core_binary(&tx_clone, true);
@@ -4311,6 +4687,7 @@ async fn download_and_install_app_update_inner(
                     4500,
                 )
                 .await;
+                crate::desktop_host::restore_all_display_resolutions();
                 if crate::ota_updater::launch_windows_installer_elevated_or_direct(&saved, "/S") {
                     ui.mark_quitting();
                     kuku_proto::mark_clean_process_exit(&data_dir);
@@ -4351,6 +4728,7 @@ async fn download_and_install_app_update_inner(
                 let chain = format!(
                     "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{cur_exe_str}\" --ota-relaunch --handoff"
                 );
+                crate::desktop_host::restore_all_display_resolutions();
                 if crate::ota_updater::launch_windows_installer_elevated_or_direct(
                     std::path::Path::new("cmd.exe"),
                     &chain,
@@ -5571,5 +5949,55 @@ mod tests {
         };
         let json = serde_json::to_value(&res).unwrap();
         assert_eq!(json.get("tun_active").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn update_saved_host_endpoints_upserts_validates_and_dedups() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-endpoints-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        assert!(super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("bad addr"),
+            None,
+            Some("Cloud PC"),
+            &state,
+        )
+        .is_err());
+
+        // Adding to an unbookmarked cloud device upserts cleanly with default port :17582.
+        let list = super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("100.92.14.8"),
+            None,
+            Some("Cloud PC"),
+            &state,
+        )
+        .unwrap();
+        let bm = list.iter().find(|b| b.host_id == "host-cloud-1").unwrap();
+        assert_eq!(bm.host_name, "Cloud PC");
+        assert_eq!(bm.addr, "100.92.14.8:17582");
+        assert!(bm.endpoints.iter().any(|e| e.addr == "100.92.14.8:17582"));
+
+        // Canonical IPv6 dedup + remove by bare IPv4.
+        let list2 = super::update_saved_host_endpoints_inner(
+            "host-cloud-1",
+            Some("fd7a:115c:0000::1"),
+            Some("100.92.14.8"),
+            None,
+            &state,
+        )
+        .unwrap();
+        let bm2 = list2.iter().find(|b| b.host_id == "host-cloud-1").unwrap();
+        assert_eq!(bm2.addr, "[fd7a:115c::1]:17582");
+        assert_eq!(bm2.endpoints.len(), 1);
+        assert_eq!(bm2.endpoints[0].addr, "[fd7a:115c::1]:17582");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

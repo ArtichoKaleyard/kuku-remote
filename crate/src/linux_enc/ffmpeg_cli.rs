@@ -449,7 +449,7 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
     vaapi_render_node: Option<&str>,
 ) -> Vec<String> {
     let fps = fps.clamp(5, 144);
-    let bps = bitrate_bps.clamp(150_000, 60_000_000);
+    let bps = bitrate_bps.clamp(150_000, 100_000_000);
     let gop = fps.saturating_mul(2).clamp(30, 120);
     let nvenc_bufsize = (bps / 2).max(150_000);
     let is_vaapi = matches!(
@@ -1308,7 +1308,7 @@ pub(crate) mod imp {
             let even_w = (params.width & !1).clamp(16, 4096);
             let even_h = (params.height & !1).clamp(16, 4096);
             let eff_fps = params.fps.clamp(5, 144);
-            let eff_bps = params.bitrate_bps.clamp(150_000, 60_000_000);
+            let eff_bps = params.bitrate_bps.clamp(150_000, 100_000_000);
             let shared = Arc::new((
                 Mutex::new(OutputQueueState {
                     queue: VecDeque::with_capacity(OUTPUT_QUEUE_CAP),
@@ -1660,7 +1660,7 @@ pub(crate) mod imp {
         }
 
         fn set_bitrate_live(&mut self, bitrate_bps: u32) -> Result<(), String> {
-            self.bitrate_bps = bitrate_bps.clamp(150_000, 60_000_000);
+            self.bitrate_bps = bitrate_bps.clamp(150_000, 100_000_000);
             Ok(())
         }
 

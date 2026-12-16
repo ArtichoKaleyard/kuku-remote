@@ -134,6 +134,7 @@ unsafe extern "C" {
     fn kuku_macos_capture_set_h264_mode(enabled: i32);
     fn kuku_macos_capture_set_hevc_mode(enabled: i32);
     fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+    fn kuku_macos_capture_set_quality_bounds(ratio: f32, qp_min: u8, qp_max: u8);
     fn kuku_macos_capture_set_max_height(max_h: u32);
     fn kuku_macos_capture_set_fps(fps: u32);
     fn kuku_macos_set_shows_cursor(show: bool);
@@ -2194,7 +2195,7 @@ fn mac_all_comp() -> &'static std::sync::Arc<MacAllCompShared> {
         std::sync::Arc::new(MacAllCompShared {
             prefer_h264: std::sync::atomic::AtomicBool::new(true),
             prefer_hevc: std::sync::atomic::AtomicBool::new(false),
-            bitrate_bps: std::sync::atomic::AtomicU32::new(8_000_000),
+            bitrate_bps: std::sync::atomic::AtomicU32::new(24_000_000),
             max_short_edge: std::sync::atomic::AtomicU32::new(0),
             target_fps: std::sync::atomic::AtomicU32::new(60),
             force_keyframe: std::sync::atomic::AtomicBool::new(true),
@@ -2367,7 +2368,7 @@ fn run_mac_all_displays_compositor(shared: std::sync::Arc<MacAllCompShared>) {
                     let bps = shared
                         .bitrate_bps
                         .load(Ordering::Acquire)
-                        .clamp(100_000, 60_000_000);
+                        .clamp(100_000, 100_000_000);
                     let need_new_enc = match &encoder {
                         None => true,
                         Some((_, enc)) => enc.dimensions() != (canvas_w, canvas_h),
@@ -2841,10 +2842,14 @@ pub fn set_hevc_mode(enabled: bool) {
 
 pub fn set_h264_bitrate(bitrate_bps: u32) {
     mac_all_comp().bitrate_bps.store(
-        bitrate_bps.clamp(100_000, 60_000_000),
+        bitrate_bps.clamp(100_000, 100_000_000),
         std::sync::atomic::Ordering::Release,
     );
     unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+}
+
+pub fn set_h264_quality_bounds(ratio: f32, qp_min: u8, qp_max: u8) {
+    unsafe { kuku_macos_capture_set_quality_bounds(ratio, qp_min, qp_max) };
 }
 
 pub fn set_max_height(max_h: u32) {

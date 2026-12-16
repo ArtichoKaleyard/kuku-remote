@@ -272,7 +272,9 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     } else if !st.supported {
                         ui.badge(lang.pick("不支持被控", "Unsupported")).warning();
                     } else if st.listening && !st.shield_paused {
-                        if state.account.signed_in && state.account.cloud_online {
+                        if st.lan_only_mode {
+                            ui.badge(lang.pick("仅局域网模式", "LAN-Only Mode"));
+                        } else if state.account.signed_in && state.account.cloud_online {
                             ui.badge(lang.pick("被控在线 · 云端就绪", "Hosting · Cloud Online"))
                                 .success();
                         } else if state.account.signed_in {
@@ -295,6 +297,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     && st.supported
                     && st.listening
                     && !st.shield_paused
+                    && !st.lan_only_mode
                     && state.account.signed_in
                     && !state.account.cloud_online
                 {
@@ -351,14 +354,20 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .is_some_and(|s| !s.trim().is_empty());
                                     let res = if has_refresh {
                                         match ops::refresh_cloud_session(&b).await {
-                                            Ok(acc) => Ok(acc),
+                                            Ok(acc) => {
+                                                ops::sync_cloud_mesh_registration_inner(&b);
+                                                ops::wake_cloud_signal_reconnect(&b);
+                                                Ok(acc)
+                                            }
                                             Err(err) => {
                                                 ops::sync_cloud_mesh_registration_inner(&b);
+                                                ops::wake_cloud_signal_reconnect(&b);
                                                 Err(err)
                                             }
                                         }
                                     } else {
                                         ops::sync_cloud_mesh_registration_inner(&b);
+                                        ops::wake_cloud_signal_reconnect(&b);
                                         Ok(ops::get_account_session(&b))
                                     };
                                     LiteMsg::AccountUpdated(res)
@@ -662,6 +671,19 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     {
                         security_changed = true;
                     }
+                    if state.lan_only_toggle
+                        && ui
+                            .switch(
+                                &mut state.lan_allow_overlay_toggle,
+                                lang.pick(
+                                    "允许虚拟组网直连 (Tailscale/WireGuard)",
+                                    "Allow overlay mesh direct (Tailscale/WireGuard)",
+                                ),
+                            )
+                            .changed()
+                    {
+                        security_changed = true;
+                    }
                     if ui
                         .switch(
                             &mut state.require_piv_hardware_controller_toggle,
@@ -722,6 +744,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     let man = Some(state.manual_approval_toggle);
                     let same_acc = Some(state.same_account_verify_toggle);
                     let lan = Some(state.lan_only_toggle);
+                    let lan_overlay = Some(state.lan_allow_overlay_toggle);
                     let req_piv = Some(state.require_piv_hardware_controller_toggle);
                     let b = Arc::clone(&backend);
                     state.spawn_backend(async move {
@@ -733,6 +756,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 lan,
                                 None,
                                 req_piv,
+                                lan_overlay,
                                 &b,
                             )
                             .await,

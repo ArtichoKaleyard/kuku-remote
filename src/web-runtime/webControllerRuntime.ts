@@ -2910,6 +2910,12 @@ export async function webInvoke<T>(
       )) as unknown as T;
     }
 
+    case "update_saved_host_endpoints": {
+      throw new Error(
+        "ENDPOINTS_WEB_UNSUPPORTED: Managing direct host endpoints requires the KuKu Remote desktop or mobile app."
+      );
+    }
+
     case "reset_host_trust": {
       const hid = typeof args.hostId === "string" ? args.hostId.trim() : "";
       if (hid) resetPinnedHostIdentities(hid);
@@ -2997,7 +3003,11 @@ export async function webInvoke<T>(
     case "set_remote_stream_quality": {
       const preset = (args.preset ?? "balanced") as Parameters<typeof resolveStreamQualityWire>[0];
       const yuv444 = typeof args.yuv444 === "boolean" ? args.yuv444 : null;
-      const resolved = resolveStreamQualityWire(preset, yuv444 !== null ? { yuv444 } : undefined);
+      const dataSaver = typeof args.dataSaver === "boolean" ? args.dataSaver : null;
+      const resolved = resolveStreamQualityWire(
+        preset,
+        yuv444 !== null || dataSaver !== null ? { yuv444, dataSaver } : undefined
+      );
       await callWorker("set_stream_quality", {
         hostId: args.hostId,
         targetId: args.targetId,
@@ -3007,6 +3017,7 @@ export async function webInvoke<T>(
         bitrateKbps: args.bitrateKbps ?? null,
         dynamicFps: args.dynamicFps ?? undefined,
         yuv444,
+        ...(dataSaver !== null ? { dataSaver } : {}),
       });
       return undefined as unknown as T;
     }
@@ -3660,9 +3671,9 @@ export async function webInvoke<T>(
             lan_default_fps: 60,
             wan_p2p_default_fps: 60,
             relay_default_fps: 60,
-            lan_auto_bitrate_kbps: 12000,
-            wan_p2p_auto_bitrate_kbps: 8000,
-            relay_auto_bitrate_kbps: 8000,
+            lan_auto_bitrate_kbps: 50000,
+            wan_p2p_auto_bitrate_kbps: 24000,
+            relay_auto_bitrate_kbps: 10000,
             wan_max_height_px: 1440,
             relay_max_height_px: 1440,
             multi_viewer_fps_cap: 60,

@@ -217,7 +217,7 @@ pub struct PhysicalLanIfaceV4 {
     pub if_idx: Option<u32>,
 }
 
-/// Enumerates all active non-TUN physical Ethernet/Wi-Fi IPv4 LAN interfaces (up to 6 NICs),
+/// Enumerates all active non-TUN physical Ethernet/Wi-Fi IPv4 LAN interfaces (up to 12 NICs),
 /// ordered with primary gateway/Ethernet/Wi-Fi adapters first.
 pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
     #[cfg(unix)]
@@ -268,11 +268,11 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             }
         }
         ranked.sort_by_key(|(r, _)| *r);
-        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(ranked.len().min(6));
+        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(ranked.len().min(12));
         for (_, item) in ranked {
             if !out.iter().any(|x| x.ip == item.ip) {
                 out.push(item);
-                if out.len() >= 6 {
+                if out.len() >= 12 {
                     break;
                 }
             }
@@ -292,7 +292,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             })
             .collect();
         adapters.sort_by_key(|a| (!a.has_gateway, a.ipv4_metric));
-        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(adapters.len().min(6));
+        let mut out: Vec<PhysicalLanIfaceV4> = Vec::with_capacity(adapters.len().min(12));
         for ad in adapters {
             if !out.iter().any(|x| x.ip == ad.ip) {
                 let mask = if u32::from_be_bytes(ad.mask.octets()) == 0 {
@@ -305,7 +305,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
                     mask,
                     if_idx: (ad.if_index > 0).then_some(ad.if_index),
                 });
-                if out.len() >= 6 {
+                if out.len() >= 12 {
                     break;
                 }
             }
@@ -785,8 +785,13 @@ async fn emit_lan_discovery_probe_wave(
     ports: [u16; 2],
     unicast_hints: &[std::net::Ipv4Addr],
     arp_neighbors: &[std::net::Ipv4Addr],
+    allow_overlay: bool,
 ) {
-    let virtual_bcasts = collect_virtual_lan_broadcast_targets_v4();
+    let virtual_bcasts = if allow_overlay {
+        collect_virtual_lan_broadcast_targets_v4()
+    } else {
+        Vec::new()
+    };
     for target_port in ports {
         let _ = wildcard
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
@@ -858,13 +863,28 @@ async fn emit_lan_discovery_probe_wave(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_lan_unicast_hint_v4s(
     unicast_hints: &[String],
     tun_active: bool,
 ) -> Vec<std::net::Ipv4Addr> {
+    extract_lan_unicast_hint_v4s_with_policy(unicast_hints, tun_active, true)
+}
+
+pub(crate) fn extract_lan_unicast_hint_v4s_with_policy(
+    unicast_hints: &[String],
+    tun_active: bool,
+    allow_overlay: bool,
+) -> Vec<std::net::Ipv4Addr> {
     let mut hint_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
     for raw in unicast_hints {
-        let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let stripped = if lower.starts_with("udp://") || lower.starts_with("tcp://") {
+            trimmed[6..].trim()
+        } else {
+            trimmed
+        };
         if stripped.is_empty() {
             continue;
         }
@@ -887,7 +907,11 @@ pub(crate) fn extract_lan_unicast_hint_v4s(
             && !v4.is_link_local()
             && !v4.is_unspecified()
             && !(tun_active && is_clash_or_singbox_tun_ipv4(v4))
-            && (v4.is_private() || is_cgnat_or_sdwan_ipv4(v4))
+            && (v4.is_private()
+                || (allow_overlay
+                    && (is_cgnat_or_sdwan_ipv4(v4)
+                        || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4)))))
+            && (allow_overlay || !crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4)))
             && !hint_v4s.contains(&v4)
         {
             hint_v4s.push(v4);
@@ -902,12 +926,16 @@ pub(crate) fn extract_lan_unicast_hint_v4s(
 /// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, live OS ARP
 /// neighbors, and optional unicast LAN/CGNAT `unicast_hints` (for cross-subnet routed campus LANs
 /// such as `10.0.x.x <-> 10.1.x.x`) on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique
-/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`.
-pub async fn scan_lan_peers_with_hints(
+/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`, optionally ignoring
+/// beacons emitted by `exclude_host_id` and gating virtual/overlay probes via `allow_overlay`.
+pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
     discovery_port: u16,
     timeout_ms: u64,
     unicast_hints: &[String],
+    exclude_host_id: Option<&str>,
+    allow_overlay: bool,
 ) -> Vec<DiscoveredPeer> {
+    let clean_exclude = exclude_host_id.map(str::trim).filter(|s| !s.is_empty());
     let port = if discovery_port == 0 {
         DEFAULT_DISCOVERY_UDP_PORT
     } else {
@@ -921,10 +949,22 @@ pub async fn scan_lan_peers_with_hints(
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
-    let hint_v4s = extract_lan_unicast_hint_v4s(unicast_hints, is_any_tun_adapter_active());
+    let hint_v4s = extract_lan_unicast_hint_v4s_with_policy(
+        unicast_hints,
+        is_any_tun_adapter_active(),
+        allow_overlay,
+    );
     let ports = [port, port.saturating_add(1)];
 
-    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors).await;
+    emit_lan_discovery_probe_wave(
+        &sock,
+        &phys_socks,
+        ports,
+        &hint_v4s,
+        &arp_neighbors,
+        allow_overlay,
+    )
+    .await;
 
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
     let clamped_ms = timeout_ms.clamp(80, 3_000);
@@ -945,8 +985,15 @@ pub async fn scan_lan_peers_with_hints(
             && now >= sw
         {
             second_wave_at = None;
-            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors)
-                .await;
+            emit_lan_discovery_probe_wave(
+                &sock,
+                &phys_socks,
+                ports,
+                &hint_v4s,
+                &arp_neighbors,
+                allow_overlay,
+            )
+            .await;
         }
         let wait_until = match second_wave_at {
             Some(sw) if sw < deadline => sw,
@@ -960,7 +1007,16 @@ pub async fn scan_lan_peers_with_hints(
         match recv_res {
             Ok(Ok((payload, src_addr))) => {
                 if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&payload) {
-                    let connect_addr = SocketAddr::new(src_addr.ip(), beacon.krp_port).to_string();
+                    if clean_exclude
+                        .is_some_and(|ex| beacon.host_id.trim().eq_ignore_ascii_case(ex))
+                    {
+                        continue;
+                    }
+                    let src_ip = src_addr.ip();
+                    if !allow_overlay && crate::vault::is_overlay_ip(src_ip) {
+                        continue;
+                    }
+                    let connect_addr = SocketAddr::new(src_ip, beacon.krp_port).to_string();
                     // Prefer non-loopback LAN address when both loopback and LAN reply for the same host_id.
                     let replace = by_host_id
                         .get(&beacon.host_id)
@@ -975,10 +1031,10 @@ pub async fn scan_lan_peers_with_hints(
                             },
                         );
                     }
-                    // Once local/LAN peers respond, collect stragglers for at most 120ms instead of blocking full timeout.
-                    if !tightened_after_hit {
+                    // Once a non-loopback remote peer responds, collect stragglers for 220ms instead of blocking full timeout.
+                    if !tightened_after_hit && !src_ip.to_canonical().is_loopback() {
                         tightened_after_hit = true;
-                        deadline = deadline.min(Instant::now() + Duration::from_millis(120));
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(220));
                     }
                 }
             }
@@ -992,6 +1048,35 @@ pub async fn scan_lan_peers_with_hints(
     let mut out: Vec<DiscoveredPeer> = by_host_id.into_values().collect();
     out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
     out
+}
+
+/// Scans for local peers using explicit unicast hints and excludes `exclude_host_id`.
+pub async fn scan_lan_peers_with_hints_excluding_self(
+    discovery_port: u16,
+    timeout_ms: u64,
+    unicast_hints: &[String],
+    exclude_host_id: Option<&str>,
+) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_hints_excluding_self_with_policy(
+        discovery_port,
+        timeout_ms,
+        unicast_hints,
+        exclude_host_id,
+        true,
+    )
+    .await
+}
+
+/// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, live OS ARP
+/// neighbors, and optional unicast LAN/CGNAT `unicast_hints` (for cross-subnet routed campus LANs
+/// such as `10.0.x.x <-> 10.1.x.x`) on `DEFAULT_DISCOVERY_UDP_PORT` (`+1`), returning all unique
+/// responding `KuKuVM` hosts and `kuku-remote` agents within `timeout_ms`.
+pub async fn scan_lan_peers_with_hints(
+    discovery_port: u16,
+    timeout_ms: u64,
+    unicast_hints: &[String],
+) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_hints_excluding_self(discovery_port, timeout_ms, unicast_hints, None).await
 }
 
 /// Actively probes `127.0.0.1`, all physical Ethernet/Wi-Fi NIC CIDR broadcasts, and live OS ARP
@@ -1039,7 +1124,7 @@ pub async fn probe_lan_peer_instant(
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
     let ports = [port, port.saturating_add(1)];
 
-    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors).await;
+    emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors, true).await;
 
     let clamped_ms = timeout_ms.clamp(20, 600);
     let deadline = Instant::now() + Duration::from_millis(clamped_ms);
@@ -1058,8 +1143,15 @@ pub async fn probe_lan_peer_instant(
             && now >= sw
         {
             second_wave_at = None;
-            emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors)
-                .await;
+            emit_lan_discovery_probe_wave(
+                &sock,
+                &phys_socks,
+                ports,
+                &hint_v4s,
+                &arp_neighbors,
+                true,
+            )
+            .await;
         }
         let wait_until = match second_wave_at {
             Some(sw) if sw < deadline => sw,
@@ -4726,6 +4818,69 @@ mod tests {
                 Ipv4Addr::new(100, 64, 5, 6),
                 Ipv4Addr::new(192, 168, 10, 22),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_lan_peers_excluding_self_ignores_self_beacon_and_avoids_early_truncation() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((len, peer)) =
+                tokio::time::timeout(Duration::from_millis(500), responder.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+            {
+                assert!(buf[..len].starts_with(DISCOVERY_PROBE_MAGIC));
+                let self_beacon = LanDiscoveryBeacon {
+                    protocol_version: 1,
+                    host_id: "self-host-id".into(),
+                    host_name: "Self Host".into(),
+                    platform: "macos".into(),
+                    krp_port: 17582,
+                    requires_pin: false,
+                    target_count: 1,
+                    running_count: 1,
+                    account_id_hint: None,
+                    candidate_addrs: vec!["127.0.0.1:17582".into()],
+                };
+                let _ = responder
+                    .send_to(&serde_json::to_vec(&self_beacon).unwrap(), peer)
+                    .await;
+                // Wait past the old 120ms truncation threshold before replying for the remote peer.
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                let remote_beacon = LanDiscoveryBeacon {
+                    protocol_version: 1,
+                    host_id: "remote-peer-id".into(),
+                    host_name: "Remote Peer".into(),
+                    platform: "windows".into(),
+                    krp_port: 17582,
+                    requires_pin: false,
+                    target_count: 1,
+                    running_count: 1,
+                    account_id_hint: None,
+                    candidate_addrs: vec!["100.64.9.9:17582".into()],
+                };
+                let _ = responder
+                    .send_to(&serde_json::to_vec(&remote_beacon).unwrap(), peer)
+                    .await;
+            }
+        });
+
+        let peers = scan_lan_peers_with_hints_excluding_self(
+            port,
+            400,
+            &[],
+            Some("self-host-id"),
+        )
+        .await;
+        let _ = task.await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].beacon.host_id, "remote-peer-id");
+        assert_eq!(
+            peers[0].beacon.candidate_addrs,
+            vec!["100.64.9.9:17582".to_owned()]
         );
     }
 }

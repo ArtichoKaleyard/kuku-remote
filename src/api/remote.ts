@@ -1346,6 +1346,20 @@ export const remoteApi = {
     });
   },
 
+  updateSavedHostEndpoints(
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ): Promise<SavedHostBookmark[]> {
+    return invoke<SavedHostBookmark[]>("update_saved_host_endpoints", {
+      hostId: hostId.trim(),
+      addAddr: addAddr && addAddr.trim() ? addAddr.trim() : null,
+      removeAddr: removeAddr && removeAddr.trim() ? removeAddr.trim() : null,
+      hostName: hostName && hostName.trim() ? hostName.trim() : null,
+    });
+  },
+
   listConnectedHosts(): Promise<ConnectedHostView[]> {
     return invoke<ConnectedHostView[]>("list_connected_hosts");
   },
@@ -2136,7 +2150,8 @@ export const remoteApi = {
     maxHeightPx?: number | null,
     bitrateKbps?: number | null,
     dynamicFps?: boolean | null,
-    yuv444?: boolean | null
+    yuv444?: boolean | null,
+    dataSaver?: boolean | null
   ): Promise<void> {
     return invoke<void>("set_remote_stream_quality", {
       hostId,
@@ -2147,6 +2162,7 @@ export const remoteApi = {
       bitrateKbps: bitrateKbps ?? null,
       dynamicFps: dynamicFps ?? null,
       yuv444: yuv444 ?? null,
+      dataSaver: dataSaver ?? null,
     });
   },
 
@@ -2312,13 +2328,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     packagePath: string,
-    autoLaunch = true
+    autoLaunch = true,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("install_local_package_to_remote", {
       hostId,
       targetId,
       packagePath,
       autoLaunch,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2326,13 +2344,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     filePath: string,
-    destDir?: string | null
+    destDir?: string | null,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("push_local_file_to_remote", {
       hostId,
       targetId,
       filePath,
       destDir: destDir ?? null,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2372,13 +2392,15 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     remotePath: string,
-    localDir?: string | null
+    localDir?: string | null,
+    transferId?: string | null
   ): Promise<RemoteInstallOutcome> {
     return invoke<RemoteInstallOutcome>("pull_remote_file_to_local", {
       hostId,
       targetId,
       remotePath,
       localDir: localDir ?? null,
+      transferId: transferId ?? null,
     });
   },
 
@@ -2646,6 +2668,7 @@ export const remoteApi = {
     closeToTray?: boolean;
     silentAutostart?: boolean;
     lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_host_preferences", {
@@ -2654,6 +2677,7 @@ export const remoteApi = {
       closeToTray: opts.closeToTray ?? null,
       silentAutostart: opts.silentAutostart ?? null,
       lanOnlyMode: opts.lanOnlyMode ?? null,
+      lanAllowOverlayMesh: opts.lanAllowOverlayMesh ?? null,
       guardBannerMode: opts.guardBannerMode ?? null,
     });
   },
@@ -2694,12 +2718,13 @@ export const remoteApi = {
           manualApprovalEnabled?: boolean;
           requireVerifyForSameAccount?: boolean;
           lanOnlyMode?: boolean;
+          lanAllowOverlayMesh?: boolean;
           guardBannerMode?: string;
         }
       | boolean,
     manualApprovalEnabled?: boolean,
     requireVerifyForSameAccount?: boolean,
-    extra?: { lanOnlyMode?: boolean; guardBannerMode?: string }
+    extra?: { lanOnlyMode?: boolean; lanAllowOverlayMesh?: boolean; guardBannerMode?: string }
   ): Promise<AgentHostStatusView> {
     const opts =
       typeof optsOrDynamic === "boolean"
@@ -2708,11 +2733,14 @@ export const remoteApi = {
             manualApprovalEnabled: manualApprovalEnabled ?? true,
             requireVerifyForSameAccount: requireVerifyForSameAccount ?? false,
             lanOnlyMode: extra?.lanOnlyMode,
+            lanAllowOverlayMesh: extra?.lanAllowOverlayMesh,
             guardBannerMode: extra?.guardBannerMode,
           }
         : {
             ...optsOrDynamic,
             lanOnlyMode: extra?.lanOnlyMode ?? optsOrDynamic.lanOnlyMode,
+            lanAllowOverlayMesh:
+              extra?.lanAllowOverlayMesh ?? optsOrDynamic.lanAllowOverlayMesh,
             guardBannerMode: extra?.guardBannerMode ?? optsOrDynamic.guardBannerMode,
           };
     return invoke<AgentHostStatusView>("set_agent_security_options", {
@@ -2720,6 +2748,7 @@ export const remoteApi = {
       manualApprovalEnabled: opts.manualApprovalEnabled ?? null,
       requireVerifyForSameAccount: opts.requireVerifyForSameAccount ?? null,
       lanOnlyMode: opts.lanOnlyMode ?? null,
+      lanAllowOverlayMesh: opts.lanAllowOverlayMesh ?? null,
       guardBannerMode: opts.guardBannerMode ?? null,
     });
   },

@@ -12,8 +12,16 @@
 //!   to newest IDR (`encode_next_h264_packet`) when a slow viewer falls behind.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static DOM_KEY_LIVENESS_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers an optional platform callback invoked when a WebView DOM `HidKey` press arrives
+/// over the localhost `frame_ws` channel (used on Windows to verify low-level keyboard hook liveness).
+pub fn register_dom_key_liveness_hook(hook: fn()) {
+    let _ = DOM_KEY_LIVENESS_HOOK.set(hook);
+}
 
 use kuku_proto::{CursorShapeSync, KrpInputPacket, OP_VIDEO_ACK, VideoFrameAck};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -651,6 +659,11 @@ fn drain_decoded_client_frames(
                         let _ = reader_client.send_video_ack(ack);
                     }
                 } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
+                    if matches!(input_pkt, KrpInputPacket::HidKey { pressed: true, .. })
+                        && let Some(hook) = DOM_KEY_LIVENESS_HOOK.get()
+                    {
+                        hook();
+                    }
                     let cur_tid = bound_target.lock().ok().and_then(|g| g.clone());
                     reader_client.ensure_input_target_bound(cur_tid.as_deref());
                     let _ = reader_client.send_input_now(&input_pkt);

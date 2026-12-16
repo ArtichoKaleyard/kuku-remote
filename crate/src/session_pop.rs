@@ -1,0 +1,309 @@
+//! Device-bound session key persistence and RFC 9449 DPoP proof generation for `kuku-remote`.
+//!
+//! Protects persisted `cloud_session.json` Bearer credentials against cross-machine theft
+//! while honoring:
+//! - USB Portable Mode (`PortableReadOnlyRam` uses ephemeral in-memory keys with zero host trace);
+//! - Windows Pre-Login `NT AUTHORITY\SYSTEM` Service (`KuKuRemoteService`) & Tauri/Lite shared data dir;
+//! - Split OTA (`Track-1 UIBundle` vs `Track-2 CorePatch`) by anchoring build metadata strictly to
+//!   [`kuku_proto::native_build_version`].
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ed25519_dalek::{Signer, SigningKey};
+use kuku_proto::{
+    HEADER_SESSION_BIND, HEADER_SESSION_DPOP, SessionKeyAlg, SessionKeyBindEnvelope,
+    base64url_encode_nopad, canonical_session_bind_challenge_input, compute_release_build_tag_hex,
+    compute_session_jkt, estimated_server_now_ms, hex_decode_vec, hex_encode, native_build_version,
+    sign_ed25519_dpop,
+};
+use rand::RngCore;
+
+pub const SESSION_POP_KEY_FILENAME: &str = "session_pop.key";
+
+#[derive(Clone)]
+struct CachedSessionKey {
+    seed: [u8; 32],
+    pubkey_bytes: [u8; 32],
+    jkt: String,
+    source_dir: Option<PathBuf>,
+}
+
+static ACTIVE_SESSION_KEY: OnceLock<RwLock<Option<CachedSessionKey>>> = OnceLock::new();
+static JTI_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn session_key_cell() -> &'static RwLock<Option<CachedSessionKey>> {
+    ACTIVE_SESSION_KEY.get_or_init(|| RwLock::new(None))
+}
+
+fn generate_random_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut seed);
+    seed
+}
+
+fn build_cached_from_seed(seed: [u8; 32], source_dir: Option<PathBuf>) -> CachedSessionKey {
+    let sk = SigningKey::from_bytes(&seed);
+    let pubkey_bytes = sk.verifying_key().to_bytes();
+    let jkt = compute_session_jkt(SessionKeyAlg::EdDsa, &pubkey_bytes);
+    CachedSessionKey {
+        seed,
+        pubkey_bytes,
+        jkt,
+        source_dir,
+    }
+}
+
+fn load_seed_from_file(path: &Path) -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(path).ok()?;
+    let decoded = hex_decode_vec(raw.trim()).ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&decoded);
+    Some(seed)
+}
+
+fn write_seed_atomic(path: &Path, seed: &[u8; 32]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("key.tmp");
+    let hex = hex_encode(seed);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(hex.as_bytes())?;
+        f.flush()?;
+        let _ = f.sync_all();
+    }
+    if let Err(rename_err) = fs::rename(&tmp, path) {
+        // Fallback for FAT32/exFAT USB drives where rename over existing target may fail
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(rename_err);
+        }
+    }
+    Ok(())
+}
+
+/// Loads or lazily initializes the device-bound Ed25519 session key for `data_dir` (defaulting to
+/// [`crate::portable::resolve_remote_data_dir`] when `None`).
+///
+/// In `PortableReadOnlyRam` mode, generates an in-memory ephemeral key without touching disk or
+/// host OS credential stores (`docs/22` zero-host-trace invariant).
+fn ensure_session_key(explicit_dir: Option<&Path>) -> CachedSessionKey {
+    let read_only_ram = explicit_dir.is_none() && crate::portable::is_read_only_portable();
+    let target_dir = if read_only_ram {
+        None
+    } else {
+        Some(
+            explicit_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(crate::portable::resolve_remote_data_dir),
+        )
+    };
+
+    if let Ok(guard) = session_key_cell().read()
+        && let Some(ref cached) = *guard
+        && cached.source_dir == target_dir
+    {
+        return cached.clone();
+    }
+
+    let fresh = if let Some(ref dir) = target_dir {
+        let key_path = dir.join(SESSION_POP_KEY_FILENAME);
+        let seed = if let Some(existing) = load_seed_from_file(&key_path) {
+            existing
+        } else {
+            let fresh_seed = generate_random_seed();
+            let _ = write_seed_atomic(&key_path, &fresh_seed);
+            // Re-read in case a sibling process (e.g. Tauri vs Lite or KuKuRemoteService) won the race
+            load_seed_from_file(&key_path).unwrap_or(fresh_seed)
+        };
+        build_cached_from_seed(seed, Some(dir.clone()))
+    } else {
+        build_cached_from_seed(generate_random_seed(), None)
+    };
+
+    if let Ok(mut guard) = session_key_cell().write() {
+        if let Some(ref existing) = *guard
+            && existing.source_dir == target_dir
+        {
+            return existing.clone();
+        }
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+/// Returns the active device session key's 32-char `jkt` thumbprint.
+pub fn current_device_session_jkt() -> String {
+    ensure_session_key(None).jkt
+}
+
+/// Generates a compact unique `jti` token without heap-heavy formatting.
+fn next_dpop_jti() -> String {
+    let seq = JTI_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rnd = [0u8; 6];
+    rand::rng().fill_bytes(&mut rnd);
+    let mut raw = [0u8; 10];
+    raw[..4].copy_from_slice(&(seq as u32).to_le_bytes());
+    raw[4..].copy_from_slice(&rnd);
+    base64url_encode_nopad(&raw)
+}
+
+/// Signs a single-use RFC 9449-style DPoP proof using the calibrated server timestamp.
+pub fn build_http_dpop_token(
+    method: &str,
+    path: &str,
+    access_token: Option<&str>,
+) -> String {
+    let key = ensure_session_key(None);
+    let iat_ms = estimated_server_now_ms();
+    let jti = next_dpop_jti();
+    sign_ed25519_dpop(&key.seed, method, path, iat_ms, &jti, access_token)
+}
+
+/// Builds the session key registration envelope attached on authentication, refresh, QR creation,
+/// App-SSO start, headless enrollment, and `/v1/signal` handshake.
+pub fn build_session_bind_envelope(
+    device_id: &str,
+    challenge_nonce: Option<&str>,
+) -> SessionKeyBindEnvelope {
+    let key = ensure_session_key(None);
+    // Anchor strictly to `native_build_version()` (NEVER `app_display_version()`), so Track-1
+    // UIBundle hot updates never alter native release provenance (`docs/25` §3.2).
+    let native_ver = native_build_version();
+    let os = std::env::consts::OS.to_owned();
+    let arch = std::env::consts::ARCH.to_owned();
+
+    let (c_nonce, c_sig) = if let Some(n) = challenge_nonce.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let input = canonical_session_bind_challenge_input(n, device_id, &native_ver, &os, &arch);
+        let sk = SigningKey::from_bytes(&key.seed);
+        let sig = sk.sign(input.as_bytes());
+        (Some(n.to_owned()), Some(base64url_encode_nopad(&sig.to_bytes())))
+    } else {
+        (None, None)
+    };
+
+    let release_key_opt = kuku_proto::native_release_key().or_else(|| {
+        option_env!("KUKU_DERIVED_RELEASE_KEY")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let build_tag_hex = release_key_opt.map(|derived_key| {
+        compute_release_build_tag_hex(&derived_key, &native_ver, &os, &arch, &key.jkt)
+    });
+
+    SessionKeyBindEnvelope {
+        alg: SessionKeyAlg::EdDsa,
+        pubkey_b64url: base64url_encode_nopad(&key.pubkey_bytes),
+        jkt: key.jkt,
+        native_ver,
+        os,
+        arch,
+        challenge_nonce: c_nonce,
+        challenge_sig_b64url: c_sig,
+        hw_key_certs_b64: Vec::new(),
+        build_tag_hex,
+    }
+}
+
+/// Returns `(X-KuKu-DPoP, optional X-KuKu-Session-Bind)` headers for WebSocket upgrades targeting
+/// Official Cloud (`/v1/signal`) or Cloud-minted Relay tickets (`/v1/relay/{sid}?...token=<b64>.<64hex>`).
+///
+/// Returns an empty list for LAN direct (`/krp`), P2P, and customer self-hosted `kuku-relay`
+/// (`/v1/self-hosted/*` or `key=` access-key relays) so offline/self-hosted flows stay 100% untouched.
+pub fn ws_upgrade_session_headers(path_with_query: &str) -> Vec<(&'static str, String)> {
+    let trimmed = path_with_query.trim();
+    let (clean_path, query_opt) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+
+    if clean_path == "/v1/signal" {
+        let dpop = build_http_dpop_token("GET", "/v1/signal", None);
+        let mut out = vec![(HEADER_SESSION_DPOP, dpop)];
+        if let Ok(bind) = build_session_bind_envelope("", None).encode_compact() {
+            out.push((HEADER_SESSION_BIND, bind));
+        }
+        return out;
+    }
+
+    if clean_path.starts_with("/v1/relay/")
+        && let Some(q) = query_opt
+        && has_cloud_minted_relay_ticket(q)
+    {
+        let dpop = build_http_dpop_token("GET", clean_path, None);
+        return vec![(HEADER_SESSION_DPOP, dpop)];
+    }
+
+    Vec::new()
+}
+
+fn has_cloud_minted_relay_ticket(query: &str) -> bool {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+            && let Some((b64_part, hex_part)) = v.split_once('.')
+            && !b64_part.is_empty()
+            && hex_part.len() == 64
+            && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_key_persists_across_reloads_in_temp_dir() {
+        let tmp = std::env::temp_dir().join(format!("kuku-spop-test-{}", uuid::Uuid::new_v4()));
+        let k1 = ensure_session_key(Some(&tmp));
+        assert_eq!(k1.jkt.len(), 32);
+        assert!(tmp.join(SESSION_POP_KEY_FILENAME).is_file());
+
+        // Clear cache and reload from disk to verify persistence across restarts / SYSTEM handoff
+        if let Ok(mut g) = session_key_cell().write() {
+            *g = None;
+        }
+        let k2 = ensure_session_key(Some(&tmp));
+        assert_eq!(k1.jkt, k2.jkt);
+        assert_eq!(k1.pubkey_bytes, k2.pubkey_bytes);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ws_upgrade_headers_skip_lan_and_self_hosted_relay() {
+        assert!(ws_upgrade_session_headers("/krp").is_empty());
+        assert!(ws_upgrade_session_headers("/v1/self-hosted/signal?key=mysecretkey").is_empty());
+        assert!(ws_upgrade_session_headers("/v1/relay/room1?role=host&key=mysecretkey").is_empty());
+
+        let sig_hdrs = ws_upgrade_session_headers("/v1/signal");
+        assert_eq!(sig_hdrs.len(), 2);
+
+        let fake_hmac = "a".repeat(64);
+        let relay_path = format!("/v1/relay/sid123?role=controller&token=eyJzaWQiOiIxIn0.{fake_hmac}");
+        let relay_hdrs = ws_upgrade_session_headers(&relay_path);
+        assert_eq!(relay_hdrs.len(), 1);
+        assert_eq!(relay_hdrs[0].0, HEADER_SESSION_DPOP);
+    }
+}

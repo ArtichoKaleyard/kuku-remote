@@ -7,11 +7,12 @@ import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Lock, Plus, Search, ShieldAlert, Trash2 } from "lucide-react";
+import { Lock, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -29,6 +30,8 @@ import type {
   RemoteNodeKind,
   RemoteTargetSummary,
   SavedHostBookmark,
+  SavedHostEndpoint,
+  SavedHostEndpointScope,
 } from "../types/remote";
 import {
   isDeviceOnScreenWall,
@@ -41,6 +44,9 @@ import {
 } from "../utils/deviceGroups";
 import { GroupFolderIcon, KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
 import {
+  inferEndpointScope,
+  isOverlayMeshAddr,
+  normalizeManualEndpointInput,
   resolveHostTransportSummary,
   resolveIncomingControllerTransport,
 } from "../utils/lanTransport";
@@ -164,6 +170,7 @@ export interface DesktopSplitHomeProps {
     closeToTray?: boolean;
     silentAutostart?: boolean;
     lanOnlyMode?: boolean;
+    lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
   }) => void;
   onShowToast: (msg: string) => void;
@@ -176,11 +183,20 @@ export interface DesktopSplitHomeProps {
   onCancelPendingConnect?: () => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
+  onUpdateHostEndpoints?: (
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ) => Promise<void> | void;
   localAvatar?: string;
   onOpenAvatarPicker?: () => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
-  onOpenPortMapping?: (deviceId?: string) => void;
+  onOpenPortMapping?: (
+    deviceId?: string,
+    options?: { autoConnectIfOnline?: boolean }
+  ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
   effectiveSelfHostedRelayId?: string | null;
@@ -232,6 +248,15 @@ function isVmEntry(targets: RemoteTargetSummary[], nodeKind?: string | null): bo
       tg.capabilities.node_kind === "kuku_vm_instance" ||
       Boolean(tg.capabilities.android?.supports_vm_lifecycle)
   );
+}
+
+function endpointScopeLabel(
+  t: (key: string) => string,
+  scope: SavedHostEndpointScope
+): string {
+  if (scope === "local_lan") return t("hosts.endpointScopeLan");
+  if (scope === "overlay_mesh") return t("hosts.endpointScopeOverlay");
+  return t("hosts.endpointScopeCustom");
 }
 
 function formatDurationShort(connectedAtMs: number, nowMs: number): string {
@@ -292,6 +317,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     pendingConnect = null,
     onCancelPendingConnect,
     onRemoveCloudDevice,
+    onUpdateHostEndpoints,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
     onOpenPortMapping,
@@ -313,6 +339,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     rawTitle: string;
     draft: string;
   } | null>(null);
+  const [endpointDraft, setEndpointDraft] = useState("");
+  const [endpointBusy, setEndpointBusy] = useState(false);
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
     deviceId: string;
     lanAddrs: string[];
@@ -344,6 +372,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   useEffect(() => {
+    setEndpointDraft("");
+    setEndpointBusy(false);
+  }, [mgrRemarkModal?.deviceId]);
+
+  useEffect(() => {
     if (!moreMenuOpen) return;
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
@@ -368,6 +401,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const cloudNodeMap = useMemo(
     () => new Map(cloudNodes.map((n) => [n.device_id, n])),
     [cloudNodes]
+  );
+
+  const discoveredById = useMemo(() => {
+    const map = new Map<string, DiscoveredPeer>();
+    for (const peer of discovered) {
+      const hid = peer.beacon.host_id?.trim();
+      if (!hid) continue;
+      const existing = map.get(hid);
+      if (!existing || (existing.beacon.krp_port <= 0 && peer.beacon.krp_port > 0)) {
+        map.set(hid, peer);
+      }
+    }
+    return map;
+  }, [discovered]);
+
+  const bookmarksById = useMemo(
+    () => new Map(dedupeBookmarks(bookmarks).map((b) => [b.host_id, b])),
+    [bookmarks]
   );
 
   const resolveRemovableDevice = useCallback(
@@ -399,15 +450,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       (h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)
     );
     const connectedIds = new Set(liveHosts.map((h) => h.host_id));
-    const discoveredById = new Map<string, DiscoveredPeer>();
-    for (const peer of discovered) {
-      const hid = peer.beacon.host_id?.trim();
-      if (!hid) continue;
-      const existing = discoveredById.get(hid);
-      if (!existing || (existing.beacon.krp_port <= 0 && peer.beacon.krp_port > 0)) {
-        discoveredById.set(hid, peer);
-      }
-    }
 
     for (const h of liveHosts) {
       const vmHost = isVmEntry(h.targets);
@@ -564,7 +606,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     }
 
     return out;
-  }, [hosts, cloudNodes, discovered, selfDeviceId, account?.device_id, deviceMetaMap]);
+  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap]);
 
   const filteredItems = useMemo(
     () =>
@@ -716,6 +758,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const connectSavedBookmark = useCallback(
     (bm: SavedHostBookmark) => {
       const displayName = deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
+      const lanPeer = discoveredById.get(bm.host_id);
+      const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+      if (lanPeerAddr) {
+        props.onConnectAddr(
+          displayName,
+          lanPeerAddr,
+          lanPeer?.beacon.requires_pin ?? false,
+          bm.security_pin
+        );
+        return;
+      }
       const peerCode = extractBookmarkPeerCode(bm);
       if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
         onConnectAssistInput(peerCode, bm.security_pin ?? "");
@@ -723,7 +776,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       }
       props.onConnectAddr(displayName, bm.addr, false, bm.security_pin);
     },
-    [deviceMetaMap, onConnectAssistInput, props]
+    [deviceMetaMap, discoveredById, onConnectAssistInput, props]
   );
 
   const handlePrimaryEnter = (
@@ -847,7 +900,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             ? `${t("proHome.statusOffline")} · ${offlineAgo}`
             : t("proHome.statusOffline")}
         </span>
-        {item.kind === "connected" && (() => {
+        {item.kind === "connected" ? (() => {
           const chip = resolveHostTransportSummary(t, item.host, {
             compact: true,
           });
@@ -857,6 +910,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
             >
               {chip.shortLabel}
+            </span>
+          );
+        })() : item.kind === "cloud" && item.online && (() => {
+          const peer = discoveredById.get(item.node.device_id);
+          const hasOverlay = peer
+            ? isOverlayMeshAddr(peer.addr)
+            : item.node.lan_addrs.length > 0 && item.node.lan_addrs.every((a) => isOverlayMeshAddr(a));
+          if (!hasOverlay) return null;
+          return (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeOverlayShort")}
             </span>
           );
         })()}
@@ -1148,7 +1215,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   filteredBookmarks.map((bm) => {
                     const displayBmName =
                       deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                    const addrLabel = formatBookmarkAddressLabel(bm);
+                    const lanPeer = discoveredById.get(bm.host_id);
+                    const lanPeerAddr =
+                      lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+                    const isBmOnline = Boolean(lanPeerAddr);
+                    const isBmOverlay = isBmOnline
+                      ? isOverlayMeshAddr(lanPeerAddr)
+                      : isOverlayMeshAddr(bm.addr) ||
+                        Boolean(
+                          bm.endpoints?.some(
+                            (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
+                          )
+                        );
+                    const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
                     return (
                       <Button variant="ghost"
                         key={`bm:${bm.host_id}:${bm.addr}`}
@@ -1156,12 +1235,29 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         className="kr-pro-dev-cell"
                         disabled={connecting}
                         onClick={() => connectSavedBookmark(bm)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setMgrRemarkModal({
+                            deviceId: bm.host_id,
+                            rawTitle: bm.host_name,
+                            draft: deviceMetaMap[bm.host_id]?.remark ?? "",
+                          });
+                        }}
                       >
                         <DeviceBadge marker="unknown" size={32} />
                         <div className="kr-pro-dev-cell-meta">
                           <div className="kr-pro-dev-cell-name">{displayBmName}</div>
                           <div className="kr-pro-dev-cell-sub">
+                            {isBmOnline && <span className="kr-pro-state-dot online" />}
                             <span className="truncate">{addrLabel}</span>
+                            {isBmOverlay && (
+                              <span
+                                className="kr-pro-transport-chip p2p"
+                                style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+                              >
+                                {t("hosts.badgeOverlayShort")}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </Button>
@@ -1408,6 +1504,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
               }
+              onOpenPortMapping={onOpenPortMapping}
+              portMappingActiveCountByDevice={portMappingActiveCountByDevice}
               canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
               onRequestDeleteDevice={(item) => {
                 const target = resolveRemovableDevice(item);
@@ -1884,7 +1982,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           <Button variant="outline" size="xs"
                             type="button"
                             className={`kr-pro-tool-btn${deviceActiveCount > 0 ? " selected" : ""}`}
-                            onClick={() => onOpenPortMapping(devId)}
+                            onClick={() => onOpenPortMapping(devId, { autoConnectIfOnline: true })}
                           >
                             <svg
                               width="16"
@@ -2046,7 +2144,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                       {(() => {
                         const removableSelected = resolveRemovableDevice(selectedItem);
-                        if (selectedItem.kind !== "connected" && !removableSelected) return null;
+                        if (
+                          selectedItem.kind !== "connected" &&
+                          !removableSelected &&
+                          !onUpdateHostEndpoints
+                        ) {
+                          return null;
+                        }
                         return (
                           <div ref={moreMenuRef} style={{ position: "relative", zIndex: 32 }}>
                             <Button variant="ghost" size="xs"
@@ -2063,6 +2167,22 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 className="kr-pro-dropdown"
                                 style={{ right: 0, top: 40, minWidth: 176, zIndex: 50 }}
                               >
+                                {onUpdateHostEndpoints && (
+                                  <Button variant="ghost" size="xs"
+                                    type="button"
+                                    className="kr-pro-dropdown-item"
+                                    onClick={() => {
+                                      setMoreMenuOpen(false);
+                                      setMgrRemarkModal({
+                                        deviceId: selectedItem.deviceId,
+                                        rawTitle: selectedItem.rawTitle,
+                                        draft: selectedItem.remark ?? "",
+                                      });
+                                    }}
+                                  >
+                                    {t("hosts.endpointsManageBtn")}
+                                  </Button>
+                                )}
                                 {selectedItem.kind === "connected" && (
                                   <>
                                     <Button variant="ghost" size="xs"
@@ -2377,7 +2497,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         {unconnectedBookmarks.map((bm) => {
                           const displayBmName =
                             deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                          const addrLabel = formatBookmarkAddressLabel(bm);
+                          const lanPeer = discoveredById.get(bm.host_id);
+                          const lanPeerAddr =
+                            lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
+                          const isBmOnline = Boolean(lanPeerAddr);
+                          const isBmOverlay = isBmOnline
+                            ? isOverlayMeshAddr(lanPeerAddr)
+                            : isOverlayMeshAddr(bm.addr) ||
+                              Boolean(
+                                bm.endpoints?.some(
+                                  (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
+                                )
+                              );
+                          const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
                           return (
                             <div
                               key={`empty-bm:${bm.host_id}:${bm.addr}`}
@@ -2385,7 +2517,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             >
                               <DeviceBadge marker="unknown" size={28} />
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-sm font-medium">{displayBmName}</div>
+                                <div className="flex items-center gap-1.5">
+                                  {isBmOnline && <span className="kr-pro-state-dot online" />}
+                                  <span className="truncate text-sm font-medium">{displayBmName}</span>
+                                  {isBmOverlay && (
+                                    <span className="kr-pro-transport-chip p2p">
+                                      {t("hosts.badgeOverlayShort")}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="truncate text-xs text-muted-foreground">
                                   {addrLabel}
                                   {bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
@@ -2394,12 +2534,28 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               <Button
                                 type="button"
                                 size="sm"
-                                variant="outline"
+                                variant={isBmOnline ? "default" : "outline"}
                                 disabled={connecting}
                                 onClick={() => connectSavedBookmark(bm)}
                               >
                                 {t("desk.connectNow")}
                               </Button>
+                              {onUpdateHostEndpoints && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    setMgrRemarkModal({
+                                      deviceId: bm.host_id,
+                                      rawTitle: bm.host_name,
+                                      draft: deviceMetaMap[bm.host_id]?.remark ?? "",
+                                    })
+                                  }
+                                >
+                                  {t("hosts.manageAction")}
+                                </Button>
+                              )}
                               {props.onRemoveBookmark && (
                                 <Button
                                   type="button"
@@ -2479,27 +2635,134 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         </div>
       )}
 
-      {mgrRemarkModal && <Dialog open onOpenChange={open=>{if(!open)setMgrRemarkModal(null)}}>
-        <DialogContent showCloseButton={false}>
-          <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
-            <DialogDescription>{mgrRemarkModal.rawTitle}</DialogDescription></DialogHeader>
-          <form className="grid gap-5" onSubmit={e=>{
-            e.preventDefault();onSetDeviceRemark(mgrRemarkModal.deviceId,mgrRemarkModal.draft);setMgrRemarkModal(null);
-          }}>
-            <Input maxLength={48} autoFocus value={mgrRemarkModal.draft} aria-label={t("bento.remarkModalTitle")}
-              placeholder={t("bento.remarkPlaceholder")}
-              onChange={e=>setMgrRemarkModal({...mgrRemarkModal,draft:e.target.value})} />
-            <DialogFooter>
-              {(mgrRemarkModal.draft.trim() || deviceMetaMap[mgrRemarkModal.deviceId]?.remark) && <Button
-                type="button" variant="ghost" className="mr-auto"
-                onClick={()=>{ onSetDeviceRemark(mgrRemarkModal.deviceId,""); setMgrRemarkModal(null) }}>
-                {t("bento.remarkClearBtn")}</Button>}
-              <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
-              <Button type="submit">{t("bento.saveBtn")}</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>}
+      {mgrRemarkModal && (() => {
+        const matchedItem = sidebarItems.find((i) => i.deviceId === mgrRemarkModal.deviceId);
+        const endpointHostId = matchedItem
+          ? matchedItem.kind === "connected"
+            ? matchedItem.host.host_id
+            : matchedItem.node.device_id
+          : mgrRemarkModal.deviceId;
+        const matchedBookmark = bookmarksById.get(endpointHostId);
+        const resolvedEndpoints: SavedHostEndpoint[] =
+          matchedBookmark?.endpoints && matchedBookmark.endpoints.length > 0
+            ? matchedBookmark.endpoints
+            : matchedBookmark?.addr?.trim() && !matchedBookmark.addr.trim().startsWith("peer:")
+            ? [{ addr: matchedBookmark.addr.trim(), scope: inferEndpointScope(matchedBookmark.addr) }]
+            : [];
+        const endpointHostName = matchedItem?.rawTitle || mgrRemarkModal.rawTitle;
+        const submitAddEndpoint = () => {
+          if (!onUpdateHostEndpoints || endpointBusy) return;
+          const parsed = normalizeManualEndpointInput(endpointDraft);
+          if (!parsed.ok) {
+            if (parsed.reason === "invalid") {
+              onShowToast(t("hosts.endpointInvalid"));
+            }
+            return;
+          }
+          if (resolvedEndpoints.some((ep) => ep.addr.toLowerCase() === parsed.value.toLowerCase())) {
+            onShowToast(t("hosts.endpointDuplicate"));
+            return;
+          }
+          setEndpointBusy(true);
+          Promise.resolve(
+            onUpdateHostEndpoints(endpointHostId, parsed.value, null, endpointHostName)
+          )
+            .then(() => setEndpointDraft(""))
+            .catch(() => {})
+            .finally(() => setEndpointBusy(false));
+        };
+        return (
+          <Dialog open onOpenChange={open=>{if(!open)setMgrRemarkModal(null)}}>
+            <DialogContent showCloseButton={false}>
+              <DialogHeader><DialogTitle>{t("bento.remarkModalTitle")}</DialogTitle>
+                <DialogDescription>{mgrRemarkModal.rawTitle}</DialogDescription></DialogHeader>
+              <form className="grid gap-4" onSubmit={e=>{
+                e.preventDefault();onSetDeviceRemark(mgrRemarkModal.deviceId,mgrRemarkModal.draft);setMgrRemarkModal(null);
+              }}>
+                <Input maxLength={48} autoFocus value={mgrRemarkModal.draft} aria-label={t("bento.remarkModalTitle")}
+                  placeholder={t("bento.remarkPlaceholder")}
+                  onChange={e=>setMgrRemarkModal({...mgrRemarkModal,draft:e.target.value})} />
+                {onUpdateHostEndpoints && Boolean(endpointHostId) && (
+                  <div className="grid gap-2 border-t pt-3">
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      {t("hosts.endpointsTitle")} ({resolvedEndpoints.length})
+                    </div>
+                    {resolvedEndpoints.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">{t("hosts.endpointsEmpty")}</p>
+                    ) : (
+                      <div className="grid max-h-36 gap-1.5 overflow-y-auto">
+                        {resolvedEndpoints.map((ep) => (
+                          <div
+                            key={ep.addr}
+                            className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <span className="truncate font-mono text-xs">{ep.addr}</span>
+                              <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                {endpointScopeLabel(t, ep.scope)}
+                              </Badge>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={endpointBusy}
+                              aria-label={`${t("hosts.endpointRemoveBtn")} ${ep.addr}`}
+                              onClick={() => {
+                                if (endpointBusy) return;
+                                setEndpointBusy(true);
+                                Promise.resolve(onUpdateHostEndpoints(endpointHostId, null, ep.addr))
+                                  .catch(() => {})
+                                  .finally(() => setEndpointBusy(false));
+                              }}
+                            >
+                              <X className="size-3.5" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      <Input
+                        className="h-9 min-w-0 flex-1 font-mono text-xs"
+                        value={endpointDraft}
+                        disabled={endpointBusy}
+                        placeholder={t("hosts.endpointInputPlaceholder")}
+                        aria-label={t("hosts.endpointsTitle")}
+                        onChange={(e) => setEndpointDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            submitAddEndpoint();
+                          }
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 shrink-0"
+                        disabled={endpointBusy || !endpointDraft.trim()}
+                        onClick={submitAddEndpoint}
+                      >
+                        {t("hosts.endpointAddBtn")}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <DialogFooter>
+                  {(mgrRemarkModal.draft.trim() || deviceMetaMap[mgrRemarkModal.deviceId]?.remark) && <Button
+                    type="button" variant="ghost" className="mr-auto"
+                    onClick={()=>{ onSetDeviceRemark(mgrRemarkModal.deviceId,""); setMgrRemarkModal(null) }}>
+                    {t("bento.remarkClearBtn")}</Button>}
+                  <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
+                  <Button type="submit">{t("bento.saveBtn")}</Button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+        );
+      })()}
       {deleteConfirmTarget && <AlertDialog open onOpenChange={open=>{if(!open)setDeleteConfirmTarget(null)}}>
         <AlertDialogContent>
           <AlertDialogHeader>

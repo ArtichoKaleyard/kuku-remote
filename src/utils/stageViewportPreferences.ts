@@ -30,6 +30,8 @@ export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">
 
 export type DesktopStageWindowMode = "tabs" | "separate";
 
+export type FitWindowDisplayTarget = "physical" | "virtual_experimental";
+
 export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
 
 export type MobileNativeOrientationCommand =
@@ -109,12 +111,16 @@ export interface StageShortcutPreferences {
   defaultLockHostOnDisconnect: boolean;
   /** Show left-edge mobile shortcut trigger handles during a mobile remote session (`true` default). */
   mobileEdgeShortcutsVisible: boolean;
+  /** Collapse left-edge mobile shortcut trigger pills into a flush-left reveal tab (`false` default). */
+  mobileEdgeTriggersCollapsed: boolean;
   /** Auto-hide the floating mobile quick-action bar after 4s of inactivity (`false` default). */
   mobileAutoHideToolbar: boolean;
   /** Show microphone toggle directly inside the mobile floating quick-action bar (`false` default). */
   mobileShowMicInQuickBar: boolean;
   /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
   mobileAutoVddOnAspectMismatch: boolean;
+  /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
+  fitWindowDisplayTarget: FitWindowDisplayTarget;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -151,9 +157,11 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   defaultPrivacyBlackoutOnConnect: false,
   defaultLockHostOnDisconnect: false,
   mobileEdgeShortcutsVisible: true,
+  mobileEdgeTriggersCollapsed: false,
   mobileAutoHideToolbar: false,
   mobileShowMicInQuickBar: false,
   mobileAutoVddOnAspectMismatch: false,
+  fitWindowDisplayTarget: "physical",
 };
 
 function getStorageSafe(): Storage | null {
@@ -264,6 +272,16 @@ export function normalizeDesktopStageWindowMode(
   fallback: DesktopStageWindowMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
 ): DesktopStageWindowMode {
   if (val === "tabs" || val === "separate") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeFitWindowDisplayTarget(
+  val: unknown,
+  fallback: FitWindowDisplayTarget = DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
+): FitWindowDisplayTarget {
+  if (val === "physical" || val === "virtual_experimental") {
     return val;
   }
   return fallback;
@@ -568,6 +586,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileEdgeShortcutsVisible === "boolean"
         ? parsed.mobileEdgeShortcutsVisible
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeShortcutsVisible,
+    mobileEdgeTriggersCollapsed:
+      typeof parsed.mobileEdgeTriggersCollapsed === "boolean"
+        ? parsed.mobileEdgeTriggersCollapsed
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileEdgeTriggersCollapsed,
     mobileAutoHideToolbar:
       typeof parsed.mobileAutoHideToolbar === "boolean"
         ? parsed.mobileAutoHideToolbar
@@ -580,6 +602,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
         ? parsed.mobileAutoVddOnAspectMismatch
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
+    fitWindowDisplayTarget: normalizeFitWindowDisplayTarget(
+      parsed.fitWindowDisplayTarget,
+      DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
+    ),
   };
 }
 
@@ -732,6 +758,10 @@ export function saveStageShortcutPreferences(
       patch.mobileEdgeShortcutsVisible !== undefined
         ? Boolean(patch.mobileEdgeShortcutsVisible)
         : current.mobileEdgeShortcutsVisible,
+    mobileEdgeTriggersCollapsed:
+      patch.mobileEdgeTriggersCollapsed !== undefined
+        ? Boolean(patch.mobileEdgeTriggersCollapsed)
+        : current.mobileEdgeTriggersCollapsed,
     mobileAutoHideToolbar:
       patch.mobileAutoHideToolbar !== undefined
         ? Boolean(patch.mobileAutoHideToolbar)
@@ -744,6 +774,13 @@ export function saveStageShortcutPreferences(
       patch.mobileAutoVddOnAspectMismatch !== undefined
         ? Boolean(patch.mobileAutoVddOnAspectMismatch)
         : current.mobileAutoVddOnAspectMismatch,
+    fitWindowDisplayTarget:
+      patch.fitWindowDisplayTarget !== undefined
+        ? normalizeFitWindowDisplayTarget(
+            patch.fitWindowDisplayTarget,
+            current.fitWindowDisplayTarget
+          )
+        : current.fitWindowDisplayTarget,
   };
   const storage = getStorageSafe();
   if (storage) {
@@ -770,6 +807,16 @@ export function loadMobileEdgeShortcutsVisible(): boolean {
 export function saveMobileEdgeShortcutsVisible(visible: boolean): boolean {
   const next = Boolean(visible);
   saveStageShortcutPreferences({ mobileEdgeShortcutsVisible: next });
+  return next;
+}
+
+export function loadMobileEdgeTriggersCollapsed(): boolean {
+  return loadStageShortcutPreferences().mobileEdgeTriggersCollapsed;
+}
+
+export function saveMobileEdgeTriggersCollapsed(collapsed: boolean): boolean {
+  const next = Boolean(collapsed);
+  saveStageShortcutPreferences({ mobileEdgeTriggersCollapsed: next });
   return next;
 }
 
@@ -812,6 +859,7 @@ export interface StageDisplayPreferences {
   userStreamFps: number | null;
   customBitrateMbps: number | null;
   preferYuv444: boolean;
+  dataSaver: boolean;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -834,6 +882,7 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   userStreamFps: null,
   customBitrateMbps: null,
   preferYuv444: false,
+  dataSaver: false,
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
@@ -916,6 +965,8 @@ function normalizeStageDisplayPrefsRecord(
         : fallback.customBitrateMbps,
     preferYuv444:
       typeof raw.preferYuv444 === "boolean" ? raw.preferYuv444 : fallback.preferYuv444,
+    dataSaver:
+      typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
   };
 }
 
@@ -982,6 +1033,7 @@ export function resolveInitialStageDisplayPrefs(
       userStreamFps: entry.userStreamFps,
       customBitrateMbps: entry.customBitrateMbps,
       preferYuv444: entry.preferYuv444,
+      dataSaver: entry.dataSaver,
     };
   }
   return { ...store.globalDefault };

@@ -601,9 +601,11 @@ impl PortMappingCoordinator {
                 .capable_target_ids
                 .iter()
                 .any(|id| id == &fwd.target_id);
-            let scope_blocks = cap_resolution.scope == "loopback_only"
-                && rule.mode == PortMappingMode::Tcp
-                && is_non_loopback_literal_ip(&rule.target_host);
+            let scope_blocks = rule.mode == PortMappingMode::Tcp
+                && ((cap_resolution.scope == "loopback_only"
+                    && is_non_loopback_literal_ip(&rule.target_host))
+                    || (cap_resolution.scope == "lan_private_only"
+                        && is_public_wan_literal_ip(&rule.target_host)));
 
             if !target_still_capable
                 || scope_blocks
@@ -711,6 +713,20 @@ impl PortMappingCoordinator {
                     &rule.rule_id,
                     "HOST_SCOPE_LOOPBACK_ONLY",
                     "HOST_SCOPE_LOOPBACK_ONLY: host policy restricts TCP targets to loopback (127.0.0.1 / ::1)",
+                );
+                continue;
+            }
+            if cap_resolution.scope == "lan_private_only"
+                && rule.mode == PortMappingMode::Tcp
+                && is_public_wan_literal_ip(&rule.target_host)
+            {
+                if let Some(fwd) = kept_forward_by_rule.remove(&rule.rule_id) {
+                    let _ = cli.close_local_port_forward(Some(&fwd.tunnel_id));
+                }
+                self.set_rule_failure(
+                    &rule.rule_id,
+                    "PERM_TUNNEL_TARGET_BLOCKED",
+                    "PERM_TUNNEL_TARGET_BLOCKED: session policy restricts TCP targets to loopback and private LAN addresses",
                 );
                 continue;
             }
@@ -1553,6 +1569,19 @@ fn is_non_loopback_literal_ip(target_host: &str) -> bool {
     !canonical.is_loopback()
 }
 
+fn is_public_wan_literal_ip(target_host: &str) -> bool {
+    let trimmed = target_host.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim();
+    let Ok(ip) = stripped.parse::<IpAddr>() else {
+        return false;
+    };
+    !kuku_proto::is_lan_private_or_loopback_ip(ip)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostRejectReason {
     VersionUnsupported,
@@ -1614,10 +1643,12 @@ fn resolve_host_port_mapping_capability(
         };
     }
 
-    // Prefer `"routable"` targets over `"loopback_only"`.
+    // Prefer `"routable"` > `"lan_private_only"` > `"loopback_only"`.
     let best_idx = capable
         .iter()
-        .position(|(_, scope, _)| scope == "routable")
+        .enumerate()
+        .max_by_key(|(_, (_, scope, _))| kuku_proto::port_mapping_scope_rank(scope))
+        .map(|(idx, _)| idx)
         .unwrap_or(0);
     let primary_target_id = Some(capable[best_idx].0.clone());
     let scope = capable[best_idx].1.clone();

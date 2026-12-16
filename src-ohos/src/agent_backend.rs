@@ -1315,6 +1315,7 @@ impl OhosAgentHostBackend {
                     target_count: 1,
                     running_count: usize::from(beacon_self.is_runtime_capture_ready()),
                     account_id_hint: hint,
+                    candidate_addrs: Vec::new(),
                 }
             }),
             shutdown_rx,

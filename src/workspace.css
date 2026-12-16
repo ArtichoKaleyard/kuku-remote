@@ -687,7 +687,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 .ku-app-window-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;
   color:var(--foreground); background:var(--background); border-bottom:1px solid var(--border);
-  padding:calc(env(safe-area-inset-top, 0px) + 6px) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px)); }
+  padding:calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 6px) calc(10px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))) 6px calc(10px + max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))); }
 .ku-app-window-bar > div:first-child { min-width:min(90px,100%); }
 
 /* A notice can be longer than the viewport. Keep the close and bulk actions in reach. */
@@ -706,7 +706,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 
 /* Portaled acknowledgement dialogs must remain above the session chrome. */
 [data-slot=dialog-overlay]:has(+.ku-decision) { z-index:94; }
-.ku-decision { z-index:95; display:flex; flex-direction:column; max-height:calc(100dvh - 32px);
+.ku-decision { z-index:95; display:flex; flex-direction:column; max-height:calc(100dvh - max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) - max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) - 32px);
   padding:0; gap:0; overflow:hidden; overflow-wrap:anywhere; }
 .ku-decision-body { display:grid; grid-template-columns:minmax(0,1fr); padding:22px; gap:14px; overflow-y:auto; min-height:0; }
 .ku-decision-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; padding:16px 22px;
@@ -764,10 +764,10 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .kr-pm-modal .kr-pm-empty { background:var(--muted); padding:36px 18px; border:1px dashed var(--border); border-radius:var(--radius); }
 .kr-pm-editor-modal .kr-pm-modal-footer { bottom:-20px; position:sticky; padding:12px 0; border-top:1px solid var(--border); background:var(--popover); z-index:2; flex-wrap:wrap; }
 @media(max-width:680px) {
-  .kr-modal:is(.kr-pm-modal,.kr-pm-editor-modal,.kr-pm-json-modal,.kr-pm-confirm-modal) { width:100%; padding:14px; max-height:calc(100dvh - 46px); gap:12px; overflow-y:auto; }
+  .kr-modal:is(.kr-pm-modal,.kr-pm-editor-modal,.kr-pm-json-modal,.kr-pm-confirm-modal) { width:100%; padding:14px; max-height:calc(100dvh - max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) - max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) - 32px); gap:12px; overflow-y:auto; }
   .kr-pm-editor-modal .kr-pm-modal-footer { bottom:-14px; }
   .kr-pm-modal .kr-pm-toolbar-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; }
-  .kr-pm-modal .kr-pm-toolbar-actions button { width:100%; font-size:13px; }
+  .kr-pm-modal .kr-pm-toolbar-actions button { width:100%; font-size:13px; white-space:normal; height:auto; min-height:36px; line-height:1.3; overflow-wrap:anywhere; }
 }
 .ku-web-settings button { white-space:normal; text-align:start; height:auto; min-height:34px; max-width:100%; }
 
@@ -1023,16 +1023,32 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn {
   min-width: 0; padding-inline: 2px; font-weight: 500;
-  white-space: normal; text-align: center; line-height: 1.15;
+  white-space: nowrap; text-align: center; line-height: 1.15;
   font-size: 11px; color: #fafafa; filter: drop-shadow(0 1px 2px rgb(0 0 0 / .85));
   border-radius: var(--radius-lg);
 }
+.kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn > span {
+  display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn svg { width: 18px; height: 18px; }
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn {
+  width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 11px;
+}
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn > span { display: none; }
+.kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn svg { width: 19px; height: 19px; }
+@media (orientation: landscape) and (max-height: 540px) {
+  .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn {
+    width: 38px; height: 38px; padding: 0; gap: 0; border-radius: 11px;
+  }
+  .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn > span { display: none; }
+  .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn svg { width: 19px; height: 19px; }
+}
 .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn:is(:hover, :focus-visible, .active) {
   background: rgb(38 38 38 / .9); color: #fff;
 }
 .kr-stage-main .kr-kuku-edge-zones .kr-kuku-edge-pill {
-  border-color: rgb(255 255 255 / .2); color: #fafafa; background: rgb(23 23 23 / .8);
+  border-color: rgb(255 255 255 / .2); border-left: none; border-radius: 0 11px 11px 0;
+  color: #fafafa; background: rgba(15, 19, 28, 0.56);
 }
 .kr-stage-main .kr-kuku-edge-zones .kr-kuku-edge-pill.pressed { color: #0a0a0a; background: #fafafa; }
 
@@ -1113,7 +1129,12 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .kr-stage-main .kr-stage-transfer-pill {
   max-width: min(315px, calc(100% - 28px)); gap: 6px;
 }
-.kr-stage-main .kr-stage-transfer-sub { color: var(--muted-foreground); }
+.kr-stage-main .kr-stage-transfer-sub,
+.kr-stage-main .kr-stage-transfer-bytes { color: var(--muted-foreground); }
+.kr-stage-main .kr-stage-transfer-bar-track { background: var(--muted); }
+.kr-stage-main .kr-stage-transfer-bar-fill { background: var(--primary); }
+.kr-stage-main .kr-stage-transfer-bar-fill.is-done { background: #16a34a; }
+.kr-stage-main .kr-stage-transfer-bar-fill.is-error { background: var(--destructive); }
 .kr-stage-main .kr-stage-drag-chip { color: var(--foreground); background: var(--muted); border-color: var(--border); }
 .kr-stage-main .kr-stage-pill-close { color: var(--foreground); border-radius: var(--radius-md); }
 .kr-stage-main .kr-stage-pill-close:hover { background: var(--muted); }
@@ -1218,7 +1239,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   display:flex;
   flex-direction:column;
   gap:4px;
-  padding:4px 6px calc(max(4px, env(safe-area-inset-bottom, 0px)));
+  padding:4px 6px max(4px, var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
   background:#111827;
   border-top:1px solid rgba(148, 163, 184, 0.2);
   user-select:none;

@@ -1882,15 +1882,25 @@ pub(crate) async fn client_ws_connect_with_route(
         let expected_accept = compute_ws_accept_key(&key);
 
         let ua_ver = kuku_proto::app_display_version();
-        let req = format!(
+        let extra_hdrs = crate::session_pop::ws_upgrade_session_headers(&path);
+        let mut req = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {host_hdr}\r\n\
              User-Agent: KuKuRemote/{ua_ver}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: {key}\r\n\r\n"
+             Sec-WebSocket-Key: {key}\r\n"
         );
+        for (hk, hv) in extra_hdrs {
+            if !hv.bytes().any(|b| b == b'\r' || b == b'\n') {
+                req.push_str(hk);
+                req.push_str(": ");
+                req.push_str(&hv);
+                req.push_str("\r\n");
+            }
+        }
+        req.push_str("\r\n");
 
         let mut reader_guard = RacedSocketGuard::new(
             BufReader::new(stream),
@@ -1946,6 +1956,8 @@ pub(crate) async fn client_ws_connect_with_route(
                     relay_caps =
                         serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim())
                             .ok();
+                } else if k_trim.eq_ignore_ascii_case("date") {
+                    let _ = kuku_proto::calibrate_server_clock_from_http_date(v.trim());
                 }
             }
         }

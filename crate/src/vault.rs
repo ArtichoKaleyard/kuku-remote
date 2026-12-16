@@ -311,6 +311,24 @@ pub fn read_mcp_audit_tail(data_dir: &Path, limit: usize) -> Vec<serde_json::Val
         .collect()
 }
 
+/// Network scope classification for a [`SavedHostEndpoint`] stored on a [`SavedHostBookmark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedHostEndpointScope {
+    LocalLan,
+    OverlayMesh,
+    Custom,
+}
+
+/// Individual reachable endpoint saved on a [`SavedHostBookmark`] for multi-path direct dialing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedHostEndpoint {
+    pub addr: String,
+    pub scope: SavedHostEndpointScope,
+    #[serde(default)]
+    pub last_ok_ms: u64,
+}
+
 /// Saved host connection bookmark stored in `<remote_data_dir>/hosts.json` with AEAD-sealed PIN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedHostBookmark {
@@ -325,6 +343,341 @@ pub struct SavedHostBookmark {
     pub peer_code: Option<String>,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<SavedHostEndpoint>,
+}
+
+/// Extracts a literal [`std::net::IpAddr`] from an endpoint string (`"192.168.1.5:17582"`,
+/// `"udp://100.64.1.2:17582"`, `"[fd7a:115c::1]:17582"`, `"[fe80::1%en0]:17582"`, or bare IP).
+pub fn parse_endpoint_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("peer:")
+        || lower.contains("/v1/relay")
+        || lower.contains("/v1/self-relay")
+    {
+        return None;
+    }
+    let without_scheme = if lower.starts_with("wss://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("tcp://")
+    {
+        &trimmed[6..]
+    } else if lower.starts_with("ws://") {
+        &trimmed[5..]
+    } else if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = authority.parse::<std::net::SocketAddr>() {
+        return Some(sa.ip().to_canonical());
+    }
+    if let Ok(ip) = authority.parse::<std::net::IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+        if !port_ok {
+            return None;
+        }
+        let ip_part = inside.split('%').next().unwrap_or(inside);
+        return ip_part
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(std::net::IpAddr::V6);
+    }
+    if let Some((ip_part, _zone)) = authority.split_once('%')
+        && let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>()
+    {
+        return Some(std::net::IpAddr::V6(v6));
+    }
+    if let Some((host_part, port_part)) = authority.rsplit_once(':')
+        && !port_part.is_empty()
+        && port_part.parse::<u16>().is_ok()
+        && let Ok(v4) = host_part.parse::<std::net::Ipv4Addr>()
+    {
+        return Some(std::net::IpAddr::V4(v4));
+    }
+    None
+}
+
+/// Returns `true` when `ip` belongs to a virtual overlay mesh network (`100.64.0.0/10`,
+/// Tailscale `fd7a:115c::/32`, Radmin `26.0.0.0/8`, or an active local virtual-only NIC subnet).
+pub fn is_overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                || v4.octets()[0] == 26
+                || (crate::discovery::find_local_virtual_nic_bind_v4(v4).is_some()
+                    && crate::discovery::find_local_physical_lan_bind_v4(v4).is_none())
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c
+        }
+    }
+}
+
+/// Returns `true` when an endpoint descriptor resolves to a virtual overlay mesh IP.
+pub fn is_overlay_peer_desc(desc: &str) -> bool {
+    parse_endpoint_ip(desc).is_some_and(is_overlay_ip)
+}
+
+/// Classifies an endpoint address string into [`SavedHostEndpointScope`].
+pub fn classify_endpoint_scope(addr: &str) -> SavedHostEndpointScope {
+    let Some(ip) = parse_endpoint_ip(addr) else {
+        return SavedHostEndpointScope::Custom;
+    };
+    if is_overlay_ip(ip) {
+        return SavedHostEndpointScope::OverlayMesh;
+    }
+    let is_local_lan = match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                && (v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let is_fakeip = s[0] == 0xfdfe && s[1] == 0xdcba;
+            let is_ula = (s[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            !is_fakeip && (v6.is_loopback() || is_ula || is_link_local)
+        }
+    };
+    if is_local_lan {
+        SavedHostEndpointScope::LocalLan
+    } else {
+        SavedHostEndpointScope::Custom
+    }
+}
+
+pub fn normalize_direct_endpoint_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("peer:")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("://") && !(lower.starts_with("udp://") || lower.starts_with("tcp://"))
+        || lower.contains("/v1/relay")
+        || lower.contains("/v1/self-relay")
+    {
+        return None;
+    }
+    let stripped = if lower.starts_with("udp://") || lower.starts_with("tcp://") {
+        trimmed[6..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty()
+        || stripped.contains('/')
+        || stripped.contains('?')
+        || stripped.contains('#')
+    {
+        return None;
+    }
+    if let Ok(sa) = stripped.parse::<std::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return None;
+        }
+        return Some(sa.to_string());
+    }
+    let unbracketed = if stripped.starts_with('[') && stripped.ends_with(']') && stripped.len() >= 2 {
+        &stripped[1..stripped.len() - 1]
+    } else {
+        stripped
+    };
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return Some(std::net::SocketAddr::new(ip, kuku_proto::DEFAULT_KRP_PORT).to_string());
+    }
+    if stripped.starts_with('[') || stripped.ends_with(']') {
+        return None;
+    }
+    let (host, port) = if let Some((h, p_str)) = stripped.rsplit_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return None;
+        };
+        if p == 0 {
+            return None;
+        }
+        (h, p)
+    } else {
+        (stripped, kuku_proto::DEFAULT_KRP_PORT)
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains(':')
+        || !host
+            .bytes()
+            .any(|b| b.is_ascii_alphanumeric())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        return None;
+    }
+    if host
+        .split('.')
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        // All-numeric dotted strings must parse as valid IPv4.
+        return None;
+    }
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Merges `existing`, `primary_addr`, and `extra_addrs` with case-insensitive deduplication,
+/// preserving both `LocalLan` and `OverlayMesh` endpoints, updating `last_ok_ms` for `primary_addr`,
+/// and capping the resulting list at 12 entries.
+pub fn merge_bookmark_endpoints(
+    existing: &[SavedHostEndpoint],
+    primary_addr: &str,
+    extra_addrs: &[String],
+    now_ms: u64,
+) -> Vec<SavedHostEndpoint> {
+    const MAX_BOOKMARK_ENDPOINTS: usize = 12;
+
+    let mut out: Vec<SavedHostEndpoint> = Vec::with_capacity(existing.len() + extra_addrs.len() + 1);
+    let mut upsert = |raw: &str, existing_last_ok: u64, is_primary: bool| {
+        let Some(clean) = normalize_direct_endpoint_candidate(raw) else {
+            return;
+        };
+        let scope = classify_endpoint_scope(&clean);
+        if let Some(found) = out.iter_mut().find(|e| e.addr.eq_ignore_ascii_case(&clean)) {
+            found.scope = scope;
+            if is_primary {
+                found.last_ok_ms = found.last_ok_ms.max(now_ms);
+            } else if existing_last_ok > found.last_ok_ms {
+                found.last_ok_ms = existing_last_ok;
+            }
+        } else {
+            out.push(SavedHostEndpoint {
+                addr: clean,
+                scope,
+                last_ok_ms: if is_primary {
+                    existing_last_ok.max(now_ms)
+                } else {
+                    existing_last_ok
+                },
+            });
+        }
+    };
+
+    for ep in existing {
+        upsert(&ep.addr, ep.last_ok_ms, false);
+    }
+    let primary_norm = normalize_direct_endpoint_candidate(primary_addr);
+    if let Some(ref p) = primary_norm {
+        upsert(p, now_ms, true);
+    }
+    for extra in extra_addrs {
+        upsert(extra, 0, false);
+    }
+
+    if out.len() <= MAX_BOOKMARK_ENDPOINTS {
+        return out;
+    }
+
+    // Preserve primary, most-recently-verified endpoints, and diversity across LocalLan & OverlayMesh.
+    let mut selected: Vec<SavedHostEndpoint> = Vec::with_capacity(MAX_BOOKMARK_ENDPOINTS);
+    let mut used = vec![false; out.len()];
+
+    fn take_idx(
+        idx: usize,
+        out: &[SavedHostEndpoint],
+        used: &mut [bool],
+        selected: &mut Vec<SavedHostEndpoint>,
+    ) {
+        if !used[idx] && selected.len() < MAX_BOOKMARK_ENDPOINTS {
+            used[idx] = true;
+            selected.push(out[idx].clone());
+        }
+    }
+
+    if let Some(ref p) = primary_norm
+        && let Some(idx) = out.iter().position(|e| e.addr.eq_ignore_ascii_case(p))
+    {
+        take_idx(idx, &out, &mut used, &mut selected);
+    }
+
+    // Reserve at least 1 best candidate per present scope BEFORE verified filling so
+    // 12 older verified LocalLan entries cannot starve a newly learned OverlayMesh endpoint.
+    for target_scope in [
+        SavedHostEndpointScope::LocalLan,
+        SavedHostEndpointScope::OverlayMesh,
+    ] {
+        if selected.iter().any(|e| e.scope == target_scope) {
+            continue;
+        }
+        if let Some(best_idx) = (0..out.len())
+            .filter(|&i| !used[i] && out[i].scope == target_scope)
+            .max_by_key(|&i| (out[i].last_ok_ms > 0, out[i].last_ok_ms))
+        {
+            take_idx(best_idx, &out, &mut used, &mut selected);
+        }
+    }
+
+    // Keep verified endpoints sorted by newest `last_ok_ms` first.
+    let mut verified_indices: Vec<usize> = (0..out.len())
+        .filter(|&i| !used[i] && out[i].last_ok_ms > 0)
+        .collect();
+    verified_indices.sort_by(|&a, &b| out[b].last_ok_ms.cmp(&out[a].last_ok_ms));
+    for idx in verified_indices {
+        take_idx(idx, &out, &mut used, &mut selected);
+    }
+
+    // Ensure up to 4 LocalLan and up to 4 OverlayMesh candidates remain when capping.
+    for target_scope in [
+        SavedHostEndpointScope::LocalLan,
+        SavedHostEndpointScope::OverlayMesh,
+    ] {
+        let mut kept = selected
+            .iter()
+            .filter(|e| e.scope == target_scope)
+            .count();
+        for (idx, item) in out.iter().enumerate() {
+            if kept >= 4 || selected.len() >= MAX_BOOKMARK_ENDPOINTS {
+                break;
+            }
+            if !used[idx] && item.scope == target_scope {
+                take_idx(idx, &out, &mut used, &mut selected);
+                kept += 1;
+            }
+        }
+    }
+
+    for idx in 0..out.len() {
+        if selected.len() >= MAX_BOOKMARK_ENDPOINTS {
+            break;
+        }
+        take_idx(idx, &out, &mut used, &mut selected);
+    }
+
+    selected
 }
 
 /// Normalizes `bm.peer_code` when present, or backfills it deterministically from `bm.host_id`
@@ -936,5 +1289,123 @@ mod network_proxy_vault_tests {
         assert_eq!(reloaded[0].updated_at_ms, 1_770_000_000_123);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_endpoint_scope_and_merge_bookmark_endpoints_work() {
+        assert_eq!(
+            classify_endpoint_scope("192.168.1.10:17582"),
+            SavedHostEndpointScope::LocalLan
+        );
+        assert_eq!(
+            classify_endpoint_scope("udp://10.0.2.15:17582"),
+            SavedHostEndpointScope::LocalLan
+        );
+        assert_eq!(
+            classify_endpoint_scope("100.100.12.34:17582"),
+            SavedHostEndpointScope::OverlayMesh
+        );
+        assert_eq!(
+            classify_endpoint_scope("[fd7a:115c:a1e0::12]:17582"),
+            SavedHostEndpointScope::OverlayMesh
+        );
+        assert_eq!(
+            classify_endpoint_scope("26.12.34.56:17582"),
+            SavedHostEndpointScope::OverlayMesh
+        );
+        assert_eq!(
+            classify_endpoint_scope("my-host.ts.net:17582"),
+            SavedHostEndpointScope::Custom
+        );
+        assert_eq!(
+            classify_endpoint_scope("203.0.113.10:17582"),
+            SavedHostEndpointScope::Custom
+        );
+
+        let existing = vec![
+            SavedHostEndpoint {
+                addr: "192.168.1.10:17582".into(),
+                scope: SavedHostEndpointScope::LocalLan,
+                last_ok_ms: 100,
+            },
+            SavedHostEndpoint {
+                addr: "100.64.5.6:17582".into(),
+                scope: SavedHostEndpointScope::OverlayMesh,
+                last_ok_ms: 200,
+            },
+        ];
+        let mut extras: Vec<String> = (1..=15)
+            .map(|i| format!("192.168.1.{}:17582", 100 + i))
+            .collect();
+        extras.push("[FD7A:115C:A1E0::12]:17582".into());
+        extras.push("peer:123456789".into());
+
+        let merged = merge_bookmark_endpoints(
+            &existing,
+            "udp://192.168.1.10:17582",
+            &extras,
+            5_000,
+        );
+        assert_eq!(merged.len(), 12);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|e| e.addr == "192.168.1.10:17582")
+                .map(|e| e.last_ok_ms),
+            Some(5_000)
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.addr == "100.64.5.6:17582" && e.scope == SavedHostEndpointScope::OverlayMesh && e.last_ok_ms == 200)
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.addr.eq_ignore_ascii_case("[fd7a:115c:a1e0::12]:17582") && e.scope == SavedHostEndpointScope::OverlayMesh)
+        );
+        assert!(!merged.iter().any(|e| e.addr.starts_with("peer:")));
+    }
+
+    #[test]
+    fn normalize_direct_endpoint_and_diversity_starvation_prevention() {
+        assert_eq!(
+            normalize_direct_endpoint_candidate("100.92.14.8").as_deref(),
+            Some("100.92.14.8:17582")
+        );
+        assert_eq!(
+            normalize_direct_endpoint_candidate("TCP://fd7a:115c:0000::1").as_deref(),
+            Some("[fd7a:115c::1]:17582")
+        );
+        assert_eq!(
+            normalize_direct_endpoint_candidate("udp://[FD7A:115C:0000::1]:17582").as_deref(),
+            Some("[fd7a:115c::1]:17582")
+        );
+        assert_eq!(
+            normalize_direct_endpoint_candidate("macbook.local").as_deref(),
+            Some("macbook.local:17582")
+        );
+        assert!(normalize_direct_endpoint_candidate("bad addr").is_none());
+        assert!(normalize_direct_endpoint_candidate("192.168.1.5:99999").is_none());
+        assert!(normalize_direct_endpoint_candidate("192.168.1.5:0").is_none());
+        assert!(normalize_direct_endpoint_candidate("ws://1.2.3.4:17582").is_none());
+        assert!(normalize_direct_endpoint_candidate("peer:123456789").is_none());
+        assert!(normalize_direct_endpoint_candidate("[fd7a::1").is_none());
+        assert!(normalize_direct_endpoint_candidate("192.168.1.999").is_none());
+
+        // 12 verified LocalLan endpoints + 1 unverified OverlayMesh endpoint must still preserve the overlay.
+        let existing: Vec<SavedHostEndpoint> = (1..=12)
+            .map(|i| SavedHostEndpoint {
+                addr: format!("192.168.1.{i}:17582"),
+                scope: SavedHostEndpointScope::LocalLan,
+                last_ok_ms: 100 + i as u64,
+            })
+            .collect();
+        let extras = vec!["[fd7a:115c:0000::7]:17582".to_owned()];
+        let merged = merge_bookmark_endpoints(&existing, "192.168.1.12:17582", &extras, 9_000);
+        assert_eq!(merged.len(), 12);
+        assert!(merged.iter().any(|e| {
+            e.addr == "[fd7a:115c::7]:17582" && e.scope == SavedHostEndpointScope::OverlayMesh
+        }));
     }
 }

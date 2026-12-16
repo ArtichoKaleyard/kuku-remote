@@ -365,7 +365,7 @@ impl LinuxVideoEncoder {
         let even_w = (width & !1).clamp(16, 4096);
         let even_h = (height & !1).clamp(16, 4096);
         let eff_fps = fps.clamp(5, 144);
-        let eff_bps = bitrate_bps.clamp(150_000, 60_000_000);
+        let eff_bps = bitrate_bps.clamp(150_000, 100_000_000);
         let params = LinuxEncodeParams {
             width: even_w,
             height: even_h,
@@ -432,7 +432,7 @@ impl LinuxVideoEncoder {
     }
 
     pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-        let clamped = bitrate_bps.clamp(150_000, 60_000_000);
+        let clamped = bitrate_bps.clamp(150_000, 100_000_000);
         self.bitrate_bps = clamped;
         let _ = self.backend.set_bitrate_live(clamped);
     }

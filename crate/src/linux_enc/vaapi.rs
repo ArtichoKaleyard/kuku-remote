@@ -484,7 +484,7 @@ pub(crate) mod imp {
             let even_w = (params.width & !1).clamp(16, 4096);
             let even_h = (params.height & !1).clamp(16, 4096);
             let eff_fps = params.fps.clamp(5, 144);
-            let eff_bps = params.bitrate_bps.clamp(150_000, 60_000_000);
+            let eff_bps = params.bitrate_bps.clamp(150_000, 100_000_000);
             let gop_len = eff_fps.saturating_mul(10).clamp(120, 600);
             let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
 
@@ -976,24 +976,22 @@ pub(crate) mod imp {
             }
 
             if self.rc_dirty || self.frame_idx == 0 {
+                let _ = VA_RC_FLAG_RESET;
                 let (min_qp, max_qp) = self
                     .qp_bounds
                     .map(|(lo, hi)| (u32::from(lo.min(51)), u32::from(hi.max(lo).min(51))))
                     .unwrap_or((16, 46));
+                let init_qp = ((min_qp + max_qp) / 2).clamp(14, 34);
                 let rc_buf = VaMiscRateControlBuf {
                     hdr_type: VA_ENC_MISC_TYPE_RATE_CONTROL,
                     data: VaEncMiscParameterRateControl {
                         bits_per_second: self.bitrate_bps,
                         target_percentage: 95,
                         window_size: 500,
-                        initial_qp: 26,
+                        initial_qp: init_qp,
                         min_qp,
                         max_qp,
-                        rc_flags: if self.frame_idx > 0 {
-                            VA_RC_FLAG_RESET | VA_RC_FLAG_DISABLE_FRAME_SKIP
-                        } else {
-                            VA_RC_FLAG_DISABLE_FRAME_SKIP
-                        },
+                        rc_flags: VA_RC_FLAG_DISABLE_FRAME_SKIP,
                         ..Default::default()
                     },
                 };
@@ -1175,8 +1173,8 @@ pub(crate) mod imp {
         }
 
         fn set_bitrate_live(&mut self, bitrate_bps: u32) -> Result<(), String> {
-            let eff = bitrate_bps.clamp(150_000, 60_000_000);
-            if eff.abs_diff(self.bitrate_bps) >= 15_000 {
+            let eff = bitrate_bps.clamp(150_000, 100_000_000);
+            if eff.abs_diff(self.bitrate_bps) >= 50_000 {
                 self.bitrate_bps = eff;
                 self.rc_dirty = true;
             }

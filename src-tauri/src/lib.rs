@@ -2006,7 +2006,7 @@ pub(crate) fn is_crash_dialog_mode() -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_WV2_DEFAULT_BROWSER_ARGS: &str =
-    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays";
+    "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_WV2_NO_DCOMP_BROWSER_ARGS: &str =
     "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition --disable-direct-composition-video-overlays";
@@ -2049,7 +2049,7 @@ pub(crate) fn apply_windows_webview2_browser_args<'a, R: tauri::Runtime, M: taur
 fn build_windows_webview2_browser_args(existing: Option<&str>, disable_dcomp: bool) -> String {
     const BASE_FLAGS: [&str; 3] = [
         "--autoplay-policy=no-user-gesture-required",
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter",
         "--disable-direct-composition-video-overlays",
     ];
     const NO_DCOMP_FLAGS: [&str; 4] = [
@@ -2472,6 +2472,7 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         if code != 0 {
@@ -2698,6 +2699,12 @@ pub fn run() {
                     &disp_ver,
                     &boot_data_dir,
                 );
+                #[cfg(target_os = "windows")]
+                if !allow_multi {
+                    desktop_host::platform::init_user_data_dir_and_recover_display_overrides(
+                        &boot_data_dir,
+                    );
+                }
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
                     &disp_ver,
@@ -2789,10 +2796,11 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Focused(false) => {
-                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
-                        && crate::pointer_lock::is_pointer_locked()
-                    {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        crate::system_key_hook::on_window_blurred(window.label());
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
                     }
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
@@ -3531,6 +3539,7 @@ pub fn run() {
             commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
             commands::remove_saved_bookmark,
+            commands::update_saved_host_endpoints,
             commands::reset_host_trust,
             commands::scan_lan_hosts,
             commands::connect_remote_host,
@@ -4129,9 +4138,9 @@ mod tests {
         assert_eq!(default_args, WINDOWS_WV2_DEFAULT_BROWSER_ARGS);
         assert_eq!(
             default_args,
-            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-direct-composition-video-overlays"
+            "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter --disable-direct-composition-video-overlays"
         );
-        assert!(!default_args.contains("DCompPresenter"));
+        assert!(default_args.contains("DCompPresenter"));
         assert!(!default_args.contains("--disable-direct-composition "));
         assert!(!default_args.ends_with("--disable-direct-composition"));
         assert!(default_args.contains("--disable-direct-composition-video-overlays"));
@@ -4142,7 +4151,7 @@ mod tests {
         );
         assert_eq!(
             deduped,
-            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+            "--custom-flag=1 --autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,DCompPresenter"
         );
 
         let without_dcomp = build_windows_webview2_browser_args(Some("--custom-flag=1"), true);

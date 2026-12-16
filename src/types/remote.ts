@@ -15,6 +15,9 @@ export type StreamQualityPreset =
 export interface ResolveStreamQualityOptions {
   forceNative1To1?: boolean;
   isRelay?: boolean;
+  isSelfHostedRelay?: boolean;
+  isLan?: boolean;
+  dataSaver?: boolean | null;
   yuv444?: boolean | null;
   viewerPhysicalShortPx?: number;
   viewerPhysicalLongPx?: number;
@@ -48,32 +51,26 @@ export function resolveStreamQualityWire(
       return { wirePreset: "original", maxHeightPx: null };
     case "auto":
     default: {
-      if (options?.isRelay && options?.yuv444 !== true) {
-        return { wirePreset: "auto", maxHeightPx: null };
+      if (options?.dataSaver === true) {
+        return { wirePreset: "auto", maxHeightPx: 1080 };
       }
-      if (options?.forceNative1To1) {
+      if (
+        options?.forceNative1To1 &&
+        !(options?.isRelay && !options?.isSelfHostedRelay && options?.yuv444 !== true)
+      ) {
         return { wirePreset: "original", maxHeightPx: null };
       }
-      const viewerShort = Math.max(0, Math.round(options?.viewerPhysicalShortPx ?? 0));
-      const viewerLong = Math.max(0, Math.round(options?.viewerPhysicalLongPx ?? 0));
-      const tW = Math.max(0, Math.round(options?.targetWidthPx ?? 0));
-      const tH = Math.max(0, Math.round(options?.targetHeightPx ?? 0));
-      const tShort = tW > 0 && tH > 0 ? Math.min(tW, tH) : 0;
-      const minAutoShort = Math.max(0, Math.round(options?.minAutoShortPx ?? 0));
-      if (viewerShort >= 1320 || viewerLong >= 2400) {
-        const desiredShort = Math.min(
-          2160,
-          Math.max(
-            1440,
-            viewerShort,
-            tShort > 1440 ? Math.min(2160, tShort) : 0,
-            minAutoShort
-          )
-        );
-        return { wirePreset: "auto", maxHeightPx: desiredShort };
-      }
-      if (minAutoShort >= 720) {
-        return { wirePreset: "auto", maxHeightPx: Math.min(2160, minAutoShort) };
+      if (
+        options?.isRelay &&
+        !options?.isSelfHostedRelay &&
+        typeof options?.minAutoShortPx === "number" &&
+        Number.isFinite(options.minAutoShortPx) &&
+        options.minAutoShortPx > 1440
+      ) {
+        return {
+          wirePreset: "auto",
+          maxHeightPx: Math.min(4320, Math.round(options.minAutoShortPx)),
+        };
       }
       return { wirePreset: "auto", maxHeightPx: null };
     }
@@ -146,7 +143,11 @@ export function isRelayTransportKind(kind?: TransportPathKind | string | null): 
   return kind === "official_relay" || kind === "self_hosted_relay";
 }
 
-export type DirectNetwork = "lan" | "routed_lan" | "wan" | "other";
+export function isMeteredRelayTransportKind(kind?: TransportPathKind | string | null): boolean {
+  return kind === "official_relay";
+}
+
+export type DirectNetwork = "lan" | "routed_lan" | "overlay" | "wan" | "other";
 
 export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
 
@@ -729,7 +730,16 @@ export interface DiscoveredPeer {
     requires_pin: boolean;
     target_count: number;
     running_count: number;
+    candidate_addrs?: string[];
   };
+}
+
+export type SavedHostEndpointScope = "local_lan" | "overlay_mesh" | "custom";
+
+export interface SavedHostEndpoint {
+  addr: string;
+  scope: SavedHostEndpointScope;
+  last_ok_ms?: number;
 }
 
 export interface SavedHostBookmark {
@@ -739,6 +749,7 @@ export interface SavedHostBookmark {
   security_pin?: string | null;
   peer_code?: string | null;
   updated_at_ms?: number;
+  endpoints?: SavedHostEndpoint[];
 }
 
 /**
@@ -836,6 +847,26 @@ export function formatBookmarkAddressLabel(
   return addr;
 }
 
+function mergeBookmarkEndpoints(
+  newer?: SavedHostEndpoint[],
+  older?: SavedHostEndpoint[]
+): SavedHostEndpoint[] | undefined {
+  const combined = [...(newer ?? []), ...(older ?? [])];
+  if (combined.length === 0) return undefined;
+  const seen = new Map<string, SavedHostEndpoint>();
+  for (const ep of combined) {
+    const cleanAddr = (ep.addr ?? "").trim();
+    if (!cleanAddr) continue;
+    const prev = seen.get(cleanAddr);
+    if (!prev) {
+      seen.set(cleanAddr, { ...ep, addr: cleanAddr });
+    } else if ((ep.last_ok_ms ?? 0) > (prev.last_ok_ms ?? 0)) {
+      seen.set(cleanAddr, { ...prev, ...ep, addr: cleanAddr });
+    }
+  }
+  return seen.size > 0 ? [...seen.values()] : undefined;
+}
+
 export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] {
   const merged: SavedHostBookmark[] = [];
   for (const item of list) {
@@ -857,6 +888,7 @@ export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] 
     const itemTs = item.updated_at_ms ?? 0;
     const newer = itemTs >= prevTs ? item : prev;
     const older = itemTs >= prevTs ? prev : item;
+    const endpoints = mergeBookmarkEndpoints(newer.endpoints, older.endpoints);
     merged[existingIdx] = {
       ...older,
       ...newer,
@@ -866,6 +898,7 @@ export function dedupeBookmarks(list: SavedHostBookmark[]): SavedHostBookmark[] 
       security_pin: newer.security_pin ?? older.security_pin ?? null,
       peer_code: newer.peer_code || older.peer_code || null,
       updated_at_ms: Math.max(prevTs, itemTs) || undefined,
+      ...(endpoints ? { endpoints } : {}),
     };
   }
   return merged;
@@ -1033,6 +1066,7 @@ export interface AgentHostStatusView {
   shield_paused: boolean;
   krp_port: number;
   lan_only_mode?: boolean;
+  lan_allow_overlay_mesh?: boolean;
   guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
   local_lan_ips?: string[];
   hosting_remembered?: boolean;

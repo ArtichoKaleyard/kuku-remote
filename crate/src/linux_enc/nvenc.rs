@@ -606,7 +606,7 @@ pub(crate) mod imp {
             cfg: &mut NvEncConfig,
         ) {
             let gop_len = fps.saturating_mul(10).clamp(120, 600);
-            let bps = bitrate_bps.clamp(150_000, 60_000_000);
+            let bps = bitrate_bps.clamp(150_000, 100_000_000);
             let vbv = (bps / 2).max(150_000);
 
             cfg.version = profile.config_ver();
@@ -625,7 +625,7 @@ pub(crate) mod imp {
             cfg.rc_params.vbv_buffer_size = vbv;
             cfg.rc_params.vbv_initial_delay = vbv;
             cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-            cfg.rc_params.low_delay_key_frame_scale = 1;
+            cfg.rc_params.low_delay_key_frame_scale = 2;
 
             let mut rc_flags =
                 (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
@@ -764,7 +764,7 @@ pub(crate) mod imp {
             let even_w = (params.width & !1).clamp(16, 4096);
             let even_h = (params.height & !1).clamp(16, 4096);
             let eff_fps = params.fps.clamp(5, 144);
-            let eff_bps = params.bitrate_bps.clamp(150_000, 60_000_000);
+            let eff_bps = params.bitrate_bps.clamp(150_000, 100_000_000);
             let codec_guid = if params.prefer_hevc {
                 NV_ENC_CODEC_HEVC_GUID
             } else {
@@ -1001,8 +1001,11 @@ pub(crate) mod imp {
         }
 
         fn apply_live_reconfigure(&mut self, force_reset_with_idr: bool) -> Result<(), String> {
-            let changed_bps = self.bitrate_bps.abs_diff(self.applied_bitrate_bps) >= 10_000;
-            let changed_fps = self.fps != self.applied_fps;
+            let bps_diff = self.bitrate_bps.abs_diff(self.applied_bitrate_bps);
+            let bps_pct_floor = ((u64::from(self.applied_bitrate_bps.max(1)) * 6) / 100) as u32;
+            let changed_bps = bps_diff >= bps_pct_floor.max(50_000);
+            let crossing_idle_moving = (self.fps <= 10) != (self.applied_fps <= 10);
+            let changed_fps = crossing_idle_moving || self.fps.abs_diff(self.applied_fps) >= 5;
             let changed_qp = self.qp_bounds != self.applied_qp_bounds;
             if !force_reset_with_idr && !changed_bps && !changed_fps && !changed_qp {
                 return Ok(());
@@ -1014,11 +1017,26 @@ pub(crate) mod imp {
                 .nv_enc_reconfigure_encoder
                 .ok_or_else(|| "missing nvEncReconfigureEncoder".to_owned())?;
 
+            let target_bps = if force_reset_with_idr || changed_bps {
+                self.bitrate_bps
+            } else {
+                self.applied_bitrate_bps
+            };
+            let target_fps = if force_reset_with_idr || changed_fps {
+                self.fps
+            } else {
+                self.applied_fps
+            };
+            let major_bps_shift = super::super::ffmpeg_cli::linux_bitrate_changed_significantly(
+                self.applied_bitrate_bps,
+                target_bps,
+            );
+
             Self::apply_rc_and_codec_params(
                 self.rt.profile,
                 self.is_hevc,
-                self.fps,
-                self.bitrate_bps,
+                target_fps,
+                target_bps,
                 self.qp_bounds,
                 &mut self.encode_config,
             );
@@ -1026,12 +1044,12 @@ pub(crate) mod imp {
             self.init_params.encode_height = self.height;
             self.init_params.dar_width = self.width;
             self.init_params.dar_height = self.height;
-            self.init_params.frame_rate_num = self.fps;
+            self.init_params.frame_rate_num = target_fps;
             self.init_params.frame_rate_den = 1;
             self.init_params.encode_config = &raw mut *self.encode_config;
 
             let _ctx_guard = CudaCtxGuard::push(self.rt)?;
-            let mut flags = if force_reset_with_idr || !self.supports_dyn_bitrate_change {
+            let mut flags = if force_reset_with_idr {
                 NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR
             } else {
                 0
@@ -1044,12 +1062,52 @@ pub(crate) mod imp {
             };
             // SAFETY: `reconfig` contains valid `init_params` pointing to pinned `self.encode_config`.
             let mut st = unsafe { reconfig_fn(self.encoder, &mut reconfig) };
-            if st != NV_ENC_SUCCESS && flags == 0 {
-                // Retry once with `resetEncoder | forceIDR` when driver rejects seamless RC update.
-                flags = NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR;
-                reconfig.flags = flags;
-                // SAFETY: Same valid `reconfig` struct.
+            let mut actual_fps = target_fps;
+            if st != NV_ENC_SUCCESS
+                && flags == 0
+                && target_fps != self.applied_fps
+                && (changed_bps || changed_qp)
+            {
+                // Some NVIDIA drivers reject live `frameRateNum` updates without reset; apply
+                // bitrate/QP seamlessly while keeping the already-initialized frame rate.
+                Self::apply_rc_and_codec_params(
+                    self.rt.profile,
+                    self.is_hevc,
+                    self.applied_fps,
+                    target_bps,
+                    self.qp_bounds,
+                    &mut self.encode_config,
+                );
+                self.init_params.frame_rate_num = self.applied_fps;
+                self.init_params.encode_config = &raw mut *self.encode_config;
+                reconfig.re_init_encode_params = *self.init_params;
+                // SAFETY: Same valid `reconfig` struct with previous `frame_rate_num`.
                 st = unsafe { reconfig_fn(self.encoder, &mut reconfig) };
+                if st == NV_ENC_SUCCESS {
+                    actual_fps = self.applied_fps;
+                }
+            }
+            if st != NV_ENC_SUCCESS && flags == 0 {
+                if major_bps_shift && !self.supports_dyn_bitrate_change {
+                    flags = NV_ENC_RECONFIG_FLAG_RESET_ENCODER | NV_ENC_RECONFIG_FLAG_FORCE_IDR;
+                    reconfig.flags = flags;
+                    // SAFETY: Same valid `reconfig` struct for major bitrate shift on legacy driver.
+                    st = unsafe { reconfig_fn(self.encoder, &mut reconfig) };
+                } else {
+                    // Minor FPS/bitrate/QP tweak rejected seamlessly: restore cached params
+                    // instead of resetting encoder DPB or forcing an unwanted IDR spike.
+                    Self::apply_rc_and_codec_params(
+                        self.rt.profile,
+                        self.is_hevc,
+                        self.applied_fps,
+                        self.applied_bitrate_bps,
+                        self.applied_qp_bounds,
+                        &mut self.encode_config,
+                    );
+                    self.init_params.frame_rate_num = self.applied_fps;
+                    self.init_params.encode_config = &raw mut *self.encode_config;
+                    return Ok(());
+                }
             }
             if st != NV_ENC_SUCCESS {
                 let err_tail = nvenc_last_error(self.rt, self.encoder);
@@ -1058,8 +1116,8 @@ pub(crate) mod imp {
                     nvenc_status_name(st)
                 ));
             }
-            self.applied_bitrate_bps = self.bitrate_bps;
-            self.applied_fps = self.fps;
+            self.applied_bitrate_bps = target_bps;
+            self.applied_fps = actual_fps;
             self.applied_qp_bounds = self.qp_bounds;
             Ok(())
         }
@@ -1267,7 +1325,7 @@ pub(crate) mod imp {
         }
 
         fn set_bitrate_live(&mut self, bitrate_bps: u32) -> Result<(), String> {
-            self.bitrate_bps = bitrate_bps.clamp(150_000, 60_000_000);
+            self.bitrate_bps = bitrate_bps.clamp(150_000, 100_000_000);
             self.apply_live_reconfigure(false)
         }
 

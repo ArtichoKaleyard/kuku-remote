@@ -27,10 +27,12 @@ import type { StageScaleMode } from "../utils/stageViewportEngine";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionDetail,
   formatHostEncryptionShortLabel,
   formatStageConnectionMode,
   isHostDirectWanP2p,
   isHostOnLan,
+  resolveHostTransportTier,
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import {
@@ -115,6 +117,8 @@ interface MobileControlCenterProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  dataSaver?: boolean;
+  onToggleDataSaver?: () => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -427,6 +431,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    dataSaver = false,
+    onToggleDataSaver,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -718,34 +724,39 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const autoTierMbpsMap = isDirectTransport
     ? [24.0, 14.0, 8.0, 5.0, 3.5, 2.5]
     : [10.0, 6.0, 4.5, 3.5, 2.5, 2.0];
-  const effectiveMbps =
-    customBitrateMbps != null
-      ? customBitrateMbps
-      : qualityPreset === "original"
-      ? isDirectTransport
-        ? 45.0
-        : 32.0
-      : qualityPreset === "p4k" || qualityPreset === "ultra"
-      ? isDirectTransport
-        ? 32.0
-        : 24.0
-      : qualityPreset === "p2k"
-      ? isDirectTransport
-        ? 20.0
-        : 15.0
-      : qualityPreset === "p1080" || qualityPreset === "balanced"
-      ? isDirectTransport
-        ? 12.0
-        : 8.0
-      : qualityPreset === "p720" ||
-        qualityPreset === "smooth" ||
-        qualityPreset === "low" ||
-        qualityPreset === "ultra_low"
-      ? isDirectTransport
-        ? 6.0
-        : 4.5
-      : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
-        (isDirectTransport ? 15.0 : 6.0);
+  const effectiveMbps = dataSaver
+    ? customBitrateMbps != null
+      ? Math.min(customBitrateMbps, 2.2)
+      : isDirectTransport
+      ? 2.1
+      : 1.8
+    : customBitrateMbps != null
+    ? customBitrateMbps
+    : qualityPreset === "original"
+    ? isDirectTransport
+      ? 45.0
+      : 32.0
+    : qualityPreset === "p4k" || qualityPreset === "ultra"
+    ? isDirectTransport
+      ? 32.0
+      : 24.0
+    : qualityPreset === "p2k"
+    ? isDirectTransport
+      ? 20.0
+      : 15.0
+    : qualityPreset === "p1080" || qualityPreset === "balanced"
+    ? isDirectTransport
+      ? 12.0
+      : 8.0
+    : qualityPreset === "p720" ||
+      qualityPreset === "smooth" ||
+      qualityPreset === "low" ||
+      qualityPreset === "ultra_low"
+    ? isDirectTransport
+      ? 6.0
+      : 4.5
+    : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
+      (isDirectTransport ? 15.0 : 6.0);
   const fpsOptions = [30, 60, 90, 120, 144] as const;
   const highlightedFps = fpsOptions.reduce((best, cur) =>
     Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
@@ -754,11 +765,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
   const transportBadge = resolveStageTransportBadge(t, activeHost, udpFastActive);
   const yuv444StatusBadge = preferYuv444
-    ? liveYuv444
+    ? dataSaver
+      ? t("stage.yuv444PausedByDataSaverBadge")
+      : liveYuv444
       ? t("stage.yuv444ActiveBadge")
       : t("stage.yuv444FallbackBadge")
     : null;
-  const qualitySummary =
+  const baseQualitySummary =
     customBitrateMbps != null
       ? `${customBitrateMbps}M`
       : qualityPreset === "original"
@@ -775,6 +788,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         qualityPreset === "ultra_low"
       ? "720P"
       : t("kuku.qAuto");
+  const qualitySummary = dataSaver
+    ? `${baseQualitySummary} · ${t("stage.dataSaverShortBadge")}`
+    : baseQualitySummary;
 
   const routeModeOptions: Array<{ mode: DeviceRouteModeOverride; label: string }> = [
     { mode: "inherit", label: t("bento.routeModeInherit") },
@@ -2149,8 +2165,83 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </div>
               )}
 
+              {onToggleDataSaver && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    border: dataSaver
+                      ? "1px solid var(--accent, #0ea5e9)"
+                      : "1px solid var(--muted)",
+                    background: dataSaver
+                      ? "var(--accent-soft, rgba(14, 165, 233, 0.08))"
+                      : "var(--card)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: "var(--foreground)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <span>{t("stage.dataSaverToggle")}</span>
+                      {dataSaver && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            background: "var(--accent-soft, rgba(14, 165, 233, 0.16))",
+                            color: "var(--accent-text, #38bdf8)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {t("stage.dataSaverIdleZeroBadge")}
+                        </span>
+                      )}
+                    </span>
+                    <Switch
+                      aria-label={t("stage.dataSaverToggle")}
+                      checked={dataSaver}
+                      onCheckedChange={() => onToggleDataSaver()}
+                    />
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.4 }}>
+                    {dataSaver ? t("stage.dataSaverHintOn") : t("stage.dataSaverHintOff")}
+                  </div>
+                  {dataSaver && preferYuv444 && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--accent-text, #38bdf8)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {t("stage.yuv444PausedByDataSaverHint")}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
-                {t("kuku.estDataPerMin", { mb: estMbPerMin })}
+                {dataSaver
+                  ? t("kuku.estDataPerMinDataSaver", { mb: estMbPerMin })
+                  : t("kuku.estDataPerMin", { mb: estMbPerMin })}
               </div>
 
               {onTogglePreferYuv444 && (() => {
@@ -2191,10 +2282,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                               fontSize: 10.5,
                               padding: "1px 7px",
                               borderRadius: 999,
-                              background: liveYuv444
+                              background: dataSaver
+                                ? "var(--accent-soft, rgba(14, 165, 233, 0.16))"
+                                : liveYuv444
                                 ? "rgba(34, 197, 94, 0.16)"
                                 : "rgba(245, 158, 11, 0.16)",
-                              color: liveYuv444 ? "#22c55e" : "#f59e0b",
+                              color: dataSaver
+                                ? "var(--accent-text, #38bdf8)"
+                                : liveYuv444
+                                ? "#22c55e"
+                                : "#f59e0b",
                               fontWeight: 600,
                             }}
                           >
@@ -3184,6 +3281,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <strong style={{ color: "var(--foreground)" }}>
                   {activeHost.transport_kind === "direct_p2p" && activeHost.direct_network !== undefined
                     ? formatStageConnectionMode(t, activeHost, udpFastActive)
+                    : resolveHostTransportTier(activeHost) === "overlay"
+                    ? `${t("stage.badgeOverlayDirect")}${udpFastActive ? " · UDP" : ""}`
                     : isHostOnLan(activeHost)
                     ? udpFastActive
                       ? t("kuku.netLanUdp")
@@ -3203,6 +3302,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     const encShort = formatHostEncryptionShortLabel(t, activeHost);
                     return encShort ? ` · ${encShort}` : "";
                   })()}
+                </strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("proHome.telemEncryption")}</span>
+                <strong style={{ color: "var(--foreground)", textAlign: "right" }}>
+                  {formatHostEncryptionDetail(t, activeHost)}
                 </strong>
               </div>
               {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (

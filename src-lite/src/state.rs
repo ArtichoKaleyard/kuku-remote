@@ -408,6 +408,7 @@ pub struct LiteAppState {
     pub manual_approval_toggle: bool,
     pub same_account_verify_toggle: bool,
     pub lan_only_toggle: bool,
+    pub lan_allow_overlay_toggle: bool,
     pub require_piv_hardware_controller_toggle: bool,
     pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
@@ -548,6 +549,7 @@ impl LiteAppState {
             manual_approval_toggle: host_status.manual_approval_enabled,
             same_account_verify_toggle: host_status.require_verify_for_same_account,
             lan_only_toggle: host_status.lan_only_mode,
+            lan_allow_overlay_toggle: host_status.lan_allow_overlay_mesh,
             require_piv_hardware_controller_toggle: host_status.require_piv_hardware_controller,
             host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
@@ -1015,6 +1017,7 @@ impl LiteAppState {
         self.manual_approval_toggle = st.manual_approval_enabled;
         self.same_account_verify_toggle = st.require_verify_for_same_account;
         self.lan_only_toggle = st.lan_only_mode;
+        self.lan_allow_overlay_toggle = st.lan_allow_overlay_mesh;
         self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
@@ -1073,9 +1076,20 @@ impl LiteAppState {
                 LiteMsg::LinuxPrelogin(ops::get_linux_prelogin_status().await)
             });
         }
+        let scan_hints = ops::collect_known_lan_unicast_hints(&self.backend);
+        let exclude_self = self.backend.device_id.clone();
+        let allow_overlay =
+            !self.backend.is_lan_only_mode() || self.backend.is_lan_allow_overlay_mesh();
         self.spawn_backend(async move {
             LiteMsg::LanPeers(
-                kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
+                kuku_remote::discovery::scan_lan_peers_with_hints_excluding_self_with_policy(
+                    kuku_proto::DEFAULT_DISCOVERY_UDP_PORT,
+                    900,
+                    &scan_hints,
+                    Some(&exclude_self),
+                    allow_overlay,
+                )
+                .await,
             )
         });
         let st4 = Arc::clone(&self.backend);
@@ -1125,9 +1139,20 @@ impl LiteAppState {
         if self.demo_active {
             return;
         }
+        let scan_hints = ops::collect_known_lan_unicast_hints(&self.backend);
+        let exclude_self = self.backend.device_id.clone();
+        let allow_overlay =
+            !self.backend.is_lan_only_mode() || self.backend.is_lan_allow_overlay_mesh();
         self.spawn_backend(async move {
             LiteMsg::LanPeers(
-                kuku_remote::scan_lan_peers(kuku_proto::DEFAULT_DISCOVERY_UDP_PORT, 900).await,
+                kuku_remote::discovery::scan_lan_peers_with_hints_excluding_self_with_policy(
+                    kuku_proto::DEFAULT_DISCOVERY_UDP_PORT,
+                    900,
+                    &scan_hints,
+                    Some(&exclude_self),
+                    allow_overlay,
+                )
+                .await,
             )
         });
     }

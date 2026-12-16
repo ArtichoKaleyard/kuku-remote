@@ -70,6 +70,7 @@ fn default_min_direct_enc() -> String {
 pub fn normalize_port_mapping_scope(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "routable" => "routable",
+        "lan_private_only" | "lan_only" | "private_only" => "lan_private_only",
         "loopback_only" | "loopback" => "loopback_only",
         "disabled" | "off" | "false" | "none" => "disabled",
         _ => "routable",
@@ -479,6 +480,7 @@ pub struct HeadlessServerBackend {
     trusted_controllers: TrustedControllerVault,
     pty_mgr: PtySessionManager,
     kick_epoch: AtomicU64,
+    bound_krp_port: std::sync::atomic::AtomicU16,
     active_sessions: Mutex<Vec<String>>,
 }
 
@@ -497,8 +499,13 @@ impl HeadlessServerBackend {
             trusted_controllers,
             pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
             kick_epoch: AtomicU64::new(0),
+            bound_krp_port: std::sync::atomic::AtomicU16::new(0),
             active_sessions: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn set_bound_krp_port(&self, port: u16) {
+        self.bound_krp_port.store(port, Ordering::SeqCst);
     }
 
     pub fn kick_all_controllers(&self, reason: &str) {
@@ -953,6 +960,16 @@ impl RemoteHostBackend for HeadlessServerBackend {
             .read()
             .map(|c| kuku_proto::DirectCipherMode::parse_min_floor(&c.min_direct_encryption_mode))
             .unwrap_or(kuku_proto::DirectCipherMode::None)
+    }
+
+    fn advertised_candidate_addrs(&self) -> Vec<String> {
+        let port = self.bound_krp_port.load(Ordering::SeqCst);
+        if port == 0 {
+            return Vec::new();
+        }
+        let mut addrs = detect_local_lan_ips(port);
+        addrs.truncate(8);
+        addrs
     }
 
     fn wol_registration_config(&self) -> (bool, Vec<String>, Vec<String>) {
@@ -2152,6 +2169,7 @@ fn print_usage() {
 #[tokio::main]
 async fn main() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let subcmd = args.first().map(String::as_str).unwrap_or("help");
 
@@ -3637,9 +3655,9 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
             }
             "--port-mapping-scope" if j + 1 < rest.len() => {
                 let sc = rest[j + 1].trim();
-                if !matches!(sc, "routable" | "loopback_only" | "disabled") {
+                if !matches!(sc, "routable" | "lan_private_only" | "loopback_only" | "disabled") {
                     return Err(
-                        "--port-mapping-scope must be 'routable', 'loopback_only', or 'disabled'"
+                        "--port-mapping-scope must be 'routable', 'lan_private_only', 'loopback_only', or 'disabled'"
                             .to_owned(),
                     );
                 }
@@ -3699,11 +3717,14 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
             shutdown_rx.clone(),
         )
         .or_else(|_| spawn_krp_host_server("0.0.0.0:0", Arc::clone(&backend_dyn), shutdown_rx.clone()))?;
+        backend.set_bound_krp_port(p);
         let beacon_backend = Arc::clone(&backend);
         spawn_lan_discovery_responder(
             DEFAULT_DISCOVERY_UDP_PORT,
             Arc::new(move || {
                 let (hid, hname, _) = beacon_backend.host_identity();
+                let mut candidate_addrs = detect_local_lan_ips(p);
+                candidate_addrs.truncate(8);
                 LanDiscoveryBeacon {
                     protocol_version: 1,
                     host_id: hid,
@@ -3716,6 +3737,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                     account_id_hint: beacon_backend
                         .bound_account_user_id()
                         .map(|u| account_hint_for_user(&u)),
+                    candidate_addrs,
                 }
             }),
             shutdown_rx.clone(),

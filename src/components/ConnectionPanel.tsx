@@ -7,7 +7,9 @@ import {
   formatBookmarkAddressLabel,
 } from "../types/remote";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { isLanEndpointAddr, isOverlayMeshAddr } from "../utils/lanTransport";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -51,10 +53,23 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     connect: (display: string) => void, remove?: (display: string) => void) {
     const remark = deviceMetaMap[deviceId]?.remark?.trim();
     const name = remark || rawTitle;
+    const isOverlay = isOverlayMeshAddr(addr);
+    const isLan = !isOverlay && isLanEndpointAddr(addr);
     return <div key={deviceId + ":" + addr} className="flex items-center gap-3 border-b py-3 last:border-b-0">
       <Monitor aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium">{name}</div>
+        <div className="flex items-center gap-1.5">
+          <span className="truncate font-medium">{name}</span>
+          {isOverlay ? (
+            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+              {t("hosts.badgeOverlayShort")}
+            </Badge>
+          ) : isLan ? (
+            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+              {t("hosts.badgeLanShort")}
+            </Badge>
+          ) : null}
+        </div>
         <div className="truncate text-xs text-muted-foreground">{addr}{protectedPeer && " · " + t("proHome.assistFavHasPin")}</div>
       </div>
       <Button type="button" size="sm" variant="outline" disabled={connecting} onClick={() => connect(name)}>
@@ -66,7 +81,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={() => editRemark({ deviceId, rawTitle, draft: remark ?? "" })}>
-            <Pencil />{t("bento.remarkBtn")}
+            <Pencil />{model.onUpdateHostEndpoints ? t("hosts.endpointsManageBtn") : t("bento.remarkBtn")}
           </DropdownMenuItem>
           {remove && <DropdownMenuItem variant="destructive" onSelect={() => remove(name)}>
             <Trash2 />{t("hosts.deleteAction")}
@@ -250,16 +265,35 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             <Button type="button" variant="outline" size="sm" onClick={copyInvite}><Copy />{t("desk.copyInvite")}</Button>
           </div>
         </div>
-        {agentHostStatus?.supported && <div className="flex items-center gap-5 py-3">
-          <div className="flex-1">
-            <Label htmlFor="ku-lan">{t("desk.localOnly")}</Label>
-            <p id="ku-lan-explain" className="mt-1.5 text-[13px] text-muted-foreground">{t("desk.localHint")}</p>
+        {agentHostStatus?.supported && <div className="space-y-3 py-3">
+          <div className="flex items-center gap-5">
+            <div className="flex-1">
+              <Label htmlFor="ku-lan">{t("desk.localOnly")}</Label>
+              <p id="ku-lan-explain" className="mt-1.5 text-[13px] text-muted-foreground">{t("desk.localHint")}</p>
+            </div>
+            <Switch id="ku-lan" aria-describedby="ku-lan-explain" checked={Boolean(agentHostStatus.lan_only_mode)}
+              onCheckedChange={next => {
+                if (onUpdateHostPreferences) onUpdateHostPreferences({lanOnlyMode: next});
+                else void remoteApi.setAgentHostPreferences({lanOnlyMode: next});
+              }}/>
           </div>
-          <Switch id="ku-lan" aria-describedby="ku-lan-explain" checked={Boolean(agentHostStatus.lan_only_mode)}
-            onCheckedChange={next => {
-              if (onUpdateHostPreferences) onUpdateHostPreferences({lanOnlyMode: next});
-              else void remoteApi.setAgentHostPreferences({lanOnlyMode: next});
-            }}/>
+          {Boolean(agentHostStatus.lan_only_mode) && (
+            <div className="flex items-center gap-5 border-l-2 pl-3">
+              <div className="flex-1">
+                <Label htmlFor="ku-lan-overlay" className="text-xs">{t("kuku.lanAllowOverlayMeshTitle")}</Label>
+                <p id="ku-lan-overlay-explain" className="mt-1 text-xs text-muted-foreground">{t("kuku.lanAllowOverlayMeshDesc")}</p>
+              </div>
+              <Switch
+                id="ku-lan-overlay"
+                aria-describedby="ku-lan-overlay-explain"
+                checked={agentHostStatus.lan_allow_overlay_mesh ?? true}
+                onCheckedChange={next => {
+                  if (onUpdateHostPreferences) onUpdateHostPreferences({ lanAllowOverlayMesh: next });
+                  else void remoteApi.setAgentHostPreferences({ lanAllowOverlayMesh: next });
+                }}
+              />
+            </div>
+          )}
         </div>}
         <div className="mt-2 flex flex-wrap items-start justify-between gap-2 border-t pt-4">
           <LanAddress model={model} />

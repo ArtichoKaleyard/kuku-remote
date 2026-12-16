@@ -26,6 +26,7 @@ pub mod preflight;
 pub mod pty;
 pub mod relay_bundle;
 pub mod server;
+pub mod session_pop;
 pub mod shortcut;
 pub mod sync;
 pub mod system_proxy;
@@ -105,6 +106,7 @@ pub use cloud::{
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
+    scan_lan_peers_with_hints, scan_lan_peers_with_hints_excluding_self,
     spawn_lan_discovery_responder,
 };
 pub use e2ee::{
@@ -157,7 +159,8 @@ pub use server::{
     AuthBruteForceGuard, HostClipboardSnapshot, RemoteHostBackend,
     clear_host_auth_brute_force_lockout, compress_rgba_fast, connect_host_to_relay_ws,
     connect_host_to_relay_ws_with_paired_notify, is_lan_only_allowed_ip,
-    is_lan_only_allowed_peer_desc, is_lan_or_private_ip, is_lan_or_private_peer_desc,
+    is_lan_only_allowed_ip_with_policy, is_lan_only_allowed_peer_desc,
+    is_lan_only_allowed_peer_desc_with_policy, is_lan_or_private_ip, is_lan_or_private_peer_desc,
     rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
 };
 pub use shortcut::{
@@ -166,10 +169,12 @@ pub use shortcut::{
     create_windows_remote_shortcut, wrap_png_in_ico,
 };
 pub use vault::{
-    PersistedMcpLocalPolicy, SavedHostBookmark, ZeroizingBytes, ZeroizingString, ZeroizingVec,
-    atomic_write_bytes, atomic_write_string, load_mcp_local_policy, load_or_create_master_key,
-    load_saved_host_bookmarks, open_pin, read_mcp_audit_tail, resolve_remote_data_dir,
-    save_mcp_local_policy, save_saved_host_bookmarks, seal_pin, with_migrate_lock,
+    PersistedMcpLocalPolicy, SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope,
+    ZeroizingBytes, ZeroizingString, ZeroizingVec, atomic_write_bytes, atomic_write_string,
+    classify_endpoint_scope, is_overlay_ip, is_overlay_peer_desc, load_mcp_local_policy,
+    load_or_create_master_key, load_saved_host_bookmarks, merge_bookmark_endpoints, open_pin,
+    parse_endpoint_ip, read_mcp_audit_tail, resolve_remote_data_dir, save_mcp_local_policy,
+    save_saved_host_bookmarks, seal_pin, with_migrate_lock,
 };
 pub use ws::{base64_decode, base64_encode, rustls_http_client_config};
 
@@ -687,6 +692,7 @@ mod tests {
                 target_count: 0,
                 running_count: 0,
                 account_id_hint: None,
+                candidate_addrs: Vec::new(),
             }),
             shutdown_rx,
         );

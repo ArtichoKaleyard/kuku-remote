@@ -28,6 +28,7 @@ import com.kukuvm.remote.KukuBiometricBridge
 import com.kukuvm.remote.KukuClipboardBridge
 import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
+import com.kukuvm.remote.LanMulticastLockManager
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -101,6 +102,7 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuWindowInsetsBridge.attach(activity, webView)
         KukuClipboardBridge.attach(activity)
+        LanMulticastLockManager.registerActivity(activity)
     }
 
     @Command

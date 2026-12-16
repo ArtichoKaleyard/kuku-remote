@@ -34,10 +34,10 @@ impl LocalNetworkProfileOverride {
     /// `DynamicNetworkProfile::sanitized()`.
     pub fn sanitized(&self) -> Self {
         Self {
-            lan_auto_bitrate_kbps: self.lan_auto_bitrate_kbps.map(|v| v.clamp(1_500, 60_000)),
+            lan_auto_bitrate_kbps: self.lan_auto_bitrate_kbps.map(|v| v.clamp(1_500, 100_000)),
             wan_p2p_auto_bitrate_kbps: self
                 .wan_p2p_auto_bitrate_kbps
-                .map(|v| v.clamp(1_000, 50_000)),
+                .map(|v| v.clamp(1_000, 80_000)),
             relay_auto_bitrate_kbps: self.relay_auto_bitrate_kbps.map(|v| v.clamp(800, 50_000)),
         }
     }
@@ -377,8 +377,8 @@ mod tests {
             relay_auto_bitrate_kbps: Some(200_000),
         }
         .sanitized();
-        assert_eq!(high.lan_auto_bitrate_kbps, Some(60_000));
-        assert_eq!(high.wan_p2p_auto_bitrate_kbps, Some(50_000));
+        assert_eq!(high.lan_auto_bitrate_kbps, Some(100_000));
+        assert_eq!(high.wan_p2p_auto_bitrate_kbps, Some(80_000));
         assert_eq!(high.relay_auto_bitrate_kbps, Some(50_000));
     }
 

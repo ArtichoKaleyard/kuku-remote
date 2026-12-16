@@ -63,17 +63,38 @@ pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) 
     (dw, dh)
 }
 
+/// Clamps Windows hardware MFT `AVEncVideoMaxQP` against the BPP-derived `auto_qmax` floor so
+/// high-bitrate streams (`LAN` / `Private Cloud` / `WAN P2P` / `2K Relay` / fixed HD presets)
+/// enjoy crisp `MaxQP = 22..26` UI text clarity (instead of legacy `MaxQP = 46` blur), while
+/// low-bitrate high-resolution streams (e.g. `4K @ 5 Mbps`) automatically relax `MaxQP` to `36..42`
+/// so AMD AMF / Intel QSV / NVENC VBV buffers never overflow into lower-half frame mosaic (`v0.1.9.003`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn effective_win_hw_qp_max(
+    raw_qmax: u32,
+    auto_qmax: u32,
+    is_hw_mft: bool,
+    qmin: u32,
+) -> u32 {
+    let safe_max = if is_hw_mft {
+        raw_qmax.max(auto_qmax)
+    } else {
+        raw_qmax
+    };
+    safe_max.clamp(qmin.saturating_add(4), 48)
+}
+
 /// Computes quality-coupled H.264 `(qp_min, qp_max, quality_pct)` bounds (`QP` in `0..=51`)
-/// from coded dimensions and target bitrate (`ratio = bitrate_bps / base_bitrate(w, h)` in `[0.0, 2.0]`).
+/// from coded dimensions and target bitrate (`ratio = bitrate_bps / base_bitrate(w, h)` in `[0.0, 2.5]`).
 pub fn calc_h264_q_values(width: u32, height: u32, bitrate_bps: u32) -> (u32, u32, u32) {
     let pixels = u64::from(width.max(16)) * u64::from(height.max(16));
     let base_bps = ((pixels * 6_000_000) / (1920 * 1080)).clamp(800_000, 24_000_000) as f32;
-    let ratio = (bitrate_bps as f32 / base_bps).clamp(0.0, 2.0);
-    let t = (ratio * 0.5).clamp(0.0, 1.0);
-    // Lerp `qp_min` (26 -> 12) and `qp_max` (42 -> 29) so high motion never degrades to QP 51 blocks.
-    let qp_min = ((26.0 + (12.0 - 26.0) * t).round() as u32).clamp(10, 28);
-    let qp_max = ((42.0 + (29.0 - 42.0) * t).round() as u32).clamp(qp_min + 6, 44);
-    let quality_pct = ((35.0 + 60.0 * t).round() as u32).clamp(35, 95);
+    let ratio = (bitrate_bps as f32 / base_bps).clamp(0.0, 2.5);
+    let t = (ratio / 2.2).clamp(0.0, 1.0);
+    // Lerp `qp_min` (26 -> 10) and `qp_max` (42 -> 22) so high-BPP links reach near-lossless
+    // `(10, 22, 96)` clarity while low-bitrate motion never degrades to QP 51 blocks.
+    let qp_min = ((26.0 + (10.0 - 26.0) * t).round() as u32).clamp(10, 28);
+    let qp_max = ((42.0 + (22.0 - 42.0) * t).round() as u32).clamp(qp_min + 6, 44);
+    let quality_pct = ((35.0 + 61.0 * t).round() as u32).clamp(35, 96);
     (qp_min, qp_max, quality_pct)
 }
 
@@ -2036,6 +2057,7 @@ mod macos_vt {
     const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = 0x4247_5241; // 'BGRA'
     const K_CV_PIXEL_FORMAT_TYPE_420_YP_CB_CR8_BI_PLANAR_VIDEO_RANGE: u32 = 0x3432_3076; // '420v'
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_FLOAT32_TYPE: isize = 5;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
     #[repr(C)]
@@ -2402,6 +2424,29 @@ mod macos_vt {
         Ok((annex_b, is_keyframe))
     }
 
+    fn lookup_vt_property_key(sym: &std::ffi::CStr) -> CFStringRef {
+        unsafe {
+            let addr = libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr());
+            if addr.is_null() {
+                ptr::null()
+            } else {
+                *(addr as *const CFStringRef)
+            }
+        }
+    }
+
+    fn vt_quality_prop_keys() -> (CFStringRef, CFStringRef, CFStringRef) {
+        static KEYS: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+        let &(q, min_qp, max_qp) = KEYS.get_or_init(|| {
+            (
+                lookup_vt_property_key(c"kVTCompressionPropertyKey_Quality") as usize,
+                lookup_vt_property_key(c"kVTCompressionPropertyKey_MinAllowedFrameQP") as usize,
+                lookup_vt_property_key(c"kVTCompressionPropertyKey_MaxAllowedFrameQP") as usize,
+            )
+        });
+        (q as CFStringRef, min_qp as CFStringRef, max_qp as CFStringRef)
+    }
+
     pub struct VideoToolboxH264Encoder {
         session: VTCompressionSessionRef,
         pixel_buf: CVPixelBufferRef,
@@ -2412,6 +2457,7 @@ mod macos_vt {
         height: u32,
         fps: u32,
         bitrate_bps: u32,
+        qp_bounds: Option<(u8, u8)>,
         frame_index: i64,
         next_pts_us: i64,
         last_encode_at: Option<std::time::Instant>,
@@ -2507,13 +2553,13 @@ mod macos_vt {
             fps: u32,
             bitrate_bps: u32,
             prefer_hevc: bool,
-            _explicit_qp: Option<(u8, u8)>,
+            explicit_qp: Option<(u8, u8)>,
             _stream_tag: &'static str,
         ) -> Result<Self, String> {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
-            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
+            let bps_clamped = bitrate_bps.clamp(100_000, 100_000_000);
 
             let mut slot = Box::new(CallbackSlot {
                 is_hevc: prefer_hevc,
@@ -2595,11 +2641,15 @@ mod macos_vt {
                 height: even_h,
                 fps: fps_clamped,
                 bitrate_bps: bps_clamped,
+                qp_bounds: None,
                 frame_index: 0,
                 next_pts_us: 0,
                 last_encode_at: None,
             };
             enc.configure_properties()?;
+            if let Some((qmin, qmax)) = explicit_qp {
+                enc.set_quality_bounds(qmin, qmax);
+            }
             Ok(enc)
         }
 
@@ -2752,11 +2802,31 @@ mod macos_vt {
         }
 
         unsafe fn set_cf_int32(&self, key: CFStringRef, value: i32) {
+            if key.is_null() {
+                return;
+            }
             let num = unsafe {
                 CFNumberCreate(
                     ptr::null(),
                     K_CF_NUMBER_SINT32_TYPE,
                     (&value as *const i32).cast(),
+                )
+            };
+            if !num.is_null() {
+                let _ = unsafe { VTSessionSetProperty(self.session as VTSessionRef, key, num) };
+                unsafe { CFRelease(num) };
+            }
+        }
+
+        unsafe fn set_cf_float32(&self, key: CFStringRef, value: f32) {
+            if key.is_null() {
+                return;
+            }
+            let num = unsafe {
+                CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_FLOAT32_TYPE,
+                    (&value as *const f32).cast(),
                 )
             };
             if !num.is_null() {
@@ -2774,7 +2844,7 @@ mod macos_vt {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 100_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 35_000 {
                 return;
             }
@@ -2796,7 +2866,26 @@ mod macos_vt {
             }
         }
 
-        pub fn set_quality_bounds(&mut self, _qp_min: u8, _qp_max: u8) {}
+        pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+            let qmin = qp_min.clamp(10, 40);
+            let qmax = qp_max.clamp(qmin.saturating_add(4), 48);
+            if self.qp_bounds == Some((qmin, qmax)) {
+                return;
+            }
+            self.qp_bounds = Some((qmin, qmax));
+            let t = ((44.0 - f32::from(qmax)) / 22.0).clamp(0.0, 1.0);
+            let quality = (0.65 + 0.31 * t).clamp(0.65, 0.96);
+            let (k_qual, k_min_qp, k_max_qp) = vt_quality_prop_keys();
+            unsafe {
+                self.set_cf_float32(k_qual, quality);
+                if !k_min_qp.is_null() {
+                    self.set_cf_int32(k_min_qp, i32::from(qmin));
+                }
+                if !k_max_qp.is_null() {
+                    self.set_cf_int32(k_max_qp, i32::from(qmax));
+                }
+            }
+        }
 
         pub(crate) fn is_warming_up(&self) -> bool {
             false
@@ -2922,7 +3011,14 @@ mod macos_vt {
                 }
                 let (dst_w, dst_h) = super::compute_scaled_even_dims(sw, sh, max_short_edge_px);
                 if dst_w != self.width || dst_h != self.height {
-                    *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
+                    *self = Self::new_with_codec_and_qp(
+                        dst_w,
+                        dst_h,
+                        self.fps,
+                        self.bitrate_bps,
+                        self.is_hevc,
+                        self.qp_bounds,
+                    )?;
                 }
 
                 let mut io_pb: CVPixelBufferRef = ptr::null_mut();
@@ -2988,7 +3084,14 @@ mod macos_vt {
                 return Err("NV12 frame shorter than expected dimensions".into());
             }
             if w != self.width || h != self.height {
-                *self = Self::new_with_codec(w, h, self.fps, self.bitrate_bps, self.is_hevc)?;
+                *self = Self::new_with_codec_and_qp(
+                    w,
+                    h,
+                    self.fps,
+                    self.bitrate_bps,
+                    self.is_hevc,
+                    self.qp_bounds,
+                )?;
             }
             if self.nv12_pixel_buf.is_null() {
                 let mut pb: CVPixelBufferRef = ptr::null_mut();
@@ -3089,7 +3192,14 @@ mod macos_vt {
 
             let (dst_w, dst_h) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
             if dst_w != self.width || dst_h != self.height {
-                *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
+                *self = Self::new_with_codec_and_qp(
+                    dst_w,
+                    dst_h,
+                    self.fps,
+                    self.bitrate_bps,
+                    self.is_hevc,
+                    self.qp_bounds,
+                )?;
             }
 
             unsafe {
@@ -3184,8 +3294,8 @@ pub(crate) fn clamp_win_cpu_mft_dims_for_mode(
     (dw, dh)
 }
 
-/// Computes the minimum QP floor for Windows MFTs, relaxing the CPU fallback floor (`18` -> `12`)
-/// when `Original` sharpness (`qp_min <= 14`) is explicitly requested.
+/// Computes the minimum QP floor for Windows MFTs, relaxing the CPU fallback floor (`18` -> `12`/`14`)
+/// when high-clarity (`qp_min <= 14`) or `Original` sharpness (`qp_min <= 10`) is requested.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn effective_win_cpu_qp_min(
@@ -3197,15 +3307,17 @@ pub(crate) fn effective_win_cpu_qp_min(
         raw_qmin.clamp(10, 36)
     } else if explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 10) {
         raw_qmin.clamp(12, 36)
+    } else if explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 14) {
+        raw_qmin.clamp(14, 36)
     } else {
         raw_qmin.clamp(10, 36).max(18)
     }
 }
 
 /// Returns `(nominal_init_fps, runtime_fps_cap, clamped_bitrate_bps)` for Windows MFTs.
-/// Synchronous hardware MFTs (`is_sw_cpu_mft == false`) keep full hardware headroom (`144 FPS`, `60 Mbps`),
-/// while true CPU MFT (`CLSID_CMS_H264_ENCODER_MFT`, `is_sw_cpu_mft == true`) raises manual ceilings to
-/// `60 FPS` and `20 Mbps` (or `32 Mbps` in `Original` clarity mode).
+/// Synchronous hardware MFTs (`is_sw_cpu_mft == false`) keep full hardware headroom (`144 FPS`, `100 Mbps`),
+/// while true CPU MFT (`CLSID_CMS_H264_ENCODER_MFT`, `is_sw_cpu_mft == true`) raises ceilings to
+/// `60 FPS` and `24 Mbps` (or `32 Mbps` in `Original` clarity mode).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn compute_win_mft_ceilings(
     is_sw_cpu_mft: bool,
@@ -3227,7 +3339,7 @@ pub(crate) fn compute_win_mft_ceilings_for_mode(
         let max_bps = if original_quality {
             32_000_000
         } else {
-            20_000_000
+            24_000_000
         };
         let min_nominal_fps = if original_quality { 10 } else { 15 };
         (
@@ -3239,7 +3351,7 @@ pub(crate) fn compute_win_mft_ceilings_for_mode(
         (
             fps_clamped.max(15),
             fps_clamped,
-            bitrate_bps.clamp(100_000, 60_000_000),
+            bitrate_bps.clamp(100_000, 100_000_000),
         )
     }
 }
@@ -3658,7 +3770,7 @@ mod win_mf {
                 let max_bps = if is_hw_mft {
                     ((u64::from(bps_clamped) * 3) / 2)
                         .max(u64::from(min_idr_bytes) * 4)
-                        .clamp(500_000, 100_000_000) as u32
+                        .clamp(500_000, 150_000_000) as u32
                 } else {
                     ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
                 };
@@ -3666,9 +3778,10 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
                 // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
-                // of 2K/3K+ IDRs never starve into macroblock mosaic.
+                // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
+                // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
                 let vbv_bytes = if is_hw_mft {
-                    (bps_clamped / 8)
+                    (bps_clamped / 6)
                         .max(min_idr_bytes)
                         .clamp(256 * 1024, 6_000_000)
                 } else {
@@ -3681,14 +3794,13 @@ mod win_mf {
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
                 let qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
-                if !is_hw_mft && explicit_qp.is_some_and(|(eq_min, _)| eq_min <= 10) {
-                    quality_pct = quality_pct.max(85);
+                if is_hw_mft && raw_qmax <= 25 {
+                    quality_pct = quality_pct.max(92);
+                } else if !is_hw_mft && raw_qmin <= 14 {
+                    quality_pct = quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
-                let qp_max = if is_hw_mft {
-                    raw_qmax.max(46).clamp(qp_min + 4, 48)
-                } else {
-                    raw_qmax.clamp(qp_min + 4, 48)
-                };
+                let qp_max =
+                    super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qp_min);
                 let v_qual = make_variant_u32(quality_pct);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                 if *prev_qp != (qp_min, qp_max) {
@@ -3729,7 +3841,9 @@ mod win_mf {
                 let v_refs = make_variant_u32(2);
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_refs);
                 let is_original_sw = !is_hw_mft && explicit_qp.is_some_and(|(qmin, _)| qmin <= 10);
-                if (is_hw_mft || is_original_sw) && chosen_prof >= H264_PROFILE_MAIN {
+                let is_high_clarity_sw =
+                    !is_hw_mft && (is_original_sw || explicit_qp.is_some_and(|(qmin, _)| qmin <= 14));
+                if (is_hw_mft || is_high_clarity_sw) && chosen_prof >= H264_PROFILE_MAIN {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                 } else if !is_hw_mft {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
@@ -3737,12 +3851,14 @@ mod win_mf {
 
                 // QualityVsSpeed=35 on GPU MFTs (AMF/NVENC/QSV) enables full CABAC/8x8 RDO & deblocking
                 // in <2ms so ClearType text over complex desktop wallpapers stays razor-sharp;
-                // QualityVsSpeed=28 on CPU Original mode preserves crisp 2K text, while `0` on
-                // standard CPU fallback cuts software CPU load >55%.
+                // QualityVsSpeed=28 on CPU Original mode and 24 on high-clarity (`raw_qmin <= 14`)
+                // preserve crisp text, while `0` on low-bitrate CPU fallback cuts software CPU load >55%.
                 let qvs = if is_hw_mft {
                     35
                 } else if is_original_sw {
                     28
+                } else if is_high_clarity_sw {
+                    24
                 } else {
                     0
                 };
@@ -3968,15 +4084,21 @@ mod win_mf {
                     );
                     Self::tag_bt709_studio_color(&out_type);
                     Self::tag_visible_display_aperture(&out_type, w_px, h_px);
-                    // Cascade `MF_MT_FRAME_RATE` across deduplicated candidates so Windows 10/Server
-                    // SKUs where `mfh264enc.dll` enforces Level 4.1 `MaxMBPS` (`1920x1080 @ 30fps`)
-                    // gracefully accept `30fps` nominal media type while hardware MFTs prefer `60fps`!
-                    let mut fps_candidates = [0u32; 3];
+                    // Cascade `MF_MT_FRAME_RATE` across deduplicated candidates: negotiate `60fps`
+                    // when `nominal_mft_fps <= 60` so GPU MFT rate controllers allocate full `1/60th`
+                    // per-frame bit budgets (preventing `MF_MT_AVG_BITRATE / 120` half-budget blur and
+                    // `avc1.64002a <-> avc1.640034` Level jumps), and negotiate `nominal_mft_fps`
+                    // (`90..144fps`) upfront whenever high-refresh streaming (`>60Hz`) is active.
+                    let mut fps_candidates = [0u32; 4];
                     let mut fps_cand_len = 0usize;
-                    let out_fps_order: [u32; 3] = if is_hw {
-                        [nominal_mft_fps, 60u32, 30u32]
+                    let out_fps_order: [u32; 4] = if is_hw {
+                        if nominal_mft_fps > 60 {
+                            [nominal_mft_fps, 120u32, 60u32, 30u32]
+                        } else {
+                            [nominal_mft_fps.max(60), 60u32, 30u32, 30u32]
+                        }
                     } else {
-                        [nominal_mft_fps, 30u32, 15u32]
+                        [nominal_mft_fps, 30u32, 15u32, 15u32]
                     };
                     for &cand_fps in &out_fps_order {
                         if !fps_candidates[..fps_cand_len].contains(&cand_fps) {
@@ -3984,15 +4106,16 @@ mod win_mf {
                             fps_cand_len += 1;
                         }
                     }
-                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU MFTs for
-                    // +40% ClearType text sharpness (`0` B-frames), while preferring Baseline (`CAVLC`)
-                    // on CPU fallback (`!is_hw`) to avoid costly multi-core CPU CABAC overhead!
+                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU MFTs and
+                    // high-clarity (`raw_qmin <= 14`) CPU MFTs for CABAC ClearType sharpness (`0` B-frames),
+                    // while preferring Baseline (`CAVLC`) on low-bitrate CPU fallback (`!is_hw`).
                     let mut out_type_ok = false;
                     let base_prof = eAVEncH264VProfile_Base.0 as u32;
                     let mut chosen_prof = base_prof;
                     let mut accepted_fps = nominal_mft_fps;
-                    let is_original_sw = !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
-                    let prof_order: [u32; 3] = if is_hw || is_original_sw {
+                    let is_high_clarity_sw =
+                        !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+                    let prof_order: [u32; 3] = if is_hw || is_high_clarity_sw {
                         [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
                     } else {
                         [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
@@ -4647,13 +4770,12 @@ mod win_mf {
                         && !prefer_hw_mft
                         && crate::net_profile::active_network_profile().win_prefer_hw_mft,
                     cpu_720p_cap,
-                    initialized_original_sw: is_sw_cpu_mft && allow_original_sw,
+                    initialized_original_sw: is_sw_cpu_mft
+                        && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14),
                     pending_sw_original_reinit: false,
                     configured_fps: accepted_fps,
                     pending_high_fps_reinit: false,
-                    reinit_attempted_high_fps: !is_sw_cpu_mft
-                        && hw_runtime_fps > 60
-                        && accepted_fps <= 60,
+                    reinit_attempted_high_fps: !is_sw_cpu_mft && accepted_fps <= 60,
                     is_shut_down: false,
                     provides_output_samples,
                     input_ring,
@@ -5103,13 +5225,12 @@ mod win_mf {
                 !self.is_sw_cpu_mft,
                 self.explicit_qp_bounds,
             );
-            let qmax = if !self.is_sw_cpu_mft {
-                raw_qmax.max(46).clamp(qmin + 4, 48)
-            } else {
-                raw_qmax.clamp(qmin + 4, 48)
-            };
+            let (_, auto_qmax, _) =
+                super::calc_h264_q_values(self.width, self.height, self.bitrate_bps);
+            let qmax =
+                super::effective_win_hw_qp_max(raw_qmax, auto_qmax, !self.is_sw_cpu_mft, qmin);
             if self.is_sw_cpu_mft {
-                let want_original_sw = raw_qmin <= 10;
+                let want_original_sw = raw_qmin <= 14;
                 if want_original_sw != self.initialized_original_sw {
                     self.pending_sw_original_reinit = true;
                 }
@@ -6881,7 +7002,7 @@ mod cross_platform_h264_tests {
 
     #[test]
     fn win_mft_ceilings_distinguish_true_cpu_mft_from_sync_hw_mft() {
-        // Synchronous hardware MFT (`is_sw_cpu_mft == false`): full 144 FPS and 60 Mbps headroom,
+        // Synchronous hardware MFT (`is_sw_cpu_mft == false`): full 144 FPS and 100 Mbps headroom,
         // no 1080p CPU dimension clamping.
         assert_eq!(
             compute_win_mft_ceilings(false, 144, 50_000_000),
@@ -6889,15 +7010,19 @@ mod cross_platform_h264_tests {
         );
         assert_eq!(
             compute_win_mft_ceilings(false, 120, 80_000_000),
-            (120, 120, 60_000_000)
+            (120, 120, 80_000_000)
+        );
+        assert_eq!(
+            compute_win_mft_ceilings(false, 144, 120_000_000),
+            (144, 144, 100_000_000)
         );
 
         // True CPU MFT (`CLSID_CMS_H264_ENCODER_MFT`, `is_sw_cpu_mft == true`):
-        // manual FPS raised to 60 (`15..=60` nominal init, `1..=60` runtime) and bitrate to 20 Mbps,
+        // manual FPS raised to 60 (`15..=60` nominal init, `1..=60` runtime) and bitrate to 24 Mbps,
         // while keeping `<= 1920x1080` dimension safety clamp (`<= 1280x720` when 720p-capped).
         assert_eq!(
             compute_win_mft_ceilings(true, 120, 45_000_000),
-            (60, 60, 20_000_000)
+            (60, 60, 24_000_000)
         );
         assert_eq!(
             compute_win_mft_ceilings(true, 10, 16_000_000),
@@ -6907,7 +7032,7 @@ mod cross_platform_h264_tests {
         assert_eq!(clamp_win_cpu_mft_dims(2560, 1440, true), (1280, 720));
 
         // Original clarity mode (`allow_native_2k == true`) preserves 2560x1440 & 2560x1600 1:1
-        // unscaled, relaxes CPU QP floor to 12, and opens 32 Mbps bitrate allowance.
+        // unscaled, relaxes CPU QP floor to 12 (`<= 14` -> `14`), and opens 32 Mbps bitrate allowance.
         assert_eq!(
             clamp_win_cpu_mft_dims_for_mode(2560, 1440, false, true),
             (2560, 1440)
@@ -6921,7 +7046,7 @@ mod cross_platform_h264_tests {
             (60, 60, 32_000_000)
         );
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((10, 22))), 12);
-        assert_eq!(effective_win_cpu_qp_min(10, false, Some((12, 29))), 18);
+        assert_eq!(effective_win_cpu_qp_min(12, false, Some((12, 25))), 14);
         assert_eq!(effective_win_cpu_qp_min(10, false, Some((15, 32))), 18);
 
         assert_eq!(
@@ -6940,10 +7065,22 @@ mod cross_platform_h264_tests {
         let (qmin_low, qmax_low, qual_low) = calc_h264_q_values(1920, 1080, 600_000);
         let (qmin_mid, qmax_mid, qual_mid) = calc_h264_q_values(1920, 1080, 6_000_000);
         let (qmin_hi, qmax_hi, qual_hi) = calc_h264_q_values(1920, 1080, 16_000_000);
+        let (qmin_peak, qmax_peak, qual_peak) = calc_h264_q_values(1920, 1080, 24_000_000);
         assert!(qmin_hi < qmin_mid && qmin_mid <= qmin_low);
         assert!(qmax_hi < qmax_mid && qmax_mid <= qmax_low);
         assert!(qmax_low <= 44, "QP ceiling must stay <= 44 to prevent QP 51 macroblock soup");
         assert!(qual_hi > qual_mid && qual_mid > qual_low);
+        assert_eq!((qmin_peak, qmax_peak, qual_peak), (10, 22, 96));
+
+        // BPP-coupled Windows HW MFT `MaxQP`: crisp `22` at high BPP, automatic relaxation at low BPP (`4K @ 4 Mbps`)
+        assert_eq!(effective_win_hw_qp_max(22, qmax_peak, true, qmin_peak), 22);
+        let (qmin_4k_low, qmax_4k_low, _) = calc_h264_q_values(3840, 2160, 4_000_000);
+        let hw_relaxed = effective_win_hw_qp_max(22, qmax_4k_low, true, qmin_4k_low);
+        assert!(
+            hw_relaxed >= 36,
+            "4K @ 4 Mbps HW MFT must relax MaxQP >= 36 to prevent VBV lower-half mosaic, got {hw_relaxed}"
+        );
+        assert_eq!(effective_win_hw_qp_max(22, qmax_4k_low, false, 12), 22);
     }
 
     #[test]
@@ -7719,7 +7856,10 @@ mod tests {
             p_bytes.len()
         );
 
-        // Dynamic bitrate adjustment + explicit keyframe request must succeed
+        // Dynamic bitrate/QP adjustment + explicit keyframe request must succeed up to 100 Mbps
+        enc.set_quality_bounds(10, 22);
+        enc.set_bitrate(120_000_000);
+        assert_eq!(enc.bitrate_bps(), 100_000_000);
         enc.set_bitrate(700_000);
         let (idr2, is_key2, _, _) = enc.encode_rgba(&frame, w, h, true).unwrap();
         assert!(is_key2);

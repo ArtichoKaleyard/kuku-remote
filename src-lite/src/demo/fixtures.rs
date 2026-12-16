@@ -106,6 +106,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         ),
         trusted_controller_count: 2,
         lan_only_mode: false,
+        lan_allow_overlay_mesh: true,
         guard_banner_mode: "lan_silent".to_owned(),
         local_lan_ips: vec!["192.168.1.24".to_owned()],
         allow_port_mapping: true,
@@ -313,6 +314,7 @@ pub fn demo_lan_peers() -> Vec<DiscoveredPeer> {
             target_count: 1,
             running_count: 1,
             account_id_hint: None,
+            candidate_addrs: Vec::new(),
         },
     }]
 }

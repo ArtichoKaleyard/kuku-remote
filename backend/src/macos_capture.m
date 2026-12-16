@@ -67,6 +67,8 @@ int kuku_macos_wake_display(void);
     uint32_t _maxShortEdge;
     uint32_t _targetFps;
     uint32_t _streamCfgFps;
+    uint64_t _lastStreamFpsUpdateNs;
+    BOOL _downwardFpsPending;
     BOOL _fpsExplicitlySet;
     SCStream *_stream;
     SCContentFilter *_activeFilter;
@@ -95,6 +97,12 @@ int kuku_macos_wake_display(void);
     uint32_t _vtFps;
     uint32_t _vtBitrateBps;
     uint32_t _desiredBitrateBps;
+    float _vtSpatialQuality;
+    float _desiredSpatialQuality;
+    uint8_t _vtQpMin;
+    uint8_t _vtQpMax;
+    uint8_t _desiredQpMin;
+    uint8_t _desiredQpMax;
     int64_t _vtFrameIndex;
     int64_t _lastVtPtsUs;
     uint64_t _lastVtEncodeNs;
@@ -281,19 +289,20 @@ static SCStreamConfiguration *kuku_build_scstream_config(
 
 static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps) {
     if (!session) return;
-    int32_t avgBps = (int32_t)(bps > 60000000u ? 60000000u : bps);
+    uint32_t clampedBps = bps > 100000000u ? 100000000u : (bps < 100000u ? 100000u : bps);
+    int32_t avgBps = (int32_t)clampedBps;
     CFNumberRef avgNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &avgBps);
     if (avgNum) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
         CFRelease(avgNum);
     }
     // Apple `kVTCompressionPropertyKey_DataRateLimits` takes `[bytes_per_window, window_seconds]`
-    // in BYTES (never bits!): `[bitrate_bps / 8 * 1.35 * 0.5, 0.5]` bounds 500ms VBR bursts for
-    // low network queuing delay while keeping Retina text and IDR keyframes razor-sharp.
-    double periodSecs = 0.5;
-    int64_t rawWindowBytes = (int64_t)llround(((double)bps / 8.0) * 1.35 * periodSecs);
-    if (rawWindowBytes < 49152) rawWindowBytes = 49152;
-    if (rawWindowBytes > 32000000) rawWindowBytes = 32000000;
+    // in BYTES (never bits!): a `1.0s` window with `2.8x` burst allowance (`>= 384 KB`, `<= 48 MB`)
+    // prevents VBV starvation on Retina IDR keyframes and trailing high-detail UI P-frames.
+    double periodSecs = 1.0;
+    int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * 2.8);
+    if (rawWindowBytes < 384 * 1024) rawWindowBytes = 384 * 1024;
+    if (rawWindowBytes > 48000000) rawWindowBytes = 48000000;
     int32_t burstBytes = (int32_t)rawWindowBytes;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
     CFNumberRef secsNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &periodSecs);
@@ -307,6 +316,81 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
     }
     if (bytesNum) CFRelease(bytesNum);
     if (secsNum) CFRelease(secsNum);
+}
+
+static float kuku_map_spatial_quality(
+    float ratio,
+    uint8_t qp_min,
+    uint8_t qp_max,
+    uint8_t *out_min,
+    uint8_t *out_max
+) {
+    (void)ratio;
+    uint8_t effMin = (qp_min == 0) ? 14u : (qp_min < 1u ? 1u : (qp_min > 51u ? 51u : qp_min));
+    uint8_t effMax = (qp_max == 0) ? 28u : (qp_max < effMin ? effMin : (qp_max > 51u ? 51u : qp_max));
+    if (out_min) *out_min = effMin;
+    if (out_max) *out_max = effMax;
+    if (effMax <= 24u) {
+        return 0.96f;
+    } else if (effMax <= 28u) {
+        return 0.91f;
+    } else if (effMax <= 34u) {
+        return 0.80f;
+    } else {
+        return 0.68f;
+    }
+}
+
+static void kuku_vt_apply_quality_and_qp_bounds(
+    VTCompressionSessionRef session,
+    float spatialQuality,
+    uint8_t qpMin,
+    uint8_t qpMax
+) {
+    if (!session) return;
+    float clampedQual = spatialQuality < 0.10f ? 0.10f : (spatialQuality > 1.0f ? 1.0f : spatialQuality);
+    CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &clampedQual);
+    if (qualNum) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
+        CFRelease(qualNum);
+    }
+    static CFStringRef sMinQpKey = NULL;
+    static CFStringRef sMaxQpKey = NULL;
+    static dispatch_once_t sQpKeysOnce;
+    dispatch_once(&sQpKeysOnce, ^{
+        CFStringRef const *minSym = (CFStringRef const *)dlsym(
+            RTLD_DEFAULT,
+            "kVTCompressionPropertyKey_MinAllowedFrameQP"
+        );
+        if (minSym && *minSym) {
+            sMinQpKey = *minSym;
+        }
+        CFStringRef const *maxSym = (CFStringRef const *)dlsym(
+            RTLD_DEFAULT,
+            "kVTCompressionPropertyKey_MaxAllowedFrameQP"
+        );
+        if (maxSym && *maxSym) {
+            sMaxQpKey = *maxSym;
+        }
+    });
+    uint8_t effMin = qpMin < 1u ? 1u : (qpMin > 51u ? 51u : qpMin);
+    uint8_t effMax = qpMax < effMin ? effMin : (qpMax > 51u ? 51u : qpMax);
+    if (sMinQpKey) {
+        int32_t minVal = (int32_t)effMin;
+        CFNumberRef minNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &minVal);
+        if (minNum) {
+            VTSessionSetProperty(session, sMinQpKey, minNum);
+            CFRelease(minNum);
+        }
+    }
+    if (sMaxQpKey) {
+        int32_t maxVal = (int32_t)effMax;
+        CFNumberRef maxNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &maxVal);
+        if (maxNum) {
+            VTSessionSetProperty(session, sMaxQpKey, maxNum);
+            CFRelease(maxNum);
+        }
+    }
 }
 
 static void kuku_vt_output_callback(
@@ -570,6 +654,8 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _maxShortEdge = 0;
         _targetFps = 60;
         _streamCfgFps = 60;
+        _lastStreamFpsUpdateNs = 0;
+        _downwardFpsPending = NO;
         _fpsExplicitlySet = NO;
         _stream = nil;
         _activeFilter = nil;
@@ -601,8 +687,14 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
-        _vtBitrateBps = 6000000;
-        _desiredBitrateBps = 6000000;
+        _vtBitrateBps = 24000000;
+        _desiredBitrateBps = 24000000;
+        _vtSpatialQuality = 0.91f;
+        _desiredSpatialQuality = 0.91f;
+        _vtQpMin = 14;
+        _vtQpMax = 28;
+        _desiredQpMin = 14;
+        _desiredQpMax = 28;
         _vtFrameIndex = 0;
         _lastVtPtsUs = 0;
         _lastVtEncodeNs = 0;
@@ -759,7 +851,10 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     if (fps < 8) fps = 8;
     if (fps > 144) fps = 144;
     if (bps < 400000) bps = 400000;
-    if (bps > 60000000) bps = 60000000;
+    if (bps > 100000000u) bps = 100000000u;
+    float wantQual = _desiredSpatialQuality;
+    uint8_t wantQpMin = _desiredQpMin;
+    uint8_t wantQpMax = _desiredQpMax;
 
     if (_vtSession && _vtWidth == evenW && _vtHeight == evenH && _vtIsHevc == preferHevc) {
         int64_t diff = (int64_t)bps - (int64_t)_vtBitrateBps;
@@ -767,6 +862,14 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         if (diff >= 24000) {
             _vtBitrateBps = bps;
             kuku_vt_apply_bitrate(_vtSession, bps);
+        }
+        if (fabsf(wantQual - _vtSpatialQuality) >= 0.03f
+            || abs((int)wantQpMax - (int)_vtQpMax) >= 2
+            || abs((int)wantQpMin - (int)_vtQpMin) >= 2) {
+            _vtSpatialQuality = wantQual;
+            _vtQpMin = wantQpMin;
+            _vtQpMax = wantQpMax;
+            kuku_vt_apply_quality_and_qp_bounds(_vtSession, wantQual, wantQpMin, wantQpMax);
         }
         if (fps != _vtFps) {
             _vtFps = fps;
@@ -911,12 +1014,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
         CFRelease(gopNum);
     }
-    float spatialQuality = 0.90f;
-    CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &spatialQuality);
-    if (qualNum) {
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
-        CFRelease(qualNum);
-    }
+    kuku_vt_apply_quality_and_qp_bounds(session, wantQual, wantQpMin, wantQpMax);
     kuku_vt_apply_bitrate(session, bps);
 
     if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
@@ -959,6 +1057,9 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     _vtHeight = evenH;
     _vtFps = fps;
     _vtBitrateBps = bps;
+    _vtSpatialQuality = _desiredSpatialQuality;
+    _vtQpMin = _desiredQpMin;
+    _vtQpMax = _desiredQpMax;
     _vtIsHevc = actualHevc;
     _vtFrameIndex = 0;
     return YES;
@@ -1169,7 +1270,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         CVPixelBufferRef idleCachedPb = NULL;
         BOOL idleWantH264 = NO;
         BOOL idleWantHevc = NO;
-        uint32_t idleBps = 6000000;
+        uint32_t idleBps = 24000000;
         uint32_t idleFps = 60;
         os_unfair_lock_lock(&_lock);
         if (_active && (stream == nil || stream == _stream) && _forceKeyframe && _preferH264 && _lastPixelBuf != NULL) {
@@ -1850,7 +1951,10 @@ static NSMutableDictionary<NSNumber *, KukuMacCaptureOutput *> *gCapturesByDispl
 static uint32_t gPrimaryDisplayId = 0;
 static BOOL gDefaultPreferH264 = YES;
 static BOOL gDefaultPreferHevc = NO;
-static uint32_t gDefaultBitrateBps = 6000000;
+static uint32_t gDefaultBitrateBps = 24000000;
+static float gDefaultSpatialQuality = 0.91f;
+static uint8_t gDefaultQpMin = 14;
+static uint8_t gDefaultQpMax = 28;
 static uint32_t gDefaultMaxShortEdge = 0;
 static uint32_t gDefaultTargetFps = 60;
 static BOOL gDefaultFpsExplicitlySet = NO;
@@ -1911,6 +2015,7 @@ static void kuku_apply_stream_output_locked(KukuMacCaptureOutput *cap, BOOL refr
     uint32_t curFps = cap->_streamCfgFps >= cap->_targetFps ? cap->_streamCfgFps : cap->_targetFps;
     if (curFps < 10) curFps = 10;
     cap->_streamCfgFps = curFps;
+    cap->_lastStreamFpsUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     BOOL useNv12 = cap->_preferH264;
     BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
     SCStream *activeStream = cap->_stream;
@@ -2159,6 +2264,12 @@ static KukuMacCaptureOutput *kuku_get_or_create_capture_for_display(uint32_t dis
         inst->_preferH264 = gDefaultPreferH264;
         inst->_preferHevc = gDefaultPreferHevc;
         inst->_desiredBitrateBps = gDefaultBitrateBps;
+        inst->_desiredSpatialQuality = gDefaultSpatialQuality;
+        inst->_vtSpatialQuality = gDefaultSpatialQuality;
+        inst->_desiredQpMin = gDefaultQpMin;
+        inst->_desiredQpMax = gDefaultQpMax;
+        inst->_vtQpMin = gDefaultQpMin;
+        inst->_vtQpMax = gDefaultQpMax;
         inst->_maxShortEdge = gDefaultMaxShortEdge;
         inst->_targetFps = gDefaultTargetFps;
         inst->_streamCfgFps = gDefaultTargetFps;
@@ -2824,6 +2935,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     cap->_configuredOutW = outW;
                     cap->_configuredOutH = outH;
                     cap->_streamCfgFps = clampedFps;
+                    cap->_lastStreamFpsUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     if (!cap->_fpsExplicitlySet) {
                         cap->_targetFps = clampedFps;
                     }
@@ -3163,8 +3275,8 @@ void kuku_macos_capture_set_hevc_mode(int enabled) {
 
 void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
     @autoreleasepool {
-        if (bitrate_bps < 100000) bitrate_bps = 100000;
-        if (bitrate_bps > 60000000) bitrate_bps = 60000000;
+        if (bitrate_bps < 100000u) bitrate_bps = 100000u;
+        if (bitrate_bps > 100000000u) bitrate_bps = 100000000u;
         os_unfair_lock_lock(&gInitLock);
         gDefaultBitrateBps = bitrate_bps;
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
@@ -3174,6 +3286,43 @@ void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
             os_unfair_lock_lock(&cap->_lock);
             cap->_desiredBitrateBps = bitrate_bps;
             os_unfair_lock_unlock(&cap->_lock);
+        }
+    }
+}
+
+void kuku_macos_capture_set_quality_bounds(float ratio, uint8_t qp_min, uint8_t qp_max) {
+    @autoreleasepool {
+        uint8_t effMin = 14u;
+        uint8_t effMax = 28u;
+        float spatialQuality = kuku_map_spatial_quality(ratio, qp_min, qp_max, &effMin, &effMax);
+        os_unfair_lock_lock(&gInitLock);
+        gDefaultSpatialQuality = spatialQuality;
+        gDefaultQpMin = effMin;
+        gDefaultQpMax = effMax;
+        NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+        os_unfair_lock_unlock(&gInitLock);
+
+        for (KukuMacCaptureOutput *cap in allCaps) {
+            VTCompressionSessionRef liveSession = NULL;
+            os_unfair_lock_lock(&cap->_vtLock);
+            cap->_desiredSpatialQuality = spatialQuality;
+            cap->_desiredQpMin = effMin;
+            cap->_desiredQpMax = effMax;
+            if (!cap->_invalidated && cap->_vtSession != NULL) {
+                if (fabsf(spatialQuality - cap->_vtSpatialQuality) >= 0.03f
+                    || abs((int)effMax - (int)cap->_vtQpMax) >= 2
+                    || abs((int)effMin - (int)cap->_vtQpMin) >= 2) {
+                    cap->_vtSpatialQuality = spatialQuality;
+                    cap->_vtQpMin = effMin;
+                    cap->_vtQpMax = effMax;
+                    liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
+                }
+            }
+            os_unfair_lock_unlock(&cap->_vtLock);
+            if (liveSession) {
+                kuku_vt_apply_quality_and_qp_bounds(liveSession, spatialQuality, effMin, effMax);
+                CFRelease(liveSession);
+            }
         }
     }
 }
@@ -3212,6 +3361,7 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
                     curFps = cap->_streamCfgFps >= cap->_targetFps ? cap->_streamCfgFps : cap->_targetFps;
                     if (curFps < 10) curFps = 10;
                     cap->_streamCfgFps = curFps;
+                    cap->_lastStreamFpsUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     useNv12 = cap->_preferH264;
                     targetW = outW;
                     targetH = outH;
@@ -3271,19 +3421,36 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
         os_unfair_lock_unlock(&gInitLock);
 
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for (KukuMacCaptureOutput *cap in allCaps) {
             SCStream *activeStream = nil;
             uint32_t curW = 0;
             uint32_t curH = 0;
             BOOL useNv12 = YES;
+            uint64_t deferDelayNs = 0;
             os_unfair_lock_lock(&cap->_lock);
             cap->_fpsExplicitlySet = YES;
-            if (cap->_targetFps != fps) {
-                cap->_targetFps = fps;
-                // Avoid reconfiguring `SCStream` for transient idle/active FPS pacing when `SCStream`
-                // is already running at or above `fps`; `encodePixelBuffer` enforces `minIntervalNs`.
-                if (cap->_active && cap->_stream != nil && fps > cap->_streamCfgFps) {
-                    cap->_streamCfgFps = fps;
+            cap->_targetFps = fps;
+            if (cap->_active && cap->_stream != nil) {
+                // Quantize `SCStream` hardware capture ceiling into discrete tiers (`30`, `60`, `120`, `144`)
+                // while `encodePixelBuffer` software-paces intermediate QoS FPS steps (`34 -> 42 -> 55`) at
+                // 0 `WindowServer` IOSurface pool churn (`fb_a921559f`):
+                // - Upward tier jump (`30 -> 60 -> 120 -> 144`): requires `fps >= 38` when leaving `30 Hz`
+                //   so `29 <-> 32 FPS` jitter never flaps `SCStreamConfiguration`.
+                // - Sustained downward tier step (`fps <= 30 && _streamCfgFps >= 45` after `>= 2.0s` cooldown):
+                //   drops `WindowServer` capture load cleanly in Data Saver or sustained weak-net modes.
+                uint32_t bucketFps = (fps <= 30u)
+                    ? 30u
+                    : (fps <= 60u ? 60u : (fps <= 120u ? 120u : 144u));
+                BOOL allowLeave30 = (cap->_streamCfgFps > 30u || fps >= 38u);
+                BOOL rampUp = (bucketFps > cap->_streamCfgFps && allowLeave30);
+                BOOL wantDown = (fps <= 30u && cap->_streamCfgFps >= 45u);
+                uint64_t elapsedNs = (cap->_lastStreamFpsUpdateNs > 0 && nowNs >= cap->_lastStreamFpsUpdateNs)
+                    ? (nowNs - cap->_lastStreamFpsUpdateNs)
+                    : 2000000000ULL;
+                if ((rampUp && elapsedNs >= 800000000ULL) || (wantDown && elapsedNs >= 2000000000ULL)) {
+                    cap->_streamCfgFps = bucketFps;
+                    cap->_lastStreamFpsUpdateNs = nowNs;
                     activeStream = cap->_stream;
                     useNv12 = cap->_preferH264;
                     if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
@@ -3292,6 +3459,13 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
                         curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
                         curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
                     }
+                    fps = bucketFps;
+                } else if (wantDown && !cap->_downwardFpsPending) {
+                    cap->_downwardFpsPending = YES;
+                    deferDelayNs = (2000000000ULL - elapsedNs) + 25000000ULL;
+                } else if (rampUp && !cap->_downwardFpsPending) {
+                    cap->_downwardFpsPending = YES;
+                    deferDelayNs = (800000000ULL - elapsedNs) + 25000000ULL;
                 }
             }
             os_unfair_lock_unlock(&cap->_lock);
@@ -3300,6 +3474,57 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
                     BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
                     SCStreamConfiguration *cfg = kuku_build_scstream_config(curW, curH, fps, showCursor, useNv12);
                     [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+                } else if (deferDelayNs > 0) {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)deferDelayNs),
+                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                        ^{
+                            @autoreleasepool {
+                                SCStream *defStream = nil;
+                                uint32_t defW = 0;
+                                uint32_t defH = 0;
+                                uint32_t defFps = 0;
+                                BOOL defNv12 = YES;
+                                uint64_t chkNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                os_unfair_lock_lock(&cap->_lock);
+                                cap->_downwardFpsPending = NO;
+                                uint64_t elNs = (cap->_lastStreamFpsUpdateNs > 0 && chkNs >= cap->_lastStreamFpsUpdateNs)
+                                    ? (chkNs - cap->_lastStreamFpsUpdateNs)
+                                    : 2000000000ULL;
+                                uint32_t tgt = cap->_targetFps >= 10u ? cap->_targetFps : 10u;
+                                uint32_t defBucket = (tgt <= 30u)
+                                    ? 30u
+                                    : (tgt <= 60u ? 60u : (tgt <= 120u ? 120u : 144u));
+                                BOOL defRampUp = (defBucket > cap->_streamCfgFps
+                                    && (cap->_streamCfgFps > 30u || tgt >= 38u)
+                                    && elNs >= 800000000ULL);
+                                BOOL defDown = (tgt <= 30u
+                                    && cap->_streamCfgFps >= 45u
+                                    && elNs >= 2000000000ULL);
+                                if (cap->_active
+                                    && cap->_stream != nil
+                                    && (defRampUp || defDown)) {
+                                    defFps = defBucket;
+                                    cap->_streamCfgFps = defFps;
+                                    cap->_lastStreamFpsUpdateNs = chkNs;
+                                    defStream = cap->_stream;
+                                    defNv12 = cap->_preferH264;
+                                    if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                                        kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, cap->_preferHevc, &defW, &defH);
+                                    } else {
+                                        defW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+                                        defH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+                                    }
+                                }
+                                os_unfair_lock_unlock(&cap->_lock);
+                                if (defStream && defW >= 240 && defH >= 240) {
+                                    BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
+                                    SCStreamConfiguration *cfg = kuku_build_scstream_config(defW, defH, defFps, showCursor, defNv12);
+                                    [defStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+                                }
+                            }
+                        }
+                    );
                 }
             }
         }
@@ -3368,6 +3593,7 @@ void kuku_macos_capture_wake(uint32_t wake_fps) {
                 cap->_targetFps = wake_fps;
                 if (wake_fps > cap->_streamCfgFps) {
                     cap->_streamCfgFps = wake_fps;
+                    cap->_lastStreamFpsUpdateNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     activeStream = cap->_stream;
                     useNv12 = cap->_preferH264;
                     if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {

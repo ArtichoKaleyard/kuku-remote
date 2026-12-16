@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  getMaxInFlightHwDecodes,
   HardwareH264StreamDecoder,
   LIVE_H264_PACKET_MAGIC,
   parseDualYuv444Packet,
@@ -170,22 +171,23 @@ await describe("HardwareH264StreamDecoder", async () => {
         () => {}
       );
 
-      // Fill in-flight hardware decode queue up to MAX_IN_FLIGHT_HW_DECODES (4)
+      // Fill in-flight hardware decode queue up to Desktop max depth (2)
       decoder.decodePacket(buildAnnexBPacket(1, true, [sps, pps, idrSlice]));
       decoder.decodePacket(buildAnnexBPacket(2, false, [p2]));
+
+      // Now qSize === 2: seq 3..6 enter pendingChunks.
+      // Parsing seq 6 overwrites sharedAvccScratch; seq 5 must retain its own cloned bytes.
       decoder.decodePacket(buildAnnexBPacket(3, false, [p3]));
       decoder.decodePacket(buildAnnexBPacket(4, false, [p4]));
-
-      // Now qSize === 4: seq 5 and seq 6 enter pendingChunks.
-      // Parsing seq 6 overwrites sharedAvccScratch; seq 5 must retain its own cloned bytes.
       decoder.decodePacket(buildAnnexBPacket(5, false, [p5]));
       decoder.decodePacket(buildAnnexBPacket(6, false, [p6]));
 
       assert.equal(mock.instances.length, 1);
       const dec = mock.instances[0];
-      assert.equal(dec.fedChunks.length, 4);
+      assert.equal(getMaxInFlightHwDecodes(), 2);
+      assert.equal(dec.fedChunks.length, 2);
 
-      // Drain outputs 1..4 so pendingChunks 5 and 6 are submitted to VideoDecoder.decode()
+      // Drain outputs 1..4 so pendingChunks 3..6 are submitted to VideoDecoder.decode()
       for (let i = 0; i < 4; i++) {
         dec.emitNextOutput();
       }
@@ -205,6 +207,29 @@ await describe("HardwareH264StreamDecoder", async () => {
       decoder.dispose();
     } finally {
       mock.restore();
+    }
+  });
+
+  await it("uses in-flight depth 2 on desktop and 4 on Android user agents", () => {
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+      });
+      assert.equal(getMaxInFlightHwDecodes(), 2);
+
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" },
+      });
+      assert.equal(getMaxInFlightHwDecodes(), 4);
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      }
     }
   });
 

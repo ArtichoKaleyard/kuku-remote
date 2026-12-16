@@ -1128,16 +1128,22 @@ fn activate_piv_online_session(
         targets: Vec::new(),
         ext: kuku_proto::KrpExtBag::new(),
     };
-    let handle = spawn_cloud_mesh_agent(
-        cloud_url.to_owned(),
-        res.access_token.clone(),
-        reg,
-        res.policy.clone(),
-        None,
-    );
-    let cloud_online = handle.is_online();
-    let cloud_err = handle.last_error();
-    state.replace_cloud_handle(Some(handle));
+    let (cloud_online, cloud_err) = if !state.is_lan_only_mode() {
+        let handle = spawn_cloud_mesh_agent(
+            cloud_url.to_owned(),
+            res.access_token.clone(),
+            reg,
+            res.policy.clone(),
+            None,
+        );
+        let on = handle.is_online();
+        let err = handle.last_error();
+        state.replace_cloud_handle(Some(handle));
+        (on, err)
+    } else {
+        state.replace_cloud_handle(None);
+        (false, None)
+    };
 
     let view = AccountSessionView {
         signed_in: true,

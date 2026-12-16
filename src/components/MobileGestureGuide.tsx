@@ -2,8 +2,14 @@ import { panelNavigation } from "./stagePanelKeys";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Hand, Keyboard, Maximize2, MousePointer2, Mouse, PictureInPicture2, SlidersHorizontal, X } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
+import {
+  loadMobileEdgeTriggersCollapsed,
+  saveMobileEdgeTriggersCollapsed,
+  STAGE_PREFS_SYNC_EVENT,
+  type StageShortcutPreferences,
+} from "../utils/stageViewportPreferences";
 
 interface MobileGestureGuideProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -136,10 +142,25 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
     onRightClickModeHold,
     onModifierHold,
   } = props;
+  const [collapsed, setCollapsed] = useState<boolean>(() => loadMobileEdgeTriggersCollapsed());
   const [modifiers, setModifiers] = useState(0);
   const owners = useRef(new Map<number, number>());
   const callbacks = useRef({ onRightClickModeHold, onModifierHold });
   callbacks.current = { onRightClickModeHold, onModifierHold };
+
+  useEffect(() => {
+    const sync = (ev: Event) => {
+      const detail = (ev as CustomEvent<StageShortcutPreferences>).detail;
+      if (detail && typeof detail.mobileEdgeTriggersCollapsed === "boolean") {
+        setCollapsed(detail.mobileEdgeTriggersCollapsed);
+      } else {
+        setCollapsed(loadMobileEdgeTriggersCollapsed());
+      }
+    };
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, sync);
+    return () => window.removeEventListener(STAGE_PREFS_SYNC_EVENT, sync);
+  }, []);
+
   useLayoutEffect(() => {
     const previous = callbacks.current;
     const clear = () => {
@@ -162,9 +183,41 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
       document.removeEventListener("visibilitychange", checkHidden);
       clear();
     };
-  }, [visible, isMacTarget]);
+  }, [visible, isMacTarget, collapsed]);
 
   if (!visible) return null;
+  if (collapsed) {
+    return (
+      <div className="kr-kuku-edge-zones is-collapsed kr-kuku-floating-ctl">
+        <button
+          type="button"
+          className="kr-kuku-edge-reveal-tab"
+          aria-label={t("stage.expandEdgeTriggersAria")}
+          title={t("stage.expandEdgeTriggersAria")}
+          onClick={(e) => {
+            e.stopPropagation();
+            triggerHapticSafe("light");
+            setCollapsed(false);
+            saveMobileEdgeTriggersCollapsed(false);
+          }}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
   const hold = (bit: number) => {
     const end = (e: ReactPointerEvent<HTMLButtonElement>) => {
       e.stopPropagation();
@@ -195,6 +248,32 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
   const command = isMacTarget ? 0x08 : 0x01;
   return (
     <div className="kr-kuku-edge-zones kr-kuku-floating-ctl">
+      <button
+        type="button"
+        className="kr-kuku-edge-toggle"
+        aria-label={t("stage.collapseEdgeTriggersAria")}
+        title={t("stage.collapseEdgeTriggersAria")}
+        onClick={(e) => {
+          e.stopPropagation();
+          triggerHapticSafe("light");
+          setCollapsed(true);
+          saveMobileEdgeTriggersCollapsed(true);
+        }}
+      >
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="15 18 9 12 15 6" />
+        </svg>
+      </button>
       {[
         { bit: 0, label: t("kuku.edgeRightClick") },
         { bit: 2, label: "Shift" },

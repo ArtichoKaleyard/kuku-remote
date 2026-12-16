@@ -19,10 +19,14 @@ const assert: NodeAssertStrict = (
 
 import {
   formatCleanPeerAddr,
+  formatHostEncryptionDetail,
   formatStageConnectionMode,
+  inferEndpointScope,
   isHostDirectWanP2p,
   isHostOnLan,
   isLanEndpointAddr,
+  isOverlayMeshAddr,
+  normalizeManualEndpointInput,
   resolveHostTransportSummary,
   resolveHostTransportTier,
   resolveIncomingControllerTransport,
@@ -357,5 +361,123 @@ await describe("lanTransport 3-tier LAN / P2P / Relay classification", async () 
     });
     assert.equal(lanSummary.tier, "lan");
     assert.equal(lanSummary.label, "hosts.pathLanDirect · 2ms");
+  });
+
+  await it("classifies overlay mesh P2P tier and formats accurate transport encryption detail", () => {
+    assert.equal(isOverlayMeshAddr("100.64.12.9:17582"), true);
+    assert.equal(isOverlayMeshAddr("udp://100.127.255.1:17582"), true);
+    assert.equal(isOverlayMeshAddr("[fd7a:115c:a1e0::12]:17582"), true);
+    assert.equal(isOverlayMeshAddr("192.168.1.10:17582"), false);
+    assert.equal(inferEndpointScope("192.168.1.10:17582"), "local_lan");
+    assert.equal(inferEndpointScope("100.92.14.8:17582"), "overlay_mesh");
+    assert.equal(inferEndpointScope("203.0.113.5:17582"), "custom");
+
+    const overlayHost = {
+      host_name: "TS-Mac",
+      addr: "udp://100.92.14.8:17582",
+      transport_kind: "direct_p2p" as const,
+      direct_network: "overlay" as const,
+      is_lan: false,
+      rtt_ms: 9,
+    };
+    assert.equal(resolveHostTransportTier(overlayHost), "overlay");
+    assert.equal(isHostOnLan(overlayHost), false);
+    assert.equal(isHostDirectWanP2p(overlayHost), true);
+    const overlayBadge = resolveStageTransportBadge(mockT, overlayHost, true);
+    assert.equal(overlayBadge.tone, "p2p");
+    assert.equal(overlayBadge.label, "stage.badgeOverlayDirect · UDP");
+    const overlaySummary = resolveHostTransportSummary(mockT, overlayHost, {
+      compact: false,
+      includeRtt: true,
+    });
+    assert.equal(overlaySummary.tier, "overlay");
+    assert.equal(overlaySummary.tone, "p2p");
+    assert.equal(overlaySummary.label, "stage.badgeOverlayDirect · 9ms");
+    assert.equal(overlaySummary.shortLabel, "hosts.badgeOverlayShort");
+
+    assert.equal(
+      formatHostEncryptionDetail(mockT, {
+        addr: "192.168.1.5:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        effective_encryption_mode: "none",
+      }),
+      "proHome.telemEncryptionNoneVal"
+    );
+    assert.equal(
+      formatHostEncryptionDetail(mockT, {
+        addr: "192.168.1.5:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        effective_encryption_mode: "weak",
+      }),
+      "proHome.telemEncryptionWeakVal"
+    );
+    assert.equal(
+      formatHostEncryptionDetail(mockT, {
+        addr: "192.168.1.5:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+        effective_encryption_mode: "full",
+      }),
+      "proHome.telemEncryptionFullVal"
+    );
+    assert.equal(
+      formatHostEncryptionDetail(mockT, {
+        addr: "192.168.1.5:17582",
+        transport_kind: "direct_p2p",
+        direct_network: "lan",
+      }),
+      "proHome.telemEncryptionNegotiatedVal"
+    );
+    assert.equal(
+      formatHostEncryptionDetail(mockT, {
+        addr: "relay://dev-9",
+        transport_kind: "official_relay",
+        effective_encryption_mode: "none",
+      }),
+      "proHome.telemEncryptionFullVal"
+    );
+  });
+
+  await it("validates and normalizes manual direct endpoint inputs", () => {
+    assert.deepEqual(normalizeManualEndpointInput(" 100.92.14.8 "), {
+      ok: true,
+      value: "100.92.14.8:17582",
+    });
+    assert.deepEqual(normalizeManualEndpointInput("192.168.1.5:18000"), {
+      ok: true,
+      value: "192.168.1.5:18000",
+    });
+    assert.deepEqual(normalizeManualEndpointInput("fd7a:115c::1"), {
+      ok: true,
+      value: "[fd7a:115c::1]:17582",
+    });
+    assert.deepEqual(normalizeManualEndpointInput("udp://[FD7A:115C::1]:17582"), {
+      ok: true,
+      value: "[fd7a:115c::1]:17582",
+    });
+    assert.deepEqual(normalizeManualEndpointInput("My-Host.local"), {
+      ok: true,
+      value: "my-host.local:17582",
+    });
+    assert.deepEqual(normalizeManualEndpointInput("   "), {
+      ok: false,
+      reason: "empty",
+    });
+    for (const bad of [
+      "bad addr",
+      "192.168.1.5:99999",
+      "192.168.1.5:0",
+      "192.168.1.999",
+      "ws://192.168.1.5:17582",
+      "peer:123456789",
+      "[fd7a::1",
+    ]) {
+      assert.deepEqual(normalizeManualEndpointInput(bad), {
+        ok: false,
+        reason: "invalid",
+      });
+    }
   });
 });

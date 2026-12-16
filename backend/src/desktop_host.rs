@@ -1252,7 +1252,8 @@ pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Fast 2x2-averaged RGBA downscaler when `max_short_edge > 0` and the source exceeds it.
+/// Pixel-center bilinear RGBA downscaler (8-bit fixed-point weights,
+/// `pos = ((2*d + 1)*src * 128) / dst - 128`) when `max_short_edge > 0` and the source exceeds it.
 #[allow(dead_code)]
 pub fn downscale_rgba_short_edge(
     w: u32,
@@ -1277,27 +1278,50 @@ pub fn downscale_rgba_short_edge(
     if dst_w >= w && dst_h >= h {
         return None;
     }
+
+    let max_x_fp = (i64::from(w) - 1) * 256;
+    let max_y_fp = (i64::from(h) - 1) * 256;
+    let max_sx = (w - 1) as usize;
+    let max_sy = (h - 1) as usize;
+    let w_i64 = i64::from(w);
+    let h_i64 = i64::from(h);
+    let dst_w_i64 = i64::from(dst_w);
+    let dst_h_i64 = i64::from(dst_h);
+
+    let mut x_taps = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let pos_x = (((2 * i64::from(dx) + 1) * w_i64 * 128) / dst_w_i64 - 128).clamp(0, max_x_fp);
+        let sx0 = (pos_x >> 8) as usize;
+        let sx1 = (sx0 + 1).min(max_sx);
+        let wx1 = (pos_x & 0xFF) as u32;
+        let wx0 = 256 - wx1;
+        x_taps.push((sx0 * 4, sx1 * 4, wx0, wx1));
+    }
+
     let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
     let src_stride = (w as usize) * 4;
     let dst_stride = (dst_w as usize) * 4;
     for dy in 0..dst_h {
-        let sy0 = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
-        let sy1 = (sy0 + 1).min((h - 1) as usize);
+        let pos_y = (((2 * i64::from(dy) + 1) * h_i64 * 128) / dst_h_i64 - 128).clamp(0, max_y_fp);
+        let sy0 = (pos_y >> 8) as usize;
+        let sy1 = (sy0 + 1).min(max_sy);
+        let wy1 = (pos_y & 0xFF) as u32;
+        let wy0 = 256 - wy1;
         let row0 = &rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
         let row1 = &rgba[sy1 * src_stride..(sy1 + 1) * src_stride];
         let dst_row = &mut out[(dy as usize) * dst_stride..(dy as usize + 1) * dst_stride];
-        for dx in 0..dst_w {
-            let sx0 = ((u64::from(dx) * u64::from(w)) / u64::from(dst_w)).min(u64::from(w - 1)) as usize;
-            let sx1 = (sx0 + 1).min((w - 1) as usize);
-            let o00 = sx0 * 4;
-            let o10 = sx1 * 4;
-            let d = (dx as usize) * 4;
+        for (dx, &(o00, o10, wx0, wx1)) in x_taps.iter().enumerate() {
+            let w00 = wy0 * wx0;
+            let w10 = wy0 * wx1;
+            let w01 = wy1 * wx0;
+            let w11 = wy1 * wx1;
+            let d = dx * 4;
             for c in 0..3 {
-                let sum = u16::from(row0[o00 + c])
-                    + u16::from(row0[o10 + c])
-                    + u16::from(row1[o00 + c])
-                    + u16::from(row1[o10 + c]);
-                dst_row[d + c] = ((sum + 2) >> 2) as u8;
+                let acc = u32::from(row0[o00 + c]) * w00
+                    + u32::from(row0[o10 + c]) * w10
+                    + u32::from(row1[o00 + c]) * w01
+                    + u32::from(row1[o10 + c]) * w11;
+                dst_row[d + c] = ((acc + 32_768) >> 16) as u8;
             }
             dst_row[d + 3] = 255;
         }
@@ -2226,8 +2250,8 @@ pub use platform::{
 
 #[cfg(target_os = "macos")]
 pub use self::platform::{
-    activate_app_foreground, clear_local_event_suppression, start_relative_mouse_monitor,
-    stop_relative_mouse_monitor,
+    activate_app_foreground, clear_local_event_suppression, set_h264_quality_bounds,
+    start_relative_mouse_monitor, stop_relative_mouse_monitor,
 };
 
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without
@@ -4027,5 +4051,35 @@ mod tests {
             is_sub_monitor_clip: false,
             last_remote_move_ms: 3300,
         }));
+    }
+
+    #[test]
+    fn downscale_rgba_short_edge_uses_centered_bilinear_weights() {
+        // 300x300 -> 200x200 (1.5x non-integer ratio):
+        // At dx=0, dy=0: pos = (1 * 300 * 128) / 200 - 128 = 192 - 128 = 64 (0.25 px),
+        // weighting pixel(0,0) by 192/256 and neighbors by 64/256 instead of uncentered 50/50.
+        let (w, h) = (300u32, 300u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let r = if x == 0 { 200 } else { 0 };
+                let g = if x + 1 == w { 200 } else { 0 };
+                src[idx] = r;
+                src[idx + 1] = g;
+                src[idx + 2] = 100;
+                src[idx + 3] = 255;
+            }
+        }
+        let (dw, dh, out) = super::downscale_rgba_short_edge(w, h, &src, 200).expect("downscaled");
+        assert_eq!((dw, dh), (200, 200));
+        // Leftmost pixel (dx=0) must be symmetrically mirrored by rightmost pixel (dx=199):
+        // 200 * 0.75 = 150 (whereas old uncentered top-left box gave 100 on left and 200 on right!).
+        let left_r = out[0];
+        let right_g = out[((dw - 1) * 4 + 1) as usize];
+        assert_eq!(left_r, 150);
+        assert_eq!(right_g, 150);
+        assert_eq!(out[2], 100);
+        assert_eq!(out[3], 255);
     }
 }
