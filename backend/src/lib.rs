@@ -20,6 +20,7 @@ pub mod frame_ws;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
+pub mod mobile_policy;
 pub mod ops;
 pub mod ota_rollback;
 pub mod ota_updater;

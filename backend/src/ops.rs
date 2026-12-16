@@ -2405,7 +2405,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
-            mobile_self_account_only: crate::agent_host::is_mobile_platform(current_os_label()),
+            mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
         }
     }
 }
@@ -3039,7 +3039,7 @@ pub fn stop_all_agent_sessions_inner(
             wol_verified_os_ready: false,
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
-            mobile_self_account_only: crate::agent_host::is_mobile_platform(current_os_label()),
+            mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
         }
     }
 }
@@ -3111,7 +3111,7 @@ pub fn begin_mobile_host_antifraud_challenge(
     state: &RemoteAppState,
 ) -> Result<crate::MobileHostAntiFraudChallengeView, String> {
     let mobile_self_only =
-        crate::agent_host::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
+        crate::mobile_policy::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
     if mobile_self_only && signed_in_official_account_uid(state).is_none() {
         return Err(
             "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
@@ -3142,6 +3142,7 @@ pub fn cancel_mobile_host_antifraud_challenge(state: &RemoteAppState) {
     }
 }
 
+#[cfg(feature = "role-agent")]
 fn verify_and_consume_mobile_antifraud_challenge(
     state: &RemoteAppState,
     challenge_id: Option<&str>,
@@ -3338,13 +3339,13 @@ pub async fn resume_agent_hosting_with_proof(
     auto_restore: bool,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
-    if crate::agent_host::is_mobile_platform(current_os_label()) {
+    if crate::mobile_policy::is_mobile_platform(current_os_label()) {
         #[cfg(feature = "role-agent")]
         {
             let already_active = !state.agent_backend.is_shield_paused();
             let auto_allowed = auto_restore
                 && state.agent_backend.should_auto_restore_hosting()
-                && (!crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir)
+                && (!crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
                     || signed_in_official_account_uid(state).is_some());
             if !already_active && !auto_allowed {
                 verify_and_consume_mobile_antifraud_challenge(
@@ -4652,7 +4653,7 @@ async fn download_and_install_app_update_inner(
     };
 
     let genuine_target = !crate::ota_updater::is_community_build()
-        && crate::agent_host::is_exact_official_mobile_runtime_package(
+        && crate::mobile_policy::is_exact_official_mobile_runtime_package(
             current_os_label(),
             active_apk_flavor(),
             &data_dir,
