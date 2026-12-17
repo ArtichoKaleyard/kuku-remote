@@ -2478,7 +2478,6 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
     parsed
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg(target_os = "windows")]
 fn notify_windows_webview_position_changed(window: &tauri::Window) {
     if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
@@ -2488,6 +2487,7 @@ fn notify_windows_webview_position_changed(window: &tauri::Window) {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
