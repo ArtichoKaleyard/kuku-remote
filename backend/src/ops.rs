@@ -164,7 +164,9 @@ pub fn get_account_session(state: &RemoteAppState) -> AccountSessionView {
             view.cloud_error = handle.last_error();
         } else {
             view.cloud_online = false;
-            view.cloud_error = None;
+            if state.is_lan_only_mode() {
+                view.cloud_error = None;
+            }
         }
     }
     view
@@ -646,6 +648,7 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
         if crate::agent_host::is_mobile_self_account_only_enforced(&state.data_dir) {
             state.agent_backend.mark_hosting_remembered(false);
         }
+        state.agent_backend.clear_mobile_antifraud_ack();
         state.agent_backend.set_bound_user_id(None);
         state.agent_backend.emergency_stop(reason);
     }
@@ -982,8 +985,26 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
     let (Some(url), Some(tok)) = (url_opt, token_opt) else {
         return Ok(Vec::new());
     };
-    let nodes = match CloudClient::new(&url).list_nodes(&tok).await {
-        Ok(nodes) => nodes,
+    let mut nodes_res = CloudClient::new(&url).list_nodes(&tok).await;
+    if let Err(ref err) = nodes_res
+        && (err.contains("401")
+            || err.contains("Unauthorized")
+            || err.contains("invalid or expired user token"))
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        nodes_res = CloudClient::new(&url).list_nodes(new_tok).await;
+    }
+    let nodes = match nodes_res {
+        Ok(nodes) => {
+            if let Ok(mut acc) = state.account.write() {
+                acc.cloud_error = None;
+            }
+            nodes
+        }
         Err(err) => {
             if let Some(live_nodes) = live_cloud_mesh_nodes_snapshot(state) {
                 kuku_proto::record_diag(
@@ -995,6 +1016,12 @@ pub async fn list_cloud_mesh_nodes(state: &RemoteAppState) -> Result<Vec<MeshNod
                     ),
                 );
                 return Ok(live_nodes);
+            }
+            if !state.is_lan_only_mode()
+                && let Ok(mut acc) = state.account.write()
+                && acc.cloud_error.is_none()
+            {
+                acc.cloud_error = Some(err.clone());
             }
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
@@ -2228,20 +2255,17 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
             state.agent_backend.set_bound_user_id(lease_uid);
         }
 
-        if state.agent_backend.is_lan_only_mode()
-            || crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
-            || state.agent_backend.is_shield_paused()
-        {
-            return;
-        }
-
         #[cfg(any(
             target_os = "android",
             target_os = "macos",
             target_os = "windows",
             target_os = "linux"
         ))]
-        if let Some(cfg) = cfg_opt {
+        if !state.agent_backend.is_lan_only_mode()
+            && !crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
+            && !state.agent_backend.is_shield_paused()
+            && let Some(cfg) = cfg_opt
+        {
             let port = if state.agent_backend.krp_port() > 0 {
                 state.agent_backend.krp_port()
             } else {
@@ -2263,6 +2287,13 @@ pub fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
                 *guard = Some(tx);
             }
         }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )))]
+        let _ = cfg_opt;
     }
     #[cfg(not(feature = "role-agent"))]
     let _ = cfg_opt;
@@ -2475,7 +2506,16 @@ pub fn compute_local_nic_hash_cached() -> u64 {
 pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusView {
     #[cfg(feature = "role-agent")]
     {
-        state.agent_backend.status_view()
+        let mut view = state.agent_backend.status_view();
+        let official_uid = signed_in_official_account_uid(state);
+        let self_only = crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
+        let effective_uid = official_uid
+            .as_deref()
+            .or(view.bound_account_user_id.as_deref());
+        view.mobile_antifraud_acked = state
+            .agent_backend
+            .has_valid_mobile_antifraud_ack(effective_uid, self_only);
+        view
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -2531,6 +2571,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             lan_only_mode: false,
             lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
+            mobile_guard_overlay_mode: "expanded".to_owned(),
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -2550,9 +2591,11 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
             mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
+            mobile_antifraud_acked: false,
         }
     }
 }
+
 
 pub async fn get_agent_host_status(
     state: &RemoteAppState,
@@ -3186,6 +3229,7 @@ pub fn stop_all_agent_sessions_inner(
             lan_only_mode: false,
             lan_allow_overlay_mesh: true,
             guard_banner_mode: "lan_silent".to_owned(),
+            mobile_guard_overlay_mode: "expanded".to_owned(),
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -3205,9 +3249,11 @@ pub fn stop_all_agent_sessions_inner(
             require_piv_hardware_controller: false,
             agent_only_mode_enabled: false,
             mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
+            mobile_antifraud_acked: false,
         }
     }
 }
+
 
 pub fn signed_in_official_account_uid(state: &RemoteAppState) -> Option<String> {
     let acc = state.account.read().ok()?;
@@ -3451,37 +3497,58 @@ pub async fn disconnect_active_agent_sessions(
 pub async fn resume_agent_hosting(
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
-    resume_agent_hosting_with_proof(None, None, false, state).await
+    resume_agent_hosting_with_proof(None, None, false, true, state).await
 }
 
 pub async fn resume_agent_hosting_with_proof(
     antifraud_challenge_id: Option<String>,
     antifraud_declaration: Option<String>,
     auto_restore: bool,
+    remember_antifraud_ack: bool,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
     if crate::mobile_policy::is_mobile_platform(current_os_label()) {
         #[cfg(feature = "role-agent")]
         {
             let already_active = !state.agent_backend.is_shield_paused();
+            let official_uid = signed_in_official_account_uid(state);
+            let self_only =
+                crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir);
+            let already_acked = state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(official_uid.as_deref(), self_only);
             let auto_allowed = auto_restore
                 && state.agent_backend.should_auto_restore_hosting()
-                && (!crate::mobile_policy::is_mobile_self_account_only_enforced(&state.data_dir)
-                    || signed_in_official_account_uid(state).is_some());
-            if !already_active && !auto_allowed {
+                && (!self_only || official_uid.is_some());
+            if !already_active && !auto_allowed && !already_acked {
                 verify_and_consume_mobile_antifraud_challenge(
                     state,
                     antifraud_challenge_id.as_deref(),
                     antifraud_declaration.as_deref(),
                 )?;
+                if remember_antifraud_ack {
+                    state
+                        .agent_backend
+                        .record_mobile_antifraud_ack(official_uid.as_deref());
+                }
             }
         }
         #[cfg(not(feature = "role-agent"))]
         {
-            let _ = (antifraud_challenge_id, antifraud_declaration, auto_restore);
+            let _ = (
+                antifraud_challenge_id,
+                antifraud_declaration,
+                auto_restore,
+                remember_antifraud_ack,
+            );
         }
     } else {
-        let _ = (antifraud_challenge_id, antifraud_declaration, auto_restore);
+        let _ = (
+            antifraud_challenge_id,
+            antifraud_declaration,
+            auto_restore,
+            remember_antifraud_ack,
+        );
     }
     resume_agent_hosting_inner(state)
 }
@@ -3543,13 +3610,14 @@ pub async fn set_agent_host_preferences(
     guard_banner_mode: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
-    set_agent_host_preferences_with_overlay(
+    set_agent_host_preferences_with_overlay_and_mobile_guard(
         remember_hosting_state,
         launch_at_login,
         close_to_tray,
         silent_autostart,
         lan_only_mode,
         guard_banner_mode,
+        None,
         None,
         state,
     )
@@ -3567,6 +3635,32 @@ pub async fn set_agent_host_preferences_with_overlay(
     lan_allow_overlay_mesh: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    set_agent_host_preferences_with_overlay_and_mobile_guard(
+        remember_hosting_state,
+        launch_at_login,
+        close_to_tray,
+        silent_autostart,
+        lan_only_mode,
+        guard_banner_mode,
+        lan_allow_overlay_mesh,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_agent_host_preferences_with_overlay_and_mobile_guard(
+    remember_hosting_state: Option<bool>,
+    launch_at_login: Option<bool>,
+    close_to_tray: Option<bool>,
+    silent_autostart: Option<bool>,
+    lan_only_mode: Option<bool>,
+    guard_banner_mode: Option<String>,
+    lan_allow_overlay_mesh: Option<bool>,
+    mobile_guard_overlay_mode: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
     Box::pin(async move {
         if let Some(autostart) = launch_at_login {
             let _ = crate::autostart::set_autostart_enabled(autostart)?;
@@ -3578,6 +3672,9 @@ pub async fn set_agent_host_preferences_with_overlay(
                 close_to_tray,
                 silent_autostart,
             );
+            if let Some(ref mode) = mobile_guard_overlay_mode {
+                state.agent_backend.set_mobile_guard_overlay_mode(mode);
+            }
             if lan_only_mode.is_some()
                 || guard_banner_mode.is_some()
                 || lan_allow_overlay_mesh.is_some()
@@ -3598,7 +3695,7 @@ pub async fn set_agent_host_preferences_with_overlay(
                 );
             }
             state.ui_port().refresh_tray_and_guard();
-            Ok(state.agent_backend.status_view())
+            Ok(get_agent_host_status_inner(state))
         }
         #[cfg(not(feature = "role-agent"))]
         {
@@ -3609,6 +3706,7 @@ pub async fn set_agent_host_preferences_with_overlay(
                 lan_only_mode,
                 guard_banner_mode,
                 lan_allow_overlay_mesh,
+                mobile_guard_overlay_mode,
             );
             Ok(get_agent_host_status_inner(state))
         }
@@ -6985,5 +7083,59 @@ mod tests {
             super::parse_stream_quality_preset_arg("p1080", None),
             (kuku_proto::StreamQualityPreset::Balanced, Some(1080))
         );
+    }
+    #[cfg(feature = "role-agent")]
+    #[tokio::test]
+    async fn mobile_antifraud_remember_and_signout_clear_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-antifraud-remember-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.cloud_url = Some("https://control-remote.kukuvm.com".to_owned());
+            acc.access_token = Some("tok-af-test".to_owned());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-af-1".to_owned(),
+                user_id: "usr-af-1".to_owned(),
+                email: "af@kukuvm.com".to_owned(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                display_name: "TestHost".to_owned(),
+                os_platform: "macos".to_owned(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: 1,
+                expires_at_ms: u64::MAX,
+                signature_hex: String::new(),
+            });
+        }
+
+        state
+            .agent_backend
+            .record_mobile_antifraud_ack(Some("usr-af-1"));
+        assert!(
+            state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(Some("usr-af-1"), true)
+        );
+        let status_before = super::get_agent_host_status_inner(&state);
+        assert!(status_before.mobile_antifraud_acked);
+
+        super::force_sign_out_state(&state, "test_sign_out");
+        assert!(
+            !state
+                .agent_backend
+                .has_valid_mobile_antifraud_ack(Some("usr-af-1"), true),
+            "signing out must clear remembered mobile anti-fraud confirmation"
+        );
+        let status_after = super::get_agent_host_status_inner(&state);
+        assert!(!status_after.mobile_antifraud_acked);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

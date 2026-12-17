@@ -2562,6 +2562,36 @@ fn can_activate_udp_on_packet(
     true
 }
 
+#[inline]
+fn should_send_recovery_udp_probe(
+    rx_ok: bool,
+    reliable_active: bool,
+    unactivated_ticks: u32,
+    demoted_until_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if rx_ok || should_skip_udp_rebind(demoted_until_ms, now_ms) {
+        return false;
+    }
+    if reliable_active {
+        unactivated_ticks.is_multiple_of(2)
+    } else {
+        !unactivated_ticks.is_multiple_of(2)
+    }
+}
+
+#[inline]
+fn should_send_probe_ack_rx_confirm(
+    udp_active: bool,
+    is_demoted: bool,
+    now_ms: u64,
+    last_confirm_ms: u64,
+) -> bool {
+    !udp_active
+        && !is_demoted
+        && (last_confirm_ms == 0 || now_ms.saturating_sub(last_confirm_ms) >= 1_000)
+}
+
 fn should_demote_udp_on_post_activation_drought(
     now_ms: u64,
     act_ms: u64,
@@ -2671,6 +2701,22 @@ fn should_skip_udp_rebind(demoted_until_ms: u64, now_ms: u64) -> bool {
 }
 
 #[inline]
+/// Updates `last_input_sent_ms` only for non-hover input so passive mouse movement over a
+/// static desktop (where local-cursor mode emits 0 video frames) does not arm the UDP drought
+/// watchdog and falsely demote healthy LAN UDP to TCP.
+fn update_input_activity_and_is_pure_hover(
+    packet: &KrpInputPacket,
+    last_dispatched_mouse_buttons: &AtomicU8,
+    last_input_sent_ms: &AtomicU64,
+    now_ms: u64,
+) -> bool {
+    let is_pure_hover = update_and_classify_pure_hover_input(packet, last_dispatched_mouse_buttons);
+    if !is_pure_hover {
+        last_input_sent_ms.store(now_ms, Ordering::Relaxed);
+    }
+    is_pure_hover
+}
+
 fn update_and_classify_pure_hover_input(
     packet: &KrpInputPacket,
     last_dispatched_mouse_buttons: &AtomicU8,
@@ -4325,7 +4371,6 @@ impl KrpRemoteClient {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
                                 if !logged_lan_udp_inactive
                                     && !cli_probe.via_relay
-                                    && cli_probe.is_lan_endpoint
                                     && cli_probe.udp_activated_at_ms.load(Ordering::Relaxed) == 0
                                     && cli_probe
                                         .udp_video_demoted_until_ms
@@ -4337,16 +4382,19 @@ impl KrpRemoteClient {
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "direct LAN KRP-UDP failed to activate after initial probe burst + fallback window (peer={}, phys_bind={}, initial_allowed={}); staying on TCP",
+                                            "direct KRP-UDP failed to activate after initial probe burst + fallback window (peer={}, is_lan={}, phys_bind={}, initial_allowed={}); staying on TCP",
                                             ep_probe.peer_addr,
+                                            cli_probe.is_lan_endpoint,
                                             udp_used_physical_bind,
                                             udp_initial_allowed,
                                         ),
                                     );
                                 }
-                                // Silently retry rebinding onto fresh physical/virtual NIC routes every ~6.4s
-                                // when KRP-UDP has not yet activated — and DO NOT rebind or spam probes
-                                // while UDP video is demoted (or permanently once `round >= 2`).
+                                // Silently retry rebinding onto fresh physical/virtual NIC routes every 4s
+                                // when KRP-UDP is idle and not yet activated, and keep lightweight
+                                // 2s recovery probes running whenever TCP reliable video is active
+                                // (without rebinding) so post-cooldown Tailscale/NAT links re-confirm
+                                // `rx_confirmed = true` on the host instead of deadlocking on TCP.
                                 let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
                                 let demoted_until =
                                     cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed);
@@ -4368,7 +4416,15 @@ impl KrpRemoteClient {
                                     let prefer_phys = !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
                                     let _ = cli_probe.rebind_udp_fast_path_with_mode(prefer_phys);
                                 }
-                                continue;
+                                if !should_send_recovery_udp_probe(
+                                    false,
+                                    reliable_active,
+                                    unactivated_ticks,
+                                    demoted_until,
+                                    now_ms,
+                                ) {
+                                    continue;
+                                }
                             }
                             let Some(sock_probe) = ep_probe.sock.read().ok().map(|g| Arc::clone(&g)) else {
                                 break;
@@ -4390,7 +4446,7 @@ impl KrpRemoteClient {
                             if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
                                 &ep_probe.cipher,
                                 now_us,
-                                true,
+                                rx_ok,
                             ) {
                                 if ep_probe.send_dgram(&sock_probe, &probe).await.is_ok() {
                                     if let Some(ref m) = ep_probe.relay_meter {
@@ -4420,6 +4476,7 @@ impl KrpRemoteClient {
                     Some(g) => Arc::clone(&g),
                     None => return,
                 };
+                let last_probe_ack_confirm_ms = std::sync::atomic::AtomicU64::new(0);
                 let process_one_fast_pkt = |pkt: &mut [u8],
                                                 reasm: &mut crate::udp_fast::UdpVideoReassembler,
                                                 rtt_filter: &mut UdpRttMedianFilter,
@@ -4502,6 +4559,29 @@ impl KrpRemoteClient {
                                 if cur_us >= sent_us {
                                     let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
                                     cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                }
+                                let prev_confirm =
+                                    last_probe_ack_confirm_ms.load(Ordering::Relaxed);
+                                if should_send_probe_ack_rx_confirm(
+                                    cli_udp.udp_active.load(Ordering::Relaxed),
+                                    is_udp_video_demoted_at(demoted_until, cur_mono_ms),
+                                    cur_mono_ms,
+                                    prev_confirm,
+                                ) && let Ok(confirm_pkt) =
+                                    crate::udp_fast::seal_client_probe_with_rx_state(
+                                        &ep_rx.cipher,
+                                        cur_us,
+                                        true,
+                                    )
+                                {
+                                    last_probe_ack_confirm_ms
+                                        .store(cur_mono_ms, Ordering::Relaxed);
+                                    if ep_rx.try_send_dgram(cur_sock, &confirm_pkt).is_ok()
+                                        && let Some(ref m) = ep_rx.relay_meter
+                                    {
+                                        m.tx_bytes
+                                            .fetch_add(confirm_pkt.len() as u64, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
@@ -5826,9 +5906,12 @@ impl KrpRemoteClient {
             return Err("remote peer disconnected".into());
         }
         let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
-        self.last_input_sent_ms.store(now_ms, Ordering::Relaxed);
-        let is_pure_hover =
-            update_and_classify_pure_hover_input(packet, &self.last_dispatched_mouse_buttons);
+        let is_pure_hover = update_input_activity_and_is_pure_hover(
+            packet,
+            &self.last_dispatched_mouse_buttons,
+            &self.last_input_sent_ms,
+            now_ms,
+        );
         let encoded = packet.encode();
         if is_pure_hover
             && can_use_udp_fast_path_for_hover(
@@ -10147,7 +10230,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         });
         // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
         // sending real post-decode ACKs (prevents premature 0ms ACKs from masking render backlog!).
-        if !client.viewer_sends_acks.load(Ordering::Relaxed) && (hdr.keyframe || hdr.seq % 2 == 0) {
+        if !client.viewer_sends_acks.load(Ordering::Relaxed) && hdr.seq > 0 {
             let dec_tenths = (t_dec.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
             client.decode_tenths_ms.store(dec_tenths, Ordering::Relaxed);
             let ack = client.enrich_ack(VideoFrameAck {
@@ -11293,6 +11376,26 @@ mod tests {
         assert!(!can_activate_udp_on_packet(false, 4_100, 0, 500, 1_000, 4_050));
         assert!(can_activate_udp_on_packet(true, 4_100, 0, 500, 1_000, 4_050));
         assert!(!can_activate_udp_on_packet(true, 4_100, 5_000, 500, 1_000, 4_050));
+
+        // When reliable TCP video is active after cooldown expires, lightweight recovery probes run
+        // every 2s so Host clears any stale `rx_confirmed=false`, while cooldown / permanent demote
+        // (`u64::MAX`) suppresses probes completely.
+        assert!(!should_send_recovery_udp_probe(true, true, 2, 0, 4_000));
+        assert!(!should_send_recovery_udp_probe(false, true, 2, 5_000, 4_000));
+        assert!(!should_send_recovery_udp_probe(false, true, 2, u64::MAX, 4_000));
+        assert!(should_send_recovery_udp_probe(false, true, 2, 3_000, 4_000));
+        assert!(!should_send_recovery_udp_probe(false, true, 3, 3_000, 4_000));
+        // When TCP reliable video is inactive, fill odd 1s/3s ticks between 4s rebinds.
+        assert!(should_send_recovery_udp_probe(false, false, 1, 0, 4_000));
+        assert!(!should_send_recovery_udp_probe(false, false, 2, 0, 4_000));
+
+        // Receiving `UDP_PKT_PROBE_ACK` while `!udp_active` and outside demote cooldown triggers
+        // a rate-limited `plain[8]=1` confirm reply so Host sets `rx_confirmed = true`.
+        assert!(should_send_probe_ack_rx_confirm(false, false, 2_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(false, false, 2_500, 2_000));
+        assert!(should_send_probe_ack_rx_confirm(false, false, 3_000, 2_000));
+        assert!(!should_send_probe_ack_rx_confirm(true, false, 3_000, 0));
+        assert!(!should_send_probe_ack_rx_confirm(false, true, 3_000, 0));
     }
 
     #[test]
@@ -11833,5 +11936,37 @@ mod tests {
             u64::MAX,
             9_999_999
         ));
+
+        let activity_buttons = AtomicU8::new(0);
+        let last_input_sent_ms = AtomicU64::new(0);
+        assert!(update_input_activity_and_is_pure_hover(
+            &hover_a,
+            &activity_buttons,
+            &last_input_sent_ms,
+            1_200
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 0);
+        assert!(!update_input_activity_and_is_pure_hover(
+            &press_left,
+            &activity_buttons,
+            &last_input_sent_ms,
+            2_400
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 2_400);
+        // Button release (1 -> 0) counts as active input; subsequent hover does not advance it.
+        assert!(!update_input_activity_and_is_pure_hover(
+            &hover_a,
+            &activity_buttons,
+            &last_input_sent_ms,
+            3_000
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 3_000);
+        assert!(update_input_activity_and_is_pure_hover(
+            &hover_b,
+            &activity_buttons,
+            &last_input_sent_ms,
+            9_999
+        ));
+        assert_eq!(last_input_sent_ms.load(Ordering::Relaxed), 3_000);
     }
 }

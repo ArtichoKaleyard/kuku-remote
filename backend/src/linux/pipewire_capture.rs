@@ -614,10 +614,12 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                         converted_dims = Some((dw, dh));
                     } else {
                         let streak = ctx.dmabuf_fail_streak.fetch_add(1, Ordering::AcqRel) + 1;
+                        let egl_poisoned = !is_egl_detile_available();
                         if streak == 1 || streak == 3 {
                             tracing::warn!(
                                 node_id = ctx.node_id,
                                 streak,
+                                egl_poisoned,
                                 width = fmt.width,
                                 height = fmt.height,
                                 fourcc = desc.fourcc,
@@ -625,7 +627,9 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                                 "PipeWire DMA-BUF detile failed"
                             );
                         }
-                        if streak == 3 {
+                        if (streak == 3 || (egl_poisoned && streak == 1))
+                            && !ctx.shm_fallback_sent.swap(true, Ordering::AcqRel)
+                        {
                             let shm_pod = build_enum_video_format_pod(60);
                             let mut params = [shm_pod.as_pod_ptr()];
                             let rc = unsafe {
@@ -637,6 +641,7 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                             };
                             tracing::warn!(
                                 node_id = ctx.node_id,
+                                egl_poisoned,
                                 rc,
                                 "Triggered PipeWire DMA-BUF -> SHM fallback renegotiation"
                             );
@@ -748,6 +753,7 @@ unsafe impl Send for ActivePortalContext {}
 #[cfg(target_os = "linux")]
 impl Drop for ActivePortalContext {
     fn drop(&mut self) {
+        PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
         unsafe {
             if !self.pw_loop.is_null() {
                 (self.lib.pw_thread_loop_lock)(self.pw_loop);
@@ -976,6 +982,13 @@ impl ActivePortalContext {
     }
 
     fn set_active_streams(&mut self, active_nodes: &[u32]) {
+        if self
+            .streams
+            .iter()
+            .all(|(&nid, slot)| slot.active == active_nodes.contains(&nid))
+        {
+            return;
+        }
         let Some(set_active) = self.lib.pw_stream_set_active else {
             return;
         };
@@ -1005,21 +1018,21 @@ impl ActivePortalContext {
 static PORTAL_MANAGER: OnceLock<Mutex<Option<ActivePortalContext>>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
+static PORTAL_SESSION_HEALTHY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 fn portal_mgr() -> &'static Mutex<Option<ActivePortalContext>> {
     PORTAL_MANAGER.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(target_os = "linux")]
 pub fn is_portal_session_active() -> bool {
-    portal_mgr()
-        .lock()
-        .ok()
-        .is_some_and(|g| g.as_ref().is_some_and(ActivePortalContext::is_healthy))
+    PORTAL_SESSION_HEALTHY.load(Ordering::Acquire)
 }
 
 #[cfg(target_os = "linux")]
 pub fn active_portal_input_backend_label() -> Option<&'static str> {
-    let g = portal_mgr().lock().ok()?;
+    let g = portal_mgr().try_lock().ok()?;
     let ctx = g.as_ref()?;
     if !ctx.is_healthy() {
         return None;
@@ -1038,8 +1051,10 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
         && let Some(ref ctx) = *g
     {
         if ctx.is_healthy() {
+            PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
             return Ok(());
         }
+        PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
         *g = None;
     }
 
@@ -1054,6 +1069,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
         && let Some(ref ctx) = *g
         && ctx.is_healthy()
     {
+        PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
         return Ok(());
     }
 
@@ -1061,6 +1077,7 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
     let mut g = portal_mgr()
         .lock()
         .map_err(|_| "portal manager mutex poisoned".to_owned())?;
+    PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
     *g = Some(ctx);
     Ok(())
 }
@@ -1076,6 +1093,7 @@ pub fn pause_portal_streams_idle() {
 
 #[cfg(target_os = "linux")]
 pub fn shutdown_portal_session() {
+    PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
     if let Ok(mut g) = portal_mgr().lock() {
         *g = None;
     }

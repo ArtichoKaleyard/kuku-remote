@@ -784,6 +784,10 @@ export async function demoInvoke<T>(
           typeof args.guardBannerMode === "string" && args.guardBannerMode.trim()
             ? args.guardBannerMode
             : agentStatusState.guard_banner_mode,
+        mobile_guard_overlay_mode:
+          typeof args.mobileGuardOverlayMode === "string" && args.mobileGuardOverlayMode.trim()
+            ? args.mobileGuardOverlayMode
+            : agentStatusState.mobile_guard_overlay_mode,
       };
       return { ...agentStatusState } as unknown as T;
     }
@@ -821,6 +825,10 @@ export async function demoInvoke<T>(
           typeof args.guardBannerMode === "string" && args.guardBannerMode.trim()
             ? args.guardBannerMode
             : agentStatusState.guard_banner_mode,
+        mobile_guard_overlay_mode:
+          typeof args.mobileGuardOverlayMode === "string" && args.mobileGuardOverlayMode.trim()
+            ? args.mobileGuardOverlayMode
+            : agentStatusState.mobile_guard_overlay_mode,
       };
       return { ...agentStatusState } as unknown as T;
     }

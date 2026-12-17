@@ -1634,6 +1634,7 @@ const UNSUPPORTED_AGENT_STATUS: AgentHostStatusView = {
   krp_port: 0,
   lan_only_mode: false,
   guard_banner_mode: "lan_silent",
+  mobile_guard_overlay_mode: "expanded",
   local_lan_ips: [],
   bound_account_user_id: null,
   blackout_enabled: false,

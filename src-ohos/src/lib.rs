@@ -1773,6 +1773,7 @@ impl OhosRemoteRuntime {
         {
             h.shutdown();
         }
+        self.agent_backend.clear_mobile_antifraud_ack();
         self.agent_backend.set_bound_user_id(None);
         let _ = self.agent_backend.emergency_stop(reason);
         let dir = self.current_files_dir();
@@ -6021,16 +6022,26 @@ impl OhosRemoteRuntime {
                         .get("remember_hosting_state")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let already_acked = self
+                        .agent_backend
+                        .has_valid_mobile_antifraud_ack(
+                            uid.as_deref(),
+                            self.ohos_is_mobile_self_account_only_enforced(),
+                        );
                     let auto_allowed = auto_restore
                         && remember_hosting
                         && (!self.ohos_is_mobile_self_account_only_enforced() || uid.is_some());
-                    if !already_active && !auto_allowed {
+                    if !already_active && !auto_allowed && !already_acked {
                         let challenge_id = args
                             .get("antifraudChallengeId")
                             .and_then(Value::as_str);
                         let declaration = args
                             .get("antifraudDeclaration")
                             .and_then(Value::as_str);
+                        let remember_ack = args
+                            .get("rememberAntifraudAck")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
                         let mut guard = self
                             .mobile_host_antifraud_challenge
                             .lock()
@@ -6042,6 +6053,10 @@ impl OhosRemoteRuntime {
                             challenge_id,
                             declaration,
                         )?;
+                        if remember_ack {
+                            self.agent_backend
+                                .record_mobile_antifraud_ack(uid.as_deref());
+                        }
                     }
                 }
                 if let Some(u) = uid {

@@ -1,5 +1,10 @@
 import type { RemoteNodeKind } from "../types/remote";
-import type { MacWinKeymapMode } from "./stageViewportPreferences";
+import {
+  WIN_TO_MAC_MODIFIER_PRESETS,
+  type MacModifierTarget,
+  type MacWinKeymapMode,
+  type WinToMacModifierMap,
+} from "./stageViewportPreferences.ts";
 
 /**
  * Full USB HID Usage Page 0x07 key table for KuKu-Remote-grade desktop & VM keyboard feel
@@ -473,23 +478,64 @@ export class SmartHybridMetaController {
   }
 }
 
+const MAC_MODIFIER_HID_SPEC: Readonly<
+  Record<MacModifierTarget, { left: number; right: number; bit: number }>
+> = {
+  control: { left: 0xe0, right: 0xe4, bit: 0x01 },
+  option: { left: 0xe2, right: 0xe6, bit: 0x04 },
+  command: { left: 0xe3, right: 0xe7, bit: 0x08 },
+};
+
 /**
- * Cross-OS modifier key adapter between Apple (`Command`/`Control`) and Windows/Linux (`Win`/`Ctrl`):
- * - Direct mode (`smartMacWinMap = false`): `Command (Meta) <-> Win (Meta)` and `Control <-> Ctrl` 1:1.
- * - Chord swap (`smartMacWinMap = true`, active in `"smart_hybrid"` & `"swap_cmd_ctrl"`): swaps `Command (Meta) <-> Ctrl`
- *   so `Cmd+C/V/X/A/Z/S/F/W/T` trigger `Ctrl+...` on Windows/Linux (and `Ctrl+...` triggers `Cmd+...` on macOS).
+ * Cross-OS modifier key adapter between Apple (`Command`/`Control`/`Option`) and Windows/Linux (`Win`/`Ctrl`/`Alt`):
+ * - Non-Mac -> `mac_os_desktop`: applies `options.winToMacModifierMap` (or defaults to `WIN_TO_MAC_MODIFIER_PRESETS.default`
+ *   when `smartMacWinMap = true` and `WIN_TO_MAC_MODIFIER_PRESETS.direct` when `false`) across `Ctrl`, `Win`/`Meta`, and `Alt`.
+ * - Mac -> `windows_desktop` / `linux_desktop`:
+ *   - Direct mode (`smartMacWinMap = false`): `Command (Meta) <-> Win (Meta)` and `Control <-> Ctrl` 1:1.
+ *   - Chord swap (`smartMacWinMap = true`, active in `"smart_hybrid"` & `"swap_cmd_ctrl"`): swaps `Command (Meta) <-> Ctrl`
+ *     so `Cmd+C/V/X/A/Z/S/F/W/T` trigger `Ctrl+...` on Windows/Linux.
  */
 export function adaptHidForTargetDesktop(
   usage: number,
   modifiers: number,
   targetKind: RemoteNodeKind,
-  smartMacWinMap: boolean
+  smartMacWinMap: boolean,
+  options?: {
+    localMac?: boolean;
+    winToMacModifierMap?: WinToMacModifierMap;
+  }
 ): { usage: number; modifiers: number } {
+  const localMac = options?.localMac ?? isLocalMacClient();
+
+  if (!localMac && targetKind === "mac_os_desktop") {
+    const map =
+      options?.winToMacModifierMap ??
+      (smartMacWinMap
+        ? WIN_TO_MAC_MODIFIER_PRESETS.default
+        : WIN_TO_MAC_MODIFIER_PRESETS.direct);
+
+    let mappedUsage = usage;
+    if (usage === 0xe0) mappedUsage = MAC_MODIFIER_HID_SPEC[map.ctrl].left;
+    else if (usage === 0xe4) mappedUsage = MAC_MODIFIER_HID_SPEC[map.ctrl].right;
+    else if (usage === 0xe2) mappedUsage = MAC_MODIFIER_HID_SPEC[map.alt].left;
+    else if (usage === 0xe6) mappedUsage = MAC_MODIFIER_HID_SPEC[map.alt].right;
+    else if (usage === 0xe3) mappedUsage = MAC_MODIFIER_HID_SPEC[map.meta].left;
+    else if (usage === 0xe7) mappedUsage = MAC_MODIFIER_HID_SPEC[map.meta].right;
+
+    const hasCtrl = (modifiers & 0x01) !== 0;
+    const hasAlt = (modifiers & 0x04) !== 0;
+    const hasMeta = (modifiers & 0x08) !== 0;
+    let mappedMods = modifiers & ~0x0d;
+    if (hasCtrl) mappedMods |= MAC_MODIFIER_HID_SPEC[map.ctrl].bit;
+    if (hasAlt) mappedMods |= MAC_MODIFIER_HID_SPEC[map.alt].bit;
+    if (hasMeta) mappedMods |= MAC_MODIFIER_HID_SPEC[map.meta].bit;
+
+    return { usage: mappedUsage, modifiers: mappedMods };
+  }
+
   if (!smartMacWinMap) return { usage, modifiers };
-  const localMac = isLocalMacClient();
   const shouldSwapCtrlMeta =
-    (localMac && (targetKind === "windows_desktop" || targetKind === "linux_desktop")) ||
-    (!localMac && targetKind === "mac_os_desktop");
+    localMac && (targetKind === "windows_desktop" || targetKind === "linux_desktop");
   if (!shouldSwapCtrlMeta) return { usage, modifiers };
 
   let mappedUsage = usage;
@@ -510,7 +556,7 @@ export function adaptHidForTargetDesktop(
 /**
  * Determines whether a keystroke represents the target OS's primary clipboard shortcut modifier
  * (`Ctrl` on Windows/Linux, `Command` on macOS) without intercepting `Win+V` / `Win+C` when
- * direct `Command <-> Win` mapping is active.
+ * direct `Command <-> Win` mapping is active, and supporting remapped `Alt -> Command` on Mac targets.
  */
 export function isPrimaryClipboardChord(params: {
   isDesktopTarget: boolean;
@@ -522,15 +568,15 @@ export function isPrimaryClipboardChord(params: {
   rawShift: boolean;
   localMac?: boolean;
 }): boolean {
-  if (params.rawAlt || params.rawShift) {
-    return false;
-  }
   if (params.isDesktopTarget) {
     const targetPrimaryMask = params.targetNodeKind === "mac_os_desktop" ? 0x88 : 0x11;
     return (
       (params.adaptedModifiers & targetPrimaryMask) !== 0 &&
       (params.adaptedModifiers & ~targetPrimaryMask) === 0
     );
+  }
+  if (params.rawAlt || params.rawShift) {
+    return false;
   }
   const localMac = params.localMac ?? isLocalMacClient();
   return (localMac && params.rawMeta && !params.rawCtrl) || (params.rawCtrl && !params.rawMeta);

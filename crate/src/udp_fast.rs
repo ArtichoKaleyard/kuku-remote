@@ -2091,12 +2091,21 @@ impl HostUdpSessionHandle {
                 16
             };
             let pace_started = Instant::now();
+            let mut target_elapsed = Duration::ZERO;
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % pace_stride == 0 && pace_started.elapsed() < max_pace_budget {
-                    tokio::time::sleep(Duration::from_micros(pace_us)).await;
-                    if let Some(updated) = self.slot.active_peer_addr() {
-                        cur_addr = updated;
+                if idx > 0 && idx % pace_stride == 0 {
+                    target_elapsed = target_elapsed.saturating_add(Duration::from_micros(pace_us));
+                    let elapsed = pace_started.elapsed();
+                    if elapsed < max_pace_budget
+                        && let Some(wait) = target_elapsed.checked_sub(elapsed)
+                        && wait >= Duration::from_millis(1)
+                    {
+                        tokio::time::sleep(wait.min(max_pace_budget.saturating_sub(elapsed)))
+                            .await;
+                        if let Some(updated) = self.slot.active_peer_addr() {
+                            cur_addr = updated;
+                        }
                     }
                 }
                 if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
@@ -3304,7 +3313,7 @@ impl HostUdpMux {
         if let Some(ref m) = self.relay_meter {
             m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
+        let had_recent_flow = slot.has_recent_rx(Duration::from_millis(5000));
         slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
         match kind {
             UDP_PKT_PROBE => {

@@ -2776,11 +2776,13 @@ export const remoteApi = {
     antifraudChallengeId?: string;
     antifraudDeclaration?: string;
     autoRestore?: boolean;
+    rememberAntifraudAck?: boolean;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("resume_agent_hosting", {
       antifraudChallengeId: opts?.antifraudChallengeId ?? null,
       antifraudDeclaration: opts?.antifraudDeclaration ?? null,
       autoRestore: opts?.autoRestore ?? false,
+      rememberAntifraudAck: opts?.rememberAntifraudAck ?? true,
     });
   },
 
@@ -2792,6 +2794,7 @@ export const remoteApi = {
     lanOnlyMode?: boolean;
     lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
+    mobileGuardOverlayMode?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_host_preferences", {
       rememberHostingState: opts.rememberHostingState ?? null,
@@ -2801,6 +2804,7 @@ export const remoteApi = {
       lanOnlyMode: opts.lanOnlyMode ?? null,
       lanAllowOverlayMesh: opts.lanAllowOverlayMesh ?? null,
       guardBannerMode: opts.guardBannerMode ?? null,
+      mobileGuardOverlayMode: opts.mobileGuardOverlayMode ?? null,
     });
   },
 

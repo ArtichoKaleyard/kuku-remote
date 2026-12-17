@@ -28,8 +28,12 @@ import {
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
   cycleNextMacWinKeymapMode,
+  cycleNextWinToMacModifierMap,
   DEFAULT_STAGE_DISPLAY_PREFS,
   DEFAULT_STAGE_SHORTCUT_PREFS,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
+  detectWinToMacModifierPreset,
+  hasDuplicateWinToMacModifierTargets,
   isDesktopTopBarEffectivelyPinned,
   loadHostPrivacyPreferencesMap,
   loadMobileAutoHideToolbar,
@@ -48,6 +52,7 @@ import {
   normalizeStreamQualityPreset,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
+  resolveIsStageMobile,
   saveHostPrivacyPreference,
   saveMobileAutoHideToolbar,
   saveMobileAutoVddOnAspectMismatch,
@@ -56,7 +61,9 @@ import {
   savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
+  WIN_TO_MAC_MODIFIER_PRESETS,
 } from "./stageViewportPreferences.ts";
 
 function installMockWindow(): Map<string, string> {
@@ -718,5 +725,87 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     saveStageDisplayPreferences("host-3k", { qualityPreset: "p3k" }, 4000);
     assert.equal(resolveInitialStageDisplayPrefs("host-15k").qualityPreset, "p15k");
     assert.equal(resolveInitialStageDisplayPrefs("host-3k").qualityPreset, "p3k");
+  });
+
+  void it("persists, migrates, detects presets, and cycles winToMacModifierMap cleanly", () => {
+    const store = installMockWindow();
+
+    // Default matches legacy behavior (Ctrl->Command, Win->Control, Alt->Option)
+    assert.deepEqual(DEFAULT_STAGE_SHORTCUT_PREFS.winToMacModifierMap, {
+      ctrl: "command",
+      meta: "control",
+      alt: "option",
+    });
+    assert.deepEqual(loadStageShortcutPreferences().winToMacModifierMap, DEFAULT_WIN_TO_MAC_MODIFIER_MAP);
+
+    // Preset detection & duplicate check
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.default), "default");
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac), "physical_mac");
+    assert.equal(detectWinToMacModifierPreset(WIN_TO_MAC_MODIFIER_PRESETS.direct), "direct");
+    assert.equal(
+      detectWinToMacModifierPreset({ ctrl: "option", meta: "command", alt: "control" }),
+      "custom"
+    );
+    assert.equal(hasDuplicateWinToMacModifierTargets(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac), false);
+    assert.equal(
+      hasDuplicateWinToMacModifierTargets({ ctrl: "command", meta: "command", alt: "option" }),
+      true
+    );
+
+    // Preset cycle: default -> physical_mac -> direct -> default; custom -> default
+    const p1 = cycleNextWinToMacModifierMap(WIN_TO_MAC_MODIFIER_PRESETS.default);
+    assert.deepEqual(p1, WIN_TO_MAC_MODIFIER_PRESETS.physical_mac);
+    const p2 = cycleNextWinToMacModifierMap(p1);
+    assert.deepEqual(p2, WIN_TO_MAC_MODIFIER_PRESETS.direct);
+    const p3 = cycleNextWinToMacModifierMap(p2);
+    assert.deepEqual(p3, WIN_TO_MAC_MODIFIER_PRESETS.default);
+    assert.deepEqual(
+      cycleNextWinToMacModifierMap({ ctrl: "option", meta: "command", alt: "control" }),
+      WIN_TO_MAC_MODIFIER_PRESETS.default
+    );
+
+    // Persistence & invalid value normalization
+    saveStageShortcutPreferences({
+      winToMacModifierMap: WIN_TO_MAC_MODIFIER_PRESETS.physical_mac,
+    });
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.physical_mac
+    );
+
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        winToMacModifierMap: { ctrl: "invalid", meta: "option", alt: "command" },
+      })
+    );
+    assert.deepEqual(loadStageShortcutPreferences().winToMacModifierMap, {
+      ctrl: DEFAULT_WIN_TO_MAC_MODIFIER_MAP.ctrl,
+      meta: "option",
+      alt: "command",
+    });
+
+    // Legacy migration: macWinKeymapMode="direct" without winToMacModifierMap -> direct preset
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ macWinKeymapMode: "direct" }));
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.direct
+    );
+
+    // Legacy migration: macWinKeymapMode="smart_hybrid" without winToMacModifierMap -> default preset
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ macWinKeymapMode: "smart_hybrid" }));
+    assert.deepEqual(
+      loadStageShortcutPreferences().winToMacModifierMap,
+      WIN_TO_MAC_MODIFIER_PRESETS.default
+    );
+  });
+
+  it("keeps desktop Tauri narrow portrait windows in desktop stage layout", () => {
+    assert.equal(resolveIsStageMobile(false, true, true), false);
+    assert.equal(resolveIsStageMobile(false, true, false), false);
+    assert.equal(resolveIsStageMobile(true, true, true), true);
+    assert.equal(resolveIsStageMobile(true, false, false), true);
+    assert.equal(resolveIsStageMobile(false, false, true), true);
+    assert.equal(resolveIsStageMobile(false, false, false), false);
   });
 });

@@ -2601,7 +2601,10 @@ pub use platform::{
 };
 
 #[cfg(target_os = "linux")]
-pub use platform::{latest_captured_rgba_arc, recycle_rgba_arc, register_frame_notify};
+pub use platform::{
+    is_screen_capture_granted_fast, latest_captured_rgba_arc, recycle_rgba_arc,
+    register_frame_notify,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{notify_capture_worker, take_pooled_rgba_vec};
 

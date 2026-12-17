@@ -386,6 +386,12 @@ fn linux_appindicator_available() -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_tray_template_icon() -> Option<tauri::image::Image<'static>> {
+    const TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-icon-macos-template.png");
+    tauri::image::Image::from_bytes(TEMPLATE_PNG).ok()
+}
+
 pub fn setup_desktop_tray(app: &AppHandle) {
     #[cfg(mobile)]
     {
@@ -524,8 +530,19 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 }
             });
 
-        if let Some(icon) = app.default_window_icon().cloned() {
-            builder = builder.icon(icon);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(icon) = macos_tray_template_icon() {
+                builder = builder.icon(icon).icon_as_template(true);
+            } else if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(icon) = app.default_window_icon().cloned() {
+                builder = builder.icon(icon);
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -1251,5 +1268,40 @@ mod tests {
         assert_eq!(sx, 3840 - 714 - 24);
         assert_eq!(sy, -200 + 66);
         assert!(sy < -200 + 1040 / 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tray_template_icon_is_valid_monochrome_mask() {
+        let img = super::macos_tray_template_icon()
+            .expect("macOS monochrome template tray icon PNG must decode");
+        assert_eq!(img.width(), 64);
+        assert_eq!(img.height(), 64);
+        let rgba = img.rgba();
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let mut visible = 0usize;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                if a > 0 {
+                    visible += 1;
+                    assert_eq!(
+                        (r, g, b),
+                        (0, 0, 0),
+                        "non-black RGB pixel in template mask at ({x}, {y}): ({r}, {g}, {b}, {a})"
+                    );
+                    assert!(
+                        x > 0 && x < 63 && y > 0 && y < 63,
+                        "expected transparent 1px outer border at ({x}, {y}), got alpha={a}"
+                    );
+                }
+            }
+        }
+        assert!(
+            visible > 500 && visible < 3000,
+            "unexpected visible template pixel count: {visible}"
+        );
     }
 }

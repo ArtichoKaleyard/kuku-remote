@@ -2660,6 +2660,71 @@ pub fn run() {
                     std::env::set_var("XDG_DATA_HOME", &ephemeral_data);
                 }
             }
+            // Recover missing user session D-Bus & CJK IME env vars when launched via sudo or
+            // stripped desktop shortcuts so GTK3/WebKitGTK tray (libayatana-appindicator) and
+            // Fcitx/IBus Chinese input remain functional (`fb_42b37fb7`).
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let uid_opt = std::env::var("SUDO_UID")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .or_else(|| {
+                        std::env::var("PKEXEC_UID")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                    })
+                    .or_else(|| fs::metadata("/proc/self").ok().map(|m| m.uid()));
+                if let Some(uid) = uid_opt {
+                    let candidate_runtime_dir = format!("/run/user/{uid}");
+                    let runtime_dir_exists = Path::new(&candidate_runtime_dir).is_dir();
+                    let cur_xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+                    let eff_runtime_dir = cur_xdg_runtime
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| candidate_runtime_dir.clone());
+                    let bus_socket_path = format!("{eff_runtime_dir}/bus");
+                    let bus_socket_exists = Path::new(&bus_socket_path).exists();
+                    let has_fcitx_socket = fs::read_dir(&eff_runtime_dir)
+                        .ok()
+                        .is_some_and(|entries| {
+                            entries.flatten().any(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .contains("fcitx")
+                            })
+                        });
+                    let has_ibus_bus = std::env::var_os("HOME").is_some_and(|home| {
+                        fs::read_dir(Path::new(&home).join(".config/ibus/bus"))
+                            .ok()
+                            .is_some_and(|mut entries| entries.next().is_some())
+                    });
+                    let cur_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+                    let cur_gtk_im = std::env::var("GTK_IM_MODULE").ok();
+                    let cur_qt_im = std::env::var("QT_IM_MODULE").ok();
+                    let cur_xmodifiers = std::env::var("XMODIFIERS").ok();
+                    for (key, val) in resolve_linux_session_bus_and_ime_env(
+                        &candidate_runtime_dir,
+                        runtime_dir_exists,
+                        bus_socket_exists,
+                        cur_xdg_runtime.as_deref(),
+                        cur_dbus.as_deref(),
+                        cur_gtk_im.as_deref(),
+                        cur_qt_im.as_deref(),
+                        cur_xmodifiers.as_deref(),
+                        has_fcitx_socket,
+                        has_ibus_bus,
+                    ) {
+                        // SAFETY: Executed single-threaded before GTK / WebKitGTK / Tokio initialization.
+                        unsafe {
+                            std::env::set_var(key, val);
+                        }
+                    }
+                }
+            }
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -2670,7 +2735,8 @@ pub fn run() {
                         .unwrap_or(false);
                 let has_nvidia = Path::new("/sys/module/nvidia").exists()
                     || Path::new("/proc/driver/nvidia/version").exists();
-                if is_wayland || has_nvidia {
+                let is_arm64 = cfg!(target_arch = "aarch64");
+                if is_wayland || has_nvidia || is_arm64 {
                     // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
                     unsafe {
                         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
@@ -3950,6 +4016,61 @@ fn attach_parent_console_on_windows() {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_linux_session_bus_and_ime_env(
+    candidate_runtime_dir: &str,
+    runtime_dir_exists: bool,
+    bus_socket_exists: bool,
+    xdg_runtime_dir: Option<&str>,
+    dbus_addr: Option<&str>,
+    gtk_im_module: Option<&str>,
+    qt_im_module: Option<&str>,
+    xmodifiers: Option<&str>,
+    has_fcitx_socket: bool,
+    has_ibus_bus: bool,
+) -> Vec<(&'static str, String)> {
+    let mut updates = Vec::new();
+    let xdg_present = xdg_runtime_dir.is_some_and(|s| !s.trim().is_empty());
+    let eff_runtime = if xdg_present {
+        xdg_runtime_dir.unwrap_or("").trim()
+    } else {
+        candidate_runtime_dir
+    };
+    if !xdg_present && runtime_dir_exists && !candidate_runtime_dir.is_empty() {
+        updates.push(("XDG_RUNTIME_DIR", candidate_runtime_dir.to_owned()));
+    }
+    if dbus_addr.is_none_or(|s| s.trim().is_empty()) && bus_socket_exists && !eff_runtime.is_empty()
+    {
+        updates.push((
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={eff_runtime}/bus"),
+        ));
+    }
+    let gtk_present = gtk_im_module.is_some_and(|s| !s.trim().is_empty());
+    if !gtk_present {
+        let xmod_lower = xmodifiers.unwrap_or("").to_ascii_lowercase();
+        let qt_lower = qt_im_module.unwrap_or("").to_ascii_lowercase();
+        let inferred_im = if xmod_lower.contains("fcitx")
+            || qt_lower.contains("fcitx")
+            || has_fcitx_socket
+        {
+            Some("fcitx")
+        } else if xmod_lower.contains("ibus") || qt_lower.contains("ibus") || has_ibus_bus {
+            Some("ibus")
+        } else {
+            None
+        };
+        if let Some(im) = inferred_im {
+            updates.push(("GTK_IM_MODULE", im.to_owned()));
+            if xmodifiers.is_none_or(|s| s.trim().is_empty()) {
+                updates.push(("XMODIFIERS", format!("@im={im}")));
+            }
+        }
+    }
+    updates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4710,5 +4831,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_session_bus_and_ime_env_recovers_missing_vars_without_overwriting() {
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+            ),
+            vec![
+                ("XDG_RUNTIME_DIR", "/run/user/1000".to_owned()),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus".to_owned()),
+                ("GTK_IM_MODULE", "fcitx".to_owned()),
+                ("XMODIFIERS", "@im=fcitx".to_owned()),
+            ]
+        );
+
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/tmp/custom-dbus"),
+                None,
+                None,
+                Some("@im=fcitx5"),
+                false,
+                true,
+            ),
+            vec![("GTK_IM_MODULE", "fcitx".to_owned())]
+        );
+
+        assert_eq!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/run/user/1000/bus"),
+                None,
+                Some("ibus"),
+                None,
+                false,
+                false,
+            ),
+            vec![
+                ("GTK_IM_MODULE", "ibus".to_owned()),
+                ("XMODIFIERS", "@im=ibus".to_owned()),
+            ]
+        );
+
+        assert!(
+            resolve_linux_session_bus_and_ime_env(
+                "/run/user/1000",
+                true,
+                true,
+                Some("/run/user/1000"),
+                Some("unix:path=/run/user/1000/bus"),
+                Some("fcitx"),
+                Some("fcitx"),
+                Some("@im=fcitx"),
+                true,
+                true,
+            )
+            .is_empty()
+        );
     }
 }

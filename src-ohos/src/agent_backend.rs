@@ -186,6 +186,10 @@ struct PersistedOhosHostSettings {
     manual_approval_enabled: bool,
     #[serde(default)]
     require_verify_for_same_account: bool,
+    #[serde(default)]
+    mobile_antifraud_acked_user_id: Option<String>,
+    #[serde(default)]
+    mobile_antifraud_acked_at_ms: u64,
     #[serde(default = "default_true")]
     remember_hosting_state: bool,
     #[serde(default)]
@@ -217,6 +221,8 @@ impl Default for PersistedOhosHostSettings {
             dynamic_token_enabled: true,
             manual_approval_enabled: true,
             require_verify_for_same_account: false,
+            mobile_antifraud_acked_user_id: None,
+            mobile_antifraud_acked_at_ms: 0,
             remember_hosting_state: true,
             hosting_remembered: false,
             close_to_tray: true,
@@ -445,7 +451,11 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub guard_banner_mode: String,
     #[serde(default)]
+    pub mobile_guard_overlay_mode: String,
+    #[serde(default)]
     pub local_lan_ips: Vec<String>,
+    #[serde(default)]
+    pub mobile_antifraud_acked: bool,
 }
 
 fn collect_clean_local_lan_ips() -> Vec<String> {
@@ -1058,6 +1068,14 @@ impl OhosAgentHostBackend {
             .map(|v| v.list_active(now).len())
             .unwrap_or(0);
         let bound_uid = self.bound_user_id.read().ok().and_then(|g| g.clone());
+        let mobile_antifraud_acked = settings.mobile_antifraud_acked_at_ms > 0
+            && match (
+                settings.mobile_antifraud_acked_user_id.as_deref(),
+                bound_uid.as_deref(),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
         let last_reason = self
             .last_disconnect_reason
             .read()
@@ -1113,7 +1131,9 @@ impl OhosAgentHostBackend {
             trusted_controller_count: trusted_count,
             lan_only_mode: false,
             guard_banner_mode: "lan_silent".to_owned(),
+            mobile_guard_overlay_mode: "expanded".to_owned(),
             local_lan_ips: collect_clean_local_lan_ips(),
+            mobile_antifraud_acked,
         };
         serde_json::to_value(view).unwrap_or_else(|_| json!({}))
     }
@@ -1168,6 +1188,52 @@ impl OhosAgentHostBackend {
             clear_host_auth_brute_force_lockout(&hid);
         }
         self.status_view()
+    }
+
+    pub fn record_mobile_antifraud_ack(&self, user_id: Option<&str>) {
+        let clean_uid = user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Ok(mut g) = self.settings.write() {
+            g.mobile_antifraud_acked_user_id = clean_uid;
+            g.mobile_antifraud_acked_at_ms = now_epoch_ms().max(1);
+            self.persist_settings(&g);
+        }
+        self.events.emit("agent-host-guard-updated", json!({}));
+    }
+
+    pub fn clear_mobile_antifraud_ack(&self) {
+        if let Ok(mut g) = self.settings.write() {
+            g.mobile_antifraud_acked_user_id = None;
+            g.mobile_antifraud_acked_at_ms = 0;
+            self.persist_settings(&g);
+        }
+        self.events.emit("agent-host-guard-updated", json!({}));
+    }
+
+    pub fn has_valid_mobile_antifraud_ack(
+        &self,
+        current_user_id: Option<&str>,
+        self_account_only: bool,
+    ) -> bool {
+        let Ok(g) = self.settings.read() else {
+            return false;
+        };
+        if g.mobile_antifraud_acked_at_ms == 0 {
+            return false;
+        }
+        let cur_uid = current_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self_account_only {
+            matches!(
+                (g.mobile_antifraud_acked_user_id.as_deref(), cur_uid),
+                (Some(a), Some(b)) if a == b
+            )
+        } else {
+            g.mobile_antifraud_acked_user_id.as_deref() == cur_uid
+        }
     }
 
     pub fn set_host_preferences(

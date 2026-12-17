@@ -69,6 +69,8 @@ export class CrispFrameRenderer {
   private texH = 0;
   private cssW = 0;
   private cssH = 0;
+  private devicePixelW = 0;
+  private devicePixelH = 0;
   private lastCssResizeAt = 0;
   private readonly d2dLayout = { targetW: 0, targetH: 0 };
   private readonly glLayout = { targetW: 0, targetH: 0, vx: 0, vy: 0, vw: 0, vh: 0 };
@@ -125,14 +127,31 @@ export class CrispFrameRenderer {
         if (entry) {
           const nextW = entry.contentRect.width;
           const nextH = entry.contentRect.height;
+          const dpBox = (
+            entry as ResizeObserverEntry & {
+              devicePixelContentBoxSize?: ReadonlyArray<ResizeObserverSize>;
+            }
+          ).devicePixelContentBoxSize?.[0];
+          const nextDpW = dpBox && dpBox.inlineSize > 0 ? Math.round(dpBox.inlineSize) : 0;
+          const nextDpH = dpBox && dpBox.blockSize > 0 ? Math.round(dpBox.blockSize) : 0;
+          const dpChanged =
+            nextDpW > 0 &&
+            nextDpH > 0 &&
+            (nextDpW !== this.devicePixelW || nextDpH !== this.devicePixelH);
           const sizeChanged =
-            Math.abs(nextW - this.cssW) > 0.25 || Math.abs(nextH - this.cssH) > 0.25;
+            dpChanged ||
+            Math.abs(nextW - this.cssW) > 0.25 ||
+            Math.abs(nextH - this.cssH) > 0.25;
           if (sizeChanged) {
             this.lastCssResizeAt =
               typeof performance !== "undefined" ? performance.now() : Date.now();
           }
           this.cssW = nextW;
           this.cssH = nextH;
+          if (nextDpW > 0 && nextDpH > 0) {
+            this.devicePixelW = nextDpW;
+            this.devicePixelH = nextDpH;
+          }
           const hasResidentGl = this.texW > 0 && this.texH > 0;
           const hasResident2d = this.last2dFrameW > 0 && this.last2dFrameH > 0;
           if ((hasResidentGl || hasResident2d) && !this.resizeRaf) {
@@ -152,7 +171,11 @@ export class CrispFrameRenderer {
           }
         }
       });
-      this.resizeObserver.observe(canvas);
+      try {
+        this.resizeObserver.observe(canvas, { box: "device-pixel-content-box" });
+      } catch {
+        this.resizeObserver.observe(canvas);
+      }
     }
     if (!this.preferDirect2dVideo) {
       this.onContextLostBound = (e: Event) => {
@@ -279,8 +302,18 @@ export class CrispFrameRenderer {
     const dpr =
       typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
     const rect = this.getCachedCssSize();
-    const physW = rect.width > 0 ? Math.max(1, Math.round(rect.width * dpr)) : w;
-    const physH = rect.height > 0 ? Math.max(1, Math.round(rect.height * dpr)) : h;
+    const physW =
+      this.devicePixelW > 0
+        ? this.devicePixelW
+        : rect.width > 0
+          ? Math.max(1, Math.round(rect.width * dpr))
+          : w;
+    const physH =
+      this.devicePixelH > 0
+        ? this.devicePixelH
+        : rect.height > 0
+          ? Math.max(1, Math.round(rect.height * dpr))
+          : h;
     const fitFill = this.canvas.dataset.fitFill === "1";
 
     let targetW: number;
@@ -1088,7 +1121,8 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = "low";
+          this.ctx2d.imageSmoothingQuality =
+            this.isAndroid || this.isIos ? "medium" : "high";
         }
         if (needsMacroblockCrop) {
           this.ctx2d.drawImage(

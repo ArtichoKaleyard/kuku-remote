@@ -2069,7 +2069,7 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if !wayland
         && has_x11_env()
         && let Some(stdout) =
-            run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+            run_command_stdout_bounded("xrandr", &["--current"], Duration::from_millis(900), 256 * 1024)
     {
         let txt = String::from_utf8_lossy(&stdout);
         let parsed = parse_xrandr_monitors(&txt);
@@ -2149,7 +2149,7 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         });
         if let Ok(g) = lk.lock()
             && let Some(ts) = g.fetched_at
-            && ts.elapsed() < Duration::from_millis(1500)
+            && ts.elapsed() < Duration::from_millis(5000)
         {
             return g.monitors.clone();
         }
@@ -2511,9 +2511,45 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     }
 }
 
+#[cfg(target_os = "linux")]
+static LINUX_PERM_CACHE: OnceLock<Mutex<(Instant, DesktopPermissionStatus)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn invalidate_permission_status_cache() {
+    if let Some(cell) = LINUX_PERM_CACHE.get()
+        && let Ok(mut g) = cell.lock()
+    {
+        g.0 = Instant::now() - Duration::from_secs(60);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_screen_capture_granted_fast() -> bool {
+    if LINUX_CAPTURE_SEQ.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    if let Some(cell) = LINUX_PERM_CACHE.get()
+        && let Ok(g) = cell.lock()
+        && g.0.elapsed() < Duration::from_millis(2500)
+    {
+        return g.1.screen_capture_granted;
+    }
+    permission_status().screen_capture_granted
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
     #[cfg(target_os = "linux")]
     {
+        let cell = LINUX_PERM_CACHE
+            .get_or_init(|| Mutex::new((Instant::now(), compute_linux_permission_status(true))));
+        if let Ok(mut g) = cell.lock() {
+            if g.0.elapsed() < Duration::from_millis(2500) {
+                return g.1.clone();
+            }
+            let fresh = compute_linux_permission_status(true);
+            *g = (Instant::now(), fresh.clone());
+            return fresh;
+        }
         compute_linux_permission_status(true)
     }
     #[cfg(not(target_os = "linux"))]
@@ -2543,6 +2579,7 @@ pub fn request_permission(kind: &str) -> bool {
         let wants_input = matches!(kind, "accessibility" | "input" | "all");
         let wants_screen = matches!(kind, "screen" | "capture" | "all");
         if is_wayland_session() && !crate::linux_service::is_linux_prelogin_service_mode() {
+            invalidate_permission_status_cache();
             crate::linux::portal_dbus::invalidate_portal_probe_cache();
             let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
             let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
@@ -2576,6 +2613,7 @@ pub fn request_permission(kind: &str) -> bool {
                 }
             }
         }
+        invalidate_permission_status_cache();
         let st = permission_status();
         if wants_screen && !st.screen_capture_granted {
             tracing::warn!(
@@ -2676,10 +2714,59 @@ const LINUX_RGBA_POOL_CAP: usize = 4;
 #[cfg(target_os = "linux")]
 static LINUX_RGBA_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
+const LINUX_RGBA_DEFERRED_CAP: usize = 3;
+
+#[cfg(target_os = "linux")]
+static LINUX_RGBA_DEFERRED_RECYCLE: OnceLock<Mutex<Vec<std::sync::Arc<Vec<u8>>>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn push_pooled_rgba_vec(mut buf: Vec<u8>) {
+    if buf.capacity() >= 640 * 360 * 4 && buf.capacity() <= 7680 * 4320 * 4 {
+        buf.clear();
+        let pool =
+            LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
+        if let Ok(mut guard) = pool.lock()
+            && guard.len() < LINUX_RGBA_POOL_CAP
+        {
+            guard.push(buf);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_deferred_rgba_recycle() {
+    let Some(def) = LINUX_RGBA_DEFERRED_RECYCLE.get() else {
+        return;
+    };
+    let ready: Vec<Vec<u8>> = if let Ok(mut guard) = def.lock() {
+        let mut drained = Vec::new();
+        let mut idx = 0;
+        while idx < guard.len() {
+            if std::sync::Arc::strong_count(&guard[idx]) == 1 {
+                let arc = guard.swap_remove(idx);
+                if let Ok(buf) = std::sync::Arc::try_unwrap(arc) {
+                    drained.push(buf);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        drained
+    } else {
+        return;
+    };
+    for buf in ready {
+        push_pooled_rgba_vec(buf);
+    }
+}
+
 /// Pops a pre-allocated resident RGBA scratch buffer from the Linux capture pool, avoiding
 /// per-frame `mmap` / soft page-fault churn on 4K desktop capture.
 #[cfg(target_os = "linux")]
 pub(crate) fn take_pooled_rgba_vec(required_len: usize) -> Vec<u8> {
+    drain_deferred_rgba_recycle();
     let pool =
         LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
     let mut picked: Option<Vec<u8>> = None;
@@ -2715,24 +2802,31 @@ pub(crate) fn take_pooled_rgba_vec(required_len: usize) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 pub fn recycle_rgba_arc(arc: std::sync::Arc<Vec<u8>>) {
-    if let Ok(mut buf) = std::sync::Arc::try_unwrap(arc)
-        && buf.capacity() >= 640 * 360 * 4
-        && buf.capacity() <= 7680 * 4320 * 4
-    {
-        buf.clear();
-        let pool =
-            LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
-        if let Ok(mut guard) = pool.lock()
-            && guard.len() < LINUX_RGBA_POOL_CAP
-        {
-            guard.push(buf);
+    drain_deferred_rgba_recycle();
+    if arc.capacity() < 640 * 360 * 4 || arc.capacity() > 7680 * 4320 * 4 {
+        return;
+    }
+    match std::sync::Arc::try_unwrap(arc) {
+        Ok(buf) => push_pooled_rgba_vec(buf),
+        Err(arc) => {
+            let def = LINUX_RGBA_DEFERRED_RECYCLE
+                .get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_DEFERRED_CAP)));
+            if let Ok(mut guard) = def.lock() {
+                if guard.len() >= LINUX_RGBA_DEFERRED_CAP {
+                    guard.remove(0);
+                }
+                guard.push(arc);
+            }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn notify_capture_worker() {
-    if let Some((_, cvar)) = LINUX_CAPTURE_CTRL.get() {
+    if let Some((lock, cvar)) = LINUX_CAPTURE_CTRL.get() {
+        if let Ok(mut g) = lock.try_lock() {
+            g.pending_frame_wake = true;
+        }
         cvar.notify_all();
     }
 }
@@ -2741,6 +2835,7 @@ pub(crate) fn notify_capture_worker() {
 struct CaptureControlState {
     active: bool,
     force_seed_frame: bool,
+    pending_frame_wake: bool,
     monitor: Option<DesktopMonitorInfo>,
     latest_slot: Option<CapturedRgbaSlot>,
     worker_started: bool,
@@ -2756,6 +2851,7 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
             Mutex::new(CaptureControlState {
                 active: false,
                 force_seed_frame: true,
+                pending_frame_wake: false,
                 monitor: None,
                 latest_slot: None,
                 worker_started: false,
@@ -3730,10 +3826,15 @@ fn linux_capture_worker_loop() {
         if let Some(rem) = budget.checked_sub(elapsed)
             && !rem.is_zero()
         {
-            let g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if g.active && !g.force_seed_frame {
-                let _ = cvar.wait_timeout(g, rem);
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if g.active && !g.force_seed_frame && !g.pending_frame_wake {
+                let (mut waited, _) = cvar.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                waited.pending_frame_wake = false;
+            } else {
+                g.pending_frame_wake = false;
             }
+        } else if let Ok(mut g) = lock.lock() {
+            g.pending_frame_wake = false;
         }
     }
 }
@@ -3741,7 +3842,7 @@ fn linux_capture_worker_loop() {
 pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if !permission_status().screen_capture_granted {
+        if !is_screen_capture_granted_fast() {
             return false;
         }
         LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
@@ -7719,7 +7820,7 @@ pub fn is_virtual_display_ready() -> bool {
         let cache = LINUX_VDD_READY_CACHE.get_or_init(|| {
             let init = run_command_stdout_bounded(
                 "xrandr",
-                &["--query"],
+                &["--current"],
                 Duration::from_millis(700),
                 256 * 1024,
             )
@@ -7727,11 +7828,11 @@ pub fn is_virtual_display_ready() -> bool {
             Mutex::new((Instant::now(), init))
         });
         if let Ok(mut g) = cache.lock() {
-            if g.0.elapsed() >= Duration::from_secs(5) {
+            if g.0.elapsed() >= Duration::from_secs(30) {
                 g.0 = Instant::now();
                 g.1 = run_command_stdout_bounded(
                     "xrandr",
-                    &["--query"],
+                    &["--current"],
                     Duration::from_millis(700),
                     256 * 1024,
                 )

@@ -8932,12 +8932,14 @@ pub async fn resume_agent_hosting(
     antifraud_challenge_id: Option<String>,
     antifraud_declaration: Option<String>,
     auto_restore: Option<bool>,
+    remember_antifraud_ack: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
     Box::pin(kuku_remote_backend::ops::resume_agent_hosting_with_proof(
         antifraud_challenge_id,
         antifraud_declaration,
         auto_restore.unwrap_or(false),
+        remember_antifraud_ack.unwrap_or(true),
         &state,
     ))
     .await
@@ -8962,19 +8964,23 @@ pub async fn set_agent_host_preferences(
     lan_only_mode: Option<bool>,
     guard_banner_mode: Option<String>,
     lan_allow_overlay_mesh: Option<bool>,
+    mobile_guard_overlay_mode: Option<String>,
     _app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
-    Box::pin(kuku_remote_backend::ops::set_agent_host_preferences_with_overlay(
-        remember_hosting_state,
-        launch_at_login,
-        close_to_tray,
-        silent_autostart,
-        lan_only_mode,
-        guard_banner_mode,
-        lan_allow_overlay_mesh,
-        &state,
-    ))
+    Box::pin(
+        kuku_remote_backend::ops::set_agent_host_preferences_with_overlay_and_mobile_guard(
+            remember_hosting_state,
+            launch_at_login,
+            close_to_tray,
+            silent_autostart,
+            lan_only_mode,
+            guard_banner_mode,
+            lan_allow_overlay_mesh,
+            mobile_guard_overlay_mode,
+            &state,
+        ),
+    )
     .await
 }
 
@@ -12345,7 +12351,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "set_agent_host_preferences",
-                ret_sz_9::<_, _, _, _, _, _, _, AppHandle, St, _>(set_agent_host_preferences),
+                ret_sz_10::<_, _, _, _, _, _, _, _, AppHandle, St, _>(set_agent_host_preferences),
             ),
             (
                 "update_saved_host_endpoints",

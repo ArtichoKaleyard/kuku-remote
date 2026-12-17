@@ -52,18 +52,23 @@ import {
 } from "../utils/stageViewportEngine";
 import {
   STAGE_PREFS_SYNC_EVENT,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
   clampDesktopPullTabLeftPx,
   clampFloatingBallPosition,
   clampNormalizedRatio,
   computeNextPinToggleTopBarMode,
   computeToggleLockHideTopBarPatch,
+  detectWinToMacModifierPreset,
   isDesktopTopBarEffectivelyPinned,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  type MacModifierTarget,
   type MacWinKeymapMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
+import { isLocalMacClient } from "../utils/hidKeyMap";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -191,6 +196,8 @@ export interface DesktopStageBarProps {
   smartMacWinMap: boolean;
   macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap?: () => void;
+  winToMacModifierMap?: WinToMacModifierMap;
+  onToggleWinToMacModifierMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
   trackpadGesturePassthrough?: boolean;
@@ -468,6 +475,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     smartMacWinMap,
     macWinKeymapMode,
     onToggleSmartMacWinMap,
+    winToMacModifierMap,
+    onToggleWinToMacModifierMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
     trackpadGesturePassthrough = true,
@@ -677,6 +686,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const isMacClient =
     typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
   const macTrafficLightInset = singleWindowMode && isMacClient && !isFullscreen ? 76 : 10;
+  const isCompactBar = viewportSize.w > 0 && viewportSize.w < 680;
 
   const activeSessionKey =
     activeHost && activeTarget && activeHost.connected
@@ -1678,6 +1688,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   return (
     <>
+      {!isFullscreen && isOverlayMode && !overlayBarVisible && !relativeMouseLocked && (
+        <div
+          className="kr-pro-window-drag-strip"
+          data-tauri-drag-region
+        />
+      )}
       {isOverlayMode && !isLockedHidden && !relativeMouseLocked && !overlayBarVisible && (
         <Button variant="ghost" size="xs"
           ref={pullTabRef}
@@ -1822,13 +1838,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         }}
       >
         <header
-          className="kr-pro-topbar ku-stage-toolbar"
+          className={`kr-pro-topbar ku-stage-toolbar${isCompactBar ? " is-compact" : ""}`}
           onKeyDown={containPanelNavigation} onKeyUp={containPanelNavigation}
           style={{ paddingLeft: macTrafficLightInset }}
           data-tauri-drag-region={relativeMouseLocked ? undefined : true}
         >
           {/* Left: Controller / Back badge + Browser-style Display Tabs + `+` + Signal & Timer */}
-          <div className="kr-pro-topbar-left">
+          <div
+            className="kr-pro-topbar-left"
+            data-tauri-drag-region={relativeMouseLocked ? undefined : true}
+          >
             <Button variant="ghost" size="xs"
               type="button"
               className={`kr-pro-user-chip${
@@ -3554,7 +3573,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onToggleOneToOneFullscreen && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill kr-pro-compact-hide${isOneToOneFullscreen ? " accent" : ""}`}
                   title={
                     isOneToOneFullscreen
                       ? t("stage.exitOneToOneFullscreenTitle")
@@ -3587,7 +3606,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onOpenPortMapping && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill${portMappingActiveCount > 0 ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill kr-pro-compact-hide${portMappingActiveCount > 0 ? " accent" : ""}`}
                   title={t("portMapping.entryBtn")}
                   onClick={onOpenPortMapping}
                 >
@@ -4609,7 +4628,42 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </Button>
                       )}
 
-                      {isDesktopTarget && onToggleSmartMacWinMap ? (() => {
+                      {isDesktopTarget && isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
+                        const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
+                        const preset = detectWinToMacModifierPreset(effMap);
+                        const symbolForTarget = (target: MacModifierTarget): string =>
+                          target === "control" ? "⌃" : target === "option" ? "⌥" : "⌘";
+                        const labelKey =
+                          preset === "default"
+                            ? "stage.proWinToMacDefault"
+                            : preset === "physical_mac"
+                            ? "stage.proWinToMacPhysical"
+                            : preset === "direct"
+                            ? "stage.proWinToMacDirect"
+                            : "stage.proWinToMacCustom";
+                        const titleText =
+                          preset === "default"
+                            ? t("stage.proWinToMacDefaultDesc")
+                            : preset === "physical_mac"
+                            ? t("stage.proWinToMacPhysicalDesc")
+                            : preset === "direct"
+                            ? t("stage.proWinToMacDirectDesc")
+                            : t("stage.proWinToMacCustomDesc", {
+                                ctrl: symbolForTarget(effMap.ctrl),
+                                meta: symbolForTarget(effMap.meta),
+                                alt: symbolForTarget(effMap.alt),
+                              });
+                        return (
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-tile-btn${preset !== "direct" ? " active" : ""}`}
+                            title={titleText}
+                            onClick={onToggleWinToMacModifierMap}
+                          >
+                            {t(labelKey)}
+                          </Button>
+                        );
+                      })() : isDesktopTarget && onToggleSmartMacWinMap ? (() => {
                         const effKeymapMode: MacWinKeymapMode =
                           macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
                         const keymapLabelKey =

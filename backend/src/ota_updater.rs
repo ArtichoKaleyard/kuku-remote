@@ -3947,7 +3947,7 @@ pub(crate) fn verify_elf_header(hdr: &[u8], expected_arch: &str) -> Result<(), S
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "cloud"), test))]
 pub(crate) fn build_linux_deb_pkexec_args(deb_path: &Path) -> Vec<std::ffi::OsString> {
     vec![
         "/bin/sh".into(),
@@ -4075,7 +4075,7 @@ pub(crate) fn install_linux_staged_binary_with_pkexec_fallback(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn resolve_linux_relaunch_exe() -> Option<PathBuf> {
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let p = PathBuf::from(appimage);
@@ -4093,7 +4093,7 @@ fn resolve_linux_relaunch_exe() -> Option<PathBuf> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn relaunch_linux_user_session_and_exit(
     ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,
@@ -4116,7 +4116,7 @@ fn relaunch_linux_user_session_and_exit(
     ui.request_exit(0);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 pub(crate) async fn install_linux_tier3_package(
     ui: &dyn crate::ui_port::UiPort,
     data_dir: &Path,

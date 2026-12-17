@@ -1082,23 +1082,25 @@ canvas[data-crisp-webkit="1"] {
 }
 
 :where(.kr-shell.kr-is-mobile) .kr-kuku-bottom-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  width: 100%;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   align-items: center;
   min-height: 50px;
   padding: 2px calc(8px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))))
-    calc(4px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))))
+    calc(6px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))))
     calc(8px + var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))));
-  background: transparent !important;
+  background: rgba(11, 13, 19, 0.96) !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   border: none !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.09) !important;
   box-shadow: none !important;
-  pointer-events: none;
+  pointer-events: auto;
   flex-shrink: 0;
   z-index: 22;
   transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
@@ -1190,24 +1192,25 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-kuku-bottom-bar {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    width: 100%;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     align-items: center;
     min-height: 50px;
     padding: 2px calc(8px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))))
-      calc(4px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))))
+      calc(6px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))))
       calc(8px + var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))));
-    /* 100% pure transparent 4-button bar so zero background box blocks the remote screen */
-    background: transparent !important;
+    background: rgba(11, 13, 19, 0.96) !important;
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     border: none !important;
+    border-top: 1px solid rgba(255, 255, 255, 0.09) !important;
     box-shadow: none !important;
-    pointer-events: none;
+    pointer-events: auto;
     flex-shrink: 0;
     z-index: 22;
     transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
@@ -1318,6 +1321,10 @@ canvas[data-crisp-webkit="1"] {
 }
 
 .kr-kuku-bottom-bar.auto-hidden {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   opacity: 0;
   pointer-events: none;
   transform: translateY(100%);
@@ -1465,6 +1472,7 @@ canvas[data-crisp-webkit="1"] {
 
   /* Landscape layout (OS landscape OR forced 90deg rotation): sleek collapsible right-edge vertical icon-only translucent pill rail */
   .kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar {
+    position: absolute;
     left: auto;
     top: 50%;
     bottom: auto;
@@ -2853,9 +2861,49 @@ canvas[data-crisp-webkit="1"] {
 }
 
 .kr-pro-drag-spacer {
-  flex: 1 0 8px;
+  flex: 1 0 18px;
   height: 100%;
-  min-width: 8px;
+  min-width: 18px;
+}
+
+.kr-pro-window-drag-strip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 12px;
+  z-index: 73;
+  background: transparent;
+}
+
+.kr-pro-topbar.is-compact {
+  padding-right: 6px;
+  gap: 4px;
+}
+
+.kr-pro-topbar.is-compact .kr-pro-user-chip {
+  padding: 0 6px;
+}
+
+.kr-pro-topbar.is-compact .kr-pro-user-chip-text,
+.kr-pro-topbar.is-compact .kr-pro-hud-inline,
+.kr-pro-topbar.is-compact .kr-pro-transport-chip,
+.kr-pro-topbar.is-compact .kr-pro-compact-hide {
+  display: none;
+}
+
+.kr-pro-topbar.is-compact .kr-pro-tabs-track {
+  max-width: 132px;
+  min-width: 56px;
+}
+
+.kr-pro-topbar.is-compact .kr-pro-tab {
+  max-width: 124px;
+}
+
+.kr-pro-topbar.is-compact .kr-pro-drag-spacer {
+  flex: 1 0 44px;
+  min-width: 44px;
 }
 
 .kr-pro-topbar-right {
@@ -6407,6 +6455,7 @@ canvas[data-crisp-webkit="1"] {
 /* Orientation Landscape compact viewport guardrail (< 540px height) */
 @media (orientation: landscape) and (max-height: 540px) {
   .kr-stage-main .kr-kuku-bottom-bar {
+    position: absolute;
     left: auto;
     top: 50%;
     bottom: auto;

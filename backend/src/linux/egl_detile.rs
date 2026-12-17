@@ -8,7 +8,11 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock, mpsc};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use super::drm_uapi::{DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR};
@@ -174,17 +178,17 @@ pub fn convert_linear_fourcc_row_to_rgba(
     }
     match fourcc {
         DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => {
-            // Little-endian memory layout: [B, G, R, X/A]
-            for i in 0..width {
-                let s = i * 4;
-                dst_row[s] = src_row[s + 2];
-                dst_row[s + 1] = src_row[s + 1];
-                dst_row[s + 2] = src_row[s];
-                dst_row[s + 3] = if keep_alpha && fourcc == DRM_FORMAT_ARGB8888 {
-                    src_row[s + 3]
-                } else {
-                    255
-                };
+            if keep_alpha && fourcc == DRM_FORMAT_ARGB8888 {
+                // Little-endian memory layout: [B, G, R, A]
+                for i in 0..width {
+                    let s = i * 4;
+                    dst_row[s] = src_row[s + 2];
+                    dst_row[s + 1] = src_row[s + 1];
+                    dst_row[s + 2] = src_row[s];
+                    dst_row[s + 3] = src_row[s + 3];
+                }
+            } else {
+                crate::desktop_host::bgra_to_rgba_u32(&src_row[..needed], &mut dst_row[..needed]);
             }
             true
         }
@@ -279,7 +283,9 @@ mod egl_sys {
     pub const EGL_PLATFORM_GBM_KHR: c_uint = 0x31D7;
     pub const EGL_PLATFORM_DEVICE_EXT: c_uint = 0x313F;
     pub const EGL_PLATFORM_SURFACELESS_MESA: c_uint = 0x31DD;
+    pub const EGL_VENDOR: c_int = 0x3053;
     pub const EGL_DRM_DEVICE_FILE_EXT: c_int = 0x3233;
+    pub const EGL_DRM_RENDER_NODE_FILE_EXT: c_int = 0x3377;
 
     pub const EGL_LINUX_DMA_BUF_EXT: c_uint = 0x3270;
     pub const EGL_WIDTH: c_int = 0x3057;
@@ -685,9 +691,94 @@ impl Drop for EglContextState {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn select_preferred_drm_card_from_entries(
+    entries: &[(String, bool, Option<String>)],
+) -> Option<String> {
+    let is_nvidia = |drv: &Option<String>| {
+        drv.as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("nvidia") || d.eq_ignore_ascii_case("nvidia-drm"))
+    };
+    // 1. Prefer a connected non-NVIDIA display card (Intel i915/xe or AMD amdgpu on Optimus).
+    if let Some((card, _, _)) = entries
+        .iter()
+        .find(|(_, connected, drv)| *connected && !is_nvidia(drv))
+    {
+        return Some(card.clone());
+    }
+    // 2. Next prefer any connected display card (single-GPU NVIDIA desktops).
+    if let Some((card, _, _)) = entries.iter().find(|(_, connected, _)| *connected) {
+        return Some(card.clone());
+    }
+    // 3. Fallback when connector sysfs status is unavailable: pick non-NVIDIA Mesa card.
+    if let Some((card, _, _)) = entries
+        .iter()
+        .find(|(_, _, drv)| drv.is_some() && !is_nvidia(drv))
+    {
+        return Some(card.clone());
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_drm_node_driver_name(node_name: &str) -> Option<String> {
+    let link = std::fs::read_link(format!("/sys/class/drm/{node_name}/device/driver")).ok()?;
+    link.file_name()?.to_str().map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn is_nvidia_drm_device_path(path: &str) -> bool {
+    let Some(name) = std::path::Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    read_drm_node_driver_name(name)
+        .is_some_and(|d| d.eq_ignore_ascii_case("nvidia") || d.eq_ignore_ascii_case("nvidia-drm"))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_primary_display_drm_card() -> Option<String> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut cards: Vec<(u32, String)> = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix("card")
+            && !rest.is_empty()
+            && !rest.contains('-')
+            && let Ok(idx) = rest.parse::<u32>()
+        {
+            cards.push((idx, name));
+        }
+    }
+    cards.sort_by_key(|(idx, _)| *idx);
+
+    let mut entries: Vec<(String, bool, Option<String>)> = Vec::with_capacity(cards.len());
+    for (_, card) in cards {
+        let prefix = format!("{card}-");
+        let mut connected = false;
+        if let Ok(subs) = std::fs::read_dir("/sys/class/drm") {
+            for sub in subs.flatten() {
+                let sname = sub.file_name().to_string_lossy().into_owned();
+                if sname.starts_with(&prefix)
+                    && let Ok(status) = std::fs::read_to_string(sub.path().join("status"))
+                    && status.trim().eq_ignore_ascii_case("connected")
+                {
+                    connected = true;
+                    break;
+                }
+            }
+        }
+        let drv = read_drm_node_driver_name(&card);
+        entries.push((card, connected, drv));
+    }
+    select_preferred_drm_card_from_entries(&entries).map(|card| format!("/dev/dri/{card}"))
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_card_render_node(card_hint: &str) -> Option<String> {
     let card_name = std::path::Path::new(card_hint).file_name()?.to_str()?;
+    if card_name.starts_with("renderD") {
+        return Some(format!("/dev/dri/{card_name}"));
+    }
     let target_dev = std::fs::canonicalize(format!("/sys/class/drm/{card_name}/device")).ok()?;
     for idx in 128..=135 {
         let cand_sys = format!("/sys/class/drm/renderD{idx}/device");
@@ -845,6 +936,14 @@ impl EglContextState {
             return None;
         }
         state.supports_modifiers = exts.contains("EGL_EXT_image_dma_buf_import_modifiers");
+        let vendor_ptr = unsafe { (lib.egl_query_string)(dpy, egl_sys::EGL_VENDOR) };
+        let vendor = if vendor_ptr.is_null() {
+            "unknown".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(vendor_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
 
         let (program, attr_pos, attr_uv, u_keep_alpha, u_uv_rect) =
             Self::compile_quad_program(lib)?;
@@ -859,7 +958,32 @@ impl EglContextState {
             (lib.gl_gen_framebuffers)(1, &mut state.fbo);
             (lib.gl_gen_textures)(1, &mut state.fbo_tex);
         }
+        tracing::info!(
+            vendor = %vendor,
+            supports_modifiers = state.supports_modifiers,
+            "Initialized headless Linux EGL detile context"
+        );
         Some(state)
+    }
+
+    fn open_gbm_path(
+        lib: &'static egl_sys::EglGlesLib,
+        path: &str,
+    ) -> Option<Self> {
+        let gbm_create = lib.gbm_create_device?;
+        let get_plat = lib.egl_get_platform_display_ext?;
+        let cpath = std::ffi::CString::new(path).ok()?;
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let dev = unsafe { gbm_create(fd) };
+        if dev.is_null() {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let cand_dpy = unsafe { get_plat(egl_sys::EGL_PLATFORM_GBM_KHR, dev, ptr::null()) };
+        Self::try_open_display(lib, cand_dpy, dev, fd)
     }
 
     fn open_for_card(card_hint: Option<&str>) -> Option<Self> {
@@ -869,9 +993,20 @@ impl EglContextState {
         let _destroy_img = lib.egl_destroy_image_khr?;
         let _gl_img_tex = lib.gl_egl_image_target_texture2d_oes?;
 
-        let render_hint = card_hint.and_then(resolve_card_render_node);
+        let env_override = std::env::var("KUKU_EGL_DRM_DEVICE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let effective_card_owned = env_override
+            .or_else(|| card_hint.map(str::to_owned))
+            .or_else(detect_primary_display_drm_card);
+        let effective_card = effective_card_owned.as_deref();
+        let render_hint = effective_card.and_then(resolve_card_render_node);
 
-        // 1. Prefer EGL_PLATFORM_DEVICE_EXT matching card_hint / render_hint, then other non-swrast devices.
+        let mut other_mesa_devs = Vec::new();
+        let mut other_nvidia_devs = Vec::new();
+
+        // 1. Prefer EGL_PLATFORM_DEVICE_EXT strictly matching effective primary display GPU.
         if let (Some(q_devs), Some(q_str), Some(get_plat)) = (
             lib.egl_query_devices_ext,
             lib.egl_query_device_string_ext,
@@ -882,22 +1017,38 @@ impl EglContextState {
             if unsafe { q_devs(16, devices.as_mut_ptr(), &mut count) } == EGL_TRUE && count > 0 {
                 let n = (count as usize).min(16);
                 let mut exact = Vec::new();
-                let mut others = Vec::new();
                 for &dev in &devices[..n] {
-                    let s_ptr = unsafe { q_str(dev, EGL_DRM_DEVICE_FILE_EXT) };
-                    if s_ptr.is_null() {
-                        continue;
-                    }
-                    let dev_file = unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy();
-                    if card_hint.is_some_and(|h| dev_file == h)
-                        || render_hint.as_deref().is_some_and(|r| dev_file == r)
-                    {
+                    let card_ptr = unsafe { q_str(dev, EGL_DRM_DEVICE_FILE_EXT) };
+                    let card_file = if card_ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { CStr::from_ptr(card_ptr) }.to_string_lossy().into_owned())
+                    };
+                    let rnd_ptr = unsafe { q_str(dev, EGL_DRM_RENDER_NODE_FILE_EXT) };
+                    let render_file = if rnd_ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { CStr::from_ptr(rnd_ptr) }.to_string_lossy().into_owned())
+                    };
+                    let matches_effective = effective_card.is_some_and(|h| {
+                        card_file.as_deref() == Some(h) || render_file.as_deref() == Some(h)
+                    }) || render_hint.as_deref().is_some_and(|r| {
+                        card_file.as_deref() == Some(r) || render_file.as_deref() == Some(r)
+                    });
+                    if matches_effective {
                         exact.push(dev);
                     } else {
-                        others.push(dev);
+                        let any_path = render_file.as_deref().or(card_file.as_deref());
+                        if let Some(p) = any_path
+                            && !is_nvidia_drm_device_path(p)
+                        {
+                            other_mesa_devs.push(dev);
+                        } else {
+                            other_nvidia_devs.push(dev);
+                        }
                     }
                 }
-                for dev in exact.into_iter().chain(others) {
+                for dev in exact {
                     let dpy = unsafe { get_plat(EGL_PLATFORM_DEVICE_EXT, dev, ptr::null()) };
                     if let Some(st) = Self::try_open_display(lib, dpy, ptr::null_mut(), -1) {
                         return Some(st);
@@ -906,44 +1057,51 @@ impl EglContextState {
             }
         }
 
-        // 2. Fallback: GBM device from render_hint, card_hint, or /dev/dri/renderD128..135
-        if let (Some(gbm_create), Some(get_plat)) =
-            (lib.gbm_create_device, lib.egl_get_platform_display_ext)
+        // 2. Try GBM directly on the detected display card/render node before unrelated devices
+        // (avoids NVIDIA EGL vendor hijacking when glvnd enumerates dGPU before i915/amdgpu).
+        if let Some(ref rh) = render_hint
+            && let Some(st) = Self::open_gbm_path(lib, rh)
         {
-            let mut candidates: Vec<String> = Vec::new();
-            if let Some(ref rh) = render_hint {
-                candidates.push(rh.clone());
-            }
-            if let Some(h) = card_hint {
-                candidates.push(h.to_owned());
-            }
-            for idx in 128..=135 {
-                let p = format!("/dev/dri/renderD{idx}");
-                if !candidates.contains(&p) {
-                    candidates.push(p);
-                }
-            }
-            for path in candidates {
-                let Ok(cpath) = std::ffi::CString::new(path.as_str()) else {
-                    continue;
-                };
-                let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                if fd >= 0 {
-                    let dev = unsafe { gbm_create(fd) };
-                    if !dev.is_null() {
-                        let cand_dpy = unsafe { get_plat(EGL_PLATFORM_GBM_KHR, dev, ptr::null()) };
-                        if let Some(st) = Self::try_open_display(lib, cand_dpy, dev, fd) {
-                            return Some(st);
-                        }
-                    } else {
-                        unsafe { libc::close(fd) };
-                    }
+            return Some(st);
+        }
+        if let Some(h) = effective_card
+            && render_hint.as_deref() != Some(h)
+            && let Some(st) = Self::open_gbm_path(lib, h)
+        {
+            return Some(st);
+        }
+
+        // 3. Fallback: other Mesa EGL devices first, then GBM render nodes (non-NVIDIA first).
+        if let Some(get_plat) = lib.egl_get_platform_display_ext {
+            for dev in other_mesa_devs {
+                let dpy = unsafe { get_plat(EGL_PLATFORM_DEVICE_EXT, dev, ptr::null()) };
+                if let Some(st) = Self::try_open_display(lib, dpy, ptr::null_mut(), -1) {
+                    return Some(st);
                 }
             }
         }
+        let mut fallback_gbm: Vec<String> = (128..=135)
+            .map(|idx| format!("/dev/dri/renderD{idx}"))
+            .filter(|p| {
+                render_hint.as_deref() != Some(p.as_str())
+                    && effective_card != Some(p.as_str())
+            })
+            .collect();
+        fallback_gbm.sort_by_key(|p| u8::from(is_nvidia_drm_device_path(p)));
+        for path in fallback_gbm {
+            if let Some(st) = Self::open_gbm_path(lib, &path) {
+                return Some(st);
+            }
+        }
 
-        // 3. Fallback: EGL_PLATFORM_SURFACELESS_MESA / default display
+        // 4. Last-resort fallbacks: remaining EGL devices (e.g. NVIDIA single GPU) / surfaceless.
         if let Some(get_plat) = lib.egl_get_platform_display_ext {
+            for dev in other_nvidia_devs {
+                let dpy = unsafe { get_plat(EGL_PLATFORM_DEVICE_EXT, dev, ptr::null()) };
+                if let Some(st) = Self::try_open_display(lib, dpy, ptr::null_mut(), -1) {
+                    return Some(st);
+                }
+            }
             let dpy =
                 unsafe { get_plat(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null()) };
             if let Some(st) = Self::try_open_display(lib, dpy, ptr::null_mut(), -1) {
@@ -1274,10 +1432,180 @@ void main() {
 }
 
 #[cfg(target_os = "linux")]
-static EGL_CONTEXT_POOL: OnceLock<Mutex<HashMap<String, EglContextState>>> = OnceLock::new();
+static EGL_DETILE_POISONED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static EGL_DETILE_WARM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+struct OwnedDmaBufDesc {
+    desc: DmaBufDesc,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnedDmaBufDesc {
+    fn drop(&mut self) {
+        let count = self.desc.num_planes.min(4);
+        for fd in &mut self.desc.fds[..count] {
+            if *fd >= 0 {
+                // SAFETY: Duplicated fd owned exclusively by this guard.
+                unsafe {
+                    let _ = libc::close(*fd);
+                }
+                *fd = -1;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dup_dmabuf_desc(src: &DmaBufDesc) -> Option<OwnedDmaBufDesc> {
+    let mut duped = src.clone();
+    duped.fds = [-1; 4];
+    let mut owned = OwnedDmaBufDesc { desc: duped };
+    let count = src.num_planes.clamp(1, 4);
+    for i in 0..count {
+        let raw_fd = src.fds[i];
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `raw_fd` is valid for the duration of caller's callback.
+        let new_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if new_fd < 0 {
+            return None;
+        }
+        owned.desc.fds[i] = new_fd;
+    }
+    Some(owned)
+}
+
+#[cfg(target_os = "linux")]
+enum EglWorkerCmd {
+    QueryModifiers {
+        card_hint: Option<String>,
+        fourcc: u32,
+        reply: mpsc::SyncSender<Vec<i64>>,
+    },
+    Detile {
+        card_hint: Option<String>,
+        owned: OwnedDmaBufDesc,
+        out_w: u32,
+        out_h: u32,
+        keep_alpha: bool,
+        buf: Vec<u8>,
+        reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+struct EglWorkerClient {
+    tx: mpsc::SyncSender<EglWorkerCmd>,
+}
+
+#[cfg(target_os = "linux")]
+static EGL_WORKER: OnceLock<Mutex<Option<EglWorkerClient>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn spawn_egl_worker() -> Option<EglWorkerClient> {
+    let (tx, rx) = mpsc::sync_channel::<EglWorkerCmd>(2);
+    let spawned = std::thread::Builder::new()
+        .name("kuku-egl-detile".into())
+        .spawn(move || {
+            let mut contexts: HashMap<String, EglContextState> = HashMap::new();
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    EglWorkerCmd::QueryModifiers {
+                        card_hint,
+                        fourcc,
+                        reply,
+                    } => {
+                        let key = card_hint.clone().unwrap_or_else(|| "default".to_owned());
+                        if !contexts.contains_key(&key)
+                            && let Some(ctx) = EglContextState::open_for_card(card_hint.as_deref())
+                        {
+                            contexts.insert(key.clone(), ctx);
+                        }
+                        let mut out: Vec<i64> = Vec::new();
+                        if let Some(ctx) = contexts.get(&key)
+                            && ctx.supports_modifiers
+                            && let Some(q_mods) = ctx.lib.egl_query_dmabuf_modifiers_ext
+                        {
+                            let mut total: c_int = 0;
+                            let ok_cnt = unsafe {
+                                q_mods(
+                                    ctx.dpy,
+                                    fourcc as c_int,
+                                    0,
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    &mut total,
+                                )
+                            };
+                            if ok_cnt == egl_sys::EGL_TRUE && total > 0 {
+                                let cap = (total as usize).min(64);
+                                let mut raw_mods = vec![0u64; cap];
+                                let mut ext_only = vec![0 as c_uint; cap];
+                                let mut actual: c_int = 0;
+                                let ok_list = unsafe {
+                                    q_mods(
+                                        ctx.dpy,
+                                        fourcc as c_int,
+                                        cap as c_int,
+                                        raw_mods.as_mut_ptr(),
+                                        ext_only.as_mut_ptr(),
+                                        &mut actual,
+                                    )
+                                };
+                                if ok_list == egl_sys::EGL_TRUE && actual > 0 {
+                                    for &m in &raw_mods[..(actual as usize).min(cap)] {
+                                        let mi = m as i64;
+                                        if !out.contains(&mi) {
+                                            out.push(mi);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = reply.send(out);
+                    }
+                    EglWorkerCmd::Detile {
+                        card_hint,
+                        owned,
+                        out_w,
+                        out_h,
+                        keep_alpha,
+                        mut buf,
+                        reply,
+                    } => {
+                        let key = card_hint.clone().unwrap_or_else(|| "default".to_owned());
+                        if !contexts.contains_key(&key)
+                            && let Some(ctx) = EglContextState::open_for_card(card_hint.as_deref())
+                        {
+                            contexts.insert(key.clone(), ctx);
+                        }
+                        let ok = if let Some(ctx) = contexts.get_mut(&key) {
+                            ctx.detile_into_rgba(&owned.desc, out_w, out_h, keep_alpha, &mut buf)
+                        } else {
+                            false
+                        };
+                        drop(owned);
+                        if ok {
+                            let _ = reply.send(Some(buf));
+                        } else {
+                            let _ = reply.send(None);
+                        }
+                    }
+                }
+            }
+        });
+    spawned.ok().map(|_| EglWorkerClient { tx })
+}
 
 #[cfg(target_os = "linux")]
 pub fn is_egl_detile_available() -> bool {
+    if EGL_DETILE_POISONED.load(Ordering::Acquire) {
+        return false;
+    }
     let Some(lib) = egl_sys::EglGlesLib::load() else {
         return false;
     };
@@ -1421,52 +1749,34 @@ pub fn mmap_linear_dmabuf_to_rgba(
 #[cfg(target_os = "linux")]
 pub fn query_supported_dmabuf_modifiers(card_hint: Option<&str>, fourcc: u32) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::new();
-    let pool = EGL_CONTEXT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = card_hint.unwrap_or("default").to_owned();
-    if let Ok(mut g) = pool.lock() {
-        if !g.contains_key(&key)
-            && let Some(ctx) = EglContextState::open_for_card(card_hint)
-        {
-            g.insert(key.clone(), ctx);
-        }
-        if let Some(ctx) = g.get(&key)
-            && ctx.supports_modifiers
-            && let Some(q_mods) = ctx.lib.egl_query_dmabuf_modifiers_ext
-        {
-            let mut total: std::os::raw::c_int = 0;
-            // SAFETY: Valid initialized `EglDisplay`; querying count with `max_modifiers = 0`.
-            let ok_cnt = unsafe {
-                q_mods(
-                    ctx.dpy,
-                    fourcc as std::os::raw::c_int,
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut total,
-                )
-            };
-            if ok_cnt == egl_sys::EGL_TRUE && total > 0 {
-                let cap = (total as usize).min(64);
-                let mut raw_mods = vec![0u64; cap];
-                let mut ext_only = vec![0 as std::os::raw::c_uint; cap];
-                let mut actual: std::os::raw::c_int = 0;
-                // SAFETY: Buffers sized to `cap`; both `external_only=0` and `external_only=1`
-                // modifiers are sampled via `GL_TEXTURE_EXTERNAL_OES`.
-                let ok_list = unsafe {
-                    q_mods(
-                        ctx.dpy,
-                        fourcc as std::os::raw::c_int,
-                        cap as std::os::raw::c_int,
-                        raw_mods.as_mut_ptr(),
-                        ext_only.as_mut_ptr(),
-                        &mut actual,
-                    )
-                };
-                if ok_list == egl_sys::EGL_TRUE && actual > 0 {
-                    for &m in &raw_mods[..(actual as usize).min(cap)] {
-                        let mi = m as i64;
-                        if !out.contains(&mi) {
-                            out.push(mi);
+    if !EGL_DETILE_POISONED.load(Ordering::Acquire) {
+        let cell = EGL_WORKER.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            if guard.is_none() {
+                *guard = spawn_egl_worker();
+            }
+            if let Some(worker) = guard.as_ref() {
+                let (rtx, rrx) = mpsc::sync_channel(1);
+                let sent = worker.tx.send(EglWorkerCmd::QueryModifiers {
+                    card_hint: card_hint.map(str::to_owned),
+                    fourcc,
+                    reply: rtx,
+                });
+                if sent.is_ok() {
+                    match rrx.recv_timeout(Duration::from_millis(1500)) {
+                        Ok(mods) => {
+                            out = mods;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            tracing::error!(
+                                fourcc,
+                                "EGL modifier query timed out; poisoning EGL detile to force SHM"
+                            );
+                            EGL_DETILE_POISONED.store(true, Ordering::Release);
+                            *guard = None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            *guard = None;
                         }
                     }
                 }
@@ -1504,29 +1814,66 @@ pub fn detile_dmabuf_to_rgba(
     };
     let (out_w, out_h) = compute_scaled_output_dims(src_w, src_h, max_short_edge);
 
-    // Fast path for explicitly linear buffers when no scaling is needed (e.g. cursor planes).
-    if keep_alpha
-        && (out_w, out_h) == (src_w, src_h)
-        && (!desc.has_modifiers
-            || desc.modifiers[0] == DRM_FORMAT_MOD_LINEAR
-            || desc.modifiers[0] == DRM_FORMAT_MOD_INVALID)
-        && mmap_linear_dmabuf_to_rgba(desc, true, out_rgba)
+    // Fast zero-EGL path for explicit LINEAR (`modifier == 0`) or implicit cursor buffers when unscaled.
+    let explicit_linear = desc.has_modifiers && desc.modifiers[0] == DRM_FORMAT_MOD_LINEAR;
+    let implicit_linear =
+        keep_alpha && (!desc.has_modifiers || desc.modifiers[0] == DRM_FORMAT_MOD_INVALID);
+    if (out_w, out_h) == (src_w, src_h)
+        && (explicit_linear || implicit_linear)
+        && mmap_linear_dmabuf_to_rgba(desc, keep_alpha, out_rgba)
     {
         return Some((src_w, src_h));
     }
 
-    let pool = EGL_CONTEXT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = card_hint.unwrap_or("default").to_owned();
-    if let Ok(mut g) = pool.lock() {
-        if !g.contains_key(&key)
-            && let Some(ctx) = EglContextState::open_for_card(card_hint)
-        {
-            g.insert(key.clone(), ctx);
-        }
-        if let Some(ctx) = g.get_mut(&key)
-            && ctx.detile_into_rgba(desc, out_w, out_h, keep_alpha, out_rgba)
-        {
-            return Some((out_w, out_h));
+    if !EGL_DETILE_POISONED.load(Ordering::Acquire)
+        && let Some(owned) = dup_dmabuf_desc(desc)
+    {
+        let cell = EGL_WORKER.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            if guard.is_none() {
+                *guard = spawn_egl_worker();
+            }
+            if let Some(worker) = guard.as_ref() {
+                let (rtx, rrx) = mpsc::sync_channel(1);
+                let staging = std::mem::take(out_rgba);
+                let timeout = if EGL_DETILE_WARM.load(Ordering::Acquire) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                let sent = worker.tx.send(EglWorkerCmd::Detile {
+                    card_hint: card_hint.map(str::to_owned),
+                    owned,
+                    out_w,
+                    out_h,
+                    keep_alpha,
+                    buf: staging,
+                    reply: rtx,
+                });
+                if sent.is_ok() {
+                    match rrx.recv_timeout(timeout) {
+                        Ok(Some(ret_buf)) => {
+                            EGL_DETILE_WARM.store(true, Ordering::Release);
+                            *out_rgba = ret_buf;
+                            return Some((out_w, out_h));
+                        }
+                        Ok(None) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            tracing::error!(
+                                width = desc.width,
+                                height = desc.height,
+                                modifier = desc.modifiers[0],
+                                "EGL DMA-BUF detile timed out; poisoning EGL detile to trigger SHM fallback"
+                            );
+                            EGL_DETILE_POISONED.store(true, Ordering::Release);
+                            *guard = None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            *guard = None;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1604,5 +1951,38 @@ mod tests {
         assert_eq!(&frame[off_32..off_32 + 4], &[255, 0, 0, 255]);
         // Pixel (0, 0) untouched
         assert_eq!(&frame[0..4], &[100, 100, 100, 100]);
+    }
+
+    #[test]
+    fn preferred_drm_card_prefers_connected_non_nvidia_and_handles_single_gpu_nvidia() {
+        // Hybrid Optimus (Intel iGPU connected + NVIDIA dGPU): picks Intel `card0`.
+        assert_eq!(
+            select_preferred_drm_card_from_entries(&[
+                ("card0".into(), true, Some("i915".into())),
+                ("card1".into(), false, Some("nvidia-drm".into())),
+            ]),
+            Some("card0".into())
+        );
+        // Connected NVIDIA first in list + connected AMD second: still picks AMD `card1`.
+        assert_eq!(
+            select_preferred_drm_card_from_entries(&[
+                ("card0".into(), true, Some("nvidia-drm".into())),
+                ("card1".into(), true, Some("amdgpu".into())),
+            ]),
+            Some("card1".into())
+        );
+        // Single-GPU NVIDIA desktop: picks connected NVIDIA `card0`.
+        assert_eq!(
+            select_preferred_drm_card_from_entries(&[("card0".into(), true, Some("nvidia-drm".into()))]),
+            Some("card0".into())
+        );
+        // Intel disconnected + external monitor plugged only into NVIDIA dGPU: picks NVIDIA `card1`.
+        assert_eq!(
+            select_preferred_drm_card_from_entries(&[
+                ("card0".into(), false, Some("i915".into())),
+                ("card1".into(), true, Some("nvidia".into())),
+            ]),
+            Some("card1".into())
+        );
     }
 }

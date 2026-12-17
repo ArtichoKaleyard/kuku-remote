@@ -6800,15 +6800,25 @@ int kuku_macos_remove_virtual_display(uint32_t displayId) {
         }
 
         __block int removedCount = 0;
+        uint32_t removedIdsBuf[16] = {0};
+        uint32_t *removedIds = removedIdsBuf;
+        __block uint32_t removedIdsCount = 0;
         dispatch_sync(kuku_virtual_display_queue(), ^{
             @autoreleasepool {
                 os_unfair_lock_lock(&gVirtualDisplayLock);
                 if (gVirtualDisplays) {
                     if (displayId == 0) {
                         removedCount = (int)gVirtualDisplays.count;
+                        for (NSNumber *key in gVirtualDisplays) {
+                            if (removedIdsCount < 16) {
+                                removedIds[removedIdsCount++] = key.unsignedIntValue;
+                            }
+                        }
                         [gVirtualDisplays removeAllObjects];
                         [gVirtualDisplayMaxBounds removeAllObjects];
                     } else if (gVirtualDisplays[@(displayId)] != nil) {
+                        removedIds[0] = displayId;
+                        removedIdsCount = 1;
                         [gVirtualDisplays removeObjectForKey:@(displayId)];
                         [gVirtualDisplayMaxBounds removeObjectForKey:@(displayId)];
                         removedCount = 1;
@@ -6818,6 +6828,30 @@ int kuku_macos_remove_virtual_display(uint32_t displayId) {
             }
         });
         if (removedCount > 0) {
+            // Wait up to 600ms for WindowServer to remove torn-down CGDirectDisplayIDs from
+            // CGGetActiveDisplayList so immediate list_monitors() calls never emit a ghost
+            // is_virtual=false monitor.
+            for (int i = 0; i < 24 && removedIdsCount > 0; i++) {
+                uint32_t activeIds[16] = {0};
+                uint32_t count = 0;
+                BOOL anyRemaining = NO;
+                if (CGGetActiveDisplayList(16, activeIds, &count) == kCGErrorSuccess) {
+                    for (uint32_t r = 0; r < removedIdsCount && !anyRemaining; r++) {
+                        uint32_t targetDid = removedIds[r];
+                        for (uint32_t j = 0; j < count; j++) {
+                            if (activeIds[j] == targetDid) {
+                                anyRemaining = YES;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!anyRemaining) {
+                    break;
+                }
+                struct timespec ts = { 0, 25 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
             kuku_macos_capture_notify_display_resized(0);
         }
         return removedCount > 0 ? 0 : -1;

@@ -52,6 +52,7 @@ import {
   type MacWinKeymapMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
   clampStagePanOffset,
@@ -271,6 +272,8 @@ interface RemoteStageViewProps {
   smartMacWinMap?: boolean;
   macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap?: () => void;
+  winToMacModifierMap?: WinToMacModifierMap;
+  onToggleWinToMacModifierMap?: () => void;
   captureSystemShortcuts?: boolean;
   onToggleCaptureSystemShortcuts?: () => void;
   trackpadGesturePassthrough?: boolean;
@@ -920,6 +923,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     smartMacWinMap = false,
     macWinKeymapMode,
     onToggleSmartMacWinMap,
+    winToMacModifierMap,
+    onToggleWinToMacModifierMap,
     captureSystemShortcuts = true,
     onToggleCaptureSystemShortcuts,
     trackpadGesturePassthrough = true,
@@ -3484,6 +3489,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const mobileMatchedScreenLabel = `${mobileMatchedPhysDims.physLong}×${mobileMatchedPhysDims.physShort}`;
 
   const autoVddAttemptedEpochRef = useRef<string>("");
+  const prevAutoVddOnRef = useRef<boolean>(Boolean(stagePrefs.mobileAutoVddOnAspectMismatch));
   const autoVddSessionRef = useRef<{
     hostId: string;
     vddId: string;
@@ -3493,33 +3499,62 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   useEffect(() => {
     const autoVddOn = Boolean(stagePrefs.mobileAutoVddOnAspectMismatch);
     if (!autoVddOn) {
+      const wasAutoVddOn = prevAutoVddOnRef.current;
+      prevAutoVddOnRef.current = false;
       autoVddAttemptedEpochRef.current = "";
       const session = autoVddSessionRef.current;
+      autoVddSessionRef.current = null;
       if (
-        session &&
+        (session != null || wasAutoVddOn) &&
         activeHost?.connected &&
-        activeHost.host_id === session.hostId &&
-        activeTarget?.id === session.vddId
+        (!session || activeHost.host_id === session.hostId)
       ) {
-        autoVddSessionRef.current = null;
         const hostSnap = activeHost;
-        void remoteApi
-          .removeRemoteVirtualDisplay(session.hostId, session.vddId)
-          .then(async (updatedTargets) => {
-            onUntrackVirtualDisplay?.(session.hostId, session.vddId);
-            await onRefreshHosts?.();
-            const orig =
-              updatedTargets.find((tg) => tg.id === session.origTargetId) ?? updatedTargets[0];
-            if (orig) {
-              onSelectTarget({ ...hostSnap, targets: updatedTargets }, orig);
+        const vddIds = new Set<string>();
+        for (const tg of hostSnap.targets) {
+          if (tg.capabilities.desktop?.is_virtual) {
+            vddIds.add(tg.id);
+          }
+        }
+        if (session?.vddId) {
+          vddIds.add(session.vddId);
+        }
+        if (vddIds.size > 0) {
+          const origId = session?.origTargetId ?? "";
+          void (async () => {
+            let removedAny = false;
+            let latestTargets = hostSnap.targets;
+            for (const vddId of vddIds) {
+              try {
+                latestTargets = await remoteApi.removeRemoteVirtualDisplay(hostSnap.host_id, vddId);
+                removedAny = true;
+                onUntrackVirtualDisplay?.(hostSnap.host_id, vddId);
+              } catch (err) {
+                if (String(err).includes("VIRTUAL_DISPLAY_NOT_FOUND")) {
+                  onUntrackVirtualDisplay?.(hostSnap.host_id, vddId);
+                } else {
+                  onShowToastRef.current?.(localizeRemoteError(err, tRef.current));
+                }
+              }
             }
-            onShowToastRef.current?.(tRef.current("stage.virtualDisplayRemovedToast"));
-          })
-          .catch((err) => onShowToastRef.current?.(localizeRemoteError(err, tRef.current)));
+            await onRefreshHosts?.();
+            const fallbackTarget =
+              latestTargets.find((tg) => tg.id === origId && !tg.capabilities.desktop?.is_virtual) ??
+              latestTargets.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+              latestTargets[0];
+            if (fallbackTarget) {
+              onSelectTarget({ ...hostSnap, targets: latestTargets }, fallbackTarget);
+            }
+            if (removedAny) {
+              onShowToastRef.current?.(tRef.current("stage.virtualDisplayRemovedToast"));
+            }
+          })();
+        }
       }
       return;
     }
 
+    prevAutoVddOnRef.current = true;
     if (
       !isMobile ||
       !isDesktopTarget ||
@@ -3566,6 +3601,18 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     }
     autoVddAttemptedEpochRef.current = epochKey;
 
+    const existingVirt = activeHost.targets.find((tg) => tg.capabilities.desktop?.is_virtual);
+    if (existingVirt) {
+      autoVddSessionRef.current = {
+        hostId: activeHost.host_id,
+        vddId: existingVirt.id,
+        origTargetId: activeTarget.id,
+      };
+      onTrackVirtualDisplay?.(activeHost.host_id, existingVirt.id);
+      onSelectTarget(activeHost, existingVirt);
+      return;
+    }
+
     const scaleDown = Math.min(1, 3840 / rawW, 2160 / rawH);
     let targetW = Math.round(rawW * scaleDown) & ~1;
     let targetH = Math.round(rawH * scaleDown) & ~1;
@@ -3601,11 +3648,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         savedVirtScale
       )
       .then(async (updatedTargets) => {
-        if (autoVddAttemptedEpochRef.current !== epochKey) return;
         const newest =
           updatedTargets.find((tg) => !beforeIds.has(tg.id) && tg.capabilities.desktop?.is_virtual) ??
           [...updatedTargets].reverse().find((tg) => tg.capabilities.desktop?.is_virtual) ??
           updatedTargets[updatedTargets.length - 1];
+        if (autoVddAttemptedEpochRef.current !== epochKey) {
+          if (newest && newest.capabilities.desktop?.is_virtual) {
+            void remoteApi.removeRemoteVirtualDisplay(hostId, newest.id).catch(() => {});
+          }
+          return;
+        }
         if (newest) {
           autoVddSessionRef.current = { hostId, vddId: newest.id, origTargetId };
           onTrackVirtualDisplay?.(hostId, newest.id);
@@ -4274,6 +4326,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           smartMacWinMap={smartMacWinMap}
           macWinKeymapMode={macWinKeymapMode}
           onToggleSmartMacWinMap={onToggleSmartMacWinMap}
+          winToMacModifierMap={winToMacModifierMap}
+          onToggleWinToMacModifierMap={onToggleWinToMacModifierMap}
           captureSystemShortcuts={captureSystemShortcuts}
           onToggleCaptureSystemShortcuts={onToggleCaptureSystemShortcuts}
           trackpadGesturePassthrough={trackpadGesturePassthrough}
@@ -5943,17 +5997,28 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         )}
 
                         {!isStopped && (streamStale || showZeroFrameDiagHint) && !isHandoffHolding && (
-                          <Button variant="default" size="sm"
-                            type="button"
-                            className="kr-kuku-floating-ctl self-center"
-                            onClick={() => {
-                              setZeroFrameSlowHint(false);
-                              setStreamStale(false);
-                              onReconnect();
-                            }}
-                          >
-                            {t("stage.reconnectBtn")}
-                          </Button>
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {!isDesktopTarget && (
+                              <Button variant="outline" size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onSendNav("wake")}
+                              >
+                                {t("stage.wakeScreenBtn")}
+                              </Button>
+                            )}
+                            <Button variant="default" size="sm"
+                              type="button"
+                              className="kr-kuku-floating-ctl"
+                              onClick={() => {
+                                setZeroFrameSlowHint(false);
+                                setStreamStale(false);
+                                onReconnect();
+                              }}
+                            >
+                              {t("stage.reconnectBtn")}
+                            </Button>
+                          </div>
                         )}
                       </Card>
                     </div>
@@ -7135,7 +7200,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     className="kr-android-rail-btn"
                     disabled={!isTargetRunning || viewOnlyMode}
                     title={t("stage.railLock")}
-                    onClick={() => onSendNav("lock")}
+                    onClick={() => {
+                      onSendNav("lock");
+                      if (activeTarget.capabilities.node_kind === "android_device") {
+                        onShowToast?.(t("stage.androidLockCaptureNoticeToast"));
+                      }
+                    }}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
                       <rect x="4" y="11" width="16" height="10" rx="2" />
@@ -7471,6 +7541,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     smartMacWinMap={smartMacWinMap}
                     macWinKeymapMode={macWinKeymapMode}
                     onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
+                    winToMacModifierMap={winToMacModifierMap}
+                    onToggleWinToMacModifierMap={onToggleWinToMacModifierMap}
                     gamepadConnected={gamepadConnected}
                     viewOnlyMode={viewOnlyMode}
                     onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}

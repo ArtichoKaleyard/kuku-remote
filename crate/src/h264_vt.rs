@@ -3850,12 +3850,11 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
                 }
 
-                // QualityVsSpeed=35 on GPU MFTs (AMF/NVENC/QSV) enables full CABAC/8x8 RDO & deblocking
-                // in <2ms so ClearType text over complex desktop wallpapers stays razor-sharp;
-                // QualityVsSpeed=28 on CPU Original mode and 24 on high-clarity (`raw_qmin <= 14`)
-                // preserve crisp text, while `0` on low-bitrate CPU fallback cuts software CPU load >55%.
+                // QualityVsSpeed=15 on GPU MFTs (AMF/NVENC/QSV) keeps High-profile CABAC sharp
+                // text while avoiding the slower offline TU heuristics (`35`) that push Intel Iris
+                // Xe and Kepler NVENC past the 16.67ms 60Hz VBlank budget.
                 let qvs = if is_hw_mft {
-                    35
+                    15
                 } else if is_original_sw {
                     28
                 } else if is_high_clarity_sw {
@@ -3869,7 +3868,7 @@ mod win_mf {
                     4u32
                 } else {
                     std::thread::available_parallelism()
-                        .map(|n| (n.get() / 2).clamp(2, 4) as u32)
+                        .map(|n| (n.get() / 2).clamp(2, 8) as u32)
                         .unwrap_or(2)
                 };
                 let v_threads = make_variant_u32(cpu_threads);
@@ -4776,7 +4775,7 @@ mod win_mf {
                     pending_sw_original_reinit: false,
                     configured_fps: accepted_fps,
                     pending_high_fps_reinit: false,
-                    reinit_attempted_high_fps: !is_sw_cpu_mft && accepted_fps <= 60,
+                    reinit_attempted_high_fps: !is_sw_cpu_mft && fps > 60 && accepted_fps <= 60,
                     is_shut_down: false,
                     provides_output_samples,
                     input_ring,
@@ -5673,16 +5672,24 @@ mod win_mf {
             if !has_pending_or_staging {
                 return None;
             }
+            if self.pending_outputs.len() >= 2 && self.staging_incomplete_au.is_none() {
+                return None;
+            }
+            let has_keyframe = self.pending_outputs.iter().any(|(_, is_kf)| *is_kf)
+                || self
+                    .staging_incomplete_au
+                    .as_ref()
+                    .is_some_and(|(_, is_kf, _)| *is_kf);
             if self.saw_multi_slice_au {
-                return Some(4_500);
+                return Some(if self.staging_incomplete_au.is_some() || has_keyframe {
+                    4_500
+                } else {
+                    1_500
+                });
             }
             let is_hi_res_kf = u64::from(self.width).saturating_mul(u64::from(self.height))
                 > 1920 * 1200
-                && (self.pending_outputs.iter().any(|(_, is_kf)| *is_kf)
-                    || self
-                        .staging_incomplete_au
-                        .as_ref()
-                        .is_some_and(|(_, is_kf, _)| *is_kf));
+                && has_keyframe;
             is_hi_res_kf.then_some(2_500)
         }
 
@@ -5714,6 +5721,9 @@ mod win_mf {
                     have_output_count = have_output_count.saturating_add(1);
                     unsafe {
                         self.drain_async_outputs_once(&mut have_output_count)?;
+                    }
+                    if self.pending_outputs.len() >= 2 && self.staging_incomplete_au.is_none() {
+                        break;
                     }
                 }
             }
@@ -6015,10 +6025,13 @@ mod win_mf {
                             self.drain_async_outputs_once(&mut have_output_count)?;
                         }
                     }
-                    // 2. Zero-spin kernel event wait (`<= 3ms`) when awaiting `METransformNeedInput`.
+                    // 2. Zero-spin kernel event wait (`<= 12ms`) when awaiting `METransformNeedInput`.
+                    // 1-credit low-latency HW MFTs (Intel QSV / Kepler NVENC) typically finish the
+                    // prior frame in 4-10ms and emit `HaveOutput` + `NeedInput`; waiting 12ms instead
+                    // of 3ms avoids dropping every second 60Hz VBlank (60 -> 30 FPS halving).
                     if self.need_input_credits == 0 {
                         let deadline_in =
-                            std::time::Instant::now() + std::time::Duration::from_millis(3);
+                            std::time::Instant::now() + std::time::Duration::from_millis(12);
                         while self.need_input_credits == 0 {
                             let now_w = std::time::Instant::now();
                             if now_w >= deadline_in {

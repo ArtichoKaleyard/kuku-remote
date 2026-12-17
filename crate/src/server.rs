@@ -3821,10 +3821,12 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
         } else {
             60
         }
-    } else if ewma_sw_encode_ms > 18.3 {
-        (550.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
+    } else if ewma_sw_encode_ms <= 16.0 {
+        60
+    } else if ewma_sw_encode_ms <= 30.0 {
+        (900.0 / ewma_sw_encode_ms).round().clamp(24.0, 55.0) as u32
     } else {
-        30
+        (850.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
     };
     let sw_bps_cap = if sw_max_h <= 720 {
         if is_auto_bps { 3_500_000 } else { 5_000_000 }
@@ -3845,10 +3847,9 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
 }
 
 /// Link-aware `(sw_fps_cap, sw_bps_cap)` wrapper used by `SharedStreamHub::spawn_shared_encode_worker`.
-/// Keeps uncongested high-bandwidth LAN/PrivateCloud `Auto` sessions (`raw_target_bps >= 18 Mbps`)
-/// unlocked up to `60 FPS / 20 Mbps` on healthy CPUs (`ewma_sw_encode_ms <= 16 ms`) and maintains
-/// `>= 24-55 FPS` through moderate load (`<= 30 ms`), instead of trapping `Auto` at `<= 30 FPS`
-/// or `10-20 FPS` when a laptop falls back to CPU MFT.
+/// Keeps uncongested `Auto` sessions (`raw_target_bps >= 8 Mbps`) unlocked up to `60 FPS / 20 Mbps`
+/// on healthy CPUs (`ewma_sw_encode_ms <= 16 ms`) and maintains `>= 24-55 FPS` through moderate
+/// load (`<= 30 ms`), instead of trapping `Auto` at `<= 30 FPS` or `<20 FPS`.
 #[inline]
 pub(crate) fn compute_sw_enc_caps_for_link(
     has_explicit_override: bool,
@@ -3859,7 +3860,7 @@ pub(crate) fn compute_sw_enc_caps_for_link(
     data_saver: bool,
     raw_target_bps: u32,
 ) -> (u32, u32) {
-    if !data_saver && !preserve_native_2k && is_auto_bps && raw_target_bps >= 18_000_000 {
+    if !data_saver && !preserve_native_2k && is_auto_bps && raw_target_bps >= 8_000_000 {
         let sw_fps_cap = if ewma_sw_encode_ms <= 16.0 {
             60
         } else if ewma_sw_encode_ms <= 30.0 {
@@ -6176,7 +6177,7 @@ async fn serve_krp_ws_stream(
         fn trigger_autonomous_udp_demotion(
             now: Instant,
             first_udp_sent_at: &mut Option<Instant>,
-            rolling_udp_unacked: &mut Option<(Instant, u64)>,
+            rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
             writer_any_udp_acked: &std::sync::atomic::AtomicBool,
             writer_first_udp_seq: &std::sync::atomic::AtomicU32,
             writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
@@ -6184,10 +6185,17 @@ async fn serve_krp_ws_stream(
             writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
             reason: &str,
         ) {
-            let elapsed_ms = first_udp_sent_at
-                .map(|t0| t0.elapsed().as_millis())
-                .or_else(|| rolling_udp_unacked.map(|(t0, _)| t0.elapsed().as_millis()))
-                .unwrap_or(0);
+            let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+                rolling_udp_unacked
+                    .map(|(t0, _, _)| t0.elapsed().as_millis())
+                    .or_else(|| first_udp_sent_at.map(|t0| t0.elapsed().as_millis()))
+                    .unwrap_or(0)
+            } else {
+                first_udp_sent_at
+                    .map(|t0| t0.elapsed().as_millis())
+                    .or_else(|| rolling_udp_unacked.map(|(t0, _, _)| t0.elapsed().as_millis()))
+                    .unwrap_or(0)
+            };
             *first_udp_sent_at = None;
             *rolling_udp_unacked = None;
             writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6213,7 +6221,7 @@ async fn serve_krp_ws_stream(
         let mut media_pool_tx_opt = Some(media_pool_tx);
         let mut udp_video_demotion = HostUdpDemotion::Active;
         let mut first_udp_sent_at: Option<Instant> = None;
-        let mut rolling_udp_unacked: Option<(Instant, u64)> = None;
+        let mut rolling_udp_unacked: Option<(Instant, u64, u32)> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
         let mut video_ready_at = tokio::time::Instant::now();
         let mut last_tcp_write_at = Instant::now();
@@ -6231,7 +6239,10 @@ async fn serve_krp_ws_stream(
             }
             let now_wall = Instant::now();
             let cur_ack_ms = writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
-            if let Some((_, armed_ack_ms)) = rolling_udp_unacked
+            if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+                first_udp_sent_at = None;
+            }
+            if let Some((_, armed_ack_ms, _)) = rolling_udp_unacked
                 && cur_ack_ms > armed_ack_ms
             {
                 rolling_udp_unacked = None;
@@ -6243,12 +6254,14 @@ async fn serve_krp_ws_stream(
                     && writer_first_udp_seq.load(std::sync::atomic::Ordering::Relaxed) > 0
                 {
                     first_udp_sent_at
-                        .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(1100)))
+                        .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(2000)))
                 } else if is_tcp_control
                     && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    rolling_udp_unacked.map(|(t0, _)| {
-                        tokio::time::Instant::from_std(t0 + Duration::from_millis(2500))
+                    rolling_udp_unacked.and_then(|(t0, _, frames)| {
+                        (frames >= 3).then(|| {
+                            tokio::time::Instant::from_std(t0 + Duration::from_millis(2500))
+                        })
                     })
                 } else {
                     None
@@ -6494,7 +6507,7 @@ async fn serve_krp_ws_stream(
                         writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
                     if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                         && first_udp_sent_at
-                            .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
+                            .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(2000))
                     {
                         trigger_autonomous_udp_demotion(
                             t_send,
@@ -6509,8 +6522,9 @@ async fn serve_krp_ws_stream(
                         );
                     } else if is_tcp_control
                         && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
-                            cur_ack_ms_in == armed_ack_ms
+                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
+                            frames >= 3
+                                && cur_ack_ms_in == armed_ack_ms
                                 && t0.elapsed() >= Duration::from_millis(2500)
                         })
                     {
@@ -6538,17 +6552,23 @@ async fn serve_krp_ws_stream(
                         }
                         _ => false,
                     };
+                    let is_primary_slot = v.payload.len() >= kuku_proto::VIDEO_HEADER_LEN
+                        && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0;
                     if sent_over_udp
+                        && is_primary_slot
                         && is_tcp_control
                         && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                        && rolling_udp_unacked.is_none()
                     {
-                        rolling_udp_unacked = Some((t_send, cur_ack_ms_in));
+                        match rolling_udp_unacked {
+                            Some((_, _, ref mut frames)) => {
+                                *frames = frames.saturating_add(1);
+                            }
+                            None => {
+                                rolling_udp_unacked = Some((t_send, cur_ack_ms_in, 1));
+                            }
+                        }
                     }
-                    if sent_over_udp
-                        && v.payload.len() >= kuku_proto::VIDEO_HEADER_LEN
-                        && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0
-                    {
+                    if sent_over_udp && is_primary_slot {
                         let inner_hdr_seq = u32::from_le_bytes([
                             v.payload[16],
                             v.payload[17],
@@ -6688,8 +6708,9 @@ async fn serve_krp_ws_stream(
                     } else if is_tcp_control
                         && udp_video_demotion.is_udp_allowed(now)
                         && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active())
-                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
-                            cur_ack_ms_dl == armed_ack_ms
+                        && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
+                            frames >= 3
+                                && cur_ack_ms_dl == armed_ack_ms
                                 && t0.elapsed() >= Duration::from_millis(2500)
                         })
                     {
@@ -6717,7 +6738,7 @@ async fn serve_krp_ws_stream(
                             writer_last_udp_ack_ms.load(std::sync::atomic::Ordering::Relaxed);
                         if !writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                             && first_udp_sent_at
-                                .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(1100))
+                                .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(2000))
                         {
                             trigger_autonomous_udp_demotion(
                                 t_send,
@@ -6732,8 +6753,9 @@ async fn serve_krp_ws_stream(
                             );
                         } else if is_tcp_control
                             && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                            && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms)| {
-                                cur_ack_ms_p == armed_ack_ms
+                            && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
+                                frames >= 3
+                                    && cur_ack_ms_p == armed_ack_ms
                                     && t0.elapsed() >= Duration::from_millis(2500)
                             })
                         {
@@ -6761,19 +6783,25 @@ async fn serve_krp_ws_stream(
                             }
                             _ => false,
                         };
-                        if sent_over_udp
-                            && is_tcp_control
-                            && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                            && rolling_udp_unacked.is_none()
-                        {
-                            rolling_udp_unacked = Some((t_send, cur_ack_ms_p));
-                        }
                         let mut sent_over_media_lane = false;
                         let shared_payload = Arc::new(v.payload);
+                        let is_primary_slot = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
+                            && u16::from_le_bytes([shared_payload[4], shared_payload[5]]) == 0;
                         if sent_over_udp
-                            && shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
-                            && u16::from_le_bytes([shared_payload[4], shared_payload[5]]) == 0
+                            && is_primary_slot
+                            && is_tcp_control
+                            && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                         {
+                            match rolling_udp_unacked {
+                                Some((_, _, ref mut frames)) => {
+                                    *frames = frames.saturating_add(1);
+                                }
+                                None => {
+                                    rolling_udp_unacked = Some((t_send, cur_ack_ms_p, 1));
+                                }
+                            }
+                        }
+                        if sent_over_udp && is_primary_slot {
                             let inner_hdr_seq = u32::from_le_bytes([
                                 shared_payload[16],
                                 shared_payload[17],
@@ -15906,7 +15934,8 @@ impl VideoQosController {
         let frame_interval_ms = 1000.0 / f64::from(self.current_fps.clamp(1, 144));
         let frame_bits = (encoded_bytes as f64) * 8.0;
         let is_app_limited = is_first_frame
-            || (self.in_flight.len() <= 1 && (send_gap_ms as f64) > frame_interval_ms * 1.5);
+            || (self.in_flight.len() <= 1 && (send_gap_ms as f64) > frame_interval_ms * 1.5)
+            || (self.in_flight.len() <= 1 && encoded_bytes < 4_096);
         self.in_flight_bbr.insert(
             seq,
             (
@@ -16583,10 +16612,7 @@ impl VideoQosController {
                         && !empty_pipe_recovery
                         && self.has_saturated_btl_bw
                         && self.btl_bw_bps > 0.0
-                        && (queue_delay_ms >= 6.0
-                            || self.last_congestion_cut_at.is_some_and(|t| {
-                                now.saturating_duration_since(t) < Duration::from_secs(5)
-                            }))
+                        && queue_delay_ms >= 6.0
                         && self.last_probe_at.is_some_and(|t| {
                             now.saturating_duration_since(t) >= Duration::from_millis(250)
                         })
@@ -23761,10 +23787,13 @@ mod tests {
 
     #[test]
     fn video_qos_sw_enc_caps_unlock_manual_fps_and_bitrate_headroom_until_cpu_overloads() {
-        // 1. Default Auto mode stays conservatively capped at <=30 FPS and <=6 Mbps (4.8 Mbps >22ms, 3.5 Mbps <=720p)
-        assert_eq!(compute_sw_enc_caps(false, true, 1080, 10.0), (30, 6_000_000));
-        assert_eq!(compute_sw_enc_caps(false, true, 1080, 25.0), (22, 4_800_000));
-        assert_eq!(compute_sw_enc_caps(false, true, 720, 10.0), (30, 3_500_000));
+        // 1. Default Auto mode (`!data_saver`) unlocks 60 FPS when CPU encode time <=16ms, scales
+        //    smoothly down to >=24 FPS through 30ms, and steps down on genuine overload (>30ms),
+        //    while retaining Auto bitrate headroom (4.8 Mbps >22ms, 3.5 Mbps <=720p).
+        assert_eq!(compute_sw_enc_caps(false, true, 1080, 10.0), (60, 6_000_000));
+        assert_eq!(compute_sw_enc_caps(false, true, 1080, 25.0), (36, 4_800_000));
+        assert_eq!(compute_sw_enc_caps(false, true, 1080, 40.0), (21, 4_800_000));
+        assert_eq!(compute_sw_enc_caps(false, true, 720, 10.0), (60, 3_500_000));
 
         // 2. Explicit manual preset/bitrate (`!is_auto_bitrate`) unlocks 60 FPS and 20 Mbps when not overloaded (<=30ms)
         assert_eq!(compute_sw_enc_caps(true, false, 1080, 0.0), (60, 20_000_000));
@@ -25963,7 +25992,7 @@ mod tests {
 
     #[test]
     fn lan_auto_sw_fallback_unlocks_high_fps_realtime_qp_and_no_double_yield() {
-        // 1. High-bandwidth LAN `Auto` (`raw_target_bps >= 18 Mbps`, `!preserve_native_2k`)
+        // 1. Uncongested `Auto` (`raw_target_bps >= 8 Mbps`, `!preserve_native_2k`)
         //    unlocks 60 FPS / 20 Mbps on healthy CPUs and keeps >= 24 FPS up to 30ms encode times.
         assert_eq!(
             compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, false, 50_000_000),
@@ -25974,17 +26003,30 @@ mod tests {
             (36, 12_000_000)
         );
         assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, false, 10_000_000),
+            (60, 20_000_000)
+        );
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 25.0, false, false, 10_000_000),
+            (36, 12_000_000)
+        );
+        assert_eq!(
             compute_sw_enc_caps_for_link(false, true, 720, 14.0, false, false, 50_000_000),
             (60, 8_000_000)
         );
-        // Data Saver and WAN low-bandwidth `Auto` retain conservative caps.
+        // Data Saver stays capped at 30 FPS / 3.5 Mbps; low-bandwidth WAN `Auto` keeps conservative
+        // bitrate while unlocking >30 FPS on responsive CPUs.
         assert_eq!(
             compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, true, 50_000_000),
             (30, 3_500_000)
         );
         assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, false, 6_000_000),
+            (60, 6_000_000)
+        );
+        assert_eq!(
             compute_sw_enc_caps_for_link(false, true, 1080, 25.0, false, false, 6_000_000),
-            (22, 4_800_000)
+            (36, 4_800_000)
         );
 
         // 2. Software encoder in `Auto` mode (`enc_is_sw && is_auto_bps`) must keep `eff_qmin >= 15`
@@ -26025,6 +26067,44 @@ mod tests {
         assert_eq!(
             compute_sw_next_tick(base_next, overrun_now, frame_budget, Duration::from_millis(25)),
             overrun_now + Duration::from_millis(2)
+        );
+    }
+
+    #[test]
+    fn wan_btl_bw_ignores_tiny_static_frames_and_does_not_pulldown_on_zero_queue() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::WanP2pDirect);
+        qos.set_h264_mode(true);
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, None);
+
+        let t0 = Instant::now();
+        // Tiny static/idle frame (<4 KB, in_flight<=1) must be marked `is_app_limited = true`.
+        qos.record_sent_with_backpressure(10, 2_400, Duration::ZERO, t0);
+        let (_, _, _, app_limited_small, _) =
+            qos.in_flight_bbr.get(&10).copied().expect("in_flight_bbr entry for tiny frame");
+        assert!(app_limited_small, "tiny static frame (<4 KB) must be classified app_limited");
+
+        // Zero-queue clean ACKs after a prior congestion cut must NOT pull `target_bps` down
+        // toward a low poisoned `btl_bw_bps` (`0.96 * btl_bw_bps` only applies when `queue_delay >= 6ms`).
+        qos.has_saturated_btl_bw = true;
+        qos.btl_bw_bps = 1_500_000.0;
+        qos.target_bps = 6_000_000.0;
+        qos.last_congestion_cut_at = Some(t0);
+        qos.last_probe_at = Some(t0);
+        qos.record_sent_with_backpressure(11, 20_000, Duration::ZERO, t0 + Duration::from_millis(300));
+        qos.on_ack(
+            VideoFrameAck {
+                acked_seq: 11,
+                render_delay_ms: 4,
+                jitter_ms: 1,
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(312),
+        );
+        assert!(
+            qos.target_bps >= 6_000_000.0,
+            "clean zero-queue ACK must not pull target_bps down toward poisoned btl_bw (got {})",
+            qos.target_bps
         );
     }
 }

@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
@@ -84,6 +86,9 @@ class KukuMediaProjectionService : Service() {
     private var audioRecord: AudioRecord? = null
     private var audioCaptureThread: Thread? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
+    private val userRequestedStop = AtomicBoolean(false)
+    private val seqAtScreenOn = AtomicLong(0L)
 
     @Volatile
     private var currentWidth: Int = 720
@@ -104,8 +109,25 @@ class KukuMediaProjectionService : Service() {
     @Volatile
     private var captureStartedAtMs: Long = 0L
 
+    private val postWakeRecoverRunnable = Runnable {
+        if (!capturing.get() || !runningEncoder.get()) return@Runnable
+        if (!isDisplayInteractiveAndOn()) return@Runnable
+        if (h264Sequence.get() == seqAtScreenOn.get()) {
+            Log.i(TAG, "Post-wake MediaCodec recovery: rebuilding encoder onto existing VirtualDisplay")
+            reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, preferH264.get())
+        }
+    }
+
+    private fun isDisplayInteractiveAndOn(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return false
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        return disp == null || disp.state == Display.STATE_ON
+    }
+
     private val rotationReconfigRunnable = Runnable {
-        if (!capturing.get()) return@Runnable
+        if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
@@ -114,7 +136,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private val deferredShapeReconfigRunnable = Runnable {
-        if (!capturing.get()) return@Runnable
+        if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         val wantH264 = preferH264.get()
         if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi || h264Active.get() != wantH264) {
@@ -134,6 +156,7 @@ class KukuMediaProjectionService : Service() {
             }
 
             ACTION_STOP_CAPTURE -> {
+                userRequestedStop.set(true)
                 KukuAccessibilityService.triggerEmergencyDisconnect("notification_stop_button")
                 stopCaptureInternal()
                 stopSelf()
@@ -210,6 +233,8 @@ class KukuMediaProjectionService : Service() {
         dpi: Int,
     ) {
         stopCaptureInternal()
+        userRequestedStop.set(false)
+        cancelReauthRequiredNotification()
         val manager = getSystemService(MediaProjectionManager::class.java) ?: run {
             abortForegroundStartup()
             return
@@ -237,8 +262,12 @@ class KukuMediaProjectionService : Service() {
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 if (projection !== mediaProjection) return
+                val unexpected = !userRequestedStop.get()
                 KukuAccessibilityService.triggerEmergencyDisconnect("media_projection_stopped")
                 stopCaptureInternal()
+                if (unexpected) {
+                    postReauthRequiredNotification()
+                }
                 stopSelf()
             }
         }
@@ -276,7 +305,46 @@ class KukuMediaProjectionService : Service() {
         LanMulticastLockManager.acquireForService(applicationContext, SERVICE_MULTICAST_KEY)
         pushNativeAgentStatus(true)
         registerDisplayRotationWatcher(handler)
+        registerScreenStateWatcher()
         ensureAudioPlaybackCaptureStarted()
+    }
+
+    private fun registerScreenStateWatcher() {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!capturing.get()) return
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        captureHandler?.removeCallbacks(rotationReconfigRunnable)
+                        captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
+                        captureHandler?.removeCallbacks(postWakeRecoverRunnable)
+                        stopAudioPlaybackCaptureOnly()
+                        pushNativeAgentStatus(capturing.get())
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        pushNativeAgentStatus(capturing.get())
+                        if (KukuAccessibilityService.activeSessionCount() > 0) {
+                            ensureAudioPlaybackCaptureStarted()
+                        }
+                        val handler = captureHandler ?: return
+                        seqAtScreenOn.set(h264Sequence.get())
+                        handler.removeCallbacks(postWakeRecoverRunnable)
+                        handler.post { requestSyncFrameInternal() }
+                        handler.postDelayed(postWakeRecoverRunnable, 550L)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
     }
 
     private fun pushNativeAgentStatus(isCapturingNow: Boolean) {
@@ -430,6 +498,7 @@ class KukuMediaProjectionService : Service() {
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId != Display.DEFAULT_DISPLAY || !capturing.get()) return
+                if (!isDisplayInteractiveAndOn()) return
                 handler.removeCallbacks(rotationReconfigRunnable)
                 handler.postDelayed(rotationReconfigRunnable, 60L)
             }
@@ -985,8 +1054,13 @@ class KukuMediaProjectionService : Service() {
         captureStartedAtMs = 0L
         LanMulticastLockManager.releaseForService(applicationContext, SERVICE_MULTICAST_KEY)
         pushNativeAgentStatus(false)
+        screenStateReceiver?.let { rec ->
+            runCatching { unregisterReceiver(rec) }
+        }
+        screenStateReceiver = null
         captureHandler?.removeCallbacks(rotationReconfigRunnable)
         captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
+        captureHandler?.removeCallbacks(postWakeRecoverRunnable)
         displayListener?.let { listener ->
             (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
                 ?.unregisterDisplayListener(listener)
@@ -1211,6 +1285,46 @@ class KukuMediaProjectionService : Service() {
         manager.createNotificationChannel(channel)
     }
 
+    private fun postReauthRequiredNotification() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            REAUTH_CHANNEL_ID,
+            "KuKu Remote Screen Capture Notice",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Tap to restore Android screen capture authorization after lock"
+            setShowBadge(true)
+        }
+        manager.createNotificationChannel(channel)
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            )
+            putExtra(EXTRA_REAUTH_CAPTURE, true)
+        } ?: return
+        val pending = PendingIntent.getActivity(
+            this,
+            903,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notice = Notification.Builder(this, REAUTH_CHANNEL_ID)
+            .setContentTitle("KuKu 远程录屏授权已失效")
+            .setContentText("锁屏后系统回收了屏幕录制权限，点击此处一键恢复被控待机")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        runCatching { manager.notify(REAUTH_NOTIFICATION_ID, notice) }
+    }
+
+    private fun cancelReauthRequiredNotification() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.cancel(REAUTH_NOTIFICATION_ID) }
+    }
+
     private fun buildAntiSpyNotification(
         activeCount: Int,
         peerLabel: String?,
@@ -1305,9 +1419,12 @@ class KukuMediaProjectionService : Service() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_DPI = "dpi"
         const val EXTRA_PEER_LABEL = "peer_label"
+        const val EXTRA_REAUTH_CAPTURE = "reauth_capture"
 
         private const val CHANNEL_ID = "kuku_remote_host_session_silent"
+        private const val REAUTH_CHANNEL_ID = "kuku_remote_capture_reauth"
         private const val NOTIFICATION_ID = 4401
+        private const val REAUTH_NOTIFICATION_ID = 4402
         private const val SERVICE_MULTICAST_KEY = "media-projection"
 
         @Volatile

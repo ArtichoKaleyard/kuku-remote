@@ -2072,6 +2072,7 @@ struct WinDxgiDuplicator {
     last_want_cursor: bool,
     emitted_initial: bool,
     last_acquire_hr: i32,
+    last_topology_check_ms: u64,
 }
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
@@ -2353,6 +2354,7 @@ impl WinDxgiDuplicator {
                 last_want_cursor: init_want_cursor,
                 emitted_initial: false,
                 last_acquire_hr: 0,
+                last_topology_check_ms: win_monotonic_ms(),
             })
         }
     }
@@ -2366,10 +2368,10 @@ impl WinDxgiDuplicator {
             && self.height == monitor.height
     }
 
-    fn has_topology_or_bounds_changed(&self) -> bool {
+    fn has_topology_or_bounds_changed(&self, check_factory_current: bool) -> bool {
         use windows::core::Interface;
         unsafe {
-            if !self.factory.IsCurrent().as_bool() {
+            if check_factory_current && !self.factory.IsCurrent().as_bool() {
                 return true;
             }
             let Ok(desc) = self.output.GetDesc() else {
@@ -2513,12 +2515,16 @@ impl WinDxgiDuplicator {
             {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if self.has_topology_or_bounds_changed() {
-                        return (
-                            DxgiCaptureOutcome::Unchanged,
-                            DxgiLossReason::ModeOrTopologyChanged,
-                            0,
-                        );
+                    let now_topo_ms = win_monotonic_ms();
+                    if now_topo_ms.saturating_sub(self.last_topology_check_ms) >= 1_500 {
+                        self.last_topology_check_ms = now_topo_ms;
+                        if self.has_topology_or_bounds_changed(false) {
+                            return (
+                                DxgiCaptureOutcome::Unchanged,
+                                DxgiLossReason::ModeOrTopologyChanged,
+                                0,
+                            );
+                        }
                     }
                     if force_seed || !self.emitted_initial {
                         if let Some((out_w, out_h, rgba, tenths)) =
@@ -2542,7 +2548,7 @@ impl WinDxgiDuplicator {
                 {
                     self.last_acquire_hr = e.code().0;
                     let loss = if e.code() == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
-                        || self.has_topology_or_bounds_changed()
+                        || self.has_topology_or_bounds_changed(true)
                     {
                         DxgiLossReason::ModeOrTopologyChanged
                     } else if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
@@ -2661,7 +2667,7 @@ impl WinDxgiDuplicator {
                 return (DxgiCaptureOutcome::Unchanged, DxgiLossReason::None, 0);
             }
 
-            let readback_opt = (|| -> Option<(u32, u32, Vec<u8>, i32, usize)> {
+            let staged_info = (|| -> Option<(u32, u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)> {
                 let res = res_opt.take()?;
                 let src_tex: ID3D11Texture2D = res.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2703,41 +2709,40 @@ impl WinDxgiDuplicator {
                 let staging = self.staging.as_ref()?;
                 self.context.CopyResource(staging, &src_tex);
                 drop(src_tex);
+                Some((w, h, desc.Format))
+            })();
 
+            // Release the DXGI Desktop Duplication frame IMMEDIATELY after GPU-to-staging
+            // `CopyResource` so DWM never skips a VBlank waiting on synchronous `Map`/CPU readback.
+            drop(res_opt);
+            drop(release_frame_guard);
+
+            let readback_opt = staged_info.and_then(|(w, h, fmt)| {
+                let staging = self.staging.as_ref()?;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .ok()?;
-                {
-                    let _map_guard = D3d11StagingMapGuard {
-                        context: &self.context,
-                        texture: staging,
-                        subresource: 0,
-                    };
-                    let row_pitch = mapped.RowPitch as usize;
-                    let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                    let max_h = compute_win_capture_max_h_for_rotation(
-                        w,
-                        h,
-                        self.rotation,
-                        raw_max_h,
-                    );
-                    read_d3d11_mapped_to_rgba(
-                        mapped.pData as *const u8,
-                        row_pitch,
-                        w,
-                        h,
-                        desc.Format,
-                        max_h,
-                        self.hdr_params,
-                    )
-                    .map(|(ow, oh, buf)| (ow, oh, buf, desc.Format.0, row_pitch))
-                    // `_map_guard` drops HERE -> `Unmap(staging, 0)` strictly precedes `ReleaseFrame()`!
-                }
-            })();
-
-            drop(res_opt);
-            drop(release_frame_guard);
+                let _map_guard = D3d11StagingMapGuard {
+                    context: &self.context,
+                    texture: staging,
+                    subresource: 0,
+                };
+                let row_pitch = mapped.RowPitch as usize;
+                let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+                let max_h =
+                    compute_win_capture_max_h_for_rotation(w, h, self.rotation, raw_max_h);
+                read_d3d11_mapped_to_rgba(
+                    mapped.pData as *const u8,
+                    row_pitch,
+                    w,
+                    h,
+                    fmt,
+                    max_h,
+                    self.hdr_params,
+                )
+                .map(|(ow, oh, buf)| (ow, oh, buf, fmt.0, row_pitch))
+            });
 
             match readback_opt {
                 Some((mut out_w, mut out_h, mut rgba, fmt_raw, row_pitch)) => {
@@ -9976,7 +9981,7 @@ fn is_sampled_rgba_all_black(rgba: &[u8]) -> bool {
     true
 }
 
-const WIN_CAPTURE_IDLE_TIMEOUT_MS: u64 = 3_000;
+const WIN_CAPTURE_IDLE_TIMEOUT_MS: u64 = 15_000;
 
 struct WinCapturedFrame {
     width: u32,
@@ -10698,12 +10703,12 @@ impl WinThreadLocalCaptureEngine {
                     } else {
                         WIN_LAST_VISUAL_INPUT_AT_MS.load(Ordering::Relaxed)
                     };
-                    let input_recent = last_input > 0 && now_ms.saturating_sub(last_input) <= 900;
+                    let input_recent = last_input > 0 && now_ms.saturating_sub(last_input) <= 2_000;
                     let since_dxgi_frame = now_ms.saturating_sub(self.dxgi.last_frame_ms);
                     let since_probe = now_ms.saturating_sub(self.dxgi.last_stall_probe_ms);
                     let should_probe_gdi = (input_recent
-                        && since_dxgi_frame >= 360
-                        && since_probe >= 220)
+                        && since_dxgi_frame >= 1_200
+                        && since_probe >= 500)
                         || (since_dxgi_frame >= 15_000 && since_probe >= 15_000);
                     if should_probe_gdi {
                         self.dxgi.last_stall_probe_ms = now_ms;
@@ -10717,6 +10722,38 @@ impl WinThreadLocalCaptureEngine {
                         if let Some((out_w, out_h, rgba, tenths)) =
                             self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
                         {
+                            // Non-blocking DXGI TOCTOU re-check: if a frame arrived while BitBlt
+                            // ran (or cursor blink settled), emit the DXGI frame cleanly without
+                            // tearing down `duplicator` or forcing an IDR rebind storm!
+                            if let Some(ref mut dup) = self.dxgi.duplicator
+                                && let (
+                                    DxgiCaptureOutcome::Frame(dx_w, dx_h, dx_rgba),
+                                    DxgiLossReason::None,
+                                    recheck_tenths,
+                                ) = dup.capture_rgba(
+                                    monitor,
+                                    want_cursor,
+                                    0,
+                                    false,
+                                    &mut self.last_logged_tier,
+                                )
+                            {
+                                return_pooled_rgba_vec(rgba);
+                                self.dxgi.last_frame_ms = win_monotonic_ms();
+                                self.dxgi.silent_stall_streak = 0;
+                                self.gdi.has_hash = false;
+                                record_win_frame_for_screen_off_detector(
+                                    monitor.is_virtual,
+                                    &dx_rgba,
+                                    false,
+                                );
+                                return WinStepResult::Frame {
+                                    width: dx_w,
+                                    height: dx_h,
+                                    rgba: dx_rgba,
+                                    capture_tenths_ms: recheck_tenths,
+                                };
+                            }
                             let (pre_w, pre_h, pre_pitch, pre_fmt, pre_adapter) =
                                 match self.dxgi.duplicator.as_ref() {
                                     Some(d) => (
@@ -11078,7 +11115,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         // 3. When QoS target_fps < monitor refresh rate (and a live frame is already seeded),
         //    sleep until 1.5ms before due time (interruptible in 0µs by `wake_capture`), then
         //    snap cleanly to hardware VBlank!
-        if effective_has_live && last_emit_us > 0 && target_fps + 5 < mon_hz {
+        if effective_has_live && last_emit_us > 0 && target_fps * 2 <= mon_hz {
             let min_gap_us = (1_000_000u64 / u64::from(target_fps)).saturating_sub(1_500);
             let elapsed_us = win_monotonic_us().saturating_sub(last_emit_us);
             if elapsed_us < min_gap_us {
@@ -11100,13 +11137,14 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             break;
         }
 
-        // 4. VBlank wait ceiling in 8..=12ms (8ms @ >=100Hz, 10ms @ 75..99Hz, 12ms @ 60Hz)
+        // 4. VBlank wait ceiling exceeds 1 refresh period (`11ms @ >=100Hz`, `15ms @ 75..99Hz`,
+        //    `20ms @ 60Hz`) so healthy frames wake immediately on VBlank instead of timing out early.
         let vblank_wait_ms: u32 = if mon_hz >= 100 {
-            8
+            11
         } else if mon_hz >= 75 {
-            10
+            15
         } else {
-            12
+            20
         };
 
         let t_step = std::time::Instant::now();
@@ -11811,7 +11849,7 @@ pub fn wake_capture(wake_fps: u32) {
                     .map(|g| g.is_none())
                     .unwrap_or(true);
             let prev_poll = slot.last_poll_ms.load(Ordering::Acquire);
-            if missing_frame && prev_poll != 0 {
+            if prev_poll != 0 {
                 slot.last_poll_ms.store(now_ms, Ordering::Release);
             }
             if (missing_frame || prev_poll != 0)

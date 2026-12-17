@@ -149,7 +149,7 @@ impl UdpPreflightReport {
             UdpPreflightState::Available => true,
             UdpPreflightState::LoopbackOnly => match peer_addr.ip() {
                 IpAddr::V4(v4) => v4.is_loopback() || crate::ws::is_private_lan_ip(&IpAddr::V4(v4)),
-                IpAddr::V6(v6) => v6.is_loopback(),
+                IpAddr::V6(v6) => v6.is_loopback() || crate::ws::is_private_lan_ip(&IpAddr::V6(v6)),
             },
         }
     }

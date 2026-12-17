@@ -34,6 +34,31 @@ export type FitWindowDisplayTarget = "physical" | "virtual_experimental";
 
 export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
 
+export type MacModifierTarget = "control" | "option" | "command";
+
+export interface WinToMacModifierMap {
+  ctrl: MacModifierTarget;
+  meta: MacModifierTarget;
+  alt: MacModifierTarget;
+}
+
+export type WinToMacModifierPreset = "default" | "physical_mac" | "direct" | "custom";
+
+export const WIN_TO_MAC_MODIFIER_PRESETS: Readonly<
+  Record<Exclude<WinToMacModifierPreset, "custom">, WinToMacModifierMap>
+> = {
+  /** Existing default: Ctrl -> Command, Win -> Control, Alt -> Option. */
+  default: { ctrl: "command", meta: "control", alt: "option" },
+  /** Physical Apple bottom-row layout: Ctrl (far left) -> Control, Win (middle) -> Option, Alt (next to Space) -> Command. */
+  physical_mac: { ctrl: "control", meta: "option", alt: "command" },
+  /** Strict 1:1 HID passthrough: Ctrl -> Control, Win -> Command, Alt -> Option. */
+  direct: { ctrl: "control", meta: "command", alt: "option" },
+};
+
+export const DEFAULT_WIN_TO_MAC_MODIFIER_MAP: WinToMacModifierMap = {
+  ...WIN_TO_MAC_MODIFIER_PRESETS.default,
+};
+
 export type MobileNativeOrientationCommand =
   | "auto"
   | "auto_landscape"
@@ -67,6 +92,8 @@ export interface StageShortcutPreferences {
   captureSystemShortcuts: boolean;
   /** Cross-OS Command / Win / Ctrl modifier mapping mode (`"smart_hybrid"` [default]: single-tap Command = Win, chords/clicks Command+... = Ctrl+..., Control = Win; `"direct"`: 1:1 Command <-> Win & Control <-> Ctrl; `"swap_cmd_ctrl"`: full Command <-> Ctrl swap). */
   macWinKeymapMode: MacWinKeymapMode;
+  /** Windows / Linux -> macOS physical modifier mapping (`ctrl`, `meta`/`Win`, `alt` -> `control` | `option` | `command`). */
+  winToMacModifierMap: WinToMacModifierMap;
   /** Forward multi-touch trackpad gestures (pinch zoom, rotate, smart zoom, 2/3/4-finger swipes, Force Touch) directly to the remote host instead of zooming the local stage canvas. */
   trackpadGesturePassthrough: boolean;
   /** Controls visibility of the mobile IME auxiliary shortcut bar (`Esc`/`Tab`/`Ctrl`...) above the soft keyboard. */
@@ -138,6 +165,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
   macWinKeymapMode: "smart_hybrid",
+  winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
   trackpadGesturePassthrough: true,
   mobileImeShortcutBarMode: "landscape_auto",
   mobileImeShortcutBarStyle: "standard",
@@ -303,6 +331,53 @@ export function cycleNextMacWinKeymapMode(cur: MacWinKeymapMode): MacWinKeymapMo
   return "smart_hybrid";
 }
 
+export function normalizeMacModifierTarget(
+  val: unknown,
+  fallback: MacModifierTarget
+): MacModifierTarget {
+  if (val === "control" || val === "option" || val === "command") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeWinToMacModifierMap(
+  val: unknown,
+  fallback: WinToMacModifierMap = DEFAULT_WIN_TO_MAC_MODIFIER_MAP
+): WinToMacModifierMap {
+  if (!val || typeof val !== "object") {
+    return { ...fallback };
+  }
+  const obj = val as Partial<Record<keyof WinToMacModifierMap, unknown>>;
+  return {
+    ctrl: normalizeMacModifierTarget(obj.ctrl, fallback.ctrl),
+    meta: normalizeMacModifierTarget(obj.meta, fallback.meta),
+    alt: normalizeMacModifierTarget(obj.alt, fallback.alt),
+  };
+}
+
+export function detectWinToMacModifierPreset(
+  map: WinToMacModifierMap
+): WinToMacModifierPreset {
+  const matches = (preset: WinToMacModifierMap) =>
+    map.ctrl === preset.ctrl && map.meta === preset.meta && map.alt === preset.alt;
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.default)) return "default";
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.physical_mac)) return "physical_mac";
+  if (matches(WIN_TO_MAC_MODIFIER_PRESETS.direct)) return "direct";
+  return "custom";
+}
+
+export function hasDuplicateWinToMacModifierTargets(map: WinToMacModifierMap): boolean {
+  return new Set([map.ctrl, map.meta, map.alt]).size < 3;
+}
+
+export function cycleNextWinToMacModifierMap(cur: WinToMacModifierMap): WinToMacModifierMap {
+  const preset = detectWinToMacModifierPreset(cur);
+  if (preset === "default") return { ...WIN_TO_MAC_MODIFIER_PRESETS.physical_mac };
+  if (preset === "physical_mac") return { ...WIN_TO_MAC_MODIFIER_PRESETS.direct };
+  return { ...WIN_TO_MAC_MODIFIER_PRESETS.default };
+}
+
 export function clampNormalizedRatio(
   val: unknown,
   min: number,
@@ -466,6 +541,19 @@ function normalizeStageShortcutPreferences(
   parsed: Partial<StageShortcutPreferences>,
   preserveSpacebarHandPan: boolean
 ): StageShortcutPreferences {
+  const macWinKeymapMode = normalizeMacWinKeymapMode(
+    parsed.macWinKeymapMode,
+    DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
+  );
+  const winToMacModifierMap =
+    parsed.winToMacModifierMap && typeof parsed.winToMacModifierMap === "object"
+      ? normalizeWinToMacModifierMap(
+          parsed.winToMacModifierMap,
+          DEFAULT_WIN_TO_MAC_MODIFIER_MAP
+        )
+      : macWinKeymapMode === "direct"
+      ? { ...WIN_TO_MAC_MODIFIER_PRESETS.direct }
+      : { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP };
   return {
     doubleTapCtrlUnlock:
       typeof parsed.doubleTapCtrlUnlock === "boolean"
@@ -500,10 +588,8 @@ function normalizeStageShortcutPreferences(
       typeof parsed.captureSystemShortcuts === "boolean"
         ? parsed.captureSystemShortcuts
         : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
-    macWinKeymapMode: normalizeMacWinKeymapMode(
-      parsed.macWinKeymapMode,
-      DEFAULT_STAGE_SHORTCUT_PREFS.macWinKeymapMode
-    ),
+    macWinKeymapMode,
+    winToMacModifierMap,
     trackpadGesturePassthrough:
       typeof parsed.trackpadGesturePassthrough === "boolean"
         ? parsed.trackpadGesturePassthrough
@@ -612,7 +698,10 @@ function normalizeStageShortcutPreferences(
 export function loadStageShortcutPreferences(): StageShortcutPreferences {
   const storage = getStorageSafe();
   if (!storage) {
-    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    return {
+      ...DEFAULT_STAGE_SHORTCUT_PREFS,
+      winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+    };
   }
   try {
     const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
@@ -627,14 +716,25 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
   }
   try {
     const legacyRaw = storage.getItem(LEGACY_STAGE_PREFS_STORAGE_KEY);
-    if (!legacyRaw) return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    if (!legacyRaw) {
+      return {
+        ...DEFAULT_STAGE_SHORTCUT_PREFS,
+        winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      };
+    }
     const legacyParsed = JSON.parse(legacyRaw) as Partial<StageShortcutPreferences>;
     if (!legacyParsed || typeof legacyParsed !== "object") {
-      return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+      return {
+        ...DEFAULT_STAGE_SHORTCUT_PREFS,
+        winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      };
     }
     return normalizeStageShortcutPreferences(legacyParsed, false);
   } catch {
-    return { ...DEFAULT_STAGE_SHORTCUT_PREFS };
+    return {
+      ...DEFAULT_STAGE_SHORTCUT_PREFS,
+      winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+    };
   }
 }
 
@@ -645,6 +745,14 @@ export function saveStageShortcutPreferences(
   const next: StageShortcutPreferences = {
     ...current,
     ...patch,
+    macWinKeymapMode:
+      patch.macWinKeymapMode !== undefined
+        ? normalizeMacWinKeymapMode(patch.macWinKeymapMode, current.macWinKeymapMode)
+        : current.macWinKeymapMode,
+    winToMacModifierMap:
+      patch.winToMacModifierMap !== undefined
+        ? normalizeWinToMacModifierMap(patch.winToMacModifierMap, current.winToMacModifierMap)
+        : { ...current.winToMacModifierMap },
     doubleTapIntervalMs:
       patch.doubleTapIntervalMs !== undefined
         ? clampInterval(patch.doubleTapIntervalMs, current.doubleTapIntervalMs)
@@ -1265,4 +1373,17 @@ export function saveHostPrivacyPreference(
     }
   }
   return nextEntry;
+}
+
+/**
+ * Determines whether the remote stage should render the touchscreen mobile HUD/dock.
+ * Native desktop Tauri stage windows (e.g. a 432x820 portrait Android window on macOS/Windows/Linux)
+ * stay in desktop stage mode with `DesktopStageBar` and `data-tauri-drag-region`.
+ */
+export function resolveIsStageMobile(
+  isNativeMobile: boolean,
+  isTauri: boolean,
+  isNarrowViewport: boolean
+): boolean {
+  return isNativeMobile || (!isTauri && isNarrowViewport);
 }

@@ -149,6 +149,8 @@ class AgentGuardSyncArgs {
     var activeCount: Int = 0
     var controllerName: String = ""
     var activityLabel: String = ""
+    var overlayMode: String = "expanded"
+    var standbyActive: Boolean = false
     var pendingRequestId: String = ""
     var pendingClientName: String = ""
     var pendingClientPlatform: String = ""
@@ -188,6 +190,23 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
         LanMulticastLockManager.registerActivity(activity)
         KukuKeyAttestationBridge.attach(activity)
+        inspectReauthIntent(activity.intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        inspectReauthIntent(intent)
+    }
+
+    private fun inspectReauthIntent(intent: Intent?) {
+        if (intent == null) return
+        val wantsReauth = runCatching {
+            intent.getBooleanExtra(KukuMediaProjectionService.EXTRA_REAUTH_CAPTURE, false)
+        }.getOrDefault(false)
+        if (wantsReauth) {
+            runCatching { intent.removeExtra(KukuMediaProjectionService.EXTRA_REAUTH_CAPTURE) }
+            pendingCaptureReauth.set(true)
+        }
     }
 
     @Command
@@ -275,6 +294,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
         }
+        if (pendingCaptureReauth.getAndSet(false)) {
+            ret.put("pendingCaptureReauth", true)
+        }
         val approvalDec = pendingApprovalDecision.getAndSet(null)
         if (approvalDec != null && approvalDec.first.isNotBlank()) {
             ret.put("pendingApprovalRequestId", approvalDec.first)
@@ -290,6 +312,8 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             count = args.activeCount,
             controllerName = args.controllerName,
             activityLabel = args.activityLabel,
+            overlayMode = args.overlayMode,
+            standbyActive = args.standbyActive,
             pendingRequestId = args.pendingRequestId,
             pendingClientName = args.pendingClientName,
             pendingClientPlatform = args.pendingClientPlatform,
@@ -304,6 +328,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val pendingReason = pendingDisconnectReason.getAndSet(null)
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
+        }
+        if (pendingCaptureReauth.getAndSet(false)) {
+            ret.put("pendingCaptureReauth", true)
         }
         val approvalDec = pendingApprovalDecision.getAndSet(null)
         if (approvalDec != null && approvalDec.first.isNotBlank()) {
@@ -1038,6 +1065,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
     companion object {
         private val pendingDisconnectReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        private val pendingCaptureReauth = java.util.concurrent.atomic.AtomicBoolean(false)
         private val pendingApprovalDecision =
             java.util.concurrent.atomic.AtomicReference<Pair<String, Boolean>?>(null)
         private val staticDisconnectListener: (String) -> Unit = { reason ->

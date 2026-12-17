@@ -573,6 +573,7 @@ export function demoAgentStatus(): AgentHostStatusView {
     krp_port: 17589,
     lan_only_mode: false,
     guard_banner_mode: "lan_silent",
+    mobile_guard_overlay_mode: "expanded",
     local_lan_ips: ["192.168.1.12"],
     hosting_remembered: true,
     remember_hosting_state: true,

@@ -593,6 +593,13 @@ pub(crate) mod imp {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct NvEncReconfigKey {
+        bitrate_bps: u32,
+        fps: u32,
+        qp_bounds: Option<(u8, u8)>,
+    }
+
     pub(crate) struct NvEncEncoder {
         rt: &'static NvencRuntime,
         encoder: *mut c_void,
@@ -610,6 +617,7 @@ pub(crate) mod imp {
         applied_bitrate_bps: u32,
         qp_bounds: Option<(u8, u8)>,
         applied_qp_bounds: Option<(u8, u8)>,
+        last_rejected_reconfig: Option<NvEncReconfigKey>,
         encode_config: Box<NvEncConfig>,
         init_params: Box<NvEncInitializeParams>,
         cu_stream: CuStream,
@@ -1005,6 +1013,7 @@ pub(crate) mod imp {
                 applied_bitrate_bps: eff_bps,
                 qp_bounds: params.qp_bounds,
                 applied_qp_bounds: params.qp_bounds,
+                last_rejected_reconfig: None,
                 encode_config,
                 init_params,
                 cu_stream,
@@ -1053,12 +1062,6 @@ pub(crate) mod imp {
                 return Ok(());
             }
 
-            let reconfig_fn = self
-                .rt
-                .fn_list
-                .nv_enc_reconfigure_encoder
-                .ok_or_else(|| "missing nvEncReconfigureEncoder".to_owned())?;
-
             let target_bps = if force_reset_with_idr || changed_bps {
                 self.bitrate_bps
             } else {
@@ -1069,6 +1072,22 @@ pub(crate) mod imp {
             } else {
                 self.applied_fps
             };
+            let req_key = NvEncReconfigKey {
+                bitrate_bps: target_bps,
+                fps: target_fps,
+                qp_bounds: self.qp_bounds,
+            };
+            if force_reset_with_idr {
+                self.last_rejected_reconfig = None;
+            } else if self.last_rejected_reconfig == Some(req_key) {
+                return Ok(());
+            }
+
+            let reconfig_fn = self
+                .rt
+                .fn_list
+                .nv_enc_reconfigure_encoder
+                .ok_or_else(|| "missing nvEncReconfigureEncoder".to_owned())?;
             let major_bps_shift = super::super::ffmpeg_cli::linux_bitrate_changed_significantly(
                 self.applied_bitrate_bps,
                 target_bps,
@@ -1136,8 +1155,8 @@ pub(crate) mod imp {
                     // SAFETY: Same valid `reconfig` struct for major bitrate shift on legacy driver.
                     st = unsafe { reconfig_fn(self.encoder, &mut reconfig) };
                 } else {
-                    // Minor FPS/bitrate/QP tweak rejected seamlessly: restore cached params
-                    // instead of resetting encoder DPB or forcing an unwanted IDR spike.
+                    // Minor FPS/bitrate/QP tweak rejected seamlessly: restore cached params and
+                    // memoize this rejected tuple so we do not re-issue failing driver ioctls per frame.
                     Self::apply_rc_and_codec_params(
                         self.rt.profile,
                         self.is_hevc,
@@ -1148,6 +1167,7 @@ pub(crate) mod imp {
                     );
                     self.init_params.frame_rate_num = self.applied_fps;
                     self.init_params.encode_config = &raw mut *self.encode_config;
+                    self.last_rejected_reconfig = Some(req_key);
                     return Ok(());
                 }
             }
@@ -1158,6 +1178,7 @@ pub(crate) mod imp {
                     nvenc_status_name(st)
                 ));
             }
+            self.last_rejected_reconfig = None;
             self.applied_bitrate_bps = target_bps;
             self.applied_fps = actual_fps;
             self.applied_qp_bounds = self.qp_bounds;
@@ -1210,6 +1231,7 @@ pub(crate) mod imp {
             if even_w != self.width || even_h != self.height {
                 self.reconfigure_dimensions(even_w, even_h)?;
             }
+            self.apply_live_reconfigure(false)?;
             let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
             let src_slice = match nv12 {
                 Some(buf) => {
@@ -1372,17 +1394,17 @@ pub(crate) mod imp {
 
         fn set_bitrate_live(&mut self, bitrate_bps: u32) -> Result<(), String> {
             self.bitrate_bps = bitrate_bps.clamp(150_000, 100_000_000);
-            self.apply_live_reconfigure(false)
+            Ok(())
         }
 
         fn set_fps_live(&mut self, fps: u32) -> Result<(), String> {
             self.fps = fps.clamp(5, 144);
-            self.apply_live_reconfigure(false)
+            Ok(())
         }
 
         fn set_qp_bounds_live(&mut self, qp_min: u8, qp_max: u8) -> Result<(), String> {
             self.qp_bounds = Some((qp_min, qp_max));
-            self.apply_live_reconfigure(false)
+            Ok(())
         }
 
         fn reconfigure_dimensions(&mut self, width: u32, height: u32) -> Result<(), String> {

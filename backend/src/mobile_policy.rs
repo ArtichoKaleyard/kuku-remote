@@ -55,12 +55,13 @@ pub(crate) fn detect_runtime_mobile_app_id(data_dir: &Path) -> Option<String> {
         let mut buf = [0u8; 256];
         let n =
             unsafe { kuku_ios_main_bundle_id(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len()) };
-        if n > 0 && n < buf.len() {
-            if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
+        if n > 0
+            && n < buf.len()
+            && let Ok(s) = std::str::from_utf8(&buf[..n])
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
         }
     }

@@ -112,6 +112,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         lan_only_mode: false,
         lan_allow_overlay_mesh: true,
         guard_banner_mode: "lan_silent".to_owned(),
+        mobile_guard_overlay_mode: "expanded".to_owned(),
         local_lan_ips: vec!["192.168.1.24".to_owned()],
         allow_port_mapping: true,
         port_mapping_scope: "loopback_and_lan".to_owned(),
@@ -130,6 +131,8 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         wol_verified_os_ready: false,
         require_piv_hardware_controller: false,
         agent_only_mode_enabled: false,
+        mobile_self_account_only: false,
+        mobile_antifraud_acked: false,
     }
 }
 

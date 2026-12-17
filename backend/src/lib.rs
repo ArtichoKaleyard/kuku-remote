@@ -391,6 +391,8 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub guard_banner_mode: String,
     #[serde(default)]
+    pub mobile_guard_overlay_mode: String,
+    #[serde(default)]
     pub local_lan_ips: Vec<String>,
     #[serde(default)]
     pub allow_port_mapping: bool,
@@ -428,6 +430,8 @@ pub struct AgentHostStatusView {
     pub agent_only_mode_enabled: bool,
     #[serde(default)]
     pub mobile_self_account_only: bool,
+    #[serde(default)]
+    pub mobile_antifraud_acked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

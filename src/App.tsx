@@ -209,12 +209,14 @@ import { QuickExitController } from "./utils/quickExitDetector";
 import {
   computeToggleLockHideTopBarPatch,
   cycleNextMacWinKeymapMode,
+  cycleNextWinToMacModifierMap,
   loadHostPrivacyPreferencesMap,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
+  resolveIsStageMobile,
   saveHostPrivacyPreference,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
@@ -939,11 +941,20 @@ export default function App() {
   const [selfAccountAck, setSelfAccountAck] = useState(false);
   const [quickTextInput, setQuickTextInput] = useState("");
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
+  const agentHostStatusRef = useRef<AgentHostStatusView | null>(null);
+  agentHostStatusRef.current = agentHostStatus;
   const agentOnlyModeRef = useRef(false);
   agentOnlyModeRef.current = Boolean(agentHostStatus?.agent_only_mode_enabled);
   const [pendingEnableHostAction, setPendingEnableHostAction] = useState<
     ((proof?: MobileAntiFraudConfirmProof) => void) | null
   >(null);
+  const startEnableHostFlowRef = useRef<
+    ((opts?: {
+      onSuccess?: (st: AgentHostStatusView) => void;
+      onError?: (err: unknown) => void;
+    }) => void) | null
+  >(null);
+  const userDismissedCapturePromptRef = useRef(false);
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const [terminalFullscreen, setTerminalFullscreenState] = useState<boolean>(() =>
     loadTerminalFullscreenPref()
@@ -1062,6 +1073,8 @@ export default function App() {
   stageShortcutPrefsRef.current = stageShortcutPrefs;
   const macWinKeymapMode: MacWinKeymapMode = stageShortcutPrefs.macWinKeymapMode;
   const smartMacWinMap = shouldSwapMacWinChords(macWinKeymapMode);
+  const winToMacModifierMap = stageShortcutPrefs.winToMacModifierMap;
+  const winToMacModifierMapSig = `${winToMacModifierMap.ctrl}:${winToMacModifierMap.meta}:${winToMacModifierMap.alt}`;
   const manualStageOrientationSessionRef = useRef<string | null>(null);
   const lastAppliedStageOrientRef = useRef<MobileNativeOrientationCommand | null>(null);
   const nativeOrientationSupportedRef = useRef<boolean | null>(null);
@@ -2706,6 +2719,7 @@ export default function App() {
     let unlistenSsoApproved: (() => void) | undefined;
     let unlistenCloudNodes: (() => void) | undefined;
     let unlistenConnectedHosts: (() => void) | undefined;
+    let unlistenCaptureReauth: (() => void) | undefined;
     void listen("incoming-control-approval", () => {
       if (isStandaloneSessionRef.current) return;
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -2751,6 +2765,25 @@ export default function App() {
     }).then((fn) => {
       unlistenAuthPending = fn;
     });
+    void listen("android-capture-reauth-requested", () => {
+      if (isStandaloneSessionRef.current || !isNativeMobilePlatform()) return;
+      userDismissedCapturePromptRef.current = false;
+      const st = agentHostStatusRef.current;
+      if (st?.mobile_antifraud_acked || st?.hosting_remembered) {
+        void remoteApi
+          .requestAndroidCapturePermission()
+          .then(() => remoteApi.resumeAgentHosting({ autoRestore: true }))
+          .then((next) => {
+            setAgentHostStatus(next);
+            showToast(t("agentShield.resumedToast", { port: next.krp_port }));
+          })
+          .catch((e) => showToast(localizeRemoteError(e, t)));
+      } else {
+        startEnableHostFlowRef.current?.();
+      }
+    }).then((fn) => {
+      unlistenCaptureReauth = fn;
+    });
     void listen<string>("navigate-main-section", (ev) => {
       if (ev.payload === "prompt-enable-hosting") {
         setSettingsMenuRequest((prev) => ({
@@ -2758,21 +2791,11 @@ export default function App() {
           seq: prev.seq + 1,
         }));
         setActiveSection("settings");
-        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
-          void remoteApi
-            .resumeAgentHosting({
-              antifraudChallengeId: proof?.challengeId,
-              antifraudDeclaration: proof?.declaration,
-            })
-            .then((st) => {
-              setAgentHostStatus(st);
-              showToast(t("agentShield.resumedToast", { port: st.krp_port }));
-            })
-            .catch((e) => {
-              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
-              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-              showToast(localizeRemoteError(e, t));
-            });
+        startEnableHostFlowRef.current?.({
+          onSuccess: (st) => {
+            setAgentHostStatus(st);
+            showToast(t("agentShield.resumedToast", { port: st.krp_port }));
+          },
         });
       } else if (ev.payload === "settings-announcements") {
         setAnnouncementsOpen(true);
@@ -2965,15 +2988,17 @@ export default function App() {
       unlistenSsoApproved?.();
       unlistenCloudNodes?.();
       unlistenConnectedHosts?.();
+      unlistenCaptureReauth?.();
     };
-  }, [applyCloudNodeSources, showToast, t]);
+  }, [applyCloudNodeSources, isNativeMobilePlatform, showToast, t]);
 
-  // Mobile Android: auto-restore remembered host state on launch (if Accessibility is already on)
+  // Mobile Android: auto-restore remembered host state on launch once Accessibility is ready
   useEffect(() => {
     if (
-      !isMobileClient() ||
+      !isNativeMobilePlatform() ||
       windowView.kind !== "main" ||
       mobileHostAutoRestoreTriedRef.current ||
+      userDismissedCapturePromptRef.current ||
       !agentHostStatus?.supported ||
       agentHostStatus.listening ||
       !agentHostStatus.hosting_remembered ||
@@ -2982,18 +3007,23 @@ export default function App() {
     ) {
       return;
     }
+    if (!agentHostStatus.input_control_granted) {
+      return;
+    }
     mobileHostAutoRestoreTriedRef.current = true;
-    if (agentHostStatus.screen_capture_granted && agentHostStatus.input_control_granted) {
+    if (agentHostStatus.screen_capture_granted) {
       void remoteApi
         .resumeAgentHosting({ autoRestore: true })
         .then(setAgentHostStatus)
         .catch(() => {});
-    } else if (agentHostStatus.input_control_granted && !agentHostStatus.screen_capture_granted) {
+    } else {
       void remoteApi
         .requestAndroidCapturePermission()
         .then(() => remoteApi.resumeAgentHosting({ autoRestore: true }))
         .then(setAgentHostStatus)
-        .catch(() => {});
+        .catch(() => {
+          userDismissedCapturePromptRef.current = true;
+        });
     }
   }, [
     agentHostStatus?.supported,
@@ -3004,6 +3034,7 @@ export default function App() {
     agentHostStatus?.input_control_granted,
     agentHostStatus?.mobile_self_account_only,
     account?.signed_in,
+    isNativeMobilePlatform,
     windowView.kind,
   ]);
 
@@ -7639,19 +7670,22 @@ export default function App() {
         }
 
         // 2. Desktop Stage Scale Shortcuts (`Ctrl/Cmd` + `=` / `-` / `0` -> 1:1 / `9` -> adaptive) when mouse is unlocked
-        //    (preserve `Cmd+=` / `Cmd+-` / `Cmd+0` as `Win+...` when macOS Command maps directly to Windows/Linux Win)
-        const cmdDirectToWinOrLinux =
-          isLocalMacClient() &&
-          !smartMacWinMap &&
-          (targetNow.capabilities.node_kind === "windows_desktop" ||
-            targetNow.capabilities.node_kind === "linux_desktop") &&
+        //    (preserve `Cmd+=` / `Cmd+-` / `Cmd+0` as `Win+...` when macOS Command maps directly to Windows/Linux Win,
+        //     and preserve `Win+=` / `Win+-` / `Win+0` on non-Mac -> macOS so Win remaps cleanly to Control/Option/Command)
+        const metaDirectToRemoteOs =
           e.metaKey &&
-          !e.ctrlKey;
+          !e.ctrlKey &&
+          ((isLocalMacClient() &&
+            !smartMacWinMap &&
+            (targetNow.capabilities.node_kind === "windows_desktop" ||
+              targetNow.capabilities.node_kind === "linux_desktop")) ||
+            (!isLocalMacClient() &&
+              targetNow.capabilities.node_kind === "mac_os_desktop"));
         if (
           !relativeMouseLockedRef.current &&
           (e.ctrlKey || e.metaKey) &&
           !e.altKey &&
-          !cmdDirectToWinOrLinux &&
+          !metaDirectToRemoteOs &&
           handleStageZoomShortcut(e.code, e.key, e.metaKey, targetNow.capabilities.node_kind)
         ) {
           e.preventDefault();
@@ -7720,7 +7754,8 @@ export default function App() {
             resolvedKey?.usage ?? 0,
             chordMods,
             targetNow.capabilities.node_kind,
-            smartMacWinMap
+            smartMacWinMap,
+            { winToMacModifierMap: stageShortcutPrefsRef.current.winToMacModifierMap }
           )
         : null;
       const isPrimaryClipboardMod = isPrimaryClipboardChord({
@@ -7771,7 +7806,8 @@ export default function App() {
               rawUsage,
               rawMods,
               targetNow.capabilities.node_kind,
-              smartMacWinMap
+              smartMacWinMap,
+              { winToMacModifierMap: stageShortcutPrefsRef.current.winToMacModifierMap }
             )
           : { usage: rawUsage, modifiers: rawMods };
         const isLatchingLockKey =
@@ -7991,7 +8027,8 @@ export default function App() {
                 rawUsage,
                 rawMods,
                 targetNow.capabilities.node_kind,
-                smartMacWinMap
+                smartMacWinMap,
+                { winToMacModifierMap: stageShortcutPrefsRef.current.winToMacModifierMap }
               )
             : { usage: sentUsage ?? rawUsage ?? 0, modifiers: rawMods };
         const releaseUsage = sentUsage ?? adapted.usage;
@@ -8294,7 +8331,8 @@ export default function App() {
             rawUsage,
             rawMods,
             targetNow.capabilities.node_kind,
-            smartMacWinMap
+            smartMacWinMap,
+            { winToMacModifierMap: stageShortcutPrefsRef.current.winToMacModifierMap }
           )
         : { usage: rawUsage, modifiers: rawMods };
       const hwIsPrimaryClipMod = isPrimaryClipboardChord({
@@ -8714,6 +8752,7 @@ export default function App() {
     activeIsDesktop,
     macWinKeymapMode,
     smartMacWinMap,
+    winToMacModifierMapSig,
     windowView.kind,
     hasStandaloneReq,
     activeSection,
@@ -14992,6 +15031,11 @@ export default function App() {
   };
 
   const isMobileUi = isMobileClient() || isNarrowViewport;
+  const isStageMobile = resolveIsStageMobile(
+    isNativeMobilePlatform(),
+    isTauriRuntime(),
+    isNarrowViewport
+  );
   // Only the native main window uses the macOS overlay configured in tauri.macos.conf.json.
   // Safari and iPadOS can also report a Macintosh user agent, but have no controls here.
   const macOverlay = windowView.kind === "main" && isTauriRuntime() && isLocalMacClient();
@@ -15938,7 +15982,7 @@ export default function App() {
   const renderStageView = (singleWindow: boolean) => (
     <RemoteStageView
       t={t}
-      isMobile={isMobileUi}
+      isMobile={isStageMobile}
       account={account}
       singleWindowMode={singleWindow}
       separateStageWindow={stageShortcutPrefs.desktopSeparateStageWindow}
@@ -16361,6 +16405,16 @@ export default function App() {
       }}
       smartMacWinMap={smartMacWinMap}
       macWinKeymapMode={macWinKeymapMode}
+      winToMacModifierMap={winToMacModifierMap}
+      onToggleWinToMacModifierMap={() => {
+        const nextPrefs = saveStageShortcutPreferences({
+          winToMacModifierMap: cycleNextWinToMacModifierMap(
+            stageShortcutPrefsRef.current.winToMacModifierMap
+          ),
+        });
+        stageShortcutPrefsRef.current = nextPrefs;
+        setStageShortcutPrefs(nextPrefs);
+      }}
       onToggleSmartMacWinMap={() => {
         const nextPrefs = saveStageShortcutPreferences({
           macWinKeymapMode: cycleNextMacWinKeymapMode(
@@ -16878,6 +16932,67 @@ export default function App() {
     [showToast, t]
   );
 
+  const startEnableHostFlow = useCallback(
+    (opts?: {
+      onSuccess?: (st: AgentHostStatusView) => void;
+      onError?: (err: unknown) => void;
+    }) => {
+      const isNativeMob = isNativeMobilePlatform();
+      const curStatus = agentHostStatusRef.current;
+      if (
+        isNativeMob &&
+        curStatus?.mobile_self_account_only !== false &&
+        !accountLatestRef.current?.signed_in
+      ) {
+        showToast(t("agentShield.mobileHostLoginRequiredToast"));
+        setAuthMode("login");
+        setAccountModalOpen(true);
+        return;
+      }
+
+      const executeResume = async (proof?: MobileAntiFraudConfirmProof) => {
+        try {
+          if (
+            isNativeMob &&
+            curStatus?.input_control_granted &&
+            !curStatus?.screen_capture_granted
+          ) {
+            await remoteApi.requestAndroidCapturePermission();
+          }
+          const st = await remoteApi.resumeAgentHosting({
+            antifraudChallengeId: proof?.challengeId,
+            antifraudDeclaration: proof?.declaration,
+            rememberAntifraudAck: proof?.rememberForAccount ?? true,
+          });
+          if (opts?.onSuccess) {
+            opts.onSuccess(st);
+          } else {
+            handleAgentHostingResumed(st);
+          }
+        } catch (e) {
+          void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+          void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+          if (opts?.onError) {
+            opts.onError(e);
+          } else {
+            showToast(localizeRemoteError(e, t));
+          }
+        }
+      };
+
+      if (isNativeMob && curStatus?.mobile_antifraud_acked) {
+        void executeResume();
+        return;
+      }
+
+      setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+        void executeResume(proof);
+      });
+    },
+    [handleAgentHostingResumed, isNativeMobilePlatform, showToast, t]
+  );
+  startEnableHostFlowRef.current = startEnableHostFlow;
+
   const handleRequestWindowsAdminAction = useCallback(() => {
     void remoteApi
       .requestDesktopPermission("admin")
@@ -17054,29 +17169,7 @@ export default function App() {
           .catch((e) => showToast(localizeRemoteError(e, t)))
       }
       onResumeAgentHost={() => {
-        if (
-          isMobileClient() &&
-          agentHostStatus?.mobile_self_account_only !== false &&
-          !account?.signed_in
-        ) {
-          showToast(t("agentShield.mobileHostLoginRequiredToast"));
-          setAuthMode("login");
-          setAccountModalOpen(true);
-          return;
-        }
-        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
-          void remoteApi
-            .resumeAgentHosting({
-              antifraudChallengeId: proof?.challengeId,
-              antifraudDeclaration: proof?.declaration,
-            })
-            .then(handleAgentHostingResumed)
-            .catch((e) => {
-              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
-              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-              showToast(localizeRemoteError(e, t));
-            });
-        });
+        startEnableHostFlow();
       }}
       onUpdateHostPreferences={(opts) => {
         void remoteApi
@@ -18500,7 +18593,7 @@ export default function App() {
 
       <HostAntiFraudConfirmModal
         open={pendingEnableHostAction !== null}
-        mobileMode={isMobileClient()}
+        mobileMode={isNativeMobilePlatform()}
         windowsLimitedPrivilege={isWindowsLimitedPrivilege}
         locale={language}
         t={t}
@@ -18649,7 +18742,7 @@ export default function App() {
   if (windowView.kind === "vm") {
     return (
       <div
-        className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""} kr-mobile-immersive-stage`}
+        className={`kr-shell${isStageMobile ? " kr-is-mobile kr-mobile-immersive-stage" : ""}`}
         style={{ display: "flex", flexDirection: "column" }}
       >
         {renderStageView(true)}
@@ -18659,7 +18752,8 @@ export default function App() {
   }
 
   const isImmersiveMobileStage = Boolean(
-    activeSection === "stage" &&
+    isStageMobile &&
+      activeSection === "stage" &&
       ((activeHost != null && activeTarget != null) || pendingStageConnect != null)
   );
   const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
@@ -19057,27 +19151,11 @@ export default function App() {
                 <Button type="button" variant={agentHostStatus.listening ? "destructive" : "outline"} className="h-11"
                   onClick={() => {
                     if (!agentHostStatus.listening) {
-                      if (
-                        isMobileClient() &&
-                        agentHostStatus.mobile_self_account_only !== false &&
-                        !account?.signed_in
-                      ) {
-                        showToast(t("agentShield.mobileHostLoginRequiredToast"));
-                        setAuthMode("login");
-                        setAccountModalOpen(true);
-                        return;
-                      }
-                      setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
-                        void remoteApi
-                          .resumeAgentHosting({
-                            antifraudChallengeId: proof?.challengeId,
-                            antifraudDeclaration: proof?.declaration,
-                          })
-                          .then(handleAgentHostingResumed)
-                          .catch((e) => {
-                            showToast(localizeRemoteError(e, t));
-                            openSettings();
-                          });
+                      startEnableHostFlow({
+                        onError: (e) => {
+                          showToast(localizeRemoteError(e, t));
+                          openSettings();
+                        },
                       });
                     } else {
                       void remoteApi
@@ -19361,17 +19439,11 @@ export default function App() {
           onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
           onToggleLocalHosting={(enable) => {
             if (enable) {
-              setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
-                void remoteApi
-                  .resumeAgentHosting({
-                    antifraudChallengeId: proof?.challengeId,
-                    antifraudDeclaration: proof?.declaration,
-                  })
-                  .then(handleAgentHostingResumed)
-                  .catch((e) => {
-                    showToast(localizeRemoteError(e, t));
-                    openSettings("security");
-                  });
+              startEnableHostFlow({
+                onError: (e) => {
+                  showToast(localizeRemoteError(e, t));
+                  openSettings("security");
+                },
               });
             } else {
               void remoteApi

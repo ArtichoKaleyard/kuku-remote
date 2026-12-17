@@ -26,6 +26,7 @@ import {
   shouldSwapMacWinChords,
   SmartHybridMetaController,
 } from "./hidKeyMap.ts";
+import { WIN_TO_MAC_MODIFIER_PRESETS } from "./stageViewportPreferences.ts";
 
 describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
   it("evicts stale AltLeft when KeyF arrives with alt=false (Windows -> macOS lost/raced Alt keyup)", () => {
@@ -331,6 +332,277 @@ describe("hidKeyMap modifier reconciliation & anti-sticky guards", () => {
     assert.deepEqual(
       resolveKeyboardEventHid({ code: "ArrowUp", key: "ArrowUp", keyCode: 40 }),
       { code: "ArrowUp", usage: 0x52 }
+    );
+  });
+
+  it("applies customizable Win/Linux -> Mac physical modifier presets, custom maps, and Shift preservation", () => {
+    // 1. Default preset (`Ctrl->Command`, `Win->Control`, `Alt->Option`) for Left & Right modifiers + chords
+    const defMap = WIN_TO_MAC_MODIFIER_PRESETS.default;
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe0, 0x01, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe3, modifiers: 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe4, 0x01, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe7, modifiers: 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe3, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe0, modifiers: 0x01 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe7, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe4, modifiers: 0x01 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe6, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: defMap,
+      }),
+      { usage: 0xe6, modifiers: 0x04 }
+    );
+
+    // 2. Physical Mac preset (`Ctrl->Control`, `Win->Option`, `Alt->Command`) - fb_e8735d84ecde490fa0af0bf691ba0e9e
+    const physMap = WIN_TO_MAC_MODIFIER_PRESETS.physical_mac;
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe0, 0x01, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe0, modifiers: 0x01 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe4, 0x01, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe4, modifiers: 0x01 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe3, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe7, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe6, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe3, modifiers: 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe6, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe7, modifiers: 0x08 }
+    );
+    // Physical Mac chords: Alt+C/V/Space/Tab -> Cmd+..., Win+Left -> Opt+Left, Alt+Shift+4 -> Cmd+Shift+4
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0x06, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0x06, modifiers: 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0x50, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0x50, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0x21, 0x04 | 0x02, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0x21, modifiers: 0x08 | 0x02 }
+    );
+    // Ctrl+Alt+Q -> Ctrl+Cmd+Q, Ctrl+Win+Q -> Ctrl+Opt+Q
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0x14, 0x01 | 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0x14, modifiers: 0x01 | 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0x14, 0x01 | 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0x14, modifiers: 0x01 | 0x04 }
+    );
+
+    // 3. Direct preset (`Ctrl->Control`, `Win->Command`, `Alt->Option`)
+    const directMap = WIN_TO_MAC_MODIFIER_PRESETS.direct;
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe0, 0x01, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: directMap,
+      }),
+      { usage: 0xe0, modifiers: 0x01 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe3, 0x08, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: directMap,
+      }),
+      { usage: 0xe3, modifiers: 0x08 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: directMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+
+    // 4. Arbitrary custom map (`Ctrl->Option`, `Win->Command`, `Alt->Control`) + Shift untouched
+    const customMap = { ctrl: "option", meta: "command", alt: "control" } as const;
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe0, 0x01 | 0x02, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: customMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 | 0x02 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe1, 0x02, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: customMap,
+      }),
+      { usage: 0xe1, modifiers: 0x02 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe5, 0x02, "mac_os_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: customMap,
+      }),
+      { usage: 0xe5, modifiers: 0x02 }
+    );
+
+    // 5. Does NOT affect Mac->Windows or same-OS sessions
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "windows_desktop", true, {
+        localMac: true,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "windows_desktop", true, {
+        localMac: false,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+    assert.deepEqual(
+      adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true, {
+        localMac: true,
+        winToMacModifierMap: physMap,
+      }),
+      { usage: 0xe2, modifiers: 0x04 }
+    );
+
+    // 6. Legacy 4-argument call remains backward compatible (smartMacWinMap=true/false)
+    const legacyAdapted = adaptHidForTargetDesktop(0xe2, 0x04, "mac_os_desktop", true);
+    assert.deepEqual(legacyAdapted, { usage: 0xe2, modifiers: 0x04 });
+
+    // 7. isPrimaryClipboardChord supports Alt -> Command when targeting mac_os_desktop
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x08, // Alt+C/V adapted to Command (0x08)
+        rawCtrl: false,
+        rawMeta: false,
+        rawAlt: true,
+        rawShift: false,
+        localMac: false,
+      }),
+      true
+    );
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x0a, // Alt+Shift+V -> Cmd+Shift+V (Paste & Match Style, NOT plain paste)
+        rawCtrl: false,
+        rawMeta: false,
+        rawAlt: true,
+        rawShift: true,
+        localMac: false,
+      }),
+      false
+    );
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x0c, // Alt+Win+V -> Cmd+Opt+V
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: true,
+        rawShift: false,
+        localMac: false,
+      }),
+      false
+    );
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x01, // Ctrl+V in physical_mac -> Ctrl+V on Mac
+        rawCtrl: true,
+        rawMeta: false,
+        rawAlt: false,
+        rawShift: false,
+        localMac: false,
+      }),
+      false
+    );
+    assert.equal(
+      isPrimaryClipboardChord({
+        isDesktopTarget: true,
+        targetNodeKind: "mac_os_desktop",
+        adaptedModifiers: 0x04, // Win+V in physical_mac -> Opt+V on Mac
+        rawCtrl: false,
+        rawMeta: true,
+        rawAlt: false,
+        rawShift: false,
+        localMac: false,
+      }),
+      false
     );
   });
 });

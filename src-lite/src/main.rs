@@ -2146,7 +2146,8 @@ fn build_window_icon() -> Bitmap {
             }
         }
     }
-    Bitmap::from_rgba(w as u32, h as u32, rgba).unwrap_or_else(build_tray_icon)
+    Bitmap::from_rgba(w as u32, h as u32, rgba)
+        .unwrap_or_else(|| Bitmap::from_rgba(1, 1, vec![37, 99, 235, 255]).expect("1x1 bitmap"))
 }
 
 fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
@@ -2165,6 +2166,14 @@ fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn build_tray_icon() -> Bitmap {
+    const TEMPLATE_PNG: &[u8] = include_bytes!("../../src-tauri/icons/tray-icon-macos-template.png");
+    Bitmap::from_png(TEMPLATE_PNG)
+        .unwrap_or_else(|_| Bitmap::from_rgba(1, 1, vec![0, 0, 0, 255]).expect("1x1 template"))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn build_tray_icon() -> Bitmap {
     let w = 24usize;
     let h = 24usize;
@@ -2754,6 +2763,39 @@ mod tests {
         assert_eq!(
             parse_crash_dialog_arg(as_os(&["--crash-dialog=/tmp/pending_456.json"])),
             Some(Some(std::path::PathBuf::from("/tmp/pending_456.json")))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lite_tray_icon_is_valid_monochrome_template_bitmap() {
+        let bmp = super::build_tray_icon();
+        assert_eq!(bmp.size(), (64, 64));
+        let rgba = bmp.rgba();
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let mut visible = 0usize;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                if a > 0 {
+                    visible += 1;
+                    assert_eq!(
+                        (r, g, b),
+                        (0, 0, 0),
+                        "cpui macOS template image requires RGB==[0,0,0] at ({x}, {y}): ({r}, {g}, {b}, {a})"
+                    );
+                    assert!(
+                        x > 0 && x < 63 && y > 0 && y < 63,
+                        "expected transparent 1px outer border at ({x}, {y}), got alpha={a}"
+                    );
+                }
+            }
+        }
+        assert!(
+            visible > 500 && visible < 3000,
+            "unexpected visible template pixel count: {visible}"
         );
     }
 }

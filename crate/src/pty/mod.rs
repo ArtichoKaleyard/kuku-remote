@@ -2008,11 +2008,75 @@ fn sample_root_disk_space() -> (u64, u64, Option<String>) {
     (0, 0, None)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_memory_used_bytes(
+    internal_pages: u64,
+    purgeable_pages: u64,
+    wired_pages: u64,
+    compressor_pages: u64,
+    page_size: u64,
+    total_bytes: u64,
+) -> u64 {
+    if total_bytes == 0 || page_size == 0 {
+        return 0;
+    }
+    // Match macOS Activity Monitor ("Memory Used = App Memory (internal - purgeable) + Wired + Compressed"),
+    // deliberately excluding `external_page_count` (Cached Files / reclaimable file-backed cache).
+    let app_pages = internal_pages.saturating_sub(purgeable_pages);
+    let used_pages = app_pages
+        .saturating_add(wired_pages)
+        .saturating_add(compressor_pages);
+    used_pages.saturating_mul(page_size).min(total_bytes)
+}
+
 #[cfg(target_os = "macos")]
 fn sample_macos_used_memory(total_bytes: u64) -> u64 {
     if total_bytes == 0 {
         return 0;
     }
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64Rev1 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<VmStatistics64Rev1>() == 152);
+    const HOST_VM_INFO64: i32 = 4;
+    const KERN_SUCCESS: i32 = 0;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info64_out: *mut VmStatistics64Rev1,
+            host_info64_out_cnt: *mut u32,
+        ) -> i32;
+        fn host_page_size(host: u32, page_size: *mut usize) -> i32;
+    }
+
     unsafe fn read_sysctl_u64(key: &std::ffi::CStr) -> Option<u64> {
         let mut val32: u32 = 0;
         let mut val64: u64 = 0;
@@ -2041,7 +2105,32 @@ fn sample_macos_used_memory(total_bytes: u64) -> u64 {
         }
         None
     }
-    let page_size = unsafe { read_sysctl_u64(c"hw.pagesize") }.unwrap_or(16384);
+
+    let mut page_size_usize: usize = 0;
+    let host = unsafe { mach_host_self() };
+    let page_size = if unsafe { host_page_size(host, &mut page_size_usize) } == KERN_SUCCESS
+        && page_size_usize > 0
+    {
+        page_size_usize as u64
+    } else {
+        unsafe { read_sysctl_u64(c"hw.pagesize") }.unwrap_or(16384)
+    };
+
+    let mut vm_stat = VmStatistics64Rev1::default();
+    let mut count =
+        (std::mem::size_of::<VmStatistics64Rev1>() / std::mem::size_of::<u32>()) as u32;
+    let kr = unsafe { host_statistics64(host, HOST_VM_INFO64, &mut vm_stat, &mut count) };
+    if kr == KERN_SUCCESS {
+        return compute_macos_memory_used_bytes(
+            u64::from(vm_stat.internal_page_count),
+            u64::from(vm_stat.purgeable_count),
+            u64::from(vm_stat.wire_count),
+            u64::from(vm_stat.compressor_page_count),
+            page_size,
+            total_bytes,
+        );
+    }
+
     let free_pages = unsafe { read_sysctl_u64(c"vm.page_free_count") }.unwrap_or(0);
     let spec_pages = unsafe { read_sysctl_u64(c"vm.page_speculative_count") }.unwrap_or(0);
     let reclaim_pages = unsafe { read_sysctl_u64(c"vm.page_purgeable_count") }.unwrap_or(0);
@@ -5696,5 +5785,31 @@ mod tests {
         .await
         .expect("filtered env exec");
         assert_eq!(res.stdout, "||||allowed_val");
+    }
+
+    #[test]
+    fn macos_used_memory_excludes_cached_files_and_clamps() {
+        let gib = 1024 * 1024 * 1024u64;
+        let total = 16 * gib;
+        // 16 KB pages: internal=200k (~3.05G), purgeable=20k (~0.31G), wired=150k (~2.29G), compressor=50k (~0.76G)
+        // Expected Activity Monitor Memory Used = (200k - 20k + 150k + 50k) * 16384 = 380k * 16384 = 6_225_920_000 (~5.80G),
+        // independent of how many GB of external file cache exist!
+        let used = compute_macos_memory_used_bytes(200_000, 20_000, 150_000, 50_000, 16_384, total);
+        assert_eq!(used, 380_000 * 16_384);
+
+        // Purgeable > internal saturates at 0 without underflow
+        let sat = compute_macos_memory_used_bytes(100, 500, 1000, 200, 16_384, total);
+        assert_eq!(sat, 1200 * 16_384);
+
+        // Huge values clamp to total_bytes
+        let clamped = compute_macos_memory_used_bytes(2_000_000, 0, 500_000, 500_000, 16_384, total);
+        assert_eq!(clamped, total);
+
+        #[cfg(target_os = "macos")]
+        {
+            let (_, _, hw_total, hw_used) = super::sample_os_mem_and_load(8);
+            assert!(hw_total > 0);
+            assert!(hw_used > 0 && hw_used <= hw_total);
+        }
     }
 }

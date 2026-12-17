@@ -67,6 +67,8 @@ import {
 } from "../utils/deviceRouteOverride";
 import {
   computeToggleLockHideTopBarPatch,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
+  detectWinToMacModifierPreset,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
   STAGE_PREFS_STORAGE_KEY,
@@ -75,7 +77,9 @@ import {
   type MobileStageOrientationMode,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
+import { isLocalMacClient } from "../utils/hidKeyMap";
 
 export type ControlCenterPage =
   | "main"
@@ -138,6 +142,8 @@ interface MobileControlCenterProps {
   smartMacWinMap: boolean;
   macWinKeymapMode?: MacWinKeymapMode;
   onToggleSmartMacWinMap: () => void;
+  winToMacModifierMap?: WinToMacModifierMap;
+  onToggleWinToMacModifierMap?: () => void;
   gamepadConnected: boolean;
   viewOnlyMode: boolean;
   onToggleViewOnlyMode: () => void;
@@ -452,6 +458,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     smartMacWinMap,
     macWinKeymapMode,
     onToggleSmartMacWinMap,
+    winToMacModifierMap,
+    onToggleWinToMacModifierMap,
     gamepadConnected,
     viewOnlyMode,
     onToggleViewOnlyMode,
@@ -955,6 +963,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   className="kr-android-mobile-quick-btn"
                   onClick={() => {
                     onSendNav("lock");
+                    if (activeTarget.capabilities.node_kind === "android_device") {
+                      onShowToast?.(t("stage.androidLockCaptureNoticeToast"));
+                    }
                     onClose();
                   }}
                 >
@@ -2396,8 +2407,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             .then(async (updated) => {
                               onUntrackVirtualDisplay?.(activeHost.host_id, target.id);
                               await onRefreshHosts?.();
-                              if (activeTarget.id === target.id && updated[0]) {
-                                onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                              const nextTarget =
+                                updated.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+                                updated[0];
+                              if (activeTarget.id === target.id && nextTarget) {
+                                onSelectTarget({ ...activeHost, targets: updated }, nextTarget);
+                              }
+                              if (stagePrefs.mobileAutoVddOnAspectMismatch) {
+                                const next = saveStageShortcutPreferences({
+                                  mobileAutoVddOnAspectMismatch: false,
+                                });
+                                setStagePrefs(next);
                               }
                               onShowToast?.(t("stage.virtualDisplayRemovedToast"));
                             })
@@ -2459,8 +2479,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           .then(async (updated) => {
                             onUntrackVirtualDisplay?.(activeHost.host_id, activeTarget.id);
                             await onRefreshHosts?.();
-                            if (updated[0]) {
-                              onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                            const nextTarget =
+                              updated.find((tg) => !tg.capabilities.desktop?.is_virtual) ??
+                              updated[0];
+                            if (nextTarget) {
+                              onSelectTarget({ ...activeHost, targets: updated }, nextTarget);
+                            }
+                            if (stagePrefs.mobileAutoVddOnAspectMismatch) {
+                              const next = saveStageShortcutPreferences({
+                                mobileAutoVddOnAspectMismatch: false,
+                              });
+                              setStagePrefs(next);
                             }
                             onShowToast?.(t("stage.virtualDisplayRemovedToast"));
                             onClose();
@@ -2669,7 +2698,24 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuPeripherals"))}
 
             <div className="kr-kuku-card-group">
-              {(() => {
+              {isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
+                const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
+                const preset = detectWinToMacModifierPreset(effMap);
+                const modeLabelKey =
+                  preset === "default"
+                    ? "kuku.periphWinToMacDefault"
+                    : preset === "physical_mac"
+                    ? "kuku.periphWinToMacPhysical"
+                    : preset === "direct"
+                    ? "kuku.periphWinToMacDirect"
+                    : "kuku.periphWinToMacCustom";
+                return (
+                  <div className="kr-kuku-row-item">
+                    <span>{t(modeLabelKey)}</span>
+                    <ToggleSwitch label={t(modeLabelKey)} checked={preset !== "direct"} onChange={onToggleWinToMacModifierMap} />
+                  </div>
+                );
+              })() : (() => {
                 const effMode: MacWinKeymapMode =
                   macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
                 const modeLabelKey =

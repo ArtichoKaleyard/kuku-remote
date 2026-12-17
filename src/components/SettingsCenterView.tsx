@@ -120,6 +120,9 @@ import {
 } from "../utils/relayNodeCode";
 import {
   computeToggleLockHideTopBarPatch,
+  DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
+  detectWinToMacModifierPreset,
+  hasDuplicateWinToMacModifierTargets,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   saveStageDisplayPreferences,
@@ -128,13 +131,16 @@ import {
   STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
+  WIN_TO_MAC_MODIFIER_PRESETS,
   type DesktopStageWindowMode,
   type FitWindowDisplayTarget,
+  type MacModifierTarget,
   type MacWinKeymapMode,
   type MobileStageOrientationMode,
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
   buildDesktopSettingsOutline,
@@ -225,6 +231,7 @@ interface SettingsCenterViewProps {
     lanOnlyMode?: boolean;
     lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
+    mobileGuardOverlayMode?: string;
   }) => void;
   onOpenMobileAutostartWizard?: () => void;
   onRequestCapturePerm: () => void;
@@ -3141,41 +3148,73 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Button>
                       )}
                     </div>
-                    {account.cloud_url && (
-                      <div
-                        style={{
-                          fontSize: 12,
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          color: account.cloud_online
-                            ? "var(--online-text)"
-                            : account.cloud_error
-                              ? "var(--danger-text)"
-                              : "var(--text-secondary)",
-                        }}
-                      >
-                        <span
+                    {account.cloud_url && (() => {
+                      const isLanOnlyPaused =
+                        Boolean(agentHostStatus?.lan_only_mode) && !account.cloud_online;
+                      return (
+                        <div
                           style={{
-                            width: 7,
-                            height: 7,
-                            borderRadius: 999,
-                            background: account.cloud_online
-                              ? "var(--online)"
-                              : account.cloud_error
-                                ? "var(--danger)"
-                                : "#f59e0b",
+                            fontSize: 12,
+                            display: "flex",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            color: account.cloud_online
+                              ? "var(--online-text)"
+                              : isLanOnlyPaused
+                                ? "var(--text-secondary)"
+                                : account.cloud_error
+                                  ? "var(--danger-text)"
+                                  : "var(--text-secondary)",
                           }}
-                        />
-                        <span>
-                          {account.cloud_online
-                            ? t("app.cloudSignalOnline")
-                            : account.cloud_error
-                              ? t("app.cloudSignalError", { error: account.cloud_error })
-                              : t("app.cloudSignalConnecting")}
-                        </span>
-                      </div>
-                    )}
+                        >
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              background: account.cloud_online
+                                ? "var(--online)"
+                                : isLanOnlyPaused
+                                  ? "#64748b"
+                                  : account.cloud_error
+                                    ? "var(--danger)"
+                                    : "#f59e0b",
+                            }}
+                          />
+                          <span>
+                            {account.cloud_online
+                              ? t("app.cloudSignalOnline")
+                              : isLanOnlyPaused
+                                ? t("app.cloudSignalPausedLanOnly")
+                                : account.cloud_error
+                                  ? t("app.cloudSignalError", { error: account.cloud_error })
+                                  : t("app.cloudSignalConnecting")}
+                          </span>
+                          {isLanOnlyPaused && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={() => {
+                                triggerHapticSafe("light");
+                                if (onUpdateHostPreferences) {
+                                  onUpdateHostPreferences({ lanOnlyMode: false });
+                                } else {
+                                  void remoteApi
+                                    .setAgentHostPreferences({ lanOnlyMode: false })
+                                    .then(() => onRefreshAgentStatus());
+                                }
+                              }}
+                            >
+                              {t("app.disableLanOnlyQuickBtn")}
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })()}
                     <div
                       style={{
                         fontSize: 11.5,
@@ -8301,6 +8340,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
+                            {!isDesktopPerms && !isIosMobile && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 6,
+                                  padding: "8px 10px",
+                                  borderRadius: 9,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.mobileGuardOverlayModeTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                    {t("kuku.mobileGuardOverlayModeDesc")}
+                                  </div>
+                                </div>
+                                <KrSelect
+                                  className="kr-input"
+                                  ariaLabel={t("kuku.mobileGuardOverlayModeTitle")}
+                                  style={{ height: 32, fontSize: 12.5 }}
+                                  value={agentHostStatus.mobile_guard_overlay_mode || "expanded"}
+                                  onChange={(nextMode) => {
+                                    if (onUpdateHostPreferences) {
+                                      onUpdateHostPreferences({ mobileGuardOverlayMode: nextMode });
+                                    } else {
+                                      void remoteApi
+                                        .setAgentHostPreferences({ mobileGuardOverlayMode: nextMode })
+                                        .then(() => onRefreshAgentStatus());
+                                    }
+                                  }}
+                                  options={[
+                                    {
+                                      value: "expanded",
+                                      label: t("kuku.mobileGuardOverlayModeExpanded"),
+                                    },
+                                    {
+                                      value: "collapsed",
+                                      label: t("kuku.mobileGuardOverlayModeCollapsed"),
+                                    },
+                                    {
+                                      value: "keep_alive_mini",
+                                      label: t("kuku.mobileGuardOverlayModeKeepAliveMini"),
+                                    },
+                                  ]}
+                                />
+                              </div>
+                            )}
+
                             {!isDesktopPerms &&
                               !isIosMobile &&
                               onOpenMobileAutostartWizard && (
@@ -9826,6 +9917,233 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
                     </div>
                   </div>
+
+                  {(() => {
+                    const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
+                    const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
+                    const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
+                    const presetBadgeKey =
+                      activePreset === "default"
+                        ? "stage.prefWinToMacBadgeDefault"
+                        : activePreset === "physical_mac"
+                        ? "stage.prefWinToMacBadgePhysical"
+                        : activePreset === "direct"
+                        ? "stage.prefWinToMacBadgeDirect"
+                        : "stage.prefWinToMacBadgeCustom";
+                    const activeHintKey =
+                      activePreset === "default"
+                        ? "stage.prefWinToMacHintDefault"
+                        : activePreset === "physical_mac"
+                        ? "stage.prefWinToMacHintPhysical"
+                        : activePreset === "direct"
+                        ? "stage.prefWinToMacHintDirect"
+                        : "stage.prefWinToMacHintCustom";
+                    const macTargetOptions: ReadonlyArray<{
+                      target: MacModifierTarget;
+                      label: string;
+                    }> = [
+                      { target: "control", label: t("stage.prefWinToMacTargetControl") },
+                      { target: "option", label: t("stage.prefWinToMacTargetOption") },
+                      { target: "command", label: t("stage.prefWinToMacTargetCommand") },
+                    ];
+                    const physicalRows: ReadonlyArray<{
+                      key: keyof WinToMacModifierMap;
+                      keyLabel: string;
+                      posHint: string;
+                    }> = [
+                      {
+                        key: "ctrl",
+                        keyLabel: "Ctrl",
+                        posHint: t("stage.prefWinToMacPosLeft"),
+                      },
+                      {
+                        key: "meta",
+                        keyLabel: "Win",
+                        posHint: t("stage.prefWinToMacPosMiddle"),
+                      },
+                      {
+                        key: "alt",
+                        keyLabel: "Alt",
+                        posHint: t("stage.prefWinToMacPosSpace"),
+                      },
+                    ];
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          padding: "9px 10px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("stage.prefWinToMacKeymapTitle")}
+                            </span>
+                            <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.25 }}>
+                              {t(presetBadgeKey)}
+                            </Badge>
+                          </div>
+                          {activePreset !== "default" && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => {
+                                triggerHapticSafe("light");
+                                updateStagePrefs({
+                                  winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+                                });
+                              }}
+                            >
+                              {t("stage.prefWinToMacResetBtn")}
+                            </Button>
+                          )}
+                        </div>
+
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 4,
+                            padding: 3,
+                            borderRadius: 8,
+                            background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                          }}
+                        >
+                          {(
+                            [
+                              {
+                                preset: "default" as const,
+                                label: t("stage.prefWinToMacPresetDefault"),
+                              },
+                              {
+                                preset: "physical_mac" as const,
+                                label: t("stage.prefWinToMacPresetPhysical"),
+                              },
+                              {
+                                preset: "direct" as const,
+                                label: t("stage.prefWinToMacPresetDirect"),
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const active = activePreset === opt.preset;
+                            return (
+                              <Button
+                                key={opt.preset}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    winToMacModifierMap: { ...WIN_TO_MAC_MODIFIER_PRESETS[opt.preset] },
+                                  });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {physicalRows.map((row) => {
+                            const currentTarget = curWinToMacMap[row.key];
+                            return (
+                              <div
+                                key={row.key}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 120,
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                    {row.keyLabel}
+                                  </span>
+                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {row.posHint}
+                                  </span>
+                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>→</span>
+                                </div>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    flex: 1,
+                                    minWidth: 230,
+                                    gap: 4,
+                                    padding: 2,
+                                    borderRadius: 7,
+                                    background: "var(--bg-muted, rgba(128,128,128,0.10))",
+                                  }}
+                                >
+                                  {macTargetOptions.map((opt) => {
+                                    const selected = currentTarget === opt.target;
+                                    return (
+                                      <Button
+                                        key={opt.target}
+                                        type="button"
+                                        aria-pressed={selected}
+                                        variant="ghost"
+                                        size="xs"
+                                        className="ku-pref-choice"
+                                        onClick={() => {
+                                          triggerHapticSafe("light");
+                                          updateStagePrefs({
+                                            winToMacModifierMap: {
+                                              ...curWinToMacMap,
+                                              [row.key]: opt.target,
+                                            },
+                                          });
+                                        }}
+                                      >
+                                        {opt.label}
+                                      </Button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {hasDuplicates && (
+                          <div style={{ fontSize: 11, color: "#d97706", lineHeight: 1.4 }}>
+                            {t("stage.prefWinToMacDuplicateWarn")}
+                          </div>
+                        )}
+
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {t(activeHintKey)}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
                     {!isWebControllerRuntime() && (

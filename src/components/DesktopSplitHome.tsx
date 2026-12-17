@@ -182,6 +182,7 @@ export interface DesktopSplitHomeProps {
     lanOnlyMode?: boolean;
     lanAllowOverlayMesh?: boolean;
     guardBannerMode?: string;
+    mobileGuardOverlayMode?: string;
   }) => void;
   onShowToast: (msg: string) => void;
   pendingConnect?: {

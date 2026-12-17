@@ -520,7 +520,7 @@ fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cloud"))]
 fn atomic_copy_to_user_file(from: &Path, to: &Path, owner_uid: u32, owner_gid: u32) {
     use std::io::Write;
     use std::os::fd::AsRawFd;

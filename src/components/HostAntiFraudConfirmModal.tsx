@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, ShieldAlert, XCircle } from "lucide-react";
 import { DecisionDialog } from "./DecisionDialog";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { remoteApi } from "@/api/remote";
@@ -10,6 +11,7 @@ import type { MobileHostAntiFraudChallengeView } from "@/types/remote";
 export interface MobileAntiFraudConfirmProof {
   challengeId: string;
   declaration: string;
+  rememberForAccount?: boolean;
 }
 
 interface HostAntiFraudConfirmModalProps {
@@ -52,6 +54,7 @@ export function HostAntiFraudConfirmModal({
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [advancingStep, setAdvancingStep] = useState<boolean>(false);
   const [typedDeclaration, setTypedDeclaration] = useState<string>("");
+  const [rememberForAccount, setRememberForAccount] = useState<boolean>(true);
   const [challenge, setChallenge] = useState<MobileHostAntiFraudChallengeView | null>(null);
   const [loadingChallenge, setLoadingChallenge] = useState<boolean>(false);
 
@@ -75,6 +78,7 @@ export function HostAntiFraudConfirmModal({
     setAdvancingStep(false);
     autoAdvancingRef.current = false;
     setTypedDeclaration("");
+    setRememberForAccount(true);
     setChallenge(null);
     setLoadingChallenge(false);
     isComposingRef.current = false;
@@ -625,6 +629,14 @@ export function HostAntiFraudConfirmModal({
               <p className="text-[11.5px] leading-4 font-semibold text-destructive">
                 {t("agentShield.mobileAntiFraudOneShotRule")}
               </p>
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-[11.5px] leading-4 text-foreground">
+                <Checkbox
+                  checked={rememberForAccount}
+                  onCheckedChange={(checked) => setRememberForAccount(checked === true)}
+                  className="mt-0.5"
+                />
+                <span>{t("agentShield.mobileAntiFraudRememberCheckbox")}</span>
+              </label>
             </div>
           )}
         </div>
@@ -669,6 +681,7 @@ export function HostAntiFraudConfirmModal({
                 const proof: MobileAntiFraudConfirmProof = {
                   challengeId: challenge.challenge_id,
                   declaration: typedDeclaration.trim(),
+                  rememberForAccount,
                 };
                 resetLocalState();
                 onConfirm(proof);

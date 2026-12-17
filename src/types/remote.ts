@@ -1095,6 +1095,7 @@ export interface AgentHostStatusView {
   lan_only_mode?: boolean;
   lan_allow_overlay_mesh?: boolean;
   guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
+  mobile_guard_overlay_mode?: "expanded" | "collapsed" | "keep_alive_mini" | string;
   local_lan_ips?: string[];
   hosting_remembered?: boolean;
   remember_hosting_state?: boolean;
@@ -1115,6 +1116,7 @@ export interface AgentHostStatusView {
   require_piv_hardware_controller?: boolean;
   agent_only_mode_enabled?: boolean;
   mobile_self_account_only?: boolean;
+  mobile_antifraud_acked?: boolean;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   pending_approvals?: PendingControlApprovalView[];

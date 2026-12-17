@@ -62,6 +62,18 @@ pub fn normalize_guard_banner_mode(raw: &str) -> String {
     }
 }
 
+pub fn default_mobile_guard_overlay_mode() -> String {
+    "expanded".to_owned()
+}
+
+pub fn normalize_mobile_guard_overlay_mode(raw: &str) -> String {
+    match raw.trim() {
+        "collapsed" => "collapsed".to_owned(),
+        "keep_alive_mini" => "keep_alive_mini".to_owned(),
+        _ => "expanded".to_owned(),
+    }
+}
+
 fn collect_clean_local_lan_ips(allow_overlay: bool) -> Vec<String> {
     let mut out = Vec::new();
     for raw in detect_local_lan_ips(0) {
@@ -159,6 +171,12 @@ pub struct PersistedHostSecuritySettings {
     pub lan_allow_overlay_mesh: bool,
     #[serde(default = "default_guard_banner_mode")]
     pub guard_banner_mode: String,
+    #[serde(default = "default_mobile_guard_overlay_mode")]
+    pub mobile_guard_overlay_mode: String,
+    #[serde(default)]
+    pub mobile_antifraud_acked_user_id: Option<String>,
+    #[serde(default)]
+    pub mobile_antifraud_acked_at_ms: u64,
     #[serde(default = "default_true")]
     pub allow_port_mapping: bool,
     #[serde(default = "default_port_mapping_scope")]
@@ -293,6 +311,9 @@ impl Default for PersistedHostSecuritySettings {
             lan_only_mode: false,
             lan_allow_overlay_mesh: true,
             guard_banner_mode: default_guard_banner_mode(),
+            mobile_guard_overlay_mode: default_mobile_guard_overlay_mode(),
+            mobile_antifraud_acked_user_id: None,
+            mobile_antifraud_acked_at_ms: 0,
             allow_port_mapping: true,
             port_mapping_scope: default_port_mapping_scope(),
             custom_p2p_port: 0,
@@ -533,6 +554,9 @@ pub struct LocalAgentHostBackend {
     lan_only_mode: AtomicBool,
     lan_allow_overlay_mesh: AtomicBool,
     guard_banner_mode: RwLock<String>,
+    mobile_guard_overlay_mode: RwLock<String>,
+    mobile_antifraud_acked_user_id: RwLock<Option<String>>,
+    mobile_antifraud_acked_at_ms: AtomicU64,
     self_hosted_enforced: AtomicBool,
     trusted_controllers: kuku_remote::TrustedControllerVault,
     pending_approvals: Mutex<Vec<PendingApprovalSlot>>,
@@ -595,6 +619,8 @@ pub struct LocalAgentHostBackend {
     input_events_received: AtomicU64,
     h264_keyframe_requests: AtomicU64,
     last_auto_idr_req_ms: AtomicU64,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    last_auto_wake_ms: AtomicU64,
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
     video_dimensions: RwLock<(u32, u32)>,
@@ -839,6 +865,18 @@ impl LocalAgentHostBackend {
             guard_banner_mode: RwLock::new(normalize_guard_banner_mode(
                 &saved_sec.guard_banner_mode,
             )),
+            mobile_guard_overlay_mode: RwLock::new(normalize_mobile_guard_overlay_mode(
+                &saved_sec.mobile_guard_overlay_mode,
+            )),
+            mobile_antifraud_acked_user_id: RwLock::new(
+                saved_sec
+                    .mobile_antifraud_acked_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            mobile_antifraud_acked_at_ms: AtomicU64::new(saved_sec.mobile_antifraud_acked_at_ms),
             self_hosted_enforced: AtomicBool::new(false),
             trusted_controllers,
             pending_approvals: Mutex::new(Vec::new()),
@@ -906,6 +944,7 @@ impl LocalAgentHostBackend {
             input_events_received: AtomicU64::new(0),
             h264_keyframe_requests: AtomicU64::new(0),
             last_auto_idr_req_ms: AtomicU64::new(0),
+            last_auto_wake_ms: AtomicU64::new(0),
             last_disconnect_reason: RwLock::new(None),
             last_frame_seq: AtomicU32::new(if uses_live_capture { 0 } else { 1 }),
             video_dimensions: RwLock::new((0, 0)),
@@ -1156,8 +1195,12 @@ impl LocalAgentHostBackend {
                         }
                         if let Some(cap) = st.get("mediaProjectionActive").and_then(|v| v.as_bool())
                         {
-                            backend.android_capturing.store(cap, Ordering::Relaxed);
+                            let prev_cap =
+                                backend.android_capturing.swap(cap, Ordering::Relaxed);
                             backend.android_status_synced.store(true, Ordering::Relaxed);
+                            if prev_cap && !cap {
+                                backend.clear_android_video_cache();
+                            }
                         }
                         if let Some(a11y) =
                             st.get("accessibilityEnabled").and_then(|v| v.as_bool())
@@ -1188,6 +1231,13 @@ impl LocalAgentHostBackend {
                         {
                             backend.handle_android_disconnect_reason(&*ui, reason);
                             continue;
+                        }
+                        if st
+                            .get("pendingCaptureReauth")
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            ui.emit_json("android-capture-reauth-requested", serde_json::Value::Null);
                         }
                     }
 
@@ -1429,6 +1479,15 @@ impl LocalAgentHostBackend {
             lan_only_mode: self.lan_only_mode.load(Ordering::SeqCst),
             lan_allow_overlay_mesh: self.lan_allow_overlay_mesh.load(Ordering::SeqCst),
             guard_banner_mode: self.current_guard_banner_mode(),
+            mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
+            mobile_antifraud_acked_user_id: self
+                .mobile_antifraud_acked_user_id
+                .read()
+                .ok()
+                .and_then(|g| g.clone()),
+            mobile_antifraud_acked_at_ms: self
+                .mobile_antifraud_acked_at_ms
+                .load(Ordering::SeqCst),
             allow_port_mapping: self.allow_port_mapping.load(Ordering::SeqCst),
             port_mapping_scope: self.current_port_mapping_scope(),
             custom_p2p_port: self.custom_p2p_port.load(Ordering::SeqCst),
@@ -1739,6 +1798,75 @@ impl LocalAgentHostBackend {
             .ok()
             .map(|g| normalize_guard_banner_mode(&g))
             .unwrap_or_else(default_guard_banner_mode)
+    }
+
+    pub fn current_mobile_guard_overlay_mode(&self) -> String {
+        self.mobile_guard_overlay_mode
+            .read()
+            .ok()
+            .map(|g| normalize_mobile_guard_overlay_mode(&g))
+            .unwrap_or_else(default_mobile_guard_overlay_mode)
+    }
+
+    pub fn set_mobile_guard_overlay_mode(&self, mode: &str) {
+        let normalized = normalize_mobile_guard_overlay_mode(mode);
+        let mut changed = false;
+        if let Ok(mut g) = self.mobile_guard_overlay_mode.write()
+            && *g != normalized
+        {
+            *g = normalized;
+            changed = true;
+        }
+        if changed {
+            self.persist_security_settings();
+            self.notify_guard_ui_changed();
+        }
+    }
+
+    pub fn record_mobile_antifraud_ack(&self, user_id: Option<&str>) {
+        let clean_uid = user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
+            *g = clean_uid;
+        }
+        self.mobile_antifraud_acked_at_ms
+            .store(now_epoch_ms().max(1), Ordering::SeqCst);
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn clear_mobile_antifraud_ack(&self) {
+        if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
+            *g = None;
+        }
+        self.mobile_antifraud_acked_at_ms.store(0, Ordering::SeqCst);
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn has_valid_mobile_antifraud_ack(
+        &self,
+        current_user_id: Option<&str>,
+        self_account_only: bool,
+    ) -> bool {
+        if self.mobile_antifraud_acked_at_ms.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let stored_uid = self
+            .mobile_antifraud_acked_user_id
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let cur_uid = current_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self_account_only {
+            matches!((stored_uid.as_deref(), cur_uid), (Some(a), Some(b)) if a == b)
+        } else {
+            stored_uid.as_deref() == cur_uid
+        }
     }
 
     /// Updates `lan_only_mode`, `lan_allow_overlay_mesh`, and/or `guard_banner_mode`, persists
@@ -2094,12 +2222,18 @@ impl LocalAgentHostBackend {
             .unwrap_or((0, String::new(), String::new()));
 
         let pending = self.current_pending_approval_view();
+        let overlay_mode = self.current_mobile_guard_overlay_mode();
+        let standby_active = !self.is_shield_paused()
+            && self.krp_port() > 0
+            && self.android_capturing.load(Ordering::Relaxed);
         if let Ok(resp) = self.call_android_agent_plugin(
             "syncRemoteGuardState",
             serde_json::json!({
                 "activeCount": count,
                 "controllerName": peer_name,
                 "activityLabel": activity_text,
+                "overlayMode": overlay_mode,
+                "standbyActive": standby_active,
                 "pendingRequestId": pending.as_ref().map(|p| p.request_id.as_str()).unwrap_or(""),
                 "pendingClientName": pending.as_ref().map(|p| p.client_name.as_str()).unwrap_or(""),
                 "pendingClientPlatform": pending.as_ref().map(|p| p.client_platform.as_str()).unwrap_or(""),
@@ -2978,6 +3112,19 @@ impl LocalAgentHostBackend {
     }
 
     #[cfg(any(target_os = "android", test))]
+    fn clear_android_video_cache(&self) {
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            hq.clear();
+        }
+        if let Ok(mut idr) = self.latest_idr_unit.lock() {
+            *idr = None;
+        }
+        if let Ok(mut vd) = self.video_dimensions.write() {
+            *vd = (0, 0);
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
     fn should_stop_all_host_for_disconnect_reason(reason: &str) -> bool {
         reason == "notification_stop_button"
     }
@@ -2987,6 +3134,9 @@ impl LocalAgentHostBackend {
         let stop_all = Self::should_stop_all_host_for_disconnect_reason(reason);
         if reason == "media_projection_stopped" {
             self.android_capturing.store(false, Ordering::Relaxed);
+            self.android_status_synced.store(true, Ordering::Relaxed);
+            self.clear_android_video_cache();
+            self.notify_guard_ui_changed();
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "agent.host",
@@ -3082,8 +3232,11 @@ impl LocalAgentHostBackend {
             .call_android_agent_plugin("getAgentStatus", serde_json::json!({}))
             .ok()?;
         if let Some(cap) = st.get("mediaProjectionActive").and_then(|v| v.as_bool()) {
-            self.android_capturing.store(cap, Ordering::Relaxed);
+            let prev_cap = self.android_capturing.swap(cap, Ordering::Relaxed);
             self.android_status_synced.store(true, Ordering::Relaxed);
+            if prev_cap && !cap {
+                self.clear_android_video_cache();
+            }
         }
         if let Some(a11y) = st.get("accessibilityEnabled").and_then(|v| v.as_bool()) {
             self.android_a11y_granted.store(a11y, Ordering::Relaxed);
@@ -3102,6 +3255,14 @@ impl LocalAgentHostBackend {
         if let Some(hz) = st.get("maxRefreshHz").and_then(|v| v.as_u64()) {
             self.android_max_refresh_hz
                 .store((hz as u16).clamp(30, 120), Ordering::Relaxed);
+        }
+        if st
+            .get("pendingCaptureReauth")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            && let Some(ui) = self.ui_port.read().ok().and_then(|g| g.clone())
+        {
+            ui.emit_json("android-capture-reauth-requested", serde_json::Value::Null);
         }
         Some(st)
     }
@@ -3222,6 +3383,9 @@ impl LocalAgentHostBackend {
         let now_ms = now_epoch_ms();
         let mobile_self_only =
             is_mobile_self_account_only_for_platform(&self.os_platform, &self.host_data_dir);
+        let bound_uid = self.bound_account_user_id();
+        let mobile_antifraud_acked =
+            self.has_valid_mobile_antifraud_ack(bound_uid.as_deref(), mobile_self_only);
         let dyn_enabled = !mobile_self_only && self.effective_dynamic_token_enabled();
         let (dynamic_token, dynamic_token_expires_at_ms) = if dyn_enabled {
             if let Ok(mut st) = self.dynamic_token_state.lock() {
@@ -3325,6 +3489,7 @@ impl LocalAgentHostBackend {
             lan_only_mode: self.is_lan_only_mode(),
             lan_allow_overlay_mesh: self.is_lan_allow_overlay_mesh(),
             guard_banner_mode: self.current_guard_banner_mode(),
+            mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             local_lan_ips: collect_clean_local_lan_ips(
                 !self.is_lan_only_mode() || self.is_lan_allow_overlay_mesh(),
             ),
@@ -3352,6 +3517,7 @@ impl LocalAgentHostBackend {
                 .load(Ordering::SeqCst),
             agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
             mobile_self_account_only: mobile_self_only,
+            mobile_antifraud_acked,
         }
     }
 
@@ -4617,7 +4783,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             // GDI outputs so PnP teardown never stalls on an open swapchain handle.
             desktop_host::stop_capture();
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = target_id;
+            // Positional display-{idx} IDs shift when a virtual display is torn down on macOS,
+            // so always halt active SCStream/CGDisplayStream capture cleanly before destruction.
+            desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
+            if let Ok(mut g) = self.desktop_active_display.write() {
+                *g = None;
+            }
+        }
+        #[cfg(target_os = "linux")]
         {
             let active_matches = self
                 .desktop_active_display
@@ -4808,7 +4985,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .ok()
                 .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade));
             let run_cleanup = move || {
-                desktop_host::stop_capture();
                 if became_empty {
                     if !cfg!(test) {
                         std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -5892,7 +6068,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "linux")]
             {
                 let _ = now;
-                if !desktop_host::permission_status().screen_capture_granted {
+                if !desktop_host::is_screen_capture_granted_fast() {
                     return None;
                 }
                 desktop_host::register_frame_notify(&self.frame_notify);
@@ -5958,7 +6134,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "linux")]
             {
                 let _ = now;
-                if !desktop_host::permission_status().screen_capture_granted {
+                if !desktop_host::is_screen_capture_granted_fast() {
                     return None;
                 }
                 self.ensure_desktop_display_capture_started(&mon, true);
@@ -6122,6 +6298,28 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         let _ = target_id;
+        if self.android_status_synced.load(Ordering::Relaxed)
+            && !self.android_capturing.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        if after_seq == 0 && self.android_screen_off.load(Ordering::Relaxed) {
+            let now_ms = now_epoch_ms();
+            let prev_wake = self.last_auto_wake_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev_wake) >= 2_500
+                && self
+                    .last_auto_wake_ms
+                    .compare_exchange(prev_wake, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                #[cfg(target_os = "android")]
+                {
+                    if !matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
+                        let _ = self.call_android_agent_plugin("wakeScreen", serde_json::json!({}));
+                    }
+                }
+            }
+        }
         // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other,
         // backed by `latest_idr_unit` so a reconnecting controller (`after_seq == 0`) ALWAYS receives a
         // valid SPS/PPS+IDR anchor and triggers a static-screen IDR nudge if newer P-frames exist!
@@ -6201,10 +6399,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         {
             let _ = target_id;
-            (self.android_capturing.load(Ordering::Relaxed)
-                && self.prefer_h264.load(Ordering::Relaxed))
-                || self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty())
-                || self.latest_idr_unit.lock().ok().is_some_and(|u| u.is_some())
+            should_report_android_native_h264_ring_ready(
+                self.android_capturing.load(Ordering::Relaxed),
+                self.prefer_h264.load(Ordering::Relaxed),
+                self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty()),
+                self.latest_idr_unit.lock().ok().is_some_and(|u| u.is_some()),
+            )
         }
         #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
         {
@@ -7539,9 +7739,11 @@ mod android_jni_bridge {
         let Some(backend) = current_backend() else {
             return;
         };
-        backend
-            .android_capturing
-            .store(capturing == JNI_TRUE, Ordering::Relaxed);
+        let cap_now = capturing == JNI_TRUE;
+        let prev_cap = backend.android_capturing.swap(cap_now, Ordering::Relaxed);
+        if prev_cap && !cap_now {
+            backend.clear_android_video_cache();
+        }
         backend
             .android_a11y_granted
             .store(a11y_granted == JNI_TRUE, Ordering::Relaxed);
@@ -9432,6 +9634,16 @@ const fn should_report_macos_native_h264_ring_ready(
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+const fn should_report_android_native_h264_ring_ready(
+    android_capturing: bool,
+    prefer_h264: bool,
+    has_queued_h264: bool,
+    has_latest_idr: bool,
+) -> bool {
+    android_capturing && (prefer_h264 || has_queued_h264 || has_latest_idr)
+}
+
 fn build_missing_permissions_hint(
     os_platform: &str,
     screen_ok: bool,
@@ -9467,10 +9679,10 @@ fn build_missing_permissions_hint(
         }
         "android" => match (!screen_ok, !input_ok) {
             (true, true) => Some(
-                "Android: grant Screen Capture (MediaProjection) and Accessibility service on the controlled device".into(),
+                "Android: Screen Capture (MediaProjection) and Accessibility permission are inactive on the controlled phone. Open KuKu Remote (or tap its capture-restore notification) on the phone to re-authorize.".into(),
             ),
             (true, false) => Some(
-                "Android: grant Screen Capture (MediaProjection) permission and unlock the screen on the controlled device".into(),
+                "Android: Screen Capture (MediaProjection) authorization was lost (common after screen lock on Android 14+/OEM ROMs). Tap the notification or open KuKu Remote on the phone to 1-tap re-authorize.".into(),
             ),
             (false, true) => Some(
                 "Android: enable Accessibility permission for remote touch/input control on the controlled device".into(),
@@ -12058,5 +12270,115 @@ mod tests {
         assert_eq!(reloaded.current_filesystem_scope(), "user_home");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_guard_overlay_mode_and_antifraud_ack_persist_and_enforce_owner_scope() {
+        assert_eq!(normalize_mobile_guard_overlay_mode("expanded"), "expanded");
+        assert_eq!(
+            normalize_mobile_guard_overlay_mode("collapsed"),
+            "collapsed"
+        );
+        assert_eq!(
+            normalize_mobile_guard_overlay_mode("keep_alive_mini"),
+            "keep_alive_mini"
+        );
+        assert_eq!(normalize_mobile_guard_overlay_mode("unknown"), "expanded");
+
+        let staging = temp_staging_dir("mobile-guard-ack-persist");
+        let backend = LocalAgentHostBackend::new(
+            "android-guard-1".into(),
+            "Guard Phone".into(),
+            "android".into(),
+            staging.clone(),
+            Some("usr-owner-1".into()),
+        );
+        assert_eq!(backend.current_mobile_guard_overlay_mode(), "expanded");
+        assert!(!backend.has_valid_mobile_antifraud_ack(Some("usr-owner-1"), true));
+        assert!(!backend.has_valid_mobile_antifraud_ack(None, false));
+
+        backend.set_mobile_guard_overlay_mode("keep_alive_mini");
+        backend.record_mobile_antifraud_ack(Some("usr-owner-1"));
+
+        let view = backend.status_view();
+        assert_eq!(view.mobile_guard_overlay_mode, "keep_alive_mini");
+        assert!(backend.has_valid_mobile_antifraud_ack(Some("usr-owner-1"), true));
+        assert!(backend.has_valid_mobile_antifraud_ack(Some("usr-owner-1"), false));
+        assert!(!backend.has_valid_mobile_antifraud_ack(Some("usr-other-2"), true));
+        assert!(!backend.has_valid_mobile_antifraud_ack(None, true));
+        assert!(!backend.has_valid_mobile_antifraud_ack(None, false));
+
+        let reloaded = LocalAgentHostBackend::new(
+            "android-guard-1".into(),
+            "Guard Phone".into(),
+            "android".into(),
+            staging.clone(),
+            Some("usr-owner-1".into()),
+        );
+        assert_eq!(
+            reloaded.current_mobile_guard_overlay_mode(),
+            "keep_alive_mini"
+        );
+        assert!(reloaded.has_valid_mobile_antifraud_ack(Some("usr-owner-1"), true));
+
+        reloaded.clear_mobile_antifraud_ack();
+        assert!(!reloaded.has_valid_mobile_antifraud_ack(Some("usr-owner-1"), true));
+        assert!(!reloaded.has_valid_mobile_antifraud_ack(None, false));
+
+        // Anonymous ack (e.g., custom/LAN mode without signed-in account) is rejected in
+        // official self_account_only builds, but accepted when self_account_only == false.
+        reloaded.record_mobile_antifraud_ack(None);
+        assert!(!reloaded.has_valid_mobile_antifraud_ack(None, true));
+        assert!(reloaded.has_valid_mobile_antifraud_ack(None, false));
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn media_projection_stopped_clears_stale_video_cache_and_h264_ready() {
+        struct NoopUiPort;
+        impl crate::ui_port::UiPort for NoopUiPort {
+            fn emit_json(&self, _event: &str, _payload: serde_json::Value) {}
+            fn request_exit(&self, _code: i32) {}
+            fn stop_agent_sessions(&self, _stop_all: bool, _reason: &str) {}
+        }
+
+        let staging = temp_staging_dir("mp-stop-clear-video");
+        let backend = LocalAgentHostBackend::new(
+            "android-mp-video-1".into(),
+            "Test Phone".into(),
+            "android".into(),
+            staging.clone(),
+            Some("owner-mp".into()),
+        );
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        backend.android_capturing.store(true, Ordering::Relaxed);
+        backend.push_frame_video(
+            1080,
+            2400,
+            0,
+            true,
+            false,
+            Arc::new(vec![0, 0, 0, 1, 0x67, 0x64]),
+        );
+
+        assert!(backend.latest_video_frame("display-0", 0).is_some());
+        assert!(should_report_android_native_h264_ring_ready(
+            true, true, true, true
+        ));
+
+        backend.handle_android_disconnect_reason(&NoopUiPort, "media_projection_stopped");
+        assert!(!backend.android_capturing.load(Ordering::Relaxed));
+        assert!(backend.h264_queue.lock().unwrap().is_empty());
+        assert!(backend.latest_idr_unit.lock().unwrap().is_none());
+        assert!(backend.latest_video_frame("display-0", 0).is_none());
+        assert!(!should_report_android_native_h264_ring_ready(
+            backend.android_capturing.load(Ordering::Relaxed),
+            true,
+            true,
+            true,
+        ));
+
+        let _ = fs::remove_dir_all(&staging);
     }
 }
