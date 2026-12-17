@@ -207,6 +207,8 @@ pub struct PersistedHostSecuritySettings {
     pub wol_verified_os_ready: bool,
     #[serde(default)]
     pub agent_only_mode_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sensitive_app_privacy_shield: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -329,6 +331,7 @@ impl Default for PersistedHostSecuritySettings {
             wol_verified_macs: Vec::new(),
             wol_verified_os_ready: false,
             agent_only_mode_enabled: false,
+            sensitive_app_privacy_shield: true,
         }
     }
 }
@@ -555,6 +558,7 @@ pub struct LocalAgentHostBackend {
     lan_allow_overlay_mesh: AtomicBool,
     guard_banner_mode: RwLock<String>,
     mobile_guard_overlay_mode: RwLock<String>,
+    sensitive_app_privacy_shield: AtomicBool,
     mobile_antifraud_acked_user_id: RwLock<Option<String>>,
     mobile_antifraud_acked_at_ms: AtomicU64,
     self_hosted_enforced: AtomicBool,
@@ -868,6 +872,7 @@ impl LocalAgentHostBackend {
             mobile_guard_overlay_mode: RwLock::new(normalize_mobile_guard_overlay_mode(
                 &saved_sec.mobile_guard_overlay_mode,
             )),
+            sensitive_app_privacy_shield: AtomicBool::new(saved_sec.sensitive_app_privacy_shield),
             mobile_antifraud_acked_user_id: RwLock::new(
                 saved_sec
                     .mobile_antifraud_acked_user_id
@@ -1480,6 +1485,7 @@ impl LocalAgentHostBackend {
             lan_allow_overlay_mesh: self.lan_allow_overlay_mesh.load(Ordering::SeqCst),
             guard_banner_mode: self.current_guard_banner_mode(),
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
+            sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             mobile_antifraud_acked_user_id: self
                 .mobile_antifraud_acked_user_id
                 .read()
@@ -1821,6 +1827,24 @@ impl LocalAgentHostBackend {
             self.persist_security_settings();
             self.notify_guard_ui_changed();
         }
+    }
+
+    pub fn is_sensitive_app_privacy_shield_enabled(&self) -> bool {
+        self.sensitive_app_privacy_shield.load(Ordering::SeqCst)
+    }
+
+    pub fn set_sensitive_app_privacy_shield(&self, enabled: bool) {
+        let prev = self
+            .sensitive_app_privacy_shield
+            .swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            self.persist_security_settings();
+        }
+        #[cfg(target_os = "android")]
+        {
+            android_jni_bridge::try_set_privacy_shield_enabled_jni(enabled);
+        }
+        self.notify_guard_ui_changed();
     }
 
     pub fn record_mobile_antifraud_ack(&self, user_id: Option<&str>) {
@@ -2233,6 +2257,7 @@ impl LocalAgentHostBackend {
                 "controllerName": peer_name,
                 "activityLabel": activity_text,
                 "overlayMode": overlay_mode,
+                "privacyShieldEnabled": self.is_sensitive_app_privacy_shield_enabled(),
                 "standbyActive": standby_active,
                 "pendingRequestId": pending.as_ref().map(|p| p.request_id.as_str()).unwrap_or(""),
                 "pendingClientName": pending.as_ref().map(|p| p.client_name.as_str()).unwrap_or(""),
@@ -3490,6 +3515,7 @@ impl LocalAgentHostBackend {
             lan_allow_overlay_mesh: self.is_lan_allow_overlay_mesh(),
             guard_banner_mode: self.current_guard_banner_mode(),
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
+            sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             local_lan_ips: collect_clean_local_lan_ips(
                 !self.is_lan_only_mode() || self.is_lan_allow_overlay_mesh(),
             ),
@@ -3817,6 +3843,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.active_port_mapping_streams
             .store(active_streams, Ordering::Relaxed);
         self.notify_guard_ui_changed();
+    }
+
+    fn on_session_safety_notice(&self, notice: kuku_remote::server::SessionSafetyNotice) {
+        tracing::warn!(
+            code = %notice.code,
+            level = %notice.level,
+            require_ack = notice.require_ack,
+            title = %notice.title,
+            "received session safety notice for local user guard"
+        );
+        #[cfg(target_os = "android")]
+        {
+            android_jni_bridge::try_show_session_safety_notice_jni(
+                &notice.level,
+                &notice.title,
+                &notice.body,
+                notice.require_ack,
+            );
+        }
     }
 
     fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
@@ -7618,6 +7663,67 @@ mod android_jni_bridge {
             ],
         )
         .is_ok()
+    }
+
+    pub fn try_show_session_safety_notice_jni(
+        level: &str,
+        title: &str,
+        body: &str,
+        require_ack: bool,
+    ) -> bool {
+        let Some((jvm, cls_ref)) = ANDROID_BRIDGE_JVM.get() else {
+            return false;
+        };
+        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+            return false;
+        };
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        let (Ok(j_level), Ok(j_title), Ok(j_body)) = (
+            env.new_string(level),
+            env.new_string(title),
+            env.new_string(body),
+        ) else {
+            return false;
+        };
+        let res = env
+            .call_static_method(
+                cls,
+                "showSessionSafetyNoticeFromNative",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+                &[
+                    JValue::Object((&j_level).into()),
+                    JValue::Object((&j_title).into()),
+                    JValue::Object((&j_body).into()),
+                    JValue::Bool(if require_ack { 1 } else { 0 }),
+                ],
+            )
+            .is_ok();
+        if !res {
+            let _ = env.exception_clear();
+        }
+        res
+    }
+
+    pub fn try_set_privacy_shield_enabled_jni(enabled: bool) -> bool {
+        let Some((jvm, cls_ref)) = ANDROID_BRIDGE_JVM.get() else {
+            return false;
+        };
+        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+            return false;
+        };
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        let res = env
+            .call_static_method(
+                cls,
+                "setPrivacyShieldEnabledFromNative",
+                "(Z)V",
+                &[JValue::Bool(if enabled { 1 } else { 0 })],
+            )
+            .is_ok();
+        if !res {
+            let _ = env.exception_clear();
+        }
+        res
     }
 
     #[unsafe(no_mangle)]

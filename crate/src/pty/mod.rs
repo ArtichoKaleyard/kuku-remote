@@ -2008,7 +2008,14 @@ fn sample_root_disk_space() -> (u64, u64, Option<String>) {
     (0, 0, None)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        test,
+        unix,
+        not(any(target_os = "android", target_os = "ios", target_env = "ohos"))
+    )
+))]
 fn compute_macos_memory_used_bytes(
     internal_pages: u64,
     purgeable_pages: u64,

@@ -156,6 +156,7 @@ class AgentGuardSyncArgs {
     var pendingClientPlatform: String = ""
     var pendingPeerAddr: String = ""
     var pendingExpiresAtMs: Long = 0L
+    var privacyShieldEnabled: Boolean = true
 }
 
 @InvokeArg
@@ -308,6 +309,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun syncRemoteGuardState(invoke: Invoke) {
         val args = invoke.parseArgs(AgentGuardSyncArgs::class.java)
+        SensitiveAppPrivacyShield.setEnabled(args.privacyShieldEnabled)
         KukuAccessibilityService.updateRemoteGuardState(
             count = args.activeCount,
             controllerName = args.controllerName,

@@ -903,6 +903,10 @@ class KukuMediaProjectionService : Service() {
         isHevc: Boolean,
         payload: ByteArray,
     ) {
+        if (SensitiveAppPrivacyShield.isShieldActive()) {
+            cachedLatestIdr = null
+            return
+        }
         if (isKey) {
             cachedLatestIdr = EncodedAndroidH264Frame(
                 seq = h264Sequence.get() + 1L,

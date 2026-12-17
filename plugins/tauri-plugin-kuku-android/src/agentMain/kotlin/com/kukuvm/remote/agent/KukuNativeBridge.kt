@@ -170,6 +170,27 @@ object KukuNativeBridge {
         KukuMediaProjectionService.setStreamShape(maxEdgeOpt, fpsOpt, hevcOpt)
     }
 
+    @JvmStatic
+    fun showSessionSafetyNoticeFromNative(
+        level: String,
+        title: String,
+        body: String,
+        requireAck: Boolean,
+    ) {
+        KukuAccessibilityService.showSessionSafetyNotice(level, title, body, requireAck)
+    }
+
+    @JvmStatic
+    fun clearSessionSafetyNoticeFromNative() {
+        KukuAccessibilityService.clearSessionSafetyNotice()
+    }
+
+    @JvmStatic
+    fun setPrivacyShieldEnabledFromNative(enabled: Boolean) {
+        SensitiveAppPrivacyShield.setEnabled(enabled)
+        KukuAccessibilityService.refreshShieldState()
+    }
+
     // =========================================================================
     // JNI Exports Implemented in `kuku-remote/src-tauri/src/agent_host.rs`
     // =========================================================================

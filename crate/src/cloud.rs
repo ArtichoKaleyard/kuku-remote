@@ -2603,6 +2603,28 @@ fn build_host_relay_dial_url(relay_ws_url: &str, host_token: &str) -> String {
     }
 }
 
+/// Parses an optional JSON `SessionSafetyNotice` attached under
+/// `EXT_KEY_SESSION_SAFETY_NOTICE` in signaling metadata (supports both JSON object and JSON string).
+pub fn extract_session_safety_notice(
+    ext: &kuku_proto::KrpExtBag,
+) -> Option<crate::server::SessionSafetyNotice> {
+    let val = ext.get(kuku_proto::EXT_KEY_SESSION_SAFETY_NOTICE)?;
+    let notice: crate::server::SessionSafetyNotice = match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            serde_json::from_str(trimmed).ok()?
+        }
+        other => serde_json::from_value(other.clone()).ok()?,
+    };
+    if notice.title.trim().is_empty() && notice.body.trim().is_empty() {
+        return None;
+    }
+    Some(notice)
+}
+
 /// Extracts a session-scoped `punch_token` (`u64` hex string) from `PunchHoleOffer.ext`.
 fn extract_punch_token(ext: &kuku_proto::KrpExtBag) -> u64 {
     ext.get("punch_token")
@@ -11706,8 +11728,14 @@ fn spawn_cloud_mesh_agent_inner(
                                             policy: session_policy,
                                             is_self_hosted,
                                             relay_cert,
+                                            ext,
                                             ..
                                         } => {
+                                            if let Some(notice) = extract_session_safety_notice(&ext)
+                                                && let Some(ref b) = host_backend
+                                            {
+                                                b.on_session_safety_notice(notice);
+                                            }
                                             let now_inst = Instant::now();
                                             while relay_open_window
                                                 .front()
@@ -11902,6 +11930,11 @@ fn spawn_cloud_mesh_agent_inner(
                                             peer_addrs,
                                             ext,
                                         } => {
+                                            if let Some(notice) = extract_session_safety_notice(&ext)
+                                                && let Some(ref b) = host_backend
+                                            {
+                                                b.on_session_safety_notice(notice);
+                                            }
                                             let now_inst = Instant::now();
                                             while punch_offer_window
                                                 .front()
@@ -13773,6 +13806,50 @@ mod tests {
                 "1.0.0.4:41004",
             ]
         );
+    }
+
+    #[test]
+    fn extract_session_safety_notice_parses_valid_and_ignores_invalid() {
+        let mut ext = kuku_proto::KrpExtBag::new();
+        assert!(extract_session_safety_notice(&ext).is_none());
+
+        let _ = ext.insert_checked(
+            kuku_proto::EXT_KEY_SESSION_SAFETY_NOTICE,
+            serde_json::Value::String("not-valid-json".into()),
+        );
+        assert!(extract_session_safety_notice(&ext).is_none());
+
+        let _ = ext.insert_checked(
+            kuku_proto::EXT_KEY_SESSION_SAFETY_NOTICE,
+            serde_json::json!({
+                "level": "high",
+                "code": "cross_border_caution",
+                "title": "安全提醒",
+                "body": "请核实控制方身份，切勿泄露银行卡密码或验证码。",
+                "require_ack": true
+            }),
+        );
+        let parsed = extract_session_safety_notice(&ext).expect("valid safety notice object must parse");
+        assert_eq!(parsed.level, "high");
+        assert_eq!(parsed.code, "cross_border_caution");
+        assert!(parsed.require_ack);
+
+        let _ = ext.insert_checked(
+            kuku_proto::EXT_KEY_SESSION_SAFETY_NOTICE,
+            serde_json::Value::String(
+                serde_json::json!({
+                    "level": "warn",
+                    "code": "caution",
+                    "title": "Notice",
+                    "body": "Check identity",
+                    "require_ack": false
+                })
+                .to_string(),
+            ),
+        );
+        let parsed_str = extract_session_safety_notice(&ext).expect("valid JSON string safety notice must parse");
+        assert_eq!(parsed_str.level, "warn");
+        assert!(!parsed_str.require_ack);
     }
 
     #[test]

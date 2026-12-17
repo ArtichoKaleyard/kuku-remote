@@ -392,6 +392,8 @@ pub struct AgentHostStatusView {
     pub guard_banner_mode: String,
     #[serde(default)]
     pub mobile_guard_overlay_mode: String,
+    #[serde(default = "ui_pref_default_true")]
+    pub sensitive_app_privacy_shield: bool,
     #[serde(default)]
     pub local_lan_ips: Vec<String>,
     #[serde(default)]

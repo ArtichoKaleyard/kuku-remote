@@ -621,6 +621,22 @@ pub enum PinAuthVerification {
     TemporaryDynamicToken,
 }
 
+/// Non-intrusive safety notice attached by signaling control channels when a session warrants
+/// explicit local user awareness (e.g., banking/payment caution).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSafetyNotice {
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub require_ack: bool,
+}
+
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
 pub trait RemoteHostBackend: Send + Sync + 'static {
@@ -642,6 +658,8 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
         None
     }
+    /// Optional host-side callback invoked when signaling attaches a local safety notice banner.
+    fn on_session_safety_notice(&self, _notice: SessionSafetyNotice) {}
     fn entitlement_policy(&self) -> EntitlementPolicy {
         EntitlementPolicy::pioneer_free()
     }
