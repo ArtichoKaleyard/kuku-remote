@@ -918,9 +918,46 @@ export async function demoInvoke<T>(
       return {
         challenge_id: "demo-mafc-001",
         stage_seconds: 15,
-        total_stages: 3,
+        total_stages: 9,
         required_phrase: translateDirect(targetLocale, "agentShield.mobileAntiFraudPhraseAndroid"),
         mobile_self_account_only: true,
+        warnings: [1, 3, 5, 7].map((step) => ({
+          step,
+          title: translateDirect(targetLocale, `agentShield.mobileAntiFraudWarn${step}Title`),
+          body: translateDirect(targetLocale, `agentShield.mobileAntiFraudWarn${step}Body`),
+        })),
+        quizzes: [2, 4, 6, 8].map((step) => ({
+          step,
+          paired_warning_step: step - 1,
+          question: translateDirect(targetLocale, `agentShield.mobileAntiFraudQuiz${step}Question`),
+          options: [0, 1, 2, 3].map((idx) => ({
+            option_id: `demo-opt-${step}-${idx}`,
+            label: translateDirect(targetLocale, `agentShield.mobileAntiFraudQuiz${step}Opt${idx}`),
+          })),
+        })),
+      } as unknown as T;
+    }
+
+    case "advance_mobile_host_antifraud_step": {
+      const step = Number(args.step ?? 1);
+      return {
+        current_step: Math.min(9, step + 1),
+        total_stages: 9,
+        stage_seconds: 15,
+      } as unknown as T;
+    }
+
+    case "submit_mobile_host_antifraud_quiz": {
+      const step = Number(args.step ?? 2);
+      const optionId = String(args.optionId ?? "");
+      if (!optionId.endsWith("-0")) {
+        throw new Error("MOBILE_ANTIFRAUD_QUIZ_WRONG: demo quiz wrong");
+      }
+      return {
+        passed: true,
+        advanced: true,
+        next_step: Math.min(9, step + 1),
+        remaining_seconds: 0,
       } as unknown as T;
     }
 

@@ -517,7 +517,7 @@ pub fn build_enum_video_format_pod(_max_fps: u32) -> SpaPodBuilder {
 
 /// Builds an `SPA_PARAM_EnumFormat` pod advertising DMA-BUF modifiers (`MANDATORY | DONT_FIXATE`)
 /// for KDE KWin / GNOME Mutter two-step modifier negotiation.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub fn build_enum_video_format_dmabuf_pod(_max_fps: u32, modifiers: &[i64]) -> SpaPodBuilder {
     let mut b = SpaPodBuilder::new();
     b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
@@ -539,6 +539,56 @@ pub fn build_enum_video_format_dmabuf_pod(_max_fps: u32, modifiers: &[i64]) -> S
             SPA_FORMAT_VIDEO_MODIFIER,
             SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE,
             mods,
+        );
+        obj.add_prop_choice_rect_range(
+            SPA_FORMAT_VIDEO_SIZE,
+            SpaRectangle {
+                width: 1920,
+                height: 1080,
+            },
+            SpaRectangle {
+                width: 1,
+                height: 1,
+            },
+            SpaRectangle {
+                width: 8192,
+                height: 8192,
+            },
+        );
+        obj.add_prop_choice_fraction_range(
+            SPA_FORMAT_VIDEO_FRAMERATE,
+            SpaFraction { num: 0, denom: 1 },
+            SpaFraction { num: 0, denom: 1 },
+            SpaFraction { num: 1000, denom: 1 },
+        );
+    });
+    b
+}
+
+/// Builds an `SPA_PARAM_EnumFormat` pod for a single pixel `spa_format` advertising real GPU
+/// DMA-BUF modifiers (`MANDATORY | DONT_FIXATE`) for KWin / Mutter modifier negotiation.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_enum_video_format_dmabuf_pod_single(
+    _max_fps: u32,
+    spa_format: u32,
+    modifiers: &[i64],
+) -> SpaPodBuilder {
+    let mut b = SpaPodBuilder::new();
+    b.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT, |obj| {
+        obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_VIDEO);
+        obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+        obj.add_prop_id(SPA_FORMAT_VIDEO_FORMAT, spa_format);
+        let mut choice_mods: Vec<i64> = Vec::with_capacity(modifiers.len().saturating_add(1).max(2));
+        if let Some(&first) = modifiers.first() {
+            choice_mods.push(first);
+            choice_mods.extend_from_slice(modifiers);
+        } else {
+            choice_mods.extend_from_slice(&[0, 0]);
+        }
+        obj.add_prop_choice_long_enum(
+            SPA_FORMAT_VIDEO_MODIFIER,
+            SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE,
+            &choice_mods,
         );
         obj.add_prop_choice_rect_range(
             SPA_FORMAT_VIDEO_SIZE,
@@ -1056,5 +1106,19 @@ mod tests {
         assert_eq!((read_u32_ne(val_fps, 16), read_u32_ne(val_fps, 20)), (Some(0), Some(1)));
         assert_eq!((read_u32_ne(val_fps, 24), read_u32_ne(val_fps, 28)), (Some(0), Some(1)));
         assert_eq!((read_u32_ne(val_fps, 32), read_u32_ne(val_fps, 36)), (Some(1000), Some(1)));
+    }
+
+    #[test]
+    fn dmabuf_single_format_pod_encodes_unfixated_modifier_choices() {
+        let mods = [0x0100_0000_0000_0006i64, 0, -1i64];
+        let pod = build_enum_video_format_dmabuf_pod_single(60, SPA_VIDEO_FORMAT_BGRX, &mods);
+        let parsed =
+            parse_negotiated_video_format_bytes(pod.as_bytes()).expect("valid single EnumFormat");
+        assert_eq!(parsed.spa_format, SPA_VIDEO_FORMAT_BGRX);
+        assert!(!parsed.modifier_fixated);
+        assert_eq!(parsed.modifier, Some(0x0100_0000_0000_0006));
+        assert!(parsed.candidate_modifiers.contains(&0x0100_0000_0000_0006));
+        assert!(parsed.candidate_modifiers.contains(&0));
+        assert!(parsed.candidate_modifiers.contains(&(u64::MAX)));
     }
 }

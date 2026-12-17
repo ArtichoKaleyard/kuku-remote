@@ -1240,15 +1240,144 @@ pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
     h ^ (bytes.len() as u64)
 }
 
-/// Fast 32-bit word BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
+/// Fast BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
+///
+/// Uses runtime-dispatched AVX2 (8 px/iter) or SSSE3 (4 px/iter) on `x86_64`, NEON (4 px/iter)
+/// on `aarch64`, and a 32-bit scalar word loop for any trailing pixels or fallback targets.
 pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
-    for (&s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+    let pixel_bytes = src.len().min(dst.len()) & !3;
+    if pixel_bytes == 0 {
+        return;
+    }
+    let src = &src[..pixel_bytes];
+    let dst = &mut dst[..pixel_bytes];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime feature check confirmed AVX2 support on this CPU.
+            unsafe {
+                bgra_to_rgba_avx2(src, dst);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: Runtime feature check confirmed SSSE3 support on this CPU.
+            unsafe {
+                bgra_to_rgba_ssse3(src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on aarch64 targets with `neon` enabled.
+        unsafe {
+            bgra_to_rgba_neon(src, dst);
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    bgra_to_rgba_scalar(src, dst);
+}
+
+#[inline]
+fn bgra_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
+    for (&s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         let px = u32::from_le_bytes(s);
         let rgba = ((px & 0x0000_00FF) << 16)
             | (px & 0x0000_FF00)
             | ((px >> 16) & 0x0000_00FF)
             | 0xFF00_0000;
         *d = rgba.to_le_bytes();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_rgba_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+    let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let alpha = _mm_set1_epi32(0xFF00_0000_u32 as i32);
+    let simd_len = src.len() & !15;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 16 <= src.len()` and `dst.len()`; unaligned 128-bit load/store.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(offset).cast::<__m128i>());
+            let swapped = _mm_shuffle_epi8(v, shuf);
+            let out = _mm_or_si128(swapped, alpha);
+            _mm_storeu_si128(dst.as_mut_ptr().add(offset).cast::<__m128i>(), out);
+        }
+        offset += 16;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_setr_epi8,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let simd_len = src.len() & !31;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 32 <= src.len()` and `dst.len()`; unaligned 256-bit load/store.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(offset).cast::<__m256i>());
+            let swapped = _mm256_shuffle_epi8(v, shuf);
+            let out = _mm256_or_si256(swapped, alpha);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(offset).cast::<__m256i>(), out);
+        }
+        offset += 32;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn bgra_to_rgba_neon(src: &[u8], dst: &mut [u8]) {
+    use std::arch::aarch64::{uint8x16_t, vld1q_u8, vorrq_u8, vqtbl1q_u8, vst1q_u8};
+    let shuf_bytes: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    let alpha_bytes: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+    // SAFETY: Fixed 16-byte stack arrays.
+    let (shuf, alpha): (uint8x16_t, uint8x16_t) =
+        unsafe { (vld1q_u8(shuf_bytes.as_ptr()), vld1q_u8(alpha_bytes.as_ptr())) };
+    let simd_len = src.len() & !15;
+    let mut offset = 0usize;
+    while offset < simd_len {
+        // SAFETY: `offset + 16 <= src.len()` and `dst.len()`.
+        unsafe {
+            let v = vld1q_u8(src.as_ptr().add(offset));
+            let swapped = vqtbl1q_u8(v, shuf);
+            let out = vorrq_u8(swapped, alpha);
+            vst1q_u8(dst.as_mut_ptr().add(offset), out);
+        }
+        offset += 16;
+    }
+    if offset < src.len() {
+        bgra_to_rgba_scalar(&src[offset..], &mut dst[offset..]);
     }
 }
 
@@ -2471,6 +2600,11 @@ pub use platform::{
     recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
 
+#[cfg(target_os = "linux")]
+pub use platform::{latest_captured_rgba_arc, recycle_rgba_arc, register_frame_notify};
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{notify_capture_worker, take_pooled_rgba_vec};
+
 /// Returns `true` when `monitor` is a session virtual display created or adopted by KuKu Remote
 /// (rather than a pre-existing permanent third-party virtual display on Windows that KuKu did not
 /// create and must not detach).
@@ -3051,6 +3185,16 @@ mod tests {
         let mut rgba = vec![0u8; bgra.len()];
         bgra_to_rgba_u32(&bgra, &mut rgba);
         assert_eq!(rgba, vec![30, 20, 10, 255, 100, 150, 200, 255]);
+
+        // Verify SIMD chunk paths + trailing scalar pixels across multiple pixel counts.
+        for pixels in [0usize, 1, 3, 4, 7, 8, 9, 17, 65] {
+            let src: Vec<u8> = (0..(pixels * 4)).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+            let mut simd_dst = vec![0u8; pixels * 4];
+            let mut ref_dst = vec![0u8; pixels * 4];
+            bgra_to_rgba_u32(&src, &mut simd_dst);
+            bgra_to_rgba_scalar(&src, &mut ref_dst);
+            assert_eq!(simd_dst, ref_dst, "mismatch for {pixels} pixels");
+        }
 
         let h1 = fast_hash_frame_u64(&bgra);
         let h2 = fast_hash_frame_u64(&bgra);

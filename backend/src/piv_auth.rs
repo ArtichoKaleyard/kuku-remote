@@ -2173,6 +2173,7 @@ mod tests {
 
     #[test]
     fn piv_controller_locks_when_portable_vault_exists_and_zeroizes_on_lock() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
         let usb = std::env::temp_dir().join(format!(
             "kuku-piv-auth-test-{}-{}",
             std::process::id(),
@@ -2216,6 +2217,7 @@ mod tests {
 
     #[test]
     fn lock_and_zeroize_clears_all_in_memory_stores_and_ram_metadata() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
         let dir = std::env::temp_dir().join(format!(
             "kuku-piv-zeroize-full-{}-{}",
             std::process::id(),

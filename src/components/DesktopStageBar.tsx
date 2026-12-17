@@ -45,7 +45,9 @@ import {
 } from "../utils/remoteHostOta";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
 import {
+  normalizeStageRotationDeg,
   STAGE_CUSTOM_SCALE_PRESETS,
+  type StageRotationDeg,
   type StageScaleMode,
 } from "../utils/stageViewportEngine";
 import {
@@ -193,7 +195,7 @@ export interface DesktopStageBarProps {
   onToggleCaptureSystemShortcuts?: () => void;
   trackpadGesturePassthrough?: boolean;
   onToggleTrackpadGesturePassthrough?: () => void;
-  cssRotated90: boolean | 0 | 90 | -90;
+  cssRotated90: boolean | StageRotationDeg;
   onToggleRotateScreen?: () => void;
   viewport: ViewportTransform;
   onResetViewport?: () => void;
@@ -4681,19 +4683,27 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </Button>
                         )}
 
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className={`kr-pro-tile-btn${cssRotated90 ? " active" : ""}`}
-                        onClick={() => {
-                          if (isDesktopTarget && onToggleRotateScreen) {
-                            onToggleRotateScreen();
-                          } else {
-                            onSendNav("rotate");
-                          }
-                        }}
-                      >
-                        {t("stage.proRotate90")}
-                      </Button>
+                      {(() => {
+                        const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                        const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                        return (
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-tile-btn${rotDeg !== 0 ? " active" : ""}`}
+                            onClick={() => {
+                              if (isDesktopTarget && onToggleRotateScreen) {
+                                onToggleRotateScreen();
+                              } else {
+                                onSendNav("rotate");
+                              }
+                            }}
+                          >
+                            {isDesktopTarget && onToggleRotateScreen
+                              ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                              : t("stage.proRotate90")}
+                          </Button>
+                        );
+                      })()}
                     </div>
                   </TabsContent>
 

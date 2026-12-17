@@ -21,10 +21,12 @@ import {
   Power,
   RefreshCw,
   Route,
+  Search,
   Server,
   Shield,
   Terminal,
   UserRound,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -138,8 +140,11 @@ import {
   buildDesktopSettingsOutline,
   getPrivateNetDisclosureIds,
   resolveActiveOutlineSection,
+  searchSettingsCatalog,
+  type SettingsOutlineFlags,
   type SettingsOutlineIcon,
   type SettingsOutlineItem,
+  type SettingsSearchResult,
 } from "../utils/settingsOutline";
 import {
   HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
@@ -1843,29 +1848,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setDisclosureOpenMap((prev) => ({ ...prev, [id]: next }));
   }, []);
 
-  const outlineItems = useMemo(
-    () =>
-      isMobile
-        ? []
-        : buildDesktopSettingsOutline(activeMenu, {
-            isNativeMobilePlatform,
-            isWebRuntime: isWebControllerRuntime(),
-            privateCloudEnabled: Boolean(privateCloud?.enabled),
-            agentSupported: Boolean(agentHostStatus?.supported),
-            hostListening: Boolean(agentHostStatus?.listening),
-            hasTerminalAndMcp: Boolean(
-              props.onUpdateTerminalAndMcpOptions ||
-                props.onUpdatePortMappingOptions
-            ),
-            hasMcpGateway: Boolean(mcpGateway),
-            mcpGatewayRunning: Boolean(mcpGateway?.running),
-            remotePowerActive:
-              Boolean(agentHostStatus?.wol_enabled) || activePowerWebhookCount > 0,
-            signedIn: Boolean(account?.signed_in),
-          }),
+  const outlineFlags = useMemo<SettingsOutlineFlags>(
+    () => ({
+      isNativeMobilePlatform,
+      isWebRuntime: isWebControllerRuntime(),
+      privateCloudEnabled: Boolean(privateCloud?.enabled),
+      agentSupported: Boolean(agentHostStatus?.supported),
+      hostListening: Boolean(agentHostStatus?.listening),
+      hasTerminalAndMcp: Boolean(
+        props.onUpdateTerminalAndMcpOptions ||
+          props.onUpdatePortMappingOptions
+      ),
+      hasMcpGateway: Boolean(mcpGateway),
+      mcpGatewayRunning: Boolean(mcpGateway?.running),
+      remotePowerActive:
+        Boolean(agentHostStatus?.wol_enabled) || activePowerWebhookCount > 0,
+      signedIn: Boolean(account?.signed_in),
+      cloudEnabled,
+      isMobileUi: isMobile,
+    }),
     [
-      isMobile,
-      activeMenu,
       isNativeMobilePlatform,
       privateCloud?.enabled,
       agentHostStatus?.supported,
@@ -1876,7 +1878,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       mcpGateway,
       activePowerWebhookCount,
       account?.signed_in,
+      cloudEnabled,
+      isMobile,
     ]
+  );
+
+  const outlineItems = useMemo(
+    () => (isMobile ? [] : buildDesktopSettingsOutline(activeMenu, outlineFlags)),
+    [isMobile, activeMenu, outlineFlags]
   );
 
   const [activeOutlineId, setActiveOutlineId] = useState<string | null>(null);
@@ -1984,6 +1993,83 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     };
   }, []);
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const pendingSearchJumpRef = useRef<{
+    id: string;
+    menu: SettingsMenuSection;
+    disclosureId?: string;
+  } | null>(null);
+
+  const searchResults = useMemo(
+    () => searchSettingsCatalog(searchQuery, outlineFlags, t),
+    [searchQuery, outlineFlags, t]
+  );
+
+  useEffect(() => {
+    setActiveSearchIndex(0);
+  }, [searchQuery, searchResults.length]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented) return;
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "f") {
+        if (addSelfHostedModalOpen || importRelayModalOpen || exportRelayModalOpen) return;
+        if (
+          document.querySelector(
+            '.kr-modal-backdrop, .kr-kuku-sheet, [role="dialog"], [aria-modal="true"]'
+          )
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        setSearchOpen(true);
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMobile, addSelfHostedModalOpen, importRelayModalOpen, exportRelayModalOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (!searchBoxRef.current?.contains(ev.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [searchOpen]);
+
+  useEffect(() => {
+    const pending = pendingSearchJumpRef.current;
+    if (!pending) return;
+    if (activeMenu !== pending.menu) return;
+    if (isMobile && mobileSubpage !== pending.menu) return;
+    pendingSearchJumpRef.current = null;
+
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const el =
+          document.querySelector<HTMLElement>(
+            `[data-settings-anchor="${pending.id}"]`
+          ) ?? document.getElementById(pending.id);
+        el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [activeMenu, mobileSubpage, disclosureOpenMap, isMobile]);
+
   const handleJumpToOutlineItem = useCallback(
     (item: SettingsOutlineItem) => {
       if (item.disclosureId) {
@@ -2008,6 +2094,76 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       });
     },
     [setDisclosureOpen]
+  );
+
+  const handleSelectSearchResult = useCallback(
+    (res: SettingsSearchResult) => {
+      if (res.disclosureId) {
+        setDisclosureOpen(res.disclosureId, true);
+      }
+      setActiveOutlineId(res.id);
+      scrollLockUntilRef.current = Date.now() + 650;
+      setFlashingAnchor(res.id);
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+      flashTimerRef.current = window.setTimeout(() => {
+        setFlashingAnchor((prev) => (prev === res.id ? null : prev));
+        flashTimerRef.current = null;
+      }, 1400);
+
+      pendingSearchJumpRef.current = {
+        id: res.id,
+        menu: res.menu,
+        disclosureId: res.disclosureId,
+      };
+      setSearchQuery("");
+      setSearchOpen(false);
+      setActiveSearchIndex(0);
+      searchInputRef.current?.blur();
+
+      if (isMobile) {
+        triggerHapticSafe("light");
+        setActiveMenu(res.menu);
+        setMobileSubpage(res.menu);
+      } else {
+        setActiveMenu(res.menu);
+      }
+    },
+    [isMobile, setDisclosureOpen]
+  );
+
+  const handleSearchKeyDown = useCallback(
+    (ev: React.KeyboardEvent<HTMLInputElement>) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setSearchQuery("");
+        setSearchOpen(false);
+        searchInputRef.current?.blur();
+        return;
+      }
+      if (ev.key === "ArrowDown" && searchResults.length > 0) {
+        ev.preventDefault();
+        setSearchOpen(true);
+        setActiveSearchIndex((i) => (i + 1) % searchResults.length);
+        return;
+      }
+      if (ev.key === "ArrowUp" && searchResults.length > 0) {
+        ev.preventDefault();
+        setSearchOpen(true);
+        setActiveSearchIndex(
+          (i) => (i - 1 + searchResults.length) % searchResults.length
+        );
+        return;
+      }
+      if (ev.key === "Enter" && searchResults.length > 0) {
+        ev.preventDefault();
+        const target = searchResults[activeSearchIndex] ?? searchResults[0];
+        if (target) handleSelectSearchResult(target);
+      }
+    },
+    [searchResults, activeSearchIndex, handleSelectSearchResult]
   );
 
   useEffect(() => {
@@ -2349,6 +2505,64 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             {theme === "dark" ? <SunIcon size={18} /> : <MoonIcon size={18} />}
           </Button>
         </header>
+        <div className="relative">
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-3 size-4 text-muted-foreground" aria-hidden="true" />
+            <Input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              aria-label={t("desk.settingsSearchAria")}
+              placeholder={t("desk.settingsSearchPlaceholder")}
+              className="h-9 pl-9 pr-8 text-sm"
+              onFocus={() => setSearchOpen(true)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSearchOpen(true);
+              }}
+              onKeyDown={handleSearchKeyDown}
+            />
+            {searchQuery && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="absolute right-1 size-7 text-muted-foreground"
+                aria-label={t("desk.settingsSearchClear")}
+                onClick={() => {
+                  setSearchQuery("");
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <X className="size-3.5" />
+              </Button>
+            )}
+          </div>
+          {searchQuery.trim().length > 0 && (
+            <div className="mt-2 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+              {searchResults.length === 0 ? (
+                <div className="px-3 py-3 text-center text-xs text-muted-foreground">
+                  {t("desk.settingsSearchNoResults")}
+                </div>
+              ) : (
+                searchResults.slice(0, 12).map((res) => (
+                  <button
+                    key={res.id}
+                    type="button"
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-muted/60"
+                    onClick={() => handleSelectSearchResult(res)}
+                  >
+                    {renderOutlineIcon(res.icon)}
+                    <span className="min-w-0 flex-1 truncate font-medium">{res.title}</span>
+                    <Badge variant="secondary" className="shrink-0 text-[11px] font-normal">
+                      {res.menuLabel}
+                    </Badge>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <Button type="button" variant="ghost" size="icon" className="size-[52px] shrink-0 rounded-full"
             aria-label={onOpenAvatarPicker ? t("avatar.editEntryBtn") : userTitle}
@@ -2725,7 +2939,86 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Button>
             ))}
           </div>
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex items-center gap-1.5">
+            <div ref={searchBoxRef} className="relative flex items-center">
+              <Search
+                className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                ref={searchInputRef}
+                type="search"
+                value={searchQuery}
+                aria-label={t("desk.settingsSearchAria")}
+                placeholder={t("desk.settingsSearchPlaceholder")}
+                className="h-8 w-44 pl-8 pr-7 text-xs transition-[width] duration-150 focus:w-60 sm:w-52 sm:focus:w-64"
+                onFocus={() => setSearchOpen(true)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setSearchOpen(true);
+                }}
+                onKeyDown={handleSearchKeyDown}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={t("desk.settingsSearchClear")}
+                  className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setSearchOpen(false);
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+              {searchOpen && searchQuery.trim().length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label={t("desk.settingsSearchAria")}
+                  className="absolute right-0 top-[calc(100%+6px)] z-50 max-h-80 w-[min(360px,85vw)] overflow-y-auto rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+                >
+                  {searchResults.length === 0 ? (
+                    <div className="px-3 py-3 text-center text-xs text-muted-foreground">
+                      {t("desk.settingsSearchNoResults")}
+                    </div>
+                  ) : (
+                    searchResults.map((res, idx) => {
+                      const active = idx === activeSearchIndex;
+                      return (
+                        <button
+                          key={res.id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                            active
+                              ? "bg-accent text-accent-foreground"
+                              : "hover:bg-muted/70"
+                          }`}
+                          onMouseEnter={() => setActiveSearchIndex(idx)}
+                          onClick={() => handleSelectSearchResult(res)}
+                        >
+                          {renderOutlineIcon(res.icon)}
+                          <span className="min-w-0 flex-1 truncate font-medium">
+                            {res.title}
+                          </span>
+                          <Badge variant="secondary" className="shrink-0 text-[10px] font-normal">
+                            {res.menuLabel}
+                          </Badge>
+                          {active && (
+                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                              {t("desk.settingsSearchJumpHint")}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
             {cloudEnabled && !onCloseSettings && props.announcementsButton}
             {cloudEnabled && (
               <Button type="button" variant="ghost" size="icon-sm"
@@ -5338,7 +5631,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {activeMenu === "security" && (
             <>
               {isMobile && (
-                <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <Card
+                  id="sec-sec-app-lock"
+                  data-settings-anchor="sec-sec-app-lock"
+                  data-flash={flashingAnchor === "sec-sec-app-lock" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
                     {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}

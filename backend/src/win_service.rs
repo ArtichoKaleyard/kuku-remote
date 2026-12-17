@@ -733,19 +733,109 @@ fn is_console_session_user_logged_in(session_id: u32) -> bool {
 /// Runs the pure headless KRP + KuKu Cloud Mesh host loop inside the Windows `Winlogon` console
 /// session without initializing Edge WebView2 or any Win32 GUI window.
 #[cfg(target_os = "windows")]
-pub fn run_headless_loginwindow_agent() {
-    crate::desktop_host::mark_system_desktop_worker_mode();
-    crate::desktop_host::init_process_dpi_awareness();
-    let headless_vdd_on = crate::win_vdd::read_headless_vdd_flag();
-    crate::desktop_host::init_headless_virtual_display_enabled(headless_vdd_on);
-    if headless_vdd_on {
-        std::thread::Builder::new()
-            .name("kuku-prelogin-vdd".into())
-            .spawn(|| {
-                let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
-            })
-            .ok();
+fn write_win_diag_file_line(sys_dir: &Path, filename: &str, tag: &str, msg: &str) {
+    use std::io::Write as _;
+
+    let diag_dir = sys_dir.join("diagnostics");
+    let _ = fs::create_dir_all(&diag_dir);
+    let log_path = diag_dir.join(filename);
+    if let Ok(meta) = fs::metadata(&log_path)
+        && meta.len() > 512 * 1024
+    {
+        let prev = diag_dir.join(format!("{filename}.prev"));
+        let _ = fs::remove_file(&prev);
+        let _ = fs::rename(&log_path, &prev);
     }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let pid = std::process::id();
+        let _ = writeln!(f, "[{ts_ms}] [pid={pid}] [{tag}] {msg}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn append_service_supervisor_log(sys_dir: &Path, msg: &str) {
+    write_win_diag_file_line(sys_dir, "service-supervisor.log", "win.service", msg);
+}
+
+#[cfg(target_os = "windows")]
+fn write_prelogin_panic_note(sys_dir: &Path, context: &str, payload: &str) {
+    write_win_diag_file_line(sys_dir, "prelogin-panic.log", context, payload);
+}
+
+#[cfg(target_os = "windows")]
+fn format_win_panic_any(err: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_prelogin_panic_hook(sys_dir: PathBuf) {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.to_string();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Error,
+                "win.prelogin.panic",
+                &msg,
+            );
+            write_prelogin_panic_note(&sys_dir, "panic_hook", &msg);
+            prev_hook(info);
+        }));
+    });
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn compute_prelogin_worker_backoff_ms(consecutive_fast_exits: u32) -> u64 {
+    match consecutive_fast_exits {
+        0 => 0,
+        1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        _ => 5_000,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn update_prelogin_exit_backoff(consecutive_fast_exits: u32, uptime_ms: u64) -> (u32, u64) {
+    if uptime_ms >= 10_000 {
+        (0, 0)
+    } else if uptime_ms < 3_000 {
+        let next_streak = consecutive_fast_exits.saturating_add(1);
+        (next_streak, compute_prelogin_worker_backoff_ms(next_streak))
+    } else {
+        (consecutive_fast_exits, 0)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn select_prelogin_worker_desktop_order(user_logged_in: bool) -> [&'static str; 2] {
+    if user_logged_in {
+        ["default", "Winlogon"]
+    } else {
+        ["Winlogon", "default"]
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_headless_loginwindow_agent() {
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
@@ -753,6 +843,32 @@ pub fn run_headless_loginwindow_agent() {
         &kuku_proto::native_build_version(),
         &sys_dir,
     );
+    install_prelogin_panic_hook(sys_dir.clone());
+
+    crate::desktop_host::mark_system_desktop_worker_mode();
+    crate::desktop_host::init_worker_dpi_and_timer();
+    let headless_vdd_on = crate::win_vdd::read_headless_vdd_flag();
+    crate::desktop_host::init_headless_virtual_display_enabled(headless_vdd_on);
+    if headless_vdd_on {
+        let sys_dir_vdd = sys_dir.clone();
+        std::thread::Builder::new()
+            .name("kuku-prelogin-vdd".into())
+            .spawn(move || {
+                if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = crate::desktop_host::ensure_headless_virtual_display_if_needed();
+                })) {
+                    let msg = format_win_panic_any(err.as_ref());
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "win.prelogin.vdd",
+                        &format!("kuku-prelogin-vdd panicked: {msg}"),
+                    );
+                    write_prelogin_panic_note(&sys_dir_vdd, "vdd_thread", &msg);
+                }
+            })
+            .ok();
+    }
+
     let handoff = PathBuf::from(HANDOFF_DIR);
     let _ = fs::create_dir_all(&handoff);
     let listening_flag = handoff.join("prelogin_listening.flag");
@@ -760,85 +876,123 @@ pub fn run_headless_loginwindow_agent() {
     let power_susp_flag = handoff.join("power_suspended.flag");
     let _ = fs::write(&listening_flag, b"active");
 
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-    else {
-        let _ = fs::remove_file(&listening_flag);
-        return;
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let msg = format!("tokio runtime build failed: {err}");
+            kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "win.prelogin", &msg);
+            write_prelogin_panic_note(&sys_dir, "tokio_build", &msg);
+            let _ = fs::remove_file(&listening_flag);
+            return;
+        }
     };
 
-    rt.block_on(async move {
-        let state = crate::RemoteAppState::with_data_dir(sys_dir.clone());
-        let boot_cloud_url = state
-            .account
-            .read()
-            .ok()
-            .and_then(|a| a.cloud_url.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-        crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
+    let sys_dir_unwind = sys_dir.clone();
+    let listening_flag_unwind = listening_flag.clone();
+    if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async move {
+            crate::register_runtime_handle(tokio::runtime::Handle::current());
+            let state = std::sync::Arc::new(crate::RemoteAppState::with_data_dir(sys_dir.clone()));
+            let boot_cloud_url = state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
 
-        refresh_headless_session_if_needed(&state).await;
-        crate::ops::force_start_loginwindow_hosting(&state);
+            // Never block KRP LAN listener or Cloud Mesh registration on proxy/WAN HTTP calls
+            // (e.g. Clash TUN before user login). Refresh network profile and expired tokens asynchronously.
+            tokio::spawn(async move {
+                crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
+            });
 
-        #[cfg(feature = "role-agent")]
-        let mut last_lan_addrs = state.agent_backend.lan_addrs_if_listening();
+            crate::ops::force_start_loginwindow_hosting(&state);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "win.prelogin",
+                "loginwindow-agent initialized; KRP pre-login hosting started",
+            );
 
-        let mut tick: u64 = 0;
-        let mut was_power_suspended = false;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-            tick = tick.wrapping_add(1);
+            let state_refresh = std::sync::Arc::clone(&state);
+            tokio::spawn(async move {
+                if refresh_headless_session_if_needed(&state_refresh).await {
+                    crate::ops::force_start_loginwindow_hosting(&state_refresh);
+                }
+            });
 
-            if yield_flag.exists() {
-                break;
-            }
+            #[cfg(feature = "role-agent")]
+            let mut last_lan_addrs = state.agent_backend.lan_addrs_if_listening();
 
-            let now_susp = power_susp_flag.exists();
-            if now_susp && !was_power_suspended {
-                was_power_suspended = true;
-                let _ = tokio::task::spawn_blocking(|| {
-                    kuku_remote::cloud::notify_host_power_suspending_and_wait(
-                        std::time::Duration::from_millis(400),
-                    );
-                })
-                .await;
-            } else if !now_susp && was_power_suspended {
-                was_power_suspended = false;
-                kuku_remote::cloud::set_host_power_suspended(false);
-            }
+            let mut tick: u64 = 0;
+            let mut was_power_suspended = false;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                tick = tick.wrapping_add(1);
 
-            // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
-            if tick.is_multiple_of(100) {
-                #[cfg(feature = "role-agent")]
-                {
-                    let cur_addrs = state.agent_backend.lan_addrs_if_listening();
-                    let need_rebind = state.agent_backend.krp_port() == 0 || cur_addrs != last_lan_addrs;
-                    if need_rebind {
-                        last_lan_addrs = cur_addrs;
-                        refresh_headless_session_if_needed(&state).await;
-                        crate::ops::force_start_loginwindow_hosting(&state);
+                if yield_flag.exists() {
+                    break;
+                }
+
+                let now_susp = power_susp_flag.exists();
+                if now_susp && !was_power_suspended {
+                    was_power_suspended = true;
+                    let _ = tokio::task::spawn_blocking(|| {
+                        kuku_remote::cloud::notify_host_power_suspending_and_wait(
+                            std::time::Duration::from_millis(400),
+                        );
+                    })
+                    .await;
+                } else if !now_susp && was_power_suspended {
+                    was_power_suspended = false;
+                    kuku_remote::cloud::set_host_power_suspended(false);
+                }
+
+                // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
+                if tick.is_multiple_of(100) {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        let cur_addrs = state.agent_backend.lan_addrs_if_listening();
+                        let need_rebind =
+                            state.agent_backend.krp_port() == 0 || cur_addrs != last_lan_addrs;
+                        if need_rebind {
+                            last_lan_addrs = cur_addrs;
+                            let _ = refresh_headless_session_if_needed(&state).await;
+                            crate::ops::force_start_loginwindow_hosting(&state);
+                        }
                     }
                 }
             }
-        }
 
-        sync_cloud_session_back_to_user_dir(&sys_dir);
-        crate::desktop_host::set_privacy_blackout(false);
-        crate::desktop_host::restore_all_display_resolutions();
-        crate::desktop_host::release_all_modifiers();
-        let _ = crate::ops::stop_all_agent_sessions_inner(&state, "user_session_takeover");
-        let _ = fs::remove_file(&listening_flag);
-        let _ = fs::remove_file(&yield_flag);
-    });
+            sync_cloud_session_back_to_user_dir(&sys_dir);
+            crate::desktop_host::set_privacy_blackout(false);
+            crate::desktop_host::restore_all_display_resolutions();
+            crate::desktop_host::release_all_modifiers();
+            let _ = crate::ops::stop_all_agent_sessions_inner(&state, "user_session_takeover");
+            let _ = fs::remove_file(&listening_flag);
+            let _ = fs::remove_file(&yield_flag);
+        });
+    })) {
+        let msg = format_win_panic_any(err.as_ref());
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Error,
+            "win.prelogin.panic",
+            &format!("loginwindow-agent unwound: {msg}"),
+        );
+        write_prelogin_panic_note(&sys_dir_unwind, "block_on_unwind", &msg);
+        let _ = fs::remove_file(&listening_flag_unwind);
+    }
 }
 
 #[cfg(target_os = "windows")]
-async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) {
+async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) -> bool {
     #[cfg(not(feature = "cloud"))]
     {
         let _ = state;
+        false
     }
     #[cfg(feature = "cloud")]
     {
@@ -848,13 +1002,13 @@ async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) {
             .map(|a| !a.signed_in && a.refresh_token.is_some())
             .unwrap_or(false);
         if !needs_refresh {
-            return;
+            return false;
         }
         let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
-            return;
+            return false;
         };
         if persisted.refresh_token.trim().is_empty() {
-            return;
+            return false;
         }
         let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
         if let Ok(res) = client
@@ -880,7 +1034,9 @@ async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) {
                 acc.policy = res.policy;
             }
             sync_cloud_session_back_to_user_dir(&state.data_dir);
+            return true;
         }
+        false
     }
 }
 
@@ -1204,35 +1360,55 @@ fn duplicate_interactive_session_system_token(
             }
         }
 
+        let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+
         // Fallback: duplicate the current `SYSTEM` token and assign `TokenSessionId = console_sid`.
         if primary_tok.is_invalid() || primary_tok.0.is_null() {
             let mut cur_tok = HANDLE::default();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_tok).is_err() {
+            if let Err(err) = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_tok) {
+                let last_err = GetLastError();
+                append_service_supervisor_log(
+                    &sys_dir,
+                    &format!(
+                        "OpenProcessToken(self) failed for session {console_sid}: {err} (last_err={last_err})"
+                    ),
+                );
                 return None;
             }
             let mut cand = HANDLE::default();
-            let dup_ok = DuplicateTokenEx(
+            let dup_res = DuplicateTokenEx(
                 cur_tok,
                 TOKEN_ALL_ACCESS,
                 None,
                 SecurityImpersonation,
                 TokenPrimary,
                 &mut cand,
-            )
-            .is_ok();
+            );
             let _ = CloseHandle(cur_tok);
-            if !dup_ok {
+            if let Err(err) = dup_res {
+                let last_err = GetLastError();
+                append_service_supervisor_log(
+                    &sys_dir,
+                    &format!(
+                        "DuplicateTokenEx(self) failed for session {console_sid}: {err} (last_err={last_err})"
+                    ),
+                );
                 return None;
             }
             let sid_bytes = console_sid;
-            if SetTokenInformation(
+            if let Err(err) = SetTokenInformation(
                 cand,
                 TokenSessionId,
                 (&sid_bytes as *const u32) as *const std::ffi::c_void,
                 std::mem::size_of::<u32>() as u32,
-            )
-            .is_err()
-            {
+            ) {
+                let last_err = GetLastError();
+                append_service_supervisor_log(
+                    &sys_dir,
+                    &format!(
+                        "SetTokenInformation(TokenSessionId={console_sid}) failed: {err} (last_err={last_err})"
+                    ),
+                );
                 let _ = CloseHandle(cand);
                 return None;
             }
@@ -1247,13 +1423,11 @@ fn duplicate_interactive_session_system_token(
             std::mem::size_of::<u32>() as u32,
         ) {
             let last_err = GetLastError();
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
-                "win.service",
-                &format!(
-                    "SetTokenInformation(TokenUIAccess=1) failed for session {console_sid}: {err} (last_err={last_err})"
-                ),
+            let msg = format!(
+                "SetTokenInformation(TokenUIAccess=1) failed for session {console_sid}: {err} (last_err={last_err})"
             );
+            kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "win.service", &msg);
+            append_service_supervisor_log(&sys_dir, &msg);
         }
         enable_token_privileges(primary_tok);
         Some(primary_tok)
@@ -1287,7 +1461,14 @@ fn spawn_console_system_worker_on_desktop(
         CreateProcessAsUserW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
-    let exe_raw = std::env::current_exe().ok()?;
+    let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let exe_raw = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            append_service_supervisor_log(&sys_dir, &format!("current_exe failed: {err}"));
+            return None;
+        }
+    };
     let exe_resolved = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
     let exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
     let mut cmd_w: Vec<u16> = format!("\"{exe}\" {cli_args}")
@@ -1295,7 +1476,8 @@ fn spawn_console_system_worker_on_desktop(
         .chain(std::iter::once(0))
         .collect();
     let clean_desk = sanitize_desktop_arg(desktop_short_name);
-    let mut desktop_w: Vec<u16> = format!("winsta0\\{clean_desk}")
+    let desktop_full = format!("winsta0\\{clean_desk}");
+    let mut desktop_w: Vec<u16> = desktop_full
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1308,7 +1490,7 @@ fn spawn_console_system_worker_on_desktop(
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        let launched = CreateProcessAsUserW(
+        let create_res = CreateProcessAsUserW(
             Some(dup_tok),
             PCWSTR::null(),
             Some(PWSTR(cmd_w.as_mut_ptr())),
@@ -1320,10 +1502,16 @@ fn spawn_console_system_worker_on_desktop(
             PCWSTR::null(),
             &si,
             &mut pi,
-        )
-        .is_ok();
+        );
         let _ = CloseHandle(dup_tok);
-        if !launched {
+        if let Err(err) = create_res {
+            let last_err = GetLastError();
+            append_service_supervisor_log(
+                &sys_dir,
+                &format!(
+                    "CreateProcessAsUserW failed desktop={desktop_full} session={console_sid} args=\"{cli_args}\": {err} (last_err={last_err})"
+                ),
+            );
             return None;
         }
         let _ = CloseHandle(pi.hThread);
@@ -1497,182 +1685,261 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             | SERVICE_ACCEPT_POWEREVENT,
     );
 
-    let handoff = PathBuf::from(HANDOFF_DIR);
-    let _ = fs::create_dir_all(&handoff);
-    let yield_flag = handoff.join("user_session_yield.flag");
-    let _ = fs::remove_file(&yield_flag);
-    let _ = fs::remove_file(handoff.join("power_suspended.flag"));
-    let uac_ep_path = uac_bridge_endpoint_path();
-    spawn_service_control_pipe_server();
+    let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    append_service_supervisor_log(&sys_dir, "kuku_service_main entered; SCM state=SERVICE_RUNNING");
 
-    let mut worker_proc: Option<(HANDLE, u32, u32)> = None;
-    let mut uac_helper_proc: Option<(HANDLE, u32, u32)> = None;
-    let mut logged_in_ticks: u32 = 0;
+    if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let handoff = PathBuf::from(HANDOFF_DIR);
+        let _ = fs::create_dir_all(&handoff);
+        let listening_flag = handoff.join("prelogin_listening.flag");
+        let yield_flag = handoff.join("user_session_yield.flag");
+        let _ = fs::remove_file(&yield_flag);
+        let _ = fs::remove_file(handoff.join("power_suspended.flag"));
+        let uac_ep_path = uac_bridge_endpoint_path();
+        spawn_service_control_pipe_server();
 
-    while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
-        process_pending_system_ota_rollback_request(&handoff);
-        if let Some((h, _sid, _pid)) = worker_proc {
-            let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
-            if !alive {
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-                worker_proc = None;
-            }
-        }
-        if let Some((h, _sid, _pid)) = uac_helper_proc {
-            let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
-            if !alive {
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-                let _ = fs::remove_file(&uac_ep_path);
-                uac_helper_proc = None;
-            }
-        }
+        let mut worker_proc: Option<(HANDLE, u32, u32)> = None;
+        let mut worker_spawned_at: Option<std::time::Instant> = None;
+        let mut worker_fast_exit_streak: u32 = 0;
+        let mut worker_next_spawn_at: Option<std::time::Instant> = None;
+        let mut uac_helper_proc: Option<(HANDLE, u32, u32)> = None;
+        let mut logged_in_ticks: u32 = 0;
 
-        let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
-        let mut user_logged_in = false;
-        if console_sid != 0 && console_sid != 0xFFFF_FFFF {
-            user_logged_in = is_console_session_user_logged_in(console_sid);
-            if !user_logged_in {
-                logged_in_ticks = 0;
-                if let Some((h, _, _)) = uac_helper_proc.take() {
+        while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            process_pending_system_ota_rollback_request(&handoff);
+            if let Some((h, sid, pid)) = worker_proc {
+                let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
+                if !alive {
+                    let mut exit_code: u32 = u32::MAX;
                     unsafe {
-                        let _ = TerminateProcess(h, 0);
+                        let _ = GetExitCodeProcess(h.0, &mut exit_code);
+                        let _ = CloseHandle(h);
+                    }
+                    let uptime_ms = worker_spawned_at
+                        .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                        .unwrap_or(0);
+                    let (next_streak, backoff_ms) =
+                        update_prelogin_exit_backoff(worker_fast_exit_streak, uptime_ms);
+                    worker_fast_exit_streak = next_streak;
+                    worker_next_spawn_at = (backoff_ms > 0).then(|| {
+                        std::time::Instant::now() + std::time::Duration::from_millis(backoff_ms)
+                    });
+                    worker_spawned_at = None;
+                    worker_proc = None;
+                    let _ = fs::remove_file(&listening_flag);
+                    append_service_supervisor_log(
+                        &sys_dir,
+                        &format!(
+                            "loginwindow-agent exited prematurely pid={pid} session={sid} exit_code={exit_code:#x} ({exit_code}) uptime_ms={uptime_ms} streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
+                        ),
+                    );
+                }
+            }
+            if let Some((h, _sid, _pid)) = uac_helper_proc {
+                let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
+                if !alive {
+                    unsafe {
                         let _ = CloseHandle(h);
                     }
                     let _ = fs::remove_file(&uac_ep_path);
+                    uac_helper_proc = None;
                 }
-                let mut excluded_pids = Vec::with_capacity(4);
-                excluded_pids.push(std::process::id());
-                if let Some((_, _, wpid)) = worker_proc {
-                    excluded_pids.push(wpid);
-                }
-                let active_uac_wpid =
-                    ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
-                if active_uac_wpid != 0 {
-                    excluded_pids.push(active_uac_wpid);
-                }
-                let suppress_loginwindow =
-                    should_suppress_loginwindow_agent_for_user_session(console_sid, &excluded_pids);
-                if suppress_loginwindow {
-                    if let Some((h, _, _)) = worker_proc.take() {
-                        let _ = fs::write(&yield_flag, b"user_session_present");
-                        sync_cloud_session_back_to_user_dir(&PathBuf::from(
-                            WINDOWS_SYSTEM_HOST_DATA_DIR,
-                        ));
-                        unsafe {
-                            if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
-                                let _ = TerminateProcess(h, 0);
-                            }
-                            let _ = CloseHandle(h);
-                        }
-                    }
-                } else {
-                    let _ = fs::remove_file(&yield_flag);
-                    let wrong_session = worker_proc.is_some_and(|(_, sid, _)| sid != console_sid);
-                    if wrong_session
-                        && let Some((h, _, _)) = worker_proc.take()
-                    {
+            }
+
+            let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+            let mut user_logged_in = false;
+            if console_sid != 0 && console_sid != 0xFFFF_FFFF {
+                user_logged_in = is_console_session_user_logged_in(console_sid);
+                if !user_logged_in {
+                    logged_in_ticks = 0;
+                    if let Some((h, _, _)) = uac_helper_proc.take() {
                         unsafe {
                             let _ = TerminateProcess(h, 0);
                             let _ = CloseHandle(h);
                         }
+                        let _ = fs::remove_file(&uac_ep_path);
                     }
-                    if worker_proc.is_none() {
-                        sync_from_registered_user_dir_to_system();
-                        if let Some((child_h, child_pid)) = spawn_console_system_worker_on_default(
-                            console_sid,
-                            "--autostart --loginwindow-agent",
-                        ) {
-                            worker_proc = Some((child_h, console_sid, child_pid));
-                        }
+                    let mut excluded_pids = Vec::with_capacity(4);
+                    excluded_pids.push(std::process::id());
+                    if let Some((_, _, wpid)) = worker_proc {
+                        excluded_pids.push(wpid);
                     }
-                }
-            } else {
-                if worker_proc.is_some() {
-                    // Keep `--loginwindow-agent` streaming seamlessly across the Windows 11
-                    // "Welcome" (`欢迎`) profile initialization phase until the user-session
-                    // `kuku-remote-app.exe --autostart` signals `user_session_yield.flag` (with a
-                    // ~25s hard safety ceiling so SYSTEM worker never lingers if autostart is off).
-                    logged_in_ticks = logged_in_ticks.saturating_add(1);
-                    if yield_flag.exists() || logged_in_ticks >= 55 {
-                        let _ = fs::write(&yield_flag, b"user_logged_in");
-                        sync_cloud_session_back_to_user_dir(&PathBuf::from(
-                            WINDOWS_SYSTEM_HOST_DATA_DIR,
-                        ));
+                    let active_uac_wpid =
+                        ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
+                    if active_uac_wpid != 0 {
+                        excluded_pids.push(active_uac_wpid);
+                    }
+                    let suppress_loginwindow = should_suppress_loginwindow_agent_for_user_session(
+                        console_sid,
+                        &excluded_pids,
+                    );
+                    if suppress_loginwindow {
+                        worker_fast_exit_streak = 0;
+                        worker_next_spawn_at = None;
                         if let Some((h, _, _)) = worker_proc.take() {
+                            worker_spawned_at = None;
+                            let _ = fs::write(&yield_flag, b"user_session_present");
+                            sync_cloud_session_back_to_user_dir(&sys_dir);
                             unsafe {
                                 if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
                                 }
                                 let _ = CloseHandle(h);
                             }
+                            let _ = fs::remove_file(&listening_flag);
+                        }
+                    } else {
+                        let wrong_session =
+                            worker_proc.is_some_and(|(_, sid, _)| sid != console_sid);
+                        if wrong_session
+                            && let Some((h, _, _)) = worker_proc.take()
+                        {
+                            worker_spawned_at = None;
+                            worker_fast_exit_streak = 0;
+                            worker_next_spawn_at = None;
+                            unsafe {
+                                let _ = TerminateProcess(h, 0);
+                                let _ = CloseHandle(h);
+                            }
+                            let _ = fs::remove_file(&listening_flag);
+                        }
+                        if worker_proc.is_none()
+                            && worker_next_spawn_at
+                                .is_none_or(|dl| std::time::Instant::now() >= dl)
+                        {
+                            let _ = fs::remove_file(&yield_flag);
+                            let _ = fs::remove_file(&listening_flag);
+                            sync_from_registered_user_dir_to_system();
+                            let desktop_order = select_prelogin_worker_desktop_order(false);
+                            for desktop_name in desktop_order {
+                                if let Some((child_h, child_pid)) =
+                                    spawn_console_system_worker_on_desktop(
+                                        console_sid,
+                                        desktop_name,
+                                        "--autostart --loginwindow-agent",
+                                    )
+                                {
+                                    append_service_supervisor_log(
+                                        &sys_dir,
+                                        &format!(
+                                            "spawned loginwindow-agent pid={child_pid} session={console_sid} desktop=winsta0\\{desktop_name}"
+                                        ),
+                                    );
+                                    worker_proc = Some((child_h, console_sid, child_pid));
+                                    worker_spawned_at = Some(std::time::Instant::now());
+                                    worker_next_spawn_at = None;
+                                    break;
+                                }
+                            }
+                            if worker_proc.is_none() {
+                                worker_fast_exit_streak =
+                                    worker_fast_exit_streak.saturating_add(1);
+                                let backoff_ms =
+                                    compute_prelogin_worker_backoff_ms(worker_fast_exit_streak)
+                                        .max(500);
+                                worker_next_spawn_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(backoff_ms),
+                                );
+                                append_service_supervisor_log(
+                                    &sys_dir,
+                                    &format!(
+                                        "all loginwindow-agent spawn attempts failed for session={console_sid}; streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
+                                    ),
+                                );
+                            }
                         }
                     }
-                }
-                // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
-                // console session so the user's KuKu Remote host can view and click Windows UAC
-                // Secure Desktop (`WinSta0\Winlogon`) prompts without disconnecting or freezing!
-                let wrong_uac_sid = uac_helper_proc.is_some_and(|(_, sid, _)| sid != console_sid);
-                if wrong_uac_sid
-                    && let Some((h, _, _)) = uac_helper_proc.take()
-                {
-                    unsafe {
-                        let _ = TerminateProcess(h, 0);
-                        let _ = CloseHandle(h);
+                } else {
+                    worker_fast_exit_streak = 0;
+                    worker_next_spawn_at = None;
+                    if worker_proc.is_some() {
+                        // Keep `--loginwindow-agent` streaming seamlessly across the Windows 11
+                        // "Welcome" (`欢迎`) profile initialization phase until the user-session
+                        // `kuku-remote-app.exe --autostart` signals `user_session_yield.flag` (with a
+                        // ~25s hard safety ceiling so SYSTEM worker never lingers if autostart is off).
+                        logged_in_ticks = logged_in_ticks.saturating_add(1);
+                        if yield_flag.exists() || logged_in_ticks >= 55 {
+                            let _ = fs::write(&yield_flag, b"user_logged_in");
+                            sync_cloud_session_back_to_user_dir(&sys_dir);
+                            if let Some((h, _, _)) = worker_proc.take() {
+                                worker_spawned_at = None;
+                                unsafe {
+                                    if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                        let _ = TerminateProcess(h, 0);
+                                    }
+                                    let _ = CloseHandle(h);
+                                }
+                                let _ = fs::remove_file(&listening_flag);
+                            }
+                        }
                     }
-                    let _ = fs::remove_file(&uac_ep_path);
-                }
-                if uac_helper_proc.is_none()
-                    && let Some((child_h, child_pid)) =
-                        spawn_console_system_worker_on_default(console_sid, "--uac-helper")
-                {
-                    uac_helper_proc = Some((child_h, console_sid, child_pid));
+                    // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
+                    // console session so the user's KuKu Remote host can view and click Windows UAC
+                    // Secure Desktop (`WinSta0\Winlogon`) prompts without disconnecting or freezing!
+                    let wrong_uac_sid =
+                        uac_helper_proc.is_some_and(|(_, sid, _)| sid != console_sid);
+                    if wrong_uac_sid
+                        && let Some((h, _, _)) = uac_helper_proc.take()
+                    {
+                        unsafe {
+                            let _ = TerminateProcess(h, 0);
+                            let _ = CloseHandle(h);
+                        }
+                        let _ = fs::remove_file(&uac_ep_path);
+                    }
+                    if uac_helper_proc.is_none()
+                        && let Some((child_h, child_pid)) =
+                            spawn_console_system_worker_on_default(console_sid, "--uac-helper")
+                    {
+                        uac_helper_proc = Some((child_h, console_sid, child_pid));
+                    }
                 }
             }
+
+            let idle_wait_ms = if user_logged_in && worker_proc.is_none() {
+                5_000
+            } else {
+                450
+            };
+            let wake_pair = SERVICE_WAKE_PAIR
+                .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let mut g = wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !*g && !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                let (ng, _) = wake_pair
+                    .1
+                    .wait_timeout(g, std::time::Duration::from_millis(idle_wait_ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = ng;
+            }
+            *g = false;
         }
 
-        let idle_wait_ms = if user_logged_in && worker_proc.is_none() {
-            5_000
-        } else {
-            450
-        };
-        let wake_pair = SERVICE_WAKE_PAIR
-            .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let mut g = wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !*g && !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
-            let (ng, _) = wake_pair
-                .1
-                .wait_timeout(g, std::time::Duration::from_millis(idle_wait_ms))
-                .unwrap_or_else(|e| e.into_inner());
-            g = ng;
+        report_scm_state(SERVICE_STOP_PENDING, 0);
+        let _ = fs::write(&yield_flag, b"stop");
+        if let Some((h, _, _)) = worker_proc.take() {
+            unsafe {
+                if WaitForSingleObject(h, 1500) == WAIT_TIMEOUT {
+                    let _ = TerminateProcess(h, 0);
+                }
+                let _ = CloseHandle(h);
+            }
         }
-        *g = false;
-    }
-
-    report_scm_state(SERVICE_STOP_PENDING, 0);
-    let _ = fs::write(&yield_flag, b"stop");
-    if let Some((h, _, _)) = worker_proc.take() {
-        unsafe {
-            if WaitForSingleObject(h, 1500) == WAIT_TIMEOUT {
+        if let Some((h, _, _)) = uac_helper_proc.take() {
+            unsafe {
                 let _ = TerminateProcess(h, 0);
+                let _ = CloseHandle(h);
             }
-            let _ = CloseHandle(h);
         }
+        let _ = fs::remove_file(&uac_ep_path);
+        let _ = fs::remove_file(handoff.join(PRIVACY_BRIDGE_ENDPOINT_FILE));
+        let _ = fs::remove_file(&listening_flag);
+        let _ = fs::remove_file(handoff.join("power_suspended.flag"));
+        let _ = fs::remove_file(&yield_flag);
+    })) {
+        let msg = format_win_panic_any(err.as_ref());
+        append_service_supervisor_log(&sys_dir, &format!("kuku_service_main panicked: {msg}"));
     }
-    if let Some((h, _, _)) = uac_helper_proc.take() {
-        unsafe {
-            let _ = TerminateProcess(h, 0);
-            let _ = CloseHandle(h);
-        }
-    }
-    let _ = fs::remove_file(&uac_ep_path);
-    let _ = fs::remove_file(handoff.join(PRIVACY_BRIDGE_ENDPOINT_FILE));
-    let _ = fs::remove_file(handoff.join("prelogin_listening.flag"));
-    let _ = fs::remove_file(handoff.join("power_suspended.flag"));
-    let _ = fs::remove_file(&yield_flag);
     report_scm_state(SERVICE_STOPPED, 0);
 }
 
@@ -4447,5 +4714,46 @@ mod tests {
             &[100, 777],
             &host_names,
         ));
+    }
+
+    #[test]
+    fn prelogin_worker_backoff_scales_and_resets_after_healthy_uptime() {
+        assert_eq!(compute_prelogin_worker_backoff_ms(0), 0);
+        assert_eq!(compute_prelogin_worker_backoff_ms(1), 500);
+        assert_eq!(compute_prelogin_worker_backoff_ms(2), 1_000);
+        assert_eq!(compute_prelogin_worker_backoff_ms(3), 2_000);
+        assert_eq!(compute_prelogin_worker_backoff_ms(4), 5_000);
+        assert_eq!(compute_prelogin_worker_backoff_ms(99), 5_000);
+
+        let (s1, b1) = update_prelogin_exit_backoff(0, 460);
+        assert_eq!((s1, b1), (1, 500));
+        let (s2, b2) = update_prelogin_exit_backoff(s1, 120);
+        assert_eq!((s2, b2), (2, 1_000));
+        let (s3, b3) = update_prelogin_exit_backoff(s2, 50);
+        assert_eq!((s3, b3), (3, 2_000));
+        let (s4, b4) = update_prelogin_exit_backoff(s3, 10);
+        assert_eq!((s4, b4), (4, 5_000));
+        let (s5, b5) = update_prelogin_exit_backoff(s4, 10);
+        assert_eq!((s5, b5), (5, 5_000));
+
+        // Intermediate exits (3s..10s) wait 0ms but preserve streak until >= 10s uptime.
+        let (sm, bm) = update_prelogin_exit_backoff(s5, 5_000);
+        assert_eq!((sm, bm), (5, 0));
+
+        // Healthy uptime >= 10s resets streak back to 0.
+        let (sr, br) = update_prelogin_exit_backoff(sm, 10_000);
+        assert_eq!((sr, br), (0, 0));
+    }
+
+    #[test]
+    fn prelogin_worker_desktop_order_prefers_winlogon_before_login() {
+        assert_eq!(
+            select_prelogin_worker_desktop_order(false),
+            ["Winlogon", "default"]
+        );
+        assert_eq!(
+            select_prelogin_worker_desktop_order(true),
+            ["default", "Winlogon"]
+        );
     }
 }

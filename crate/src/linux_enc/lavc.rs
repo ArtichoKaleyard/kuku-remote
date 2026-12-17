@@ -668,6 +668,7 @@ pub(crate) mod imp {
         frame: *mut c_void,
         pkt: *mut c_void,
         staging_nv12: Vec<u8>,
+        used_direct_frame_slot: bool,
         frame_pts: i64,
         pending_outputs: VecDeque<EncodedAccessUnit>,
     }
@@ -777,6 +778,7 @@ pub(crate) mod imp {
                 frame,
                 pkt,
                 staging_nv12: vec![0u8; nv12_len],
+                used_direct_frame_slot: false,
                 frame_pts: 0,
                 pending_outputs: VecDeque::with_capacity(4),
             })
@@ -829,24 +831,30 @@ pub(crate) mod imp {
 
             self.applied_bitrate_bps = self.bitrate_bps;
             self.pending_reopen = false;
+            self.used_direct_frame_slot = false;
             self.frame_pts = 0;
             self.pending_outputs.clear();
             Ok(())
         }
 
-        fn try_direct_avframe_slice(&mut self, w: u32, h: u32) -> Option<&mut [u8]> {
-            if w != self.width || h != self.height || self.frame.is_null() {
+        fn try_direct_avframe_slice_parts(
+            rt: &'static LavcRuntime,
+            frame: *mut c_void,
+            w: u32,
+            h: u32,
+        ) -> Option<(*mut u8, usize)> {
+            if frame.is_null() {
                 return None;
             }
             // SAFETY: Checks if `AVFrame` holds a tight single contiguous `NV12` allocation.
             unsafe {
-                if (self.rt.av_frame_make_writable)(self.frame) < 0 {
+                if (rt.av_frame_make_writable)(frame) < 0 {
                     return None;
                 }
-                let d0 = self.rt.frame_layout.data_ptr(self.frame, 0);
-                let d1 = self.rt.frame_layout.data_ptr(self.frame, 1);
-                let ls0 = self.rt.frame_layout.linesize(self.frame, 0);
-                let ls1 = self.rt.frame_layout.linesize(self.frame, 1);
+                let d0 = rt.frame_layout.data_ptr(frame, 0);
+                let d1 = rt.frame_layout.data_ptr(frame, 1);
+                let ls0 = rt.frame_layout.linesize(frame, 0);
+                let ls1 = rt.frame_layout.linesize(frame, 1);
                 let wu = w as usize;
                 let hu = h as usize;
                 let y_len = wu * hu;
@@ -855,7 +863,7 @@ pub(crate) mod imp {
                     && ls1 == w as c_int
                     && d1 == d0.add(y_len)
                 {
-                    return Some(std::slice::from_raw_parts_mut(d0, y_len + y_len / 2));
+                    return Some((d0, y_len + y_len / 2));
                 }
             }
             None
@@ -887,6 +895,15 @@ pub(crate) mod imp {
             {
                 return None;
             }
+            if let Some((ptr, len)) =
+                Self::try_direct_avframe_slice_parts(self.rt, self.frame, self.width, self.height)
+            {
+                self.used_direct_frame_slot = true;
+                // SAFETY: `try_direct_avframe_slice_parts` verified `self.frame` is writable and
+                // holds a contiguous `len`-byte NV12 buffer; lifetime is exclusively bound to `&mut self`.
+                return Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
+            }
+            self.used_direct_frame_slot = false;
             let needed = (self.width as usize) * (self.height as usize) * 3 / 2;
             if self.staging_nv12.len() != needed {
                 self.staging_nv12.resize(needed, 0);
@@ -907,9 +924,10 @@ pub(crate) mod imp {
                 self.reopen_in_process(even_w, even_h)?;
             }
 
+            let used_direct = std::mem::take(&mut self.used_direct_frame_slot);
             if let Some(buf) = nv12 {
                 copy_nv12_to_avframe(self.rt, self.frame, buf, self.width, self.height)?;
-            } else if self.try_direct_avframe_slice(self.width, self.height).is_none() {
+            } else if !used_direct {
                 copy_nv12_to_avframe(
                     self.rt,
                     self.frame,

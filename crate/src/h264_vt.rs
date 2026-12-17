@@ -2471,6 +2471,7 @@ mod macos_vt {
         fn drop(&mut self) {
             unsafe {
                 if !self.session.is_null() {
+                    let _ = VTCompressionSessionCompleteFrames(self.session, kCMTimeInvalid);
                     VTCompressionSessionInvalidate(self.session);
                     CFRelease(self.session as CFTypeRef);
                     self.session = ptr::null_mut();
@@ -6123,8 +6124,10 @@ mod win_mf {
                         45
                     } else if self.awaiting_forced_kf_output {
                         28
+                    } else if self.need_input_credits == 0 {
+                        20
                     } else {
-                        8
+                        14
                     };
                     let t_out = std::time::Instant::now();
                     let max_wait_dur = std::time::Duration::from_millis(max_wait_ms);
@@ -6233,7 +6236,7 @@ mod win_mf {
                         return Ok((annex_b, is_kf, self.width, self.height));
                     }
                     self.async_empty_streak = self.async_empty_streak.saturating_add(1);
-                    let stall_limit = if self.has_emitted_any_frame { 24 } else { 16 };
+                    let stall_limit = if self.has_emitted_any_frame { 48 } else { 20 };
                     if self.async_empty_streak >= stall_limit {
                         // GPU driver Async MFT stalled -> enter temporary cooldown and fall back to
                         // CPU MFT, allowing automatic hardware encoder recovery after cooldown.

@@ -56,6 +56,7 @@ import {
   clientToRemoteNorm,
   isViewportPannable,
   loadDesktopTouchMode,
+  normalizeDesktopWheel,
   panViewportByPixels,
   panViewportToRevealPoint,
   saveDesktopTouchMode,
@@ -268,6 +269,27 @@ describe("touchVirtualMouseEngine - cursor tip projection (1x, 3x, and cssRotate
     const norm3 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp3, -90);
     assertApprox(norm3.nx, 0.5 + (0.25 - 0.5) / 3 - 0.12);
     assertApprox(norm3.ny, 0.5 + (0.8 - 0.5) / 3 + 0.08);
+  });
+
+  it("projects cursor tip and drag deltas cleanly under 180deg upside-down rotation", () => {
+    const wrapRect = makeRect(0, 0, 800, 450);
+    const stageRect = makeRect(0, 0, 800, 450);
+    const bodyLeft = 200 - CURSOR_TIP_OFFSET_X_PX;
+    const bodyTop = 90 - CURSOR_TIP_OFFSET_Y_PX;
+
+    const tipClient = resolveCursorTipClientPoint(bodyLeft, bodyTop, wrapRect, 180);
+    assertApprox(tipClient.clientX, 600);
+    assertApprox(tipClient.clientY, 360);
+
+    const vp1: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    const norm1 = resolveCursorTipRemoteNorm(bodyLeft, bodyTop, wrapRect, stageRect, vp1, 180);
+    assertApprox(norm1.nx, 0.25);
+    assertApprox(norm1.ny, 0.2);
+
+    assert.deepEqual(computeToggleMoveDelta(14, -9, 180), { dx: -14, dy: 9 });
+    const panned180 = panViewportByPixels({ zoom: 2, panX: 0, panY: 0 }, 80, -45, 800, 450, 800, 450, 180);
+    assertApprox(panned180.panX, -0.05);
+    assertApprox(panned180.panY, 0.05);
   });
 });
 
@@ -643,11 +665,20 @@ describe("touchVirtualMouseEngine - persistence & normalized ratio round-trip", 
       },
     };
     const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const winObj = (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    const prevWinDescriptor = winObj ? Object.getOwnPropertyDescriptor(winObj, "localStorage") : undefined;
     Object.defineProperty(globalThis, "localStorage", {
       value: mockStorage,
       configurable: true,
       writable: true,
     });
+    if (winObj && winObj !== globalThis) {
+      Object.defineProperty(winObj, "localStorage", {
+        value: mockStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
 
     try {
       assert.equal(loadTouchVirtualMouseEnabled(), true);
@@ -698,6 +729,13 @@ describe("touchVirtualMouseEngine - persistence & normalized ratio round-trip", 
       assertApprox(expRatio.xRatio, 0.64);
       assertApprox(expRatio.yRatio, 0.41);
     } finally {
+      if (winObj && winObj !== globalThis) {
+        if (prevWinDescriptor) {
+          Object.defineProperty(winObj, "localStorage", prevWinDescriptor);
+        } else {
+          Reflect.deleteProperty(winObj, "localStorage");
+        }
+      }
       if (prevDescriptor) {
         Object.defineProperty(globalThis, "localStorage", prevDescriptor);
       } else {
@@ -981,11 +1019,20 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       },
     };
     const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const winObj = (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    const prevWinDescriptor = winObj ? Object.getOwnPropertyDescriptor(winObj, "localStorage") : undefined;
     Object.defineProperty(globalThis, "localStorage", {
       value: mockStorage,
       configurable: true,
       writable: true,
     });
+    if (winObj && winObj !== globalThis) {
+      Object.defineProperty(winObj, "localStorage", {
+        value: mockStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
 
     try {
       // DesktopTouchMode defaults to "touch" and round-trips "trackpad" & "touch"
@@ -1062,6 +1109,13 @@ describe("kukuDesktopInput & stageViewportPreferences - touch mode & mobile IME 
       backing.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobileImeShortcutBarMode: "never" }));
       assert.equal(loadStageShortcutPreferences().mobileDefaultOrientation, "keep_portrait");
     } finally {
+      if (winObj && winObj !== globalThis) {
+        if (prevWinDescriptor) {
+          Object.defineProperty(winObj, "localStorage", prevWinDescriptor);
+        } else {
+          Reflect.deleteProperty(winObj, "localStorage");
+        }
+      }
       if (prevDescriptor) {
         Object.defineProperty(globalThis, "localStorage", prevDescriptor);
       } else {
@@ -1318,5 +1372,23 @@ describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 
     const clamped = clampMousePanelPos(999, 999, bounds);
     assert.equal(clamped.leftPx, 390 - 6 - 104);
     assert.equal(clamped.topPx, 844 - 34 - 54 - 6 - 120);
+  });
+
+  it("normalizes desktop wheel deltas safely across modes and non-finite inputs", () => {
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: 0, deltaY: 100 }), {
+      lineUnits: false,
+      dx: 0,
+      dy: -115,
+    });
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 1, deltaX: 0, deltaY: -3 }), {
+      lineUnits: true,
+      dx: 0,
+      dy: 7.5,
+    });
+    assert.deepEqual(normalizeDesktopWheel({ deltaMode: 0, deltaX: Number.NaN, deltaY: Number.POSITIVE_INFINITY }), {
+      lineUnits: false,
+      dx: 0,
+      dy: 0,
+    });
   });
 });

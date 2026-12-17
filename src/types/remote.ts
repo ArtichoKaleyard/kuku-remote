@@ -1159,12 +1159,45 @@ export interface AgentHostStatusView {
   wol_verified_os_ready?: boolean;
 }
 
+export interface MobileAntiFraudWarningView {
+  step: number;
+  title: string;
+  body: string;
+}
+
+export interface MobileAntiFraudQuizOptionView {
+  option_id: string;
+  label: string;
+}
+
+export interface MobileAntiFraudQuizView {
+  step: number;
+  paired_warning_step: number;
+  question: string;
+  options: MobileAntiFraudQuizOptionView[];
+}
+
+export interface MobileAntiFraudStepAdvanceView {
+  current_step: number;
+  total_stages: number;
+  stage_seconds: number;
+}
+
+export interface MobileAntiFraudQuizSubmitView {
+  passed: boolean;
+  advanced: boolean;
+  next_step: number;
+  remaining_seconds: number;
+}
+
 export interface MobileHostAntiFraudChallengeView {
   challenge_id: string;
   stage_seconds: number;
   total_stages: number;
   required_phrase: string;
   mobile_self_account_only: boolean;
+  warnings: MobileAntiFraudWarningView[];
+  quizzes: MobileAntiFraudQuizView[];
 }
 
 export interface LocalWolAdapterInfo {

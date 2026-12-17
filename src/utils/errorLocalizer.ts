@@ -150,6 +150,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/MOBILE_ANTIFRAUD_TIMER_INCOMPLETE/i.test(raw)) {
     return t("errors.mobileAntiFraudTimerIncomplete");
   }
+  if (/MOBILE_ANTIFRAUD_QUIZ_WRONG/i.test(raw)) {
+    return t("errors.mobileAntiFraudQuizWrong");
+  }
+  if (/MOBILE_ANTIFRAUD_STEP_INVALID/i.test(raw)) {
+    return t("errors.mobileAntiFraudStepInvalid");
+  }
   if (/MOBILE_ANTIFRAUD_DECLARATION_MISMATCH/i.test(raw)) {
     return t("errors.mobileAntiFraudDeclarationMismatch");
   }

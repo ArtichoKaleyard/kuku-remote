@@ -982,6 +982,84 @@ fn log_win_capture_tier_once(last_logged_tier: &mut u8, tier: u8, detail: &str) 
     }
 }
 
+#[inline]
+fn dxgi_rotation_swaps_axes(rotation_raw: i32) -> bool {
+    matches!(rotation_raw, 2 | 4)
+}
+
+#[inline]
+fn compute_win_capture_max_h_for_rotation(
+    phys_w: u32,
+    phys_h: u32,
+    rotation_raw: i32,
+    raw_max_h: u32,
+) -> u32 {
+    let (log_w, log_h) = if dxgi_rotation_swaps_axes(rotation_raw) {
+        (phys_h, phys_w)
+    } else {
+        (phys_w, phys_h)
+    };
+    compute_win_capture_max_h(log_w, log_h, raw_max_h)
+}
+
+fn rotate_rgba_for_dxgi_mode(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rotation_raw: i32,
+) -> (u32, u32, Vec<u8>) {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let Some(needed) = sw.checked_mul(sh).and_then(|px| px.checked_mul(4)) else {
+        return (src_w, src_h, src.to_vec());
+    };
+    if sw == 0 || sh == 0 || src.len() < needed || !matches!(rotation_raw, 2..=4) {
+        return (src_w, src_h, src[..needed.min(src.len())].to_vec());
+    }
+    let (out_w, out_h) = if dxgi_rotation_swaps_axes(rotation_raw) {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let ow = out_w as usize;
+    let mut dst = take_pooled_rgba_vec(needed);
+    let (src_px, _) = src[..needed].as_chunks::<4>();
+    let (dst_px, _) = dst[..needed].as_chunks_mut::<4>();
+    match rotation_raw {
+        // `DXGI_MODE_ROTATION_ROTATE90` (display rotated 90° CW -> frame rotated 270° CW / 90° CCW)
+        2 => {
+            for (dy, dst_row) in dst_px.chunks_exact_mut(ow).enumerate() {
+                let sx = sw - 1 - dy;
+                for (dx, dst_cell) in dst_row.iter_mut().enumerate() {
+                    *dst_cell = src_px[dx * sw + sx];
+                }
+            }
+        }
+        // `DXGI_MODE_ROTATION_ROTATE180`
+        3 => {
+            for (dy, dst_row) in dst_px.chunks_exact_mut(ow).enumerate() {
+                let sy = sh - 1 - dy;
+                let src_row = &src_px[sy * sw..(sy + 1) * sw];
+                for (dst_cell, &src_cell) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                    *dst_cell = src_cell;
+                }
+            }
+        }
+        // `DXGI_MODE_ROTATION_ROTATE270` (display rotated 270° CW -> frame rotated 90° CW)
+        4 => {
+            for (dy, dst_row) in dst_px.chunks_exact_mut(ow).enumerate() {
+                let sx = dy;
+                for (dx, dst_cell) in dst_row.iter_mut().enumerate() {
+                    let sy = sh - 1 - dx;
+                    *dst_cell = src_px[sy * sw + sx];
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    (out_w, out_h, dst)
+}
+
 fn take_pooled_rgba_vec(len: usize) -> Vec<u8> {
     let pool =
         WIN_RGBA_POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(WIN_RGBA_POOL_CAP)));
@@ -1274,6 +1352,7 @@ unsafe fn read_d3d11_mapped_to_rgba(
         && (is_bgra8 || is_rgba8)
         && src_w == dst_w * 2
         && src_h == dst_h * 2
+        && dst_w.is_multiple_of(2)
         && (base as usize | pitch) & 15 == 0
     {
         // compute_scaled_even_dims guarantees an even output width, so each
@@ -1967,6 +2046,8 @@ struct WinDxgiDuplicator {
     origin_y: i32,
     width: u32,
     height: u32,
+    rotation: i32,
+    output_rotation: i32,
     adapter_name: String,
     // Declare dependent child COM objects BEFORE `device`/`output`/`factory` so Rust's
     // top-to-bottom field drop order never releases a parent COM device/output ahead of children.
@@ -2100,7 +2181,12 @@ impl WinDxgiDuplicator {
             }
             let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
             let output1: IDXGIOutput1 = output.cast().ok()?;
-            let out_dev_name = output.GetDesc().ok().and_then(|d| {
+            let out_desc_opt = output.GetDesc().ok();
+            let output_rotation = out_desc_opt
+                .as_ref()
+                .map(|d| d.Rotation.0)
+                .unwrap_or(1);
+            let out_dev_name = out_desc_opt.as_ref().and_then(|d| {
                 let end = d
                     .DeviceName
                     .iter()
@@ -2228,6 +2314,12 @@ impl WinDxgiDuplicator {
                 }
             }
             let (device, context, duplication) = dup_triple?;
+            let dupl_desc = duplication.GetDesc();
+            let rotation = if dupl_desc.Rotation.0 != 0 {
+                dupl_desc.Rotation.0
+            } else {
+                output_rotation.max(1)
+            };
             let init_hw_pointer = !is_windows_software_cursor_likely();
             let init_want_cursor = super::is_cursor_capture_enabled();
             Some(Self {
@@ -2237,6 +2329,8 @@ impl WinDxgiDuplicator {
                 origin_y: monitor.origin_y,
                 width: monitor.width,
                 height: monitor.height,
+                rotation,
+                output_rotation,
                 adapter_name: active_adapter_name,
                 factory,
                 output,
@@ -2298,6 +2392,7 @@ impl WinDxgiDuplicator {
                 || desc.DesktopCoordinates.top != self.origin_y
                 || w != self.width
                 || h != self.height
+                || desc.Rotation.0 != self.output_rotation
         }
     }
 
@@ -2310,8 +2405,13 @@ impl WinDxgiDuplicator {
             D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
         };
         let staging = self.staging.as_ref()?;
-        if self.staging_w != monitor.width
-            || self.staging_h != monitor.height
+        let (exp_staging_w, exp_staging_h) = if dxgi_rotation_swaps_axes(self.rotation) {
+            (monitor.height, monitor.width)
+        } else {
+            (monitor.width, monitor.height)
+        };
+        if self.staging_w != exp_staging_w
+            || self.staging_h != exp_staging_h
             || self.staging_w < 16
             || self.staging_h < 16
         {
@@ -2332,7 +2432,12 @@ impl WinDxgiDuplicator {
                     subresource: 0,
                 };
                 let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                let max_h = compute_win_capture_max_h(st_desc.Width, st_desc.Height, raw_max_h);
+                let max_h = compute_win_capture_max_h_for_rotation(
+                    st_desc.Width,
+                    st_desc.Height,
+                    self.rotation,
+                    raw_max_h,
+                );
                 read_d3d11_mapped_to_rgba(
                     mapped.pData as *const u8,
                     mapped.RowPitch as usize,
@@ -2343,7 +2448,15 @@ impl WinDxgiDuplicator {
                     self.hdr_params,
                 )
             };
-            let (out_w, out_h, mut rgba) = re_frame?;
+            let (mut out_w, mut out_h, mut rgba) = re_frame?;
+            if matches!(self.rotation, 2..=4) {
+                let (rw, rh, rotated) =
+                    rotate_rgba_for_dxgi_mode(&rgba, out_w, out_h, self.rotation);
+                return_pooled_rgba_vec(rgba);
+                rgba = rotated;
+                out_w = rw;
+                out_h = rh;
+            }
             let (cursor_showing, _, _) = query_win32_cursor_on_monitor(monitor);
             let cursor_baked_in_tex = cursor_showing && !self.hw_pointer_visible;
             if want_cursor && cursor_showing && !cursor_baked_in_tex {
@@ -2496,7 +2609,12 @@ impl WinDxgiDuplicator {
                             subresource: 0,
                         };
                         let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                        let max_h = compute_win_capture_max_h(st_desc.Width, st_desc.Height, raw_max_h);
+                        let max_h = compute_win_capture_max_h_for_rotation(
+                            st_desc.Width,
+                            st_desc.Height,
+                            self.rotation,
+                            raw_max_h,
+                        );
                         read_d3d11_mapped_to_rgba(
                             mapped.pData as *const u8,
                             mapped.RowPitch as usize,
@@ -2510,9 +2628,17 @@ impl WinDxgiDuplicator {
                     } else {
                         None
                     };
-                    if let Some((out_w, out_h, mut rgba)) = re_frame {
+                    if let Some((mut out_w, mut out_h, mut rgba)) = re_frame {
                         drop(res_opt);
                         drop(release_frame_guard);
+                        if matches!(self.rotation, 2..=4) {
+                            let (rw, rh, rotated) =
+                                rotate_rgba_for_dxgi_mode(&rgba, out_w, out_h, self.rotation);
+                            return_pooled_rgba_vec(rgba);
+                            rgba = rotated;
+                            out_w = rw;
+                            out_h = rh;
+                        }
                         if want_cursor && cursor_showing && !cursor_baked_in_tex {
                             draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
                         }
@@ -2590,7 +2716,12 @@ impl WinDxgiDuplicator {
                     };
                     let row_pitch = mapped.RowPitch as usize;
                     let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                    let max_h = compute_win_capture_max_h(w, h, raw_max_h);
+                    let max_h = compute_win_capture_max_h_for_rotation(
+                        w,
+                        h,
+                        self.rotation,
+                        raw_max_h,
+                    );
                     read_d3d11_mapped_to_rgba(
                         mapped.pData as *const u8,
                         row_pitch,
@@ -2609,9 +2740,17 @@ impl WinDxgiDuplicator {
             drop(release_frame_guard);
 
             match readback_opt {
-                Some((out_w, out_h, mut rgba, fmt_raw, row_pitch)) => {
+                Some((mut out_w, mut out_h, mut rgba, fmt_raw, row_pitch)) => {
                     self.last_row_pitch = row_pitch;
                     self.last_fmt_raw = fmt_raw;
+                    if matches!(self.rotation, 2..=4) {
+                        let (rw, rh, rotated) =
+                            rotate_rgba_for_dxgi_mode(&rgba, out_w, out_h, self.rotation);
+                        return_pooled_rgba_vec(rgba);
+                        rgba = rotated;
+                        out_w = rw;
+                        out_h = rh;
+                    }
                     if want_cursor && cursor_showing && !cursor_baked_in_tex {
                         draw_cursor_onto_rgba(monitor, out_w, out_h, &mut rgba);
                     }
@@ -2620,11 +2759,12 @@ impl WinDxgiDuplicator {
                         last_logged_tier,
                         1,
                         &format!(
-                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} pitch={row_pitch} fmt={fmt_raw} hdr={} white={} max_nits={} sw_cursor={cursor_baked_in_tex}",
+                            "windows vblank capture active tier=DXGI monitor={} adapter=\"{}\" src={}x{} out={out_w}x{out_h} rot={} pitch={row_pitch} fmt={fmt_raw} hdr={} white={} max_nits={} sw_cursor={cursor_baked_in_tex}",
                             monitor.id,
                             self.adapter_name,
                             self.staging_w,
                             self.staging_h,
+                            self.rotation,
                             self.hdr_params.is_hdr,
                             self.hdr_params.sdr_white_milli,
                             self.hdr_params.max_luminance_nits
@@ -4897,6 +5037,9 @@ pub fn ensure_headless_virtual_display_if_needed() -> bool {
     }
     if is_windows_remote_rdp_session() {
         return false;
+    }
+    if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        let _ = sync_calling_thread_to_input_desktop();
     }
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
@@ -8296,7 +8439,10 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                     version: u32,
                     flags: u32,
                     simple_reason_string: *const u16,
+                    _pad: [usize; 2],
                 }
+                #[cfg(target_pointer_width = "64")]
+                const _: () = assert!(std::mem::size_of::<ReasonContextRaw>() == 32);
                 type PowerCreateReqFn = unsafe extern "system" fn(*const ReasonContextRaw) -> *mut c_void;
                 type PowerReqOpFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
                 const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
@@ -8324,6 +8470,7 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                                 version: POWER_REQUEST_CONTEXT_VERSION,
                                 flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
                                 simple_reason_string: reason.as_ptr(),
+                                _pad: [0; 2],
                             };
                             let h = create_fn(&ctx);
                             if !h.is_null() && h as isize != -1 {
@@ -15331,6 +15478,65 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     res
 }
 
+static WIN_CLIPBOARD_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+struct WinClipboardGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+    opened: bool,
+}
+
+impl<'a> WinClipboardGuard<'a> {
+    fn lock_only() -> Self {
+        let mutex = WIN_CLIPBOARD_MUTEX.get_or_init(|| std::sync::Mutex::new(()));
+        let _lock = match mutex.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Self {
+            _lock,
+            opened: false,
+        }
+    }
+
+    fn open(&mut self) -> Result<(), String> {
+        if self.opened {
+            return Ok(());
+        }
+        if !open_clipboard_with_retry() {
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        self.opened = true;
+        Ok(())
+    }
+
+    fn close_clipboard(&mut self) {
+        if self.opened {
+            unsafe {
+                CloseClipboard();
+            }
+            self.opened = false;
+        }
+    }
+}
+
+impl Drop for WinClipboardGuard<'_> {
+    fn drop(&mut self) {
+        self.close_clipboard();
+    }
+}
+
+fn clear_win_clipboard_bundle_cache() {
+    if let Some(cache) = WIN_CLIPBOARD_BUNDLE_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
+    }
+}
+
 fn open_clipboard_with_retry() -> bool {
     for attempt in 0..25 {
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
@@ -15349,27 +15555,23 @@ pub fn get_clipboard() -> Result<String, String> {
     {
         return super::test_clipboard_get();
     }
+    let mut clip_guard = WinClipboardGuard::lock_only();
+    clip_guard.open()?;
     unsafe {
-        if !open_clipboard_with_retry() {
-            return Err(format!(
-                "OpenClipboard failed after 200ms retry (win32 err={})",
-                GetLastError()
-            ));
-        }
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Ok(String::new());
         }
         let h = GetClipboardData(CF_UNICODETEXT);
         if h.is_null() {
             let err = GetLastError();
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GetClipboardData(CF_UNICODETEXT) failed (win32 err={err})"));
         }
         let ptr_u16 = GlobalLock(h) as *const u16;
         if ptr_u16.is_null() {
             let err = GetLastError();
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GlobalLock on clipboard handle failed (win32 err={err})"));
         }
         let max_u16 = (GlobalSize(h) / std::mem::size_of::<u16>()).min(1_048_576);
@@ -15384,7 +15586,7 @@ pub fn get_clipboard() -> Result<String, String> {
             String::from_utf16_lossy(slice)
         };
         GlobalUnlock(h);
-        CloseClipboard();
+        clip_guard.close_clipboard();
         Ok(out)
     }
 }
@@ -15427,24 +15629,20 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
     let bytes = utf16.len() * 2;
+    let mut clip_guard = WinClipboardGuard::lock_only();
+    clip_guard.open()?;
     unsafe {
-        if !open_clipboard_with_retry() {
-            return Err(format!(
-                "OpenClipboard failed after 200ms retry (win32 err={})",
-                GetLastError()
-            ));
-        }
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if h.is_null() {
             let err = GetLastError();
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GlobalAlloc({bytes}) failed (win32 err={err})"));
         }
         let dst = GlobalLock(h) as *mut u16;
         if dst.is_null() {
             let err = GetLastError();
             GlobalFree(h);
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GlobalLock failed (win32 err={err})"));
         }
         ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
@@ -15454,24 +15652,26 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         if EmptyClipboard() == 0 {
             let err = GetLastError();
             GlobalFree(h);
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("EmptyClipboard failed (win32 err={err})"));
         }
         if SetClipboardData(CF_UNICODETEXT, h).is_null() {
             let err = GetLastError();
             GlobalFree(h);
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("SetClipboardData failed (win32 err={err})"));
         }
-        CloseClipboard();
+        clip_guard.close_clipboard();
         let seq_after = GetClipboardSequenceNumber();
         if seq_before != 0 && seq_after == seq_before {
+            clear_win_clipboard_bundle_cache();
             return Err(
                 "Windows clipboard sequence number did not advance after SetClipboardData"
                     .into(),
             );
         }
         super::stamp_clipboard_write_seq(u64::from(seq_after), super::now_clipboard_epoch_ms());
+        clear_win_clipboard_bundle_cache();
     }
     Ok(())
 }
@@ -15504,12 +15704,15 @@ unsafe fn read_win_clipboard_global_bytes(format: u32, max_bytes: usize) -> Opti
     if h.is_null() {
         return None;
     }
-    let size = unsafe { GlobalSize(h) };
-    if size == 0 || size > max_bytes {
-        return None;
-    }
     let ptr_bytes = unsafe { GlobalLock(h) } as *const u8;
     if ptr_bytes.is_null() {
+        return None;
+    }
+    let size = unsafe { GlobalSize(h) };
+    if size == 0 || size > max_bytes {
+        unsafe {
+            GlobalUnlock(h);
+        }
         return None;
     }
     let mut out = vec![0u8; size];
@@ -15550,6 +15753,7 @@ pub fn read_local_clipboard_bundle_ex(
     {
         return super::test_clipboard_get_bundle_ex(include_files);
     }
+    let mut clip_guard = WinClipboardGuard::lock_only();
     unsafe {
         let seq = u64::from(GetClipboardSequenceNumber());
         let updated_at_ms = super::observe_clipboard_seq(seq);
@@ -15566,12 +15770,7 @@ pub fn read_local_clipboard_bundle_ex(
             out.age_ms = age_ms;
             return Ok(out);
         }
-        if !open_clipboard_with_retry() {
-            return Err(format!(
-                "OpenClipboard failed after 200ms retry (win32 err={})",
-                GetLastError()
-            ));
-        }
+        clip_guard.open()?;
 
         let mut raw_paths: Vec<String> = Vec::new();
         if include_files && IsClipboardFormatAvailable(CF_HDROP) != 0 {
@@ -15616,7 +15815,7 @@ pub fn read_local_clipboard_bundle_ex(
         }
 
         let bundle = if !raw_paths.is_empty() {
-            CloseClipboard();
+            clip_guard.close_clipboard();
             let files = super::build_clipboard_file_entries(&raw_paths, 64);
             if !files.is_empty() {
                 super::LocalClipboardBundle {
@@ -15678,7 +15877,7 @@ pub fn read_local_clipboard_bundle_ex(
                     raw_dib_legacy = read_win_clipboard_global_bytes(CF_DIB, 64 * 1024 * 1024);
                 }
             }
-            CloseClipboard();
+            clip_guard.close_clipboard();
 
             if !text.is_empty() {
                 super::LocalClipboardBundle {
@@ -15755,24 +15954,20 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
     let drop_hdr_size = size_of::<WIN_DROPFILES>();
     let total_bytes = drop_hdr_size + utf16.len() * std::mem::size_of::<u16>();
 
+    let mut clip_guard = WinClipboardGuard::lock_only();
+    clip_guard.open()?;
     unsafe {
-        if !open_clipboard_with_retry() {
-            return Err(format!(
-                "OpenClipboard failed after 200ms retry (win32 err={})",
-                GetLastError()
-            ));
-        }
         let h_drop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
         if h_drop.is_null() {
             let err = GetLastError();
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GlobalAlloc({total_bytes}) failed (win32 err={err})"));
         }
         let p_drop = GlobalLock(h_drop) as *mut u8;
         if p_drop.is_null() {
             let err = GetLastError();
             GlobalFree(h_drop);
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("GlobalLock(CF_HDROP) failed (win32 err={err})"));
         }
         let header = WIN_DROPFILES {
@@ -15816,7 +16011,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
             if !h_eff.is_null() {
                 GlobalFree(h_eff);
             }
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("EmptyClipboard failed (win32 err={err})"));
         }
         if SetClipboardData(CF_HDROP, h_drop).is_null() {
@@ -15825,20 +16020,16 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
             if !h_eff.is_null() {
                 GlobalFree(h_eff);
             }
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("SetClipboardData(CF_HDROP) failed (win32 err={err})"));
         }
         if !h_eff.is_null() && SetClipboardData(cf_drop_eff, h_eff).is_null() {
             GlobalFree(h_eff);
         }
-        CloseClipboard();
+        clip_guard.close_clipboard();
         let next_seq = u64::from(GetClipboardSequenceNumber());
         super::stamp_clipboard_write_seq(next_seq, super::now_clipboard_epoch_ms());
-        if let Some(cache) = WIN_CLIPBOARD_BUNDLE_CACHE.get()
-            && let Ok(mut guard) = cache.lock()
-        {
-            *guard = None;
-        }
+        clear_win_clipboard_bundle_cache();
         Ok(next_seq)
     }
 }
@@ -15850,17 +16041,13 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
         return super::test_clipboard_set_image(png_bytes);
     }
     let dib_bytes = super::png_to_dib_bytes(png_bytes)?;
+    let mut clip_guard = WinClipboardGuard::lock_only();
+    clip_guard.open()?;
     unsafe {
-        if !open_clipboard_with_retry() {
-            return Err(format!(
-                "OpenClipboard failed after 200ms retry (win32 err={})",
-                GetLastError()
-            ));
-        }
         let h_dib = match alloc_win_clipboard_hglobal(&dib_bytes) {
             Ok(h) => h,
             Err(e) => {
-                CloseClipboard();
+                clip_guard.close_clipboard();
                 return Err(e);
             }
         };
@@ -15877,7 +16064,7 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
             if let Some(hp) = h_png {
                 GlobalFree(hp);
             }
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("EmptyClipboard failed (win32 err={err})"));
         }
         if SetClipboardData(CF_DIB, h_dib).is_null() {
@@ -15886,7 +16073,7 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
             if let Some(hp) = h_png {
                 GlobalFree(hp);
             }
-            CloseClipboard();
+            clip_guard.close_clipboard();
             return Err(format!("SetClipboardData(CF_DIB) failed (win32 err={err})"));
         }
         if let Some(hp) = h_png
@@ -15894,14 +16081,10 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
         {
             GlobalFree(hp);
         }
-        CloseClipboard();
+        clip_guard.close_clipboard();
         let next_seq = u64::from(GetClipboardSequenceNumber());
         super::stamp_clipboard_write_seq(next_seq, super::now_clipboard_epoch_ms());
-        if let Some(cache) = WIN_CLIPBOARD_BUNDLE_CACHE.get()
-            && let Ok(mut guard) = cache.lock()
-        {
-            *guard = None;
-        }
+        clear_win_clipboard_bundle_cache();
         Ok(next_seq)
     }
 }
@@ -17669,6 +17852,8 @@ unsafe extern "system" fn win_uipi_drop_subclass_proc(
         }
         if let Some(fns) = comctl_subclass_fns() {
             unsafe {
+                // Remove our `comctl32` subclass BEFORE forwarding `WM_NCDESTROY` via
+                // `DefSubclassProc` so `comctl32` never tears down or walks a freed/stale entry.
                 let _ = (fns.remove_subclass)(hwnd, win_uipi_drop_subclass_proc, u_id_subclass);
                 return (fns.def_subclass)(hwnd, u_msg, w_param, l_param);
             }
@@ -18563,5 +18748,48 @@ mod win_unit_tests {
         assert!(is_mtt_vdd_adapter_string("MttVDD"));
         assert!(is_mtt_vdd_adapter_string("Virtual Display Driver"));
         assert!(!is_mtt_vdd_adapter_string("Microsoft Remote Display Adapter"));
+    }
+
+    #[test]
+    fn rotate_rgba_for_dxgi_mode_handles_90_180_270_and_max_h() {
+        // 3x2 distinct RGBA pixels:
+        // (0,0)=1  (1,0)=2  (2,0)=3
+        // (0,1)=4  (1,1)=5  (2,1)=6
+        let px = |id: u8| [id, id.saturating_mul(10), id.saturating_mul(20), 255];
+        let src: Vec<u8> = [1u8, 2, 3, 4, 5, 6]
+            .into_iter()
+            .flat_map(px)
+            .collect();
+
+        // Identity (1): unchanged
+        let (w1, h1, out1) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 1);
+        assert_eq!((w1, h1), (3, 2));
+        assert_eq!(out1, src);
+
+        // DXGI_MODE_ROTATION_ROTATE90 (2): 2x3 with 90° CCW frame correction -> [3,6, 2,5, 1,4]
+        let (w90, h90, out90) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 2);
+        assert_eq!((w90, h90), (2, 3));
+        let exp90: Vec<u8> = [3u8, 6, 2, 5, 1, 4].into_iter().flat_map(px).collect();
+        assert_eq!(out90, exp90);
+
+        // DXGI_MODE_ROTATION_ROTATE180 (3): 3x2 -> [6,5,4, 3,2,1]
+        let (w180, h180, out180) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 3);
+        assert_eq!((w180, h180), (3, 2));
+        let exp180: Vec<u8> = [6u8, 5, 4, 3, 2, 1].into_iter().flat_map(px).collect();
+        assert_eq!(out180, exp180);
+
+        // DXGI_MODE_ROTATION_ROTATE270 (4): 2x3 with 90° CW frame correction -> [4,1, 5,2, 6,3]
+        let (w270, h270, out270) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 4);
+        assert_eq!((w270, h270), (2, 3));
+        let exp270: Vec<u8> = [4u8, 1, 5, 2, 6, 3].into_iter().flat_map(px).collect();
+        assert_eq!(out270, exp270);
+
+        // Logical orientation check for compute_win_capture_max_h_for_rotation
+        assert!(dxgi_rotation_swaps_axes(2));
+        assert!(!dxgi_rotation_swaps_axes(3));
+        assert!(dxgi_rotation_swaps_axes(4));
+        assert_eq!(compute_win_capture_max_h_for_rotation(1920, 1080, 2, 1080), 1080);
+        assert_eq!(compute_win_capture_max_h_for_rotation(1920, 1080, 1, 1080), 0);
+        assert_eq!(compute_win_capture_max_h_for_rotation(3840, 2160, 4, 1440), 1440);
     }
 }

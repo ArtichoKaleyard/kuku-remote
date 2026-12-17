@@ -57,8 +57,11 @@ import {
   clampStagePanOffset,
   computeStageViewportMetrics,
   DEFAULT_STAGE_VIEWPORT_STATE,
+  normalizeStageRotationDeg,
+  rotateDeltaForStage,
   type EdgePushGlowState,
   type StagePanOffset,
+  type StageRotationDeg,
   type StageScaleMode,
   type StageViewportMetrics,
   type StageViewportState,
@@ -238,7 +241,7 @@ interface RemoteStageViewProps {
   onToggleAutoHideCursor?: () => void;
   viewOnlyMode?: boolean;
   onToggleViewOnlyMode?: () => void;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | StageRotationDeg;
   onToggleRotateScreen?: () => void;
   rightClickModeHeld?: boolean;
   onRightClickModeHold?: (held: boolean) => void;
@@ -1679,9 +1682,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, []);
 
-  const cssRotDeg: 0 | 90 | -90 =
-    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+  const cssRotDeg: StageRotationDeg = normalizeStageRotationDeg(cssRotated90);
   const isCssRotated = cssRotDeg !== 0;
+  const isCssRotated90 = cssRotDeg === 90 || cssRotDeg === -90;
+  const mobileCssRotDeg: 0 | 90 | -90 = cssRotDeg === 180 ? 0 : cssRotDeg;
+  const mobileCssRotated90Prop: boolean | 0 | 90 | -90 =
+    cssRotated90 === 180 ? 0 : cssRotated90;
 
   const isTargetRunning =
     activeTarget?.status === "running" || activeTarget?.status === "online";
@@ -1693,7 +1699,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         activeTarget.capabilities.node_kind === "linux_desktop")
   );
   const isMacTarget = activeTarget?.capabilities.node_kind === "mac_os_desktop";
-  const isLandscapeStage = isNativeLandscape || isCssRotated;
+  const isLandscapeStage = isNativeLandscape || isCssRotated90;
 
   // Show interactive 3-step KuKu Gesture Guide once on first mobile desktop session
   useEffect(() => {
@@ -1758,8 +1764,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   activeSavedSystemScaleRef.current = activeSavedSystemScale;
   const activeTargetResolutionRef = useRef(activeTarget?.resolution ?? null);
   activeTargetResolutionRef.current = activeTarget?.resolution ?? null;
-  const isCssRotatedRef = useRef(isCssRotated);
-  isCssRotatedRef.current = isCssRotated;
+  const isCssRotatedRef = useRef(isCssRotated90);
+  isCssRotatedRef.current = isCssRotated90;
 
   const syncAppliedDisplayStateForKey = useCallback(
     (
@@ -2460,7 +2466,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       const padY =
         (parseFloat(cs.paddingTop || "0") || 0) +
         (parseFloat(cs.paddingBottom || "0") || 0);
-      const rect = !isCssRotated ? wrapEl.getBoundingClientRect() : null;
+      const rect = !isCssRotated90 ? wrapEl.getBoundingClientRect() : null;
       const rawWrapW = Math.max(
         0,
         (rect && rect.width > 0 ? rect.width : wrapEl.clientWidth) - padX
@@ -2469,8 +2475,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         0,
         (rect && rect.height > 0 ? rect.height : wrapEl.clientHeight) - padY
       );
-      let wrapW = isCssRotated ? rawWrapH : rawWrapW;
-      let wrapH = isCssRotated ? rawWrapW : rawWrapH;
+      let wrapW = isCssRotated90 ? rawWrapH : rawWrapW;
+      let wrapH = isCssRotated90 ? rawWrapW : rawWrapH;
       if (isFullscreen && typeof window !== "undefined" && window.screen) {
         const clamped = computeFullscreenTargetDimensions({
           isFullscreen,
@@ -2478,7 +2484,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           wrapH,
           scrW: window.screen.width || 0,
           scrH: window.screen.height || 0,
-          isCssRotated,
+          isCssRotated: isCssRotated90,
           settleAttempt: settleRetries,
         });
         wrapW = clamped.width;
@@ -2764,6 +2770,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               Math.abs(appliedW - reqW * 2) <= 64 &&
               Math.abs(appliedH - reqH * 2) <= 64;
             if (!exactLogicalMatch && !exactHiDpi2xMatch) {
+              if (!activeTarget.capabilities.desktop?.is_virtual) {
+                fitOscillationGuardRef.current.acknowledgeSnappedResolution(
+                  activeDesktopTargetKey,
+                  appliedW,
+                  appliedH,
+                  fresh?.current_hi_dpi
+                );
+              }
               if (oneToOneFullscreenActiveRef.current) {
                 setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
                 onChangeStageScaleModeRef.current?.("actual_1_1", { transient: true });
@@ -2781,6 +2795,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
         })
         .catch((err) => {
+          fitOscillationGuardRef.current.reset(activeDesktopTargetKey);
           if (cancelled) return;
           if (oneToOneFullscreenActiveRef.current) {
             setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
@@ -3112,11 +3127,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     streamStats.h || activeTarget?.resolution[1] || 1080
   );
   const effDisplayW =
-    isCssRotated
+    isCssRotated90
       ? displayFrameSize.height || (typeof window !== "undefined" ? window.innerHeight : 900)
       : displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440);
   const effDisplayH =
-    isCssRotated
+    isCssRotated90
       ? displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440)
       : displayFrameSize.height ||
         (typeof window !== "undefined" ? Math.max(240, window.innerHeight - 38) : 862);
@@ -3200,9 +3215,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const activeFitBox = (() => {
     if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
       let fitAvailW =
-        !isMobile && isCssRotated ? displayFrameSize.height : displayFrameSize.width;
+        !isMobile && isCssRotated90 ? displayFrameSize.height : displayFrameSize.width;
       let fitAvailH =
-        !isMobile && isCssRotated ? displayFrameSize.width : displayFrameSize.height;
+        !isMobile && isCssRotated90 ? displayFrameSize.width : displayFrameSize.height;
       if (useLandscapeOverlayIme) {
         const sameOrient =
           unoccludedFrameSize.width > 0 &&
@@ -3258,8 +3273,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeFitBox?.width ??
     (() => {
       if (typeof window === "undefined") return 390;
-      const fbW = Math.max(1, isCssRotated ? window.innerHeight : window.innerWidth);
-      const fbH = Math.max(1, isCssRotated ? window.innerWidth : window.innerHeight);
+      const fbW = Math.max(1, isCssRotated90 ? window.innerHeight : window.innerWidth);
+      const fbH = Math.max(1, isCssRotated90 ? window.innerWidth : window.innerHeight);
       const fitScale = Math.min(fbW / activeFrameW, fbH / activeFrameH);
       return Math.max(1, Math.round(activeFrameW * fitScale));
     })();
@@ -3465,7 +3480,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     }
   };
 
-  const mobileMatchedPhysDims = resolveMobileMatchedPhysDims(realDpr, isCssRotated);
+  const mobileMatchedPhysDims = resolveMobileMatchedPhysDims(realDpr, isCssRotated90);
   const mobileMatchedScreenLabel = `${mobileMatchedPhysDims.physLong}×${mobileMatchedPhysDims.physShort}`;
 
   const autoVddAttemptedEpochRef = useRef<string>("");
@@ -3839,6 +3854,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       );
       setPendingResScopeSpec(null);
     } catch (err) {
+      fitOscillationGuardRef.current.reset(targetKey);
       onDisplayResolutionAppliedRef.current?.();
       if (spec.width > 0 && spec.height > 0) {
         const shortEdge = Math.min(2160, Math.min(spec.width, spec.height));
@@ -4067,6 +4083,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           ? " kr-css-rotated-90"
           : cssRotDeg === -90
           ? " kr-css-rotated-neg-90"
+          : cssRotDeg === 180
+          ? " kr-css-rotated-180"
           : ""
       }`}
       style={{
@@ -4097,6 +4115,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       onPointerCancel={(e) => {
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("up", e);
+        }
+      }}
+      onMouseDown={(e) => {
+        if (
+          e.button === 1 &&
+          (desktopLockedPointerActive || stageWrapRef?.current?.contains(e.target as Node)) &&
+          !(e.target as HTMLElement | null)?.closest("input, textarea, select")
+        ) {
+          e.preventDefault();
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1 || desktopLockedPointerActive) {
+          e.preventDefault();
         }
       }}
       onWheel={(e) => {
@@ -4442,10 +4474,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     if (desktopStageMetrics && onChangeStagePanOffset) {
                       const rawDx = e.clientX - handDragRef.current.startClientX;
                       const rawDy = e.clientY - handDragRef.current.startClientY;
-                      const dx =
-                        cssRotDeg === 90 ? rawDy : cssRotDeg === -90 ? -rawDy : rawDx;
-                      const dy =
-                        cssRotDeg === 90 ? -rawDx : cssRotDeg === -90 ? rawDx : rawDy;
+                      const { dx, dy } = rotateDeltaForStage(rawDx, rawDy, cssRotDeg);
                       const clamped = clampStagePanOffset(
                         {
                           x: handDragRef.current.startPanX + dx,
@@ -4491,6 +4520,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 onLostPointerCapture={(e) => {
                   if (isDesktopTarget && e.pointerType === "touch" && e.target === e.currentTarget) {
                     onCanvasPointer("up", e);
+                  }
+                }}
+                onMouseDown={(e) => {
+                  if (
+                    e.button === 1 &&
+                    !(e.target as HTMLElement | null)?.closest("input, textarea, select")
+                  ) {
+                    e.preventDefault();
+                  }
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1 || desktopLockedPointerActive) {
+                    e.preventDefault();
                   }
                 }}
                 onWheel={(e) => onCanvasWheel?.(e)}
@@ -5630,15 +5672,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 ? displayFrameSize.width -
                                   (desktopStageMetrics.renderedTop +
                                     desktopStageMetrics.renderedCssHeight / 2)
-                                : desktopStageMetrics.renderedTop +
-                                  desktopStageMetrics.renderedCssHeight / 2;
+                                : cssRotDeg === -90
+                                ? desktopStageMetrics.renderedTop +
+                                  desktopStageMetrics.renderedCssHeight / 2
+                                : displayFrameSize.width -
+                                  (desktopStageMetrics.renderedLeft +
+                                    desktopStageMetrics.renderedCssWidth / 2);
                             const cy =
                               cssRotDeg === 90
                                 ? desktopStageMetrics.renderedLeft +
                                   desktopStageMetrics.renderedCssWidth / 2
-                                : displayFrameSize.height -
+                                : cssRotDeg === -90
+                                ? displayFrameSize.height -
                                   (desktopStageMetrics.renderedLeft +
-                                    desktopStageMetrics.renderedCssWidth / 2);
+                                    desktopStageMetrics.renderedCssWidth / 2)
+                                : displayFrameSize.height -
+                                  (desktopStageMetrics.renderedTop +
+                                    desktopStageMetrics.renderedCssHeight / 2);
                             const tx =
                               Math.round(
                                 (cx - desktopStageMetrics.renderedCssWidth / 2) * liveDpr
@@ -5685,12 +5735,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               width: `${activeFitBox.width}px`,
                               height: `${activeFitBox.height}px`,
                               maxWidth:
-                                (!isMobile && isCssRotated) || allowMobileOverflow
+                                (!isMobile && isCssRotated90) || allowMobileOverflow
                                   ? "none"
                                   : "100%",
                               maxHeight:
                                 useLandscapeOverlayIme ||
-                                (!isMobile && isCssRotated) ||
+                                (!isMobile && isCssRotated90) ||
                                 allowMobileOverflow
                                   ? "none"
                                   : "100%",
@@ -6622,7 +6672,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       t={t}
                       visible={true}
                       isLandscapeStage={isLandscapeStage}
-                      cssRotated90={cssRotated90}
+                      cssRotated90={mobileCssRotated90Prop}
                       pointerSpeed={pointerSpeed}
                       bottomObstaclePx={effectiveObstaclePx}
                       stageWrapRef={stageWrapRef}
@@ -6735,14 +6785,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       const layerEl = floatingLayerRef.current;
                       if (!layerEl) return;
                       const rect = layerEl.getBoundingClientRect();
-                      const spanW = Math.max(1, isCssRotated ? rect.height : rect.width);
-                      const spanH = Math.max(1, isCssRotated ? rect.width : rect.height);
+                      const spanW = Math.max(1, isCssRotated90 ? rect.height : rect.width);
+                      const spanH = Math.max(1, isCssRotated90 ? rect.width : rect.height);
                       const nextCoord = computeDraggedFloatingCoord({
                         which,
                         startCoord: { xPct: g.startXPct, yPct: g.startYPct },
                         rawDx,
                         rawDy,
-                        cssRotDeg,
+                        cssRotDeg: mobileCssRotDeg,
                         spanW,
                         spanH,
                         isLandscapeStage,
@@ -7141,7 +7191,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       t={t}
                       open={mobileKeyboardOpen}
                       isMacTarget={isMacTarget}
-                      cssRotated90={cssRotated90}
+                      cssRotated90={mobileCssRotated90Prop}
                       isLandscape={isLandscapeStage}
                       imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
                       imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}

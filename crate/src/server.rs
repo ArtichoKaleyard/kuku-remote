@@ -3844,6 +3844,107 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
     (sw_fps_cap, sw_bps_cap)
 }
 
+/// Link-aware `(sw_fps_cap, sw_bps_cap)` wrapper used by `SharedStreamHub::spawn_shared_encode_worker`.
+/// Keeps uncongested high-bandwidth LAN/PrivateCloud `Auto` sessions (`raw_target_bps >= 18 Mbps`)
+/// unlocked up to `60 FPS / 20 Mbps` on healthy CPUs (`ewma_sw_encode_ms <= 16 ms`) and maintains
+/// `>= 24-55 FPS` through moderate load (`<= 30 ms`), instead of trapping `Auto` at `<= 30 FPS`
+/// or `10-20 FPS` when a laptop falls back to CPU MFT.
+#[inline]
+pub(crate) fn compute_sw_enc_caps_for_link(
+    has_explicit_override: bool,
+    is_auto_bps: bool,
+    sw_max_h: u32,
+    ewma_sw_encode_ms: f32,
+    preserve_native_2k: bool,
+    data_saver: bool,
+    raw_target_bps: u32,
+) -> (u32, u32) {
+    if !data_saver && !preserve_native_2k && is_auto_bps && raw_target_bps >= 18_000_000 {
+        let sw_fps_cap = if ewma_sw_encode_ms <= 16.0 {
+            60
+        } else if ewma_sw_encode_ms <= 30.0 {
+            (900.0 / ewma_sw_encode_ms).round().clamp(24.0, 55.0) as u32
+        } else {
+            (850.0 / ewma_sw_encode_ms).round().clamp(15.0, 30.0) as u32
+        };
+        let sw_bps_cap = if sw_max_h <= 720 {
+            if ewma_sw_encode_ms <= 16.0 { 8_000_000 } else { 5_000_000 }
+        } else if ewma_sw_encode_ms <= 16.0 {
+            20_000_000
+        } else if ewma_sw_encode_ms <= 30.0 {
+            12_000_000
+        } else {
+            8_000_000
+        };
+        return (sw_fps_cap, sw_bps_cap);
+    }
+    compute_sw_enc_caps_for_mode(
+        has_explicit_override,
+        is_auto_bps,
+        sw_max_h,
+        ewma_sw_encode_ms,
+        preserve_native_2k,
+        data_saver,
+    )
+}
+
+/// Computes effective `(qp_min, qp_max)` for a single `SharedStreamHub` encode step.
+/// For software encoders running in `Auto` bitrate mode (`enc_is_sw && is_auto_bps`), keeps
+/// `eff_qmin >= 15` (including on post-motion static refinements) so Windows `CLSID_CMS_H264_ENCODER_MFT`
+/// stays in fast realtime mode (`QualityVsSpeed = 85`) rather than thrashing `pending_sw_original_reinit`
+/// into offline-speed `QualityVsSpeed = 28 + CABAC` (`40-75 ms/frame`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_shared_step_qp_bounds(
+    ew: u32,
+    eh: u32,
+    step_bps: u32,
+    qp_min: u8,
+    qp_max: u8,
+    enc_is_sw: bool,
+    is_auto_bps: bool,
+    used_static_refinement: bool,
+) -> (u8, u8) {
+    let eff_qp_min = if enc_is_sw && is_auto_bps {
+        qp_min.max(15)
+    } else {
+        qp_min
+    };
+    let eff_qp_max = qp_max.max(eff_qp_min.saturating_add(4));
+    let (base_qmin, base_qmax) =
+        compute_effective_shared_h264_qp_bounds(ew, eh, step_bps, eff_qp_min, eff_qp_max);
+    if used_static_refinement {
+        let floor_min = if enc_is_sw && is_auto_bps { 15 } else { 10 };
+        let rq_min = base_qmin.saturating_sub(2).max(floor_min);
+        let rq_max = base_qmax
+            .saturating_sub(4)
+            .clamp(rq_min.saturating_add(4), 22.max(rq_min.saturating_add(4)));
+        (rq_min, rq_max)
+    } else if enc_is_sw && is_auto_bps {
+        let qmin = base_qmin.max(15);
+        (qmin, base_qmax.max(qmin))
+    } else {
+        (base_qmin, base_qmax)
+    }
+}
+
+/// Computes the minimum next-tick timestamp after a software encode cycle.
+/// Avoids stacking an extra `(encode_dur * 2/3)` sleep on top of already-finished CPU work
+/// (which halved achievable FPS to `10-20 FPS`), yielding only `2ms` on genuine budget overruns.
+#[inline]
+pub(crate) fn compute_sw_next_tick(
+    base_next_tick: tokio::time::Instant,
+    now_tk: tokio::time::Instant,
+    frame_budget: Duration,
+    last_sw_encode_dur: Duration,
+) -> tokio::time::Instant {
+    if last_sw_encode_dur >= frame_budget {
+        base_next_tick.max(now_tk + Duration::from_millis(2))
+    } else {
+        base_next_tick
+    }
+}
+
 const SHARED_ENCODE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS: u8 = 8;
 
@@ -4504,19 +4605,24 @@ impl SharedStreamHub {
                 // unlock explicit manual overrides up to `60 FPS / 20 Mbps` unless `ewma_sw_encode_ms > 30.0`
                 // indicates genuine CPU overload, step down `1080p -> 720p` under sustained overload with
                 // 8s hysteresis recovery, and push downscale + FPS directly into `backend`.
-                let is_original_mode = qp_min <= 10;
+                // Only explicit non-Auto presets (`Original` / manual `>= 1440p` fixed bitrate) lock native
+                // 2K+ resolution on CPU fallback; `LanDirect` `Auto` (`qp_min == 10, is_auto_bps == true`)
+                // must NOT be misclassified as `Original`, otherwise it enables `10 FPS` clamp and blocks
+                // `1080p -> 720p` overload relief (`fb_9d08fb4d`).
+                let is_original_mode = !is_auto_bps && qp_min <= 10;
                 let preserve_native_2k =
                     is_original_mode || (!is_auto_bps && (max_h == 0 || max_h >= 1440));
                 if preserve_native_2k && sw_max_h < 1440 {
                     sw_max_h = if max_h >= 1440 { max_h } else { 1440 };
                 }
-                let (sw_fps_cap, sw_bps_cap) = compute_sw_enc_caps_for_mode(
+                let (sw_fps_cap, sw_bps_cap) = compute_sw_enc_caps_for_link(
                     has_explicit_sw_override,
                     is_auto_bps,
                     sw_max_h,
                     ewma_sw_encode_ms,
                     preserve_native_2k,
                     any_data_saver,
+                    raw_target_bps,
                 );
                 let desired_capture_max_h = if preserve_native_2k {
                     max_h
@@ -4526,7 +4632,7 @@ impl SharedStreamHub {
                     sw_max_h
                 };
                 let (encoder_fps, mut eff_fps, target_bps, eff_max_h) = if sw_enc_active {
-                    let min_fps_floor = if preserve_native_2k { 10 } else { 12 };
+                    let min_fps_floor = if preserve_native_2k { 10 } else { 15 };
                     let paced_enc_fps = raw_encoder_fps.min(sw_fps_cap).max(min_fps_floor);
                     let paced_eff_fps = if raw_eff_fps < min_fps_floor {
                         raw_eff_fps.min(sw_fps_cap)
@@ -4851,16 +4957,16 @@ impl SharedStreamHub {
                         crate::h264_vt::compute_scaled_even_dims(w, h, step_max_h);
                     enc.set_fps(step_enc_fps);
                     enc.set_bitrate(step_bps);
-                    let (base_qmin, base_qmax) = compute_effective_shared_h264_qp_bounds(
-                        step_ew, step_eh, step_bps, qp_min, qp_max,
+                    let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
+                        step_ew,
+                        step_eh,
+                        step_bps,
+                        qp_min,
+                        qp_max,
+                        enc_is_sw,
+                        is_auto_bps,
+                        used_static_refinement,
                     );
-                    let (eff_qmin, eff_qmax) = if used_static_refinement {
-                        let rq_min = base_qmin.saturating_sub(2).max(10);
-                        let rq_max = base_qmax.saturating_sub(4).clamp(rq_min.saturating_add(4), 22);
-                        (rq_min, rq_max)
-                    } else {
-                        (base_qmin, base_qmax)
-                    };
                     enc.set_quality_bounds(eff_qmin, eff_qmax);
                     let t_enc = Instant::now();
                     let enc_res = match enc {
@@ -5052,15 +5158,16 @@ impl SharedStreamHub {
                                     sw_tier_changed_at = Instant::now();
                                 }
                             }
-                            let (next_sw_fps_cap, _) = compute_sw_enc_caps_for_mode(
+                            let (next_sw_fps_cap, _) = compute_sw_enc_caps_for_link(
                                 has_explicit_sw_override,
                                 is_auto_bps,
                                 sw_max_h,
                                 ewma_sw_encode_ms,
                                 preserve_native_2k,
                                 any_data_saver,
+                                raw_target_bps,
                             );
-                            let min_fps_floor = if preserve_native_2k { 10 } else { 12 };
+                            let min_fps_floor = if preserve_native_2k { 10 } else { 15 };
                             let next_encoder_fps =
                                 raw_encoder_fps.min(next_sw_fps_cap).max(min_fps_floor);
                             eff_fps = if raw_eff_fps < min_fps_floor {
@@ -5301,14 +5408,20 @@ impl SharedStreamHub {
                     }
                 }
 
-                let frame_budget =
-                    Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
+                let frame_budget = if pending_async_polls > 0 && !sw_enc_active {
+                    Duration::from_millis(4)
+                } else {
+                    Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500))
+                };
                 next_tick += frame_budget;
                 let now_tk = tokio::time::Instant::now();
                 if sw_enc_active {
-                    let min_sw_yield = (last_sw_encode_dur * 2 / 3)
-                        .clamp(Duration::from_millis(6), Duration::from_millis(28));
-                    next_tick = next_tick.max(now_tk + min_sw_yield);
+                    next_tick = compute_sw_next_tick(
+                        next_tick,
+                        now_tk,
+                        frame_budget,
+                        last_sw_encode_dur,
+                    );
                 }
                 let wait_until = if pending_static_refinements > 0 {
                     let due_in = last_encode_done_at
@@ -6500,7 +6613,9 @@ async fn serve_krp_ws_stream(
                             }
                         }
                     }
+                    let mut reported_dur = Duration::ZERO;
                     if !sent_over_udp && !sent_over_media_lane {
+                        let t_tcp_send = Instant::now();
                         let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                             match cipher.seal_bulk_split(
                                 crate::e2ee::E2EE_INNER_BINARY,
@@ -6526,14 +6641,10 @@ async fn serve_krp_ws_stream(
                         if send_res.is_err() {
                             break;
                         }
+                        reported_dur = t_tcp_send.elapsed();
                         last_tcp_write_at = Instant::now();
                     }
                     if !sent_over_media_lane {
-                        let reported_dur = if sent_over_udp {
-                            Duration::ZERO
-                        } else {
-                            t_send.elapsed()
-                        };
                         let _ = writer_video_sent_tx.send((v.seq, pkt_len, reported_dur));
                     }
                 }
@@ -6721,7 +6832,9 @@ async fn serve_krp_ws_stream(
                                 }
                             }
                         }
+                        let mut reported_dur = Duration::ZERO;
                         if !sent_over_udp && !sent_over_media_lane {
+                            let t_tcp_send = Instant::now();
                             let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                                 match cipher.seal_bulk_split(
                                     crate::e2ee::E2EE_INNER_BINARY,
@@ -6747,14 +6860,10 @@ async fn serve_krp_ws_stream(
                             if send_res.is_err() {
                                 break;
                             }
+                            reported_dur = t_tcp_send.elapsed();
                             last_tcp_write_at = Instant::now();
                         }
                         if !sent_over_media_lane {
-                            let reported_dur = if sent_over_udp {
-                                Duration::ZERO
-                            } else {
-                                t_send.elapsed()
-                            };
                             let _ = writer_video_sent_tx.send((v.seq, pkt_len, reported_dur));
                         }
                     }
@@ -15857,7 +15966,11 @@ impl VideoQosController {
                 .is_none_or(|t| now.saturating_duration_since(t) >= Self::CONGESTION_COOLDOWN);
             if send_ms >= backpressure_thresh_ms {
                 self.slow_send_streak = self.slow_send_streak.saturating_add(1);
-                let emergency = send_dur >= Duration::from_millis(120);
+                let is_clean_lan = self.link_profile == QosLinkProfile::LanDirect
+                    && self.latest_rtt_ms > 0.0
+                    && self.latest_rtt_ms < 10.0;
+                let emergency = send_dur >= Duration::from_millis(120)
+                    && (!is_clean_lan || self.slow_send_streak >= 2);
                 if (self.slow_send_streak >= 2 || emergency)
                     && cooldown_ok
                     && (self.quality_tier < Self::MAX_TIER
@@ -25846,5 +25959,72 @@ mod tests {
         assert_eq!(qos.target_max_height_for_link(0, false, true, false, true), 1800);
         assert_eq!(qos.target_h264_bitrate_bps(false, false, false), 32_000_000);
         assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 23_000_000);
+    }
+
+    #[test]
+    fn lan_auto_sw_fallback_unlocks_high_fps_realtime_qp_and_no_double_yield() {
+        // 1. High-bandwidth LAN `Auto` (`raw_target_bps >= 18 Mbps`, `!preserve_native_2k`)
+        //    unlocks 60 FPS / 20 Mbps on healthy CPUs and keeps >= 24 FPS up to 30ms encode times.
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, false, 50_000_000),
+            (60, 20_000_000)
+        );
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 25.0, false, false, 50_000_000),
+            (36, 12_000_000)
+        );
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 720, 14.0, false, false, 50_000_000),
+            (60, 8_000_000)
+        );
+        // Data Saver and WAN low-bandwidth `Auto` retain conservative caps.
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 12.0, false, true, 50_000_000),
+            (30, 3_500_000)
+        );
+        assert_eq!(
+            compute_sw_enc_caps_for_link(false, true, 1080, 25.0, false, false, 6_000_000),
+            (22, 4_800_000)
+        );
+
+        // 2. Software encoder in `Auto` mode (`enc_is_sw && is_auto_bps`) must keep `eff_qmin >= 15`
+        //    even when `LanDirect` `Auto` requests `(10, 22)` or runs static refinement, avoiding
+        //    `CLSID_CMS_H264_ENCODER_MFT` offline `QualityVsSpeed = 28` reinit churn.
+        let (sw_auto_min, sw_auto_max) =
+            compute_shared_step_qp_bounds(1920, 1080, 20_000_000, 10, 22, true, true, false);
+        assert!(sw_auto_min >= 15, "sw auto qmin must stay >= 15, got {sw_auto_min}");
+        assert!(sw_auto_max >= sw_auto_min);
+
+        let (sw_refine_min, sw_refine_max) =
+            compute_shared_step_qp_bounds(1920, 1080, 20_000_000, 10, 22, true, true, true);
+        assert!(
+            sw_refine_min >= 15,
+            "sw auto static-refinement qmin must stay >= 15 to avoid reinit, got {sw_refine_min}"
+        );
+        assert!(sw_refine_max <= 22);
+
+        // Hardware encoder and explicit `Original` (`!is_auto_bps`) keep full `qp_min = 10` sharpness.
+        let (hw_auto_min, _) =
+            compute_shared_step_qp_bounds(1920, 1080, 50_000_000, 10, 22, false, true, false);
+        assert_eq!(hw_auto_min, 10);
+        let (sw_orig_min, _) =
+            compute_shared_step_qp_bounds(1920, 1080, 32_000_000, 10, 22, true, false, false);
+        assert_eq!(sw_orig_min, 10);
+
+        // 3. `compute_sw_next_tick` must NOT stack an extra 6-28ms sleep after normal encodes.
+        let base_now = tokio::time::Instant::now();
+        let frame_budget = Duration::from_micros(16_666); // 60 FPS
+        let base_next = base_now + frame_budget;
+        let after_encode = base_now + Duration::from_millis(12);
+        assert_eq!(
+            compute_sw_next_tick(base_next, after_encode, frame_budget, Duration::from_millis(12)),
+            base_next
+        );
+        // Genuine CPU overrun (`>= frame_budget`) yields only a bounded 2ms breather.
+        let overrun_now = base_now + Duration::from_millis(25);
+        assert_eq!(
+            compute_sw_next_tick(base_next, overrun_now, frame_budget, Duration::from_millis(25)),
+            overrun_now + Duration::from_millis(2)
+        );
     }
 }

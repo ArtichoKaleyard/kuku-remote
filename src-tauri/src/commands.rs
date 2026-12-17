@@ -8896,6 +8896,30 @@ pub async fn begin_mobile_host_antifraud_challenge(
 }
 
 #[tauri::command]
+pub async fn advance_mobile_host_antifraud_step(
+    challenge_id: String,
+    step: u8,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::MobileAntiFraudStepAdvanceView, String> {
+    kuku_remote_backend::ops::advance_mobile_host_antifraud_step(challenge_id, step, &state)
+}
+
+#[tauri::command]
+pub async fn submit_mobile_host_antifraud_quiz(
+    challenge_id: String,
+    step: u8,
+    option_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::MobileAntiFraudQuizSubmitView, String> {
+    kuku_remote_backend::ops::submit_mobile_host_antifraud_quiz(
+        challenge_id,
+        step,
+        option_id,
+        &state,
+    )
+}
+
+#[tauri::command]
 pub async fn cancel_mobile_host_antifraud_challenge(
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {

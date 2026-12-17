@@ -274,9 +274,9 @@ pub(crate) mod imp {
                 nvenc_status_name(ver_st)
             ));
         }
-        let profile = NvencApiProfile::negotiate(max_ver_raw).ok_or_else(|| {
+        let mut profile = NvencApiProfile::negotiate(max_ver_raw).ok_or_else(|| {
             format!(
-                "NVENC driver max version {}.{} is below minimum supported 11.1",
+                "NVENC driver max version {}.{} (raw=0x{max_ver_raw:x}) is below minimum supported 11.1",
                 max_ver_raw >> 4,
                 max_ver_raw & 0xf
             )
@@ -287,10 +287,25 @@ pub(crate) mod imp {
             ..Default::default()
         };
         // SAFETY: `fn_list.version` is initialized to the negotiated profile version.
-        let inst_st = unsafe { create_instance(&mut fn_list) };
+        let mut inst_st = unsafe { create_instance(&mut fn_list) };
+        if inst_st == super::super::nvenc_abi::NV_ENC_ERR_INVALID_VERSION
+            && profile == NvencApiProfile::V12_0
+        {
+            tracing::warn!(
+                max_ver_raw = format_args!("0x{max_ver_raw:x}"),
+                "NvEncodeAPICreateInstance(v12.0) returned NV_ENC_ERR_INVALID_VERSION; retrying v11.1"
+            );
+            profile = NvencApiProfile::V11_1;
+            fn_list = NvEncodeApiFunctionList {
+                version: profile.function_list_ver(),
+                ..Default::default()
+            };
+            // SAFETY: Retrying `NvEncodeAPICreateInstance` with conservative v11.1 function list version.
+            inst_st = unsafe { create_instance(&mut fn_list) };
+        }
         if inst_st != NV_ENC_SUCCESS {
             return Err(format!(
-                "NvEncodeAPICreateInstance(v{}) failed: {} ({inst_st})",
+                "NvEncodeAPICreateInstance(v{}, max_raw=0x{max_ver_raw:x}) failed: {} ({inst_st})",
                 profile.label(),
                 nvenc_status_name(inst_st)
             ));

@@ -173,4 +173,35 @@ await describe("FitOscillationGuard", async () => {
     });
     assert.equal(guard.isTripped(key), false);
   });
+
+  await it("does not trip across repeated window resizes when synchronous EDID snaps are acknowledged or rejected calls reset", () => {
+    const guard = new FitOscillationGuard();
+    const key = "h4::phys-edid";
+
+    // First resize asks for 2048x1280, physical monitor synchronously snaps to 1920x1080
+    guard.recordApplied(key, 2048, 1280, 1_000);
+    guard.acknowledgeSnappedResolution(key, 1920, 1080, false);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 2_000), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    // Second resize within the same 15s window asks for 2240x1400 and also snaps to 1920x1080
+    guard.recordApplied(key, 2240, 1400, 3_000);
+    guard.acknowledgeSnappedResolution(key, 1920, 1080, false);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 4_000), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+
+    // Rejected resolution RPCs reset the pending guard instead of tripping
+    guard.recordApplied(key, 2560, 1440, 5_000);
+    guard.reset(key);
+    assert.deepEqual(guard.observeHostResolution(key, 1920, 1080, 6_000), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+  });
 });

@@ -432,6 +432,8 @@ pub struct OhosRemoteRuntime {
     cached_update_check: RwLock<Option<(String, String, AppUpdateCheckView, Instant)>>,
     pub(crate) events: Arc<OhosEventSink>,
     pub(crate) agent_backend: Arc<OhosAgentHostBackend>,
+    pub(crate) mobile_host_antifraud_challenge:
+        Mutex<Option<kuku_remote::mobile_antifraud::MobileHostAntiFraudChallengeState>>,
     mcp_state: OnceLock<OhosMcpState>,
 }
 
@@ -1159,6 +1161,7 @@ impl OhosRemoteRuntime {
             cached_update_check: RwLock::new(None),
             events,
             agent_backend,
+            mobile_host_antifraud_challenge: Mutex::new(None),
             mcp_state: OnceLock::new(),
         });
         let _ = runtime
@@ -1761,6 +1764,9 @@ impl OhosRemoteRuntime {
     }
 
     fn force_sign_out_state(&self, reason: &str) -> AccountSessionView {
+        if let Ok(mut ch) = self.mobile_host_antifraud_challenge.lock() {
+            *ch = None;
+        }
         #[cfg(feature = "cloud")]
         if let Ok(mut prev) = self.cloud_handle.lock()
             && let Some(h) = prev.take()
@@ -5908,6 +5914,88 @@ impl OhosRemoteRuntime {
                     .unwrap_or("host_user_disconnect_session");
                 Ok(self.agent_backend.disconnect_active_controllers(why))
             }
+            "begin_mobile_host_antifraud_challenge" => {
+                let locale = args
+                    .get("locale")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let self_only = self.ohos_is_mobile_self_account_only_enforced();
+                let snap = self.snapshot_account();
+                let has_official_uid = snap.signed_in
+                    && snap
+                        .lease
+                        .as_ref()
+                        .map(|l| l.user_id.trim())
+                        .is_some_and(|s| !s.is_empty() && !s.starts_with("private:"))
+                    && snap
+                        .access_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                if self_only && !has_official_uid {
+                    return Err(
+                        "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
+                            .into(),
+                    );
+                }
+                let (state, view) = kuku_remote::mobile_antifraud::create_challenge(
+                    "ohos",
+                    locale.as_deref(),
+                    self_only,
+                );
+                if let Ok(mut guard) = self.mobile_host_antifraud_challenge.lock() {
+                    *guard = Some(state);
+                }
+                serde_json::to_value(view).map_err(|e| e.to_string())
+            }
+            "advance_mobile_host_antifraud_step" => {
+                let challenge_id = args
+                    .get("challengeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let step = args.get("step").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let mut guard = self
+                    .mobile_host_antifraud_challenge
+                    .lock()
+                    .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+                let res = kuku_remote::mobile_antifraud::advance_step(
+                    &mut guard,
+                    &challenge_id,
+                    step,
+                )?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "submit_mobile_host_antifraud_quiz" => {
+                let challenge_id = args
+                    .get("challengeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let step = args.get("step").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let option_id = args
+                    .get("optionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut guard = self
+                    .mobile_host_antifraud_challenge
+                    .lock()
+                    .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+                let res = kuku_remote::mobile_antifraud::submit_quiz(
+                    &mut guard,
+                    &challenge_id,
+                    step,
+                    &option_id,
+                )?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "cancel_mobile_host_antifraud_challenge" => {
+                if let Ok(mut guard) = self.mobile_host_antifraud_challenge.lock() {
+                    *guard = None;
+                }
+                Ok(Value::Null)
+            }
             "resume_agent_hosting" => {
                 let snap = self.snapshot_account();
                 let uid = snap
@@ -5920,6 +6008,41 @@ impl OhosRemoteRuntime {
                         "MOBILE_SELF_ACCOUNT_ONLY: 官方手机端仅支持登录酷酷账号后受控（禁止免登录或自建中继托管）"
                             .into(),
                     );
+                }
+                if self.node_kind() == RemoteNodeKind::HarmonyOsMobile {
+                    let already_active = !self.agent_backend.is_shield_paused();
+                    let auto_restore = args
+                        .get("autoRestore")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let remember_hosting = self
+                        .agent_backend
+                        .status_view()
+                        .get("remember_hosting_state")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let auto_allowed = auto_restore
+                        && remember_hosting
+                        && (!self.ohos_is_mobile_self_account_only_enforced() || uid.is_some());
+                    if !already_active && !auto_allowed {
+                        let challenge_id = args
+                            .get("antifraudChallengeId")
+                            .and_then(Value::as_str);
+                        let declaration = args
+                            .get("antifraudDeclaration")
+                            .and_then(Value::as_str);
+                        let mut guard = self
+                            .mobile_host_antifraud_challenge
+                            .lock()
+                            .map_err(|_| {
+                                "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned()
+                            })?;
+                        kuku_remote::mobile_antifraud::verify_and_consume(
+                            &mut guard,
+                            challenge_id,
+                            declaration,
+                        )?;
+                    }
                 }
                 if let Some(u) = uid {
                     self.agent_backend.set_bound_user_id(Some(u));

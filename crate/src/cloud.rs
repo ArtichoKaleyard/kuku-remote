@@ -3541,7 +3541,12 @@ impl CloudClient {
         bind_device_id: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let dpop = crate::session_pop::build_http_dpop_token(method, path, access_token);
-        let mut out = req.header(kuku_proto::HEADER_SESSION_DPOP, dpop);
+        let mut out = req
+            .header(kuku_proto::HEADER_SESSION_DPOP, dpop)
+            .header(
+                kuku_proto::HEADER_DEVICE_FP,
+                crate::hw_fingerprint::current_machine_hw_fp(),
+            );
         if let Some(did) = bind_device_id
             && let Ok(bind_val) =
                 crate::session_pop::build_session_bind_envelope(did.trim(), None).encode_compact()
@@ -4275,17 +4280,24 @@ impl CloudClient {
         access_token: Option<&str>,
         payload: &CloudFeedbackSubmitRequest,
     ) -> Result<CloudFeedbackSubmitResponse, String> {
-        let mut req = self
-            .http
-            .post(format!("{}/v1/feedback/submit", self.base_url))
-            .json(payload);
-        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
+        let mut req = Self::attach_session_security_headers(
+            self.http
+                .post(format!("{}/v1/feedback/submit", self.base_url)),
+            "POST",
+            "/v1/feedback/submit",
+            clean_tok,
+            Some(""),
+        )
+        .json(payload);
+        if let Some(tok) = clean_tok {
             req = req.bearer_auth(tok);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("submit feedback failed: {e}"))?;
+        let resp = Self::observe_response_clock(
+            req.send()
+                .await
+                .map_err(|e| format!("submit feedback failed: {e}"))?,
+        );
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -4302,21 +4314,28 @@ impl CloudClient {
         tickets: Vec<CloudFeedbackLookupTicket>,
         product: Option<String>,
     ) -> Result<Vec<CloudFeedbackStatusItem>, String> {
-        let mut req = self
-            .http
-            .post(format!("{}/v1/feedback/lookup", self.base_url))
-            .json(&CloudFeedbackLookupRequest {
-                tickets,
-                product,
-                claim_to_account: true,
-            });
-        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
+        let mut req = Self::attach_session_security_headers(
+            self.http
+                .post(format!("{}/v1/feedback/lookup", self.base_url)),
+            "POST",
+            "/v1/feedback/lookup",
+            clean_tok,
+            None,
+        )
+        .json(&CloudFeedbackLookupRequest {
+            tickets,
+            product,
+            claim_to_account: true,
+        });
+        if let Some(tok) = clean_tok {
             req = req.bearer_auth(tok);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("lookup feedback failed: {e}"))?;
+        let resp = Self::observe_response_clock(
+            req.send()
+                .await
+                .map_err(|e| format!("lookup feedback failed: {e}"))?,
+        );
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -4340,21 +4359,24 @@ impl CloudClient {
         feedback_id: &str,
         payload: &CloudFeedbackFollowUpRequest,
     ) -> Result<CloudFeedbackFollowUpResponse, String> {
-        let mut req = self
-            .http
-            .post(format!(
-                "{}/v1/feedback/{}/followup",
-                self.base_url,
-                percent_encode(feedback_id.trim())
-            ))
-            .json(payload);
-        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
+        let path = format!("/v1/feedback/{}/followup", percent_encode(feedback_id.trim()));
+        let mut req = Self::attach_session_security_headers(
+            self.http.post(format!("{}{}", self.base_url, path)),
+            "POST",
+            &path,
+            clean_tok,
+            Some(""),
+        )
+        .json(payload);
+        if let Some(tok) = clean_tok {
             req = req.bearer_auth(tok);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("submit feedback followup failed: {e}"))?;
+        let resp = Self::observe_response_clock(
+            req.send()
+                .await
+                .map_err(|e| format!("submit feedback followup failed: {e}"))?,
+        );
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -4641,6 +4663,10 @@ impl CloudClient {
                     c.post(&url)
                         .bearer_auth(access_token)
                         .header(kuku_proto::HEADER_SESSION_DPOP, &dpop_tok)
+                        .header(
+                            kuku_proto::HEADER_DEVICE_FP,
+                            crate::hw_fingerprint::current_machine_hw_fp(),
+                        )
                         .json(&body_attempt)
                 })
                 .await

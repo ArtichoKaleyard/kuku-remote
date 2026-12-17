@@ -95,6 +95,7 @@ export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | 
 interface DeviceDashboardProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
+  cloudEnabled?: boolean;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
   hosts: ConnectedHostView[];
@@ -309,6 +310,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const {
     t,
     isMobile,
+    cloudEnabled,
     account,
     privateCloud,
     hosts,
@@ -362,6 +364,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     agentOnlyModeEnabled = false,
     onOpenSecuritySettings,
   } = props;
+  const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
 
   type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
@@ -1303,7 +1306,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         )}
 
         {/* Cloud Auto-Discovery Hero Banner if neither signed in nor Private Cloud configured */}
-        {CLOUD_COMPILED_IN && !account?.signed_in && !privateCloud?.enabled && (
+        {effectiveCloudEnabled && !account?.signed_in && !privateCloud?.enabled && (
           <Card className="gap-4 p-4">
             <div>
               <h3 className="text-sm font-semibold">{t(isMobile ? "desk.guestDevices" : "hosts.signInPromptTitle")}</h3>
@@ -2423,7 +2426,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </Empty>
         )}
 
-        {CLOUD_COMPILED_IN && totalDevices === 0 && account?.signed_in && (
+        {effectiveCloudEnabled && totalDevices === 0 && account?.signed_in && (
           <div className="kr-card" style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
             {t("hosts.cloudEmptyOnline")}
           </div>

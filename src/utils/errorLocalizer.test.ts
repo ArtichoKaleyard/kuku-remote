@@ -273,6 +273,21 @@ describe("errorLocalizer native IPC command mismatch", () => {
       "errors.nativeCoreUpgradeRequired"
     );
   });
+
+  it("maps mobile anti-fraud quiz, step, and declaration errors", () => {
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_QUIZ_WRONG: wrong answer", mockT),
+      "errors.mobileAntiFraudQuizWrong"
+    );
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_STEP_INVALID: bad step", mockT),
+      "errors.mobileAntiFraudStepInvalid"
+    );
+    assert.equal(
+      localizeRemoteError("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH: mismatch", mockT),
+      "errors.mobileAntiFraudDeclarationMismatch"
+    );
+  });
 });
 
 describe("errorLocalizer filesystem scope errors", () => {

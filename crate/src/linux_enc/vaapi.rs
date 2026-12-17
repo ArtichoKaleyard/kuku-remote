@@ -733,9 +733,72 @@ pub(crate) mod imp {
         }
 
         fn upload_nv12_to_surface(&mut self, nv12: &[u8]) -> Result<(), String> {
+            // Prefer cached staging `VAImage` (`vaCreateImage` once + `vaPutImage` DMA upload)
+            // before `vaDeriveImage` + `vaDestroyImage`, avoiding Intel iHD per-frame tiled WC
+            // mapping stalls and ioctl churn at 4K60.
+            let mut put_err: Option<String> = None;
+            if self.upload_image.is_none() {
+                let mut img = VaImage::default();
+                let mut fmt = self.nv12_format;
+                // SAFETY: Creates reusable staging `VAImage` for `vaPutImage`.
+                let st = unsafe {
+                    (self.va.va_create_image)(
+                        self.dpy,
+                        &mut fmt,
+                        self.width as i32,
+                        self.height as i32,
+                        &mut img,
+                    )
+                };
+                if st == VA_STATUS_SUCCESS {
+                    self.upload_image = Some(img);
+                } else {
+                    put_err = Some(format!("vaCreateImage(NV12) failed: {st}"));
+                }
+            }
+
+            if let Some(img) = self.upload_image {
+                let copy_res = self.copy_nv12_into_va_image(&img, nv12);
+                let upload_res = copy_res.and_then(|()| {
+                    // SAFETY: Uploads `VAImage` into `self.input_surface`.
+                    let put_st = unsafe {
+                        (self.va.va_put_image)(
+                            self.dpy,
+                            self.input_surface,
+                            img.image_id,
+                            0,
+                            0,
+                            self.width,
+                            self.height,
+                            0,
+                            0,
+                            self.width,
+                            self.height,
+                        )
+                    };
+                    if put_st == VA_STATUS_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(format!("vaPutImage failed: {put_st}"))
+                    }
+                });
+                match upload_res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if let Some(stale) = self.upload_image.take() {
+                            // SAFETY: Destroy broken staging `VAImage` before fallback.
+                            unsafe {
+                                let _ = (self.va.va_destroy_image)(self.dpy, stale.image_id);
+                            }
+                        }
+                        put_err = Some(e);
+                    }
+                }
+            }
+
             if let Some(derive_fn) = self.va.va_derive_image {
                 let mut img = VaImage::default();
-                // SAFETY: Attempts zero-copy direct image mapping onto `input_surface`.
+                // SAFETY: Fallback direct image mapping onto `input_surface` if `vaPutImage` failed.
                 if unsafe { derive_fn(self.dpy, self.input_surface, &mut img) } == VA_STATUS_SUCCESS
                 {
                     let res = if img.format.fourcc == VA_FOURCC_NV12 && img.num_planes >= 2 {
@@ -753,49 +816,7 @@ pub(crate) mod imp {
                 }
             }
 
-            if self.upload_image.is_none() {
-                let mut img = VaImage::default();
-                let mut fmt = self.nv12_format;
-                // SAFETY: Creates reusable staging `VAImage` for `vaPutImage`.
-                let st = unsafe {
-                    (self.va.va_create_image)(
-                        self.dpy,
-                        &mut fmt,
-                        self.width as i32,
-                        self.height as i32,
-                        &mut img,
-                    )
-                };
-                if st != VA_STATUS_SUCCESS {
-                    return Err(format!("vaCreateImage(NV12) failed: {st}"));
-                }
-                self.upload_image = Some(img);
-            }
-
-            let img = self
-                .upload_image
-                .ok_or_else(|| "VA upload image unavailable".to_owned())?;
-            self.copy_nv12_into_va_image(&img, nv12)?;
-            // SAFETY: Uploads `VAImage` into `self.input_surface`.
-            let put_st = unsafe {
-                (self.va.va_put_image)(
-                    self.dpy,
-                    self.input_surface,
-                    img.image_id,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                )
-            };
-            if put_st != VA_STATUS_SUCCESS {
-                return Err(format!("vaPutImage failed: {put_st}"));
-            }
-            Ok(())
+            Err(put_err.unwrap_or_else(|| "VA upload image unavailable".to_owned()))
         }
 
         fn create_temp_buffer<T>(
@@ -908,9 +929,9 @@ pub(crate) mod imp {
             if let Some(buf) = nv12 {
                 self.upload_nv12_to_surface(buf)?;
             } else {
-                let mut tmp = std::mem::take(&mut self.staging_nv12);
+                let tmp = std::mem::take(&mut self.staging_nv12);
                 let res = self.upload_nv12_to_surface(&tmp);
-                self.staging_nv12 = tmp.split_off(0);
+                self.staging_nv12 = tmp;
                 res?;
             }
 

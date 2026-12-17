@@ -58,8 +58,9 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   font-size: 14px;
 }
 .ku-rail,.ku-canvas { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-.ku-rail { border-right: 1px solid var(--sidebar-border); background: var(--sidebar); }
-.ku-rail-scroll { flex: 1; min-height: 0; }
+.ku-rail { border-right: 1px solid var(--sidebar-border); background: var(--sidebar); overflow: hidden; }
+.ku-rail-scroll { flex: 1; min-height: 0; min-width: 0; overflow-x: hidden; }
+.ku-rail-footer { display: flex; flex: none; flex-direction: column; gap: 4px; padding: 8px 12px 12px; min-width: 0; }
 .ku-brand, .ku-topbar { flex: none; height: 60px; display: flex; align-items: center; }
 .ku-brand { padding: 0 21px; font-size: 17px; font-weight: 650; letter-spacing: -.035em; gap: 8px; }
 .ku-brand svg { flex: none; }
@@ -80,9 +81,12 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   [data-mac-overlay] .ku-brand { font-size: 14px; }
 }
 .ku-nav-action {
-  width: 100%; justify-content: flex-start; gap: 12px; padding: 0 12px;
+  display: flex; width: 100%; min-width: 0; justify-content: flex-start; gap: 12px; padding: 0 12px;
   border-radius: var(--radius); height: 38px; color: var(--muted-foreground);
-  font-weight: 500;
+  font-weight: 500; overflow: hidden;
+}
+.ku-rail-account {
+  display: flex; width: 100%; min-width: 0; justify-content: flex-start; overflow: hidden;
 }
 .ku-nav-action[aria-current="page"], .ku-nav-action:hover {
   color: var(--foreground); background: var(--sidebar-accent);
@@ -198,6 +202,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-preview-action:hover .ku-picture { transform: translateY(-2px); }
 
 .ku-manager { flex: none; }
+.ku-manager .ku-tabbar { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.ku-manager .ku-tabbar::-webkit-scrollbar { display: none; }
 .ku-manager-head { display: flex; align-items: center; gap: 10px; margin-bottom: 24px; }
 .ku-devices { table-layout: fixed; }
 .ku-devices th { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }

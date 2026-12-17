@@ -51,6 +51,7 @@ import {
 import { GroupFolderIcon, KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
 import {
   inferEndpointScope,
+  isLanEndpointAddr,
   isOverlayMeshAddr,
   normalizeManualEndpointInput,
   resolveHostTransportSummary,
@@ -62,6 +63,7 @@ import {
   WorkbenchDeviceManagerView,
   WorkbenchToolboxView,
   dispatchWakeOnLanWithFeedback,
+  type ActiveWorkbenchDeviceItem,
   type WorkbenchDeviceItem,
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
@@ -106,6 +108,7 @@ export interface DesktopSplitHomeProps {
     | "assist";
   onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
   transferSubView?: ReactNode;
+  cloudEnabled?: boolean;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
   hosts: ConnectedHostView[];
@@ -217,7 +220,8 @@ export interface DesktopSplitHomeProps {
   onOpenSecuritySettings?: () => void;
 }
 
-type SidebarItem = WorkbenchDeviceItem;
+type SidebarItem = ActiveWorkbenchDeviceItem;
+type BookmarkWorkbenchItem = Extract<WorkbenchDeviceItem, { kind: "bookmark" }>;
 
 function detectPlatformKind(
   osPlatform: string,
@@ -353,6 +357,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     deviceId: string;
     lanAddrs: string[];
     displayName: string;
+    isBookmark?: boolean;
+    bookmarkAddr?: string;
   } | null>(null);
   const [deviceLayout, setDeviceLayout] = useState<"list" | "cards">("list");
   const [connectionSide, setConnectionSide] = useState("send");
@@ -431,7 +437,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   );
 
   const resolveRemovableDevice = useCallback(
-    (item: WorkbenchDeviceItem): { deviceId: string; lanAddrs: string[]; displayName: string } | null => {
+    (
+      item: WorkbenchDeviceItem
+    ): {
+      deviceId: string;
+      lanAddrs: string[];
+      displayName: string;
+      isBookmark?: boolean;
+      bookmarkAddr?: string;
+    } | null => {
+      if (item.kind === "bookmark") {
+        if (!props.onRemoveBookmark) return null;
+        return {
+          deviceId: item.bookmark.host_id,
+          lanAddrs: item.bookmark.addr ? [item.bookmark.addr] : [],
+          displayName: item.displayTitle,
+          isBookmark: true,
+          bookmarkAddr: item.bookmark.addr,
+        };
+      }
       if (!onRemoveCloudDevice) return null;
       if (item.kind === "cloud") {
         return {
@@ -450,7 +474,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       }
       return null;
     },
-    [cloudNodeMap, onRemoveCloudDevice]
+    [cloudNodeMap, onRemoveCloudDevice, props.onRemoveBookmark]
   );
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
@@ -644,6 +668,103 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const myDevices = filteredItems.filter((i) => i.group === "my");
   const vmDevices = filteredItems.filter((i) => i.group === "vm");
 
+  const unconnectedBookmarks = useMemo(() => {
+    const connIds = new Set(hosts.filter((h) => h.connected).map((h) => h.host_id));
+    const cloudIds = new Set(cloudNodes.map((n) => n.device_id));
+    return dedupeBookmarks(bookmarks)
+      .filter(
+        (bm) =>
+          (!selfDeviceId || bm.host_id !== selfDeviceId) &&
+          !connIds.has(bm.host_id) &&
+          !cloudIds.has(bm.host_id)
+      )
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+  }, [bookmarks, hosts, cloudNodes, selfDeviceId]);
+
+  const bookmarkItems = useMemo<BookmarkWorkbenchItem[]>(() => {
+    return unconnectedBookmarks.map((bm) => {
+      const lanPeerRaw = discoveredById.get(bm.host_id);
+      const lanPeer = lanPeerRaw && lanPeerRaw.beacon.krp_port > 0 ? lanPeerRaw : undefined;
+      const lanPeerAddr = lanPeer ? lanPeer.addr.trim() : "";
+      const peerCode = extractBookmarkPeerCode(bm);
+      const selfHostedRelay = Boolean(
+        peerCode && privateCloud?.enabled && privateCloud.connection_state !== "degraded"
+      );
+      const canCloudPeer = Boolean(
+        peerCode && account?.signed_in && account?.cloud_online !== false
+      );
+      const overlayMesh = lanPeer
+        ? isOverlayMeshAddr(lanPeerAddr)
+        : isOverlayMeshAddr(bm.addr) ||
+          Boolean(
+            bm.endpoints?.some(
+              (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
+            )
+          );
+      const hasRemoteDirect = Boolean(
+        (bm.addr.trim() && !bm.addr.trim().startsWith("peer:") && !isLanEndpointAddr(bm.addr)) ||
+          bm.endpoints?.some(
+            (ep) =>
+              ep.scope === "custom" ||
+              (!isLanEndpointAddr(ep.addr) && !isOverlayMeshAddr(ep.addr))
+          )
+      );
+      const online =
+        Boolean(lanPeer) || selfHostedRelay || canCloudPeer || overlayMesh || hasRemoteDirect;
+      const addressLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
+      const meta = deviceMetaMap[bm.host_id];
+      const displayTitle = meta?.remark?.trim() || bm.host_name;
+      return {
+        key: `bm:${bm.host_id}:${bm.addr}`,
+        deviceId: bm.host_id,
+        group: "my",
+        kind: "bookmark",
+        bookmark: bm,
+        lanPeer,
+        addressLabel,
+        selfHostedRelay,
+        overlayMesh,
+        platformKind: lanPeer
+          ? detectPlatformKind(lanPeer.beacon.platform, undefined, false, lanPeer.beacon.host_name)
+          : "android",
+        rawTitle: bm.host_name,
+        displayTitle,
+        remark: meta?.remark,
+        favorite: Boolean(meta?.favorite),
+        online,
+        lastSeenMs: bm.updated_at_ms,
+      };
+    });
+  }, [
+    unconnectedBookmarks,
+    discoveredById,
+    privateCloud?.enabled,
+    privateCloud?.connection_state,
+    account?.signed_in,
+    account?.cloud_online,
+    deviceMetaMap,
+  ]);
+
+  const filteredBookmarkItems = useMemo(
+    () =>
+      bookmarkItems.filter((item) => {
+        if (!q) return true;
+        return (
+          item.displayTitle.toLowerCase().includes(q) ||
+          item.rawTitle.toLowerCase().includes(q) ||
+          item.bookmark.addr.toLowerCase().includes(q) ||
+          (item.bookmark.peer_code ?? "").toLowerCase().includes(q) ||
+          item.addressLabel.toLowerCase().includes(q)
+        );
+      }),
+    [bookmarkItems, q]
+  );
+
+  const filteredManagerItems = useMemo<WorkbenchDeviceItem[]>(
+    () => [...filteredItems, ...filteredBookmarkItems],
+    [filteredItems, filteredBookmarkItems]
+  );
+
   const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
     const seen = new Set<string>();
     const list: AssignableDeviceSummary[] = [];
@@ -654,8 +775,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         list.push({ id, name: item.displayTitle });
       }
     }
+    for (const item of bookmarkItems) {
+      if (!seen.has(item.deviceId)) {
+        seen.add(item.deviceId);
+        list.push({
+          id: item.deviceId,
+          name: item.displayTitle,
+          subtitle: item.addressLabel,
+        });
+      }
+    }
     return list;
-  }, [sidebarItems]);
+  }, [sidebarItems, bookmarkItems]);
 
   // Auto-select first available device so NowDevice is immediately populated,
   // while keeping the same device selected when its key transitions across connect/disconnect.
@@ -745,35 +876,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   }, [discovered, hosts, selfDeviceId]);
 
-  const unconnectedBookmarks = useMemo(() => {
-    const connIds = new Set(hosts.filter((h) => h.connected).map((h) => h.host_id));
-    const cloudIds = new Set(cloudNodes.map((n) => n.device_id));
-    return dedupeBookmarks(bookmarks)
-      .filter(
-        (bm) =>
-          (!selfDeviceId || bm.host_id !== selfDeviceId) &&
-          !connIds.has(bm.host_id) &&
-          !cloudIds.has(bm.host_id)
-      )
-      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
-  }, [bookmarks, hosts, cloudNodes, selfDeviceId]);
-
-  const filteredBookmarks = useMemo(
-    () =>
-      unconnectedBookmarks.filter((bm) => {
-        if (!q) return true;
-        const remark = deviceMetaMap[bm.host_id]?.remark ?? "";
-        const formatted = formatBookmarkAddressLabel(bm);
-        return (
-          remark.toLowerCase().includes(q) ||
-          bm.host_name.toLowerCase().includes(q) ||
-          bm.addr.toLowerCase().includes(q) ||
-          (bm.peer_code ?? "").toLowerCase().includes(q) ||
-          formatted.toLowerCase().includes(q)
-        );
-      }),
-    [unconnectedBookmarks, q, deviceMetaMap]
-  );
+  // (bookmarkItems & filteredBookmarkItems computed above alongside assignableDevices)
 
   const connectSavedBookmark = useCallback(
     (bm: SavedHostBookmark) => {
@@ -951,14 +1054,83 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   };
 
-  const sidebarItemSortMeta = (item: SidebarItem): DeviceSortMeta => ({
+  const sidebarItemSortMeta = (item: WorkbenchDeviceItem): DeviceSortMeta => ({
     online: item.online,
     hostDisabled: item.kind === "cloud" ? item.hostDisabled : false,
     connected: item.kind === "connected",
     favorite: item.favorite,
-    lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
+    lastSeenMs: item.kind === "connected" ? undefined : item.lastSeenMs,
     title: item.displayTitle,
   });
+
+  const renderBookmarkSidebarRow = (
+    item: BookmarkWorkbenchItem,
+    keyPrefix: string,
+    badgeSize: number,
+    isOffline: boolean
+  ) => (
+    <Button
+      variant="ghost"
+      key={`${keyPrefix}${item.key}`}
+      type="button"
+      style={isOffline ? { opacity: 0.72 } : undefined}
+      className="kr-pro-dev-cell"
+      disabled={connecting}
+      onClick={() => connectSavedBookmark(item.bookmark)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMgrRemarkModal({
+          deviceId: item.deviceId,
+          rawTitle: item.rawTitle,
+          draft: item.remark ?? "",
+        });
+      }}
+    >
+      <DeviceBadge
+        marker={item.lanPeer ? markerForDevice({ kind: "discovered", peer: item.lanPeer }) : "unknown"}
+        size={badgeSize}
+      />
+      <div className="kr-pro-dev-cell-meta">
+        <div
+          className="kr-pro-dev-cell-name"
+          style={{ display: "flex", alignItems: "center", gap: 4 }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {item.displayTitle}
+          </span>
+          {item.favorite && (
+            <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
+          )}
+        </div>
+        <div className="kr-pro-dev-cell-sub">
+          <span className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`} />
+          <span className="truncate">
+            {item.lanPeer
+              ? item.addressLabel
+              : item.online
+              ? `${t("desk.deviceReady")} · ${item.addressLabel}`
+              : `${t("desk.offline")} · ${item.addressLabel}`}
+          </span>
+          {!item.lanPeer && item.selfHostedRelay && (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeSelfRelayShort")}
+            </span>
+          )}
+          {item.overlayMesh && (
+            <span
+              className="kr-pro-transport-chip p2p"
+              style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
+            >
+              {t("hosts.badgeOverlayShort")}
+            </span>
+          )}
+        </div>
+      </div>
+    </Button>
+  );
 
   const renderSidebarSubgroups = <T,>(
     groupItems: readonly T[],
@@ -1068,7 +1240,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onChange={e => setSearchQuery(e.target.value)} aria-label={t("proHome.sidebarSearch")}
               placeholder={t("proHome.sidebarSearch")} />
           </div>
-          {q && !filteredItems.length && !filteredBookmarks.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
+          {q && !filteredItems.length && !filteredBookmarkItems.length && <p role="status" className="px-5 py-3 text-sm text-muted-foreground">{t("desk.noMatches")}</p>}
           <div className="kr-pro-sidebar-list">
             {/* Group 1: My Devices */}
             <div className="kr-pro-sec">
@@ -1106,8 +1278,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
 
               {customGroups.map((grp) => {
-                const grpItems = filteredItems.filter((item) => {
-                  const devId = item.kind === "connected" ? item.host.host_id : item.node.device_id;
+                const grpItems = filteredManagerItems.filter((item) => {
+                  const devId =
+                    item.kind === "connected"
+                      ? item.host.host_id
+                      : item.kind === "cloud"
+                      ? item.node.device_id
+                      : item.deviceId;
                   return isDeviceInGroup(devId, grp.id);
                 });
                 const secKey = `custom_${grp.id}`;
@@ -1126,7 +1303,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     </Button>
                     {!collapsedSec[secKey] &&
                       renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
-                        renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
+                        item.kind === "bookmark"
+                          ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
+                          : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
                       )}
                   </div>
                 );
@@ -1233,7 +1412,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             )}
 
             {/* Group 3: Recent / Saved Bookmarks (Peer ID & direct saved hosts not in cloudNodes) */}
-            {filteredBookmarks.length > 0 && (
+            {filteredBookmarkItems.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -1245,77 +1424,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <span>{collapsedSec.saved ? "▸" : "▾"}</span>
                     <span>
-                      {t("hosts.recentSavedTitle")} ({filteredBookmarks.length})
+                      {t("hosts.recentSavedTitle")} ({filteredBookmarkItems.length})
                     </span>
                   </Button>
                 </div>
 
                 {!collapsedSec.saved &&
                   renderSidebarSubgroups(
-                    filteredBookmarks,
-                    (bm) => {
-                      const lanPeer = discoveredById.get(bm.host_id);
-                      const isBmOnline = Boolean(lanPeer && lanPeer.beacon.krp_port > 0);
-                      const displayBmName =
-                        deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                      return {
-                        online: isBmOnline,
-                        lastSeenMs: bm.updated_at_ms,
-                        title: displayBmName,
-                      };
-                    },
-                    (bm, isOffline) => {
-                      const displayBmName =
-                        deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                      const lanPeer = discoveredById.get(bm.host_id);
-                      const lanPeerAddr =
-                        lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-                      const isBmOnline = Boolean(lanPeerAddr);
-                      const isBmOverlay = isBmOnline
-                        ? isOverlayMeshAddr(lanPeerAddr)
-                        : isOverlayMeshAddr(bm.addr) ||
-                          Boolean(
-                            bm.endpoints?.some(
-                              (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
-                            )
-                          );
-                      const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
-                      return (
-                        <Button variant="ghost"
-                          key={`bm:${bm.host_id}:${bm.addr}`}
-                          type="button"
-                          style={isOffline ? { opacity: 0.72 } : undefined}
-                          className="kr-pro-dev-cell"
-                          disabled={connecting}
-                          onClick={() => connectSavedBookmark(bm)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            setMgrRemarkModal({
-                              deviceId: bm.host_id,
-                              rawTitle: bm.host_name,
-                              draft: deviceMetaMap[bm.host_id]?.remark ?? "",
-                            });
-                          }}
-                        >
-                          <DeviceBadge marker="unknown" size={32} />
-                          <div className="kr-pro-dev-cell-meta">
-                            <div className="kr-pro-dev-cell-name">{displayBmName}</div>
-                            <div className="kr-pro-dev-cell-sub">
-                              {isBmOnline && <span className="kr-pro-state-dot online" />}
-                              <span className="truncate">{addrLabel}</span>
-                              {isBmOverlay && (
-                                <span
-                                  className="kr-pro-transport-chip p2p"
-                                  style={{ height: 16, fontSize: 10, padding: "0 5px", marginLeft: 4 }}
-                                >
-                                  {t("hosts.badgeOverlayShort")}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </Button>
-                      );
-                    }
+                    filteredBookmarkItems,
+                    sidebarItemSortMeta,
+                    (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
                   )}
               </div>
             )}
@@ -1581,18 +1699,27 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             <WorkbenchDeviceManagerView
               layout={deviceLayout} setLayout={setDeviceLayout}
               t={t}
-              items={filteredItems}
+              items={filteredManagerItems}
               searchQuery={searchQuery} setSearchQuery={setSearchQuery} loading={cloudNodesLoading}
               nowMs={nowTickMs}
+              customGroups={customGroups}
+              isDeviceInGroup={isDeviceInGroup}
+              onToggleDeviceInGroup={toggleDeviceInGroup}
               onSelectAndGoHome={(key) => {
                 setSelectedItemKey(key);
                 setPaneMode("device");
               }}
-              onPrimaryEnter={(item) => handlePrimaryEnter(item, false)}
+              onPrimaryEnter={(item) => {
+                if (item.kind === "bookmark") {
+                  connectSavedBookmark(item.bookmark);
+                  return;
+                }
+                handlePrimaryEnter(item, false);
+              }}
               onOpenTransfer={(item) => {
                 if (item.kind === "connected") {
                   onOpenTransferForTarget(item.host.host_id, item.target.id);
-                } else if (item.online && !item.hostDisabled) {
+                } else if (item.kind === "cloud" && item.online && !item.hostDisabled) {
                   onEnterCloudTarget(item.node, item.target?.id ?? "display-0", "transfer");
                 }
               }}
@@ -2582,57 +2709,52 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               ) : (
                 <>
                   <FirstConnection t={t} form={connectForm}
-                    login={CLOUD_COMPILED_IN && !account?.signed_in ? () => onOpenAuthModal("qr") : undefined}
+                    login={CLOUD_COMPILED_IN && (props.cloudEnabled ?? true) && !account?.signed_in ? () => onOpenAuthModal("qr") : undefined}
                     receive={() => { setConnectionSide("receive"); setPaneMode("assist"); }} />
-                  {unconnectedBookmarks.length > 0 && (
+                  {bookmarkItems.length > 0 && (
                     <section className="mx-auto mt-6 w-full max-w-lg rounded-xl border bg-card/60 p-4">
                       <div className="mb-2 flex items-center justify-between">
                         <h3 className="text-xs font-semibold text-muted-foreground">
-                          {t("hosts.recentSavedTitle")} ({unconnectedBookmarks.length})
+                          {t("hosts.recentSavedTitle")} ({bookmarkItems.length})
                         </h3>
                       </div>
                       <div className="divide-y">
-                        {unconnectedBookmarks.map((bm) => {
-                          const displayBmName =
-                            deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
-                          const lanPeer = discoveredById.get(bm.host_id);
-                          const lanPeerAddr =
-                            lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-                          const isBmOnline = Boolean(lanPeerAddr);
-                          const isBmOverlay = isBmOnline
-                            ? isOverlayMeshAddr(lanPeerAddr)
-                            : isOverlayMeshAddr(bm.addr) ||
-                              Boolean(
-                                bm.endpoints?.some(
-                                  (ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)
-                                )
-                              );
-                          const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
+                        {bookmarkItems.map((item) => {
+                          const bm = item.bookmark;
                           return (
                             <div
-                              key={`empty-bm:${bm.host_id}:${bm.addr}`}
+                              key={`empty-${item.key}`}
                               className="flex items-center gap-3 py-2.5 first:pt-1 last:pb-1"
                             >
-                              <DeviceBadge marker="unknown" size={28} />
+                              <DeviceBadge
+                                marker={item.lanPeer ? markerForDevice({ kind: "discovered", peer: item.lanPeer }) : "unknown"}
+                                size={28}
+                              />
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
-                                  {isBmOnline && <span className="kr-pro-state-dot online" />}
-                                  <span className="truncate text-sm font-medium">{displayBmName}</span>
-                                  {isBmOverlay && (
+                                  <span className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`} />
+                                  <span className="truncate text-sm font-medium">{item.displayTitle}</span>
+                                  {!item.lanPeer && item.selfHostedRelay && (
+                                    <span className="kr-pro-transport-chip p2p">
+                                      {t("hosts.badgeSelfRelayShort")}
+                                    </span>
+                                  )}
+                                  {item.overlayMesh && (
                                     <span className="kr-pro-transport-chip p2p">
                                       {t("hosts.badgeOverlayShort")}
                                     </span>
                                   )}
                                 </div>
                                 <div className="truncate text-xs text-muted-foreground">
-                                  {addrLabel}
+                                  {!item.lanPeer && item.online ? `${t("desk.deviceReady")} · ` : ""}
+                                  {item.addressLabel}
                                   {bm.security_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
                                 </div>
                               </div>
                               <Button
                                 type="button"
                                 size="sm"
-                                variant={isBmOnline ? "default" : "outline"}
+                                variant={item.online ? "default" : "outline"}
                                 disabled={connecting}
                                 onClick={() => connectSavedBookmark(bm)}
                               >
@@ -2647,7 +2769,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                     setMgrRemarkModal({
                                       deviceId: bm.host_id,
                                       rawTitle: bm.host_name,
-                                      draft: deviceMetaMap[bm.host_id]?.remark ?? "",
+                                      draft: item.remark ?? "",
                                     })
                                   }
                                 >
@@ -2661,7 +2783,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                   variant="ghost"
                                   aria-label={t("hosts.deleteAction")}
                                   onClick={() =>
-                                    props.onRemoveBookmark?.(bm.host_id, bm.addr, displayBmName)
+                                    props.onRemoveBookmark?.(bm.host_id, bm.addr, item.displayTitle)
                                   }
                                 >
                                   <Trash2 className="size-3.5 text-muted-foreground" />
@@ -2872,7 +2994,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             <Button variant="destructive" onClick={()=>{
               const target=deleteConfirmTarget;
               setDeleteConfirmTarget(null);
-              onRemoveCloudDevice?.(target.deviceId,target.lanAddrs,target.displayName);
+              if (target.isBookmark) {
+                props.onRemoveBookmark?.(target.deviceId, target.bookmarkAddr ?? "", target.displayName);
+              } else {
+                onRemoveCloudDevice?.(target.deviceId,target.lanAddrs,target.displayName);
+              }
             }}>{t("hosts.confirmDeleteBtn")}</Button>
           </AlertDialogFooter>
         </AlertDialogContent>

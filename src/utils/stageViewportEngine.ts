@@ -15,6 +15,27 @@
 
 export type StageScaleMode = "adaptive" | "cover" | "actual_1_1" | "stretch" | "custom";
 
+export type StageRotationDeg = 0 | 90 | 180 | -90;
+
+export function normalizeStageRotationDeg(rot?: boolean | number | null): StageRotationDeg {
+  if (rot === -90 || rot === 270) return -90;
+  if (rot === 180) return 180;
+  if (rot === 90 || rot === true) return 90;
+  return 0;
+}
+
+export function rotateDeltaForStage(
+  dx: number,
+  dy: number,
+  rot?: boolean | StageRotationDeg
+): { dx: number; dy: number } {
+  const deg = normalizeStageRotationDeg(rot);
+  if (deg === 90) return { dx: dy, dy: -dx };
+  if (deg === -90) return { dx: -dy, dy: dx };
+  if (deg === 180) return { dx: -dx, dy: -dy };
+  return { dx, dy };
+}
+
 export interface StagePanOffset {
   x: number;
   y: number;
@@ -105,7 +126,7 @@ export function computeStageViewportMetrics(params: {
   dpr: number;
   state: StageViewportState;
   fitWindowResolution?: boolean;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | StageRotationDeg;
 }): StageViewportMetrics {
   const displayWidth = Math.max(1, params.displayWidth || 1);
   const displayHeight = Math.max(1, params.displayHeight || 1);
@@ -278,7 +299,7 @@ export function projectClientToStageNorm(params: {
   viewportClientWidth: number;
   viewportClientHeight: number;
   metrics: StageViewportMetrics;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | StageRotationDeg;
 }): { rawNx: number; rawNy: number; nx: number; ny: number } {
   const {
     clientX,
@@ -291,8 +312,7 @@ export function projectClientToStageNorm(params: {
     cssRotated90 = false,
   } = params;
 
-  const rotDeg =
-    cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
+  const rotDeg = normalizeStageRotationDeg(cssRotated90);
   let localViewX: number;
   let localViewY: number;
   if (rotDeg === 90) {
@@ -301,6 +321,9 @@ export function projectClientToStageNorm(params: {
   } else if (rotDeg === -90) {
     localViewX = viewportClientTop + viewportClientHeight - clientY;
     localViewY = clientX - viewportClientLeft;
+  } else if (rotDeg === 180) {
+    localViewX = viewportClientLeft + viewportClientWidth - clientX;
+    localViewY = viewportClientTop + viewportClientHeight - clientY;
   } else {
     localViewX = clientX - viewportClientLeft;
     localViewY = clientY - viewportClientTop;

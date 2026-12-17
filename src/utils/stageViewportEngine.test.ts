@@ -19,7 +19,9 @@ const assert: NodeAssertStrict = (
 
 import {
   computeStageViewportMetrics,
+  normalizeStageRotationDeg,
   projectClientToStageNorm,
+  rotateDeltaForStage,
   zoomStageAtAnchor,
 } from "./stageViewportEngine.ts";
 
@@ -255,5 +257,56 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
     });
     assert.ok(Math.abs(topLeft.nx) < 1e-3);
     assert.equal(topLeft.ny, 0);
+  });
+
+  void it("supports 180deg upside-down stage rotation without swapping dimensions and inverts pointer/delta axes", () => {
+    assert.equal(normalizeStageRotationDeg(180), 180);
+    assert.equal(normalizeStageRotationDeg(270), -90);
+    assert.deepEqual(rotateDeltaForStage(12, -8, 180), { dx: -12, dy: 8 });
+    assert.deepEqual(rotateDeltaForStage(12, -8, 90), { dx: -8, dy: -12 });
+    assert.deepEqual(rotateDeltaForStage(12, -8, -90), { dx: 8, dy: 12 });
+
+    const metrics = computeStageViewportMetrics({
+      displayWidth: 1600,
+      displayHeight: 900,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      dpr: 1,
+      state: {
+        scaleMode: "adaptive",
+        customPhysicalScale: 1.0,
+        panOffset: { x: 0, y: 0 },
+      },
+      cssRotated90: 180,
+    });
+    assert.equal(metrics.renderedCssWidth, 1600);
+    assert.equal(metrics.renderedCssHeight, 900);
+
+    // Top-left of physical screen (0,0) maps to bottom-right (1,1) of 180deg rotated remote stage
+    const topLeft = projectClientToStageNorm({
+      clientX: 100,
+      clientY: 50,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1600,
+      viewportClientHeight: 900,
+      metrics,
+      cssRotated90: 180,
+    });
+    assert.equal(topLeft.nx, 1);
+    assert.equal(topLeft.ny, 1);
+
+    const quarter = projectClientToStageNorm({
+      clientX: 100 + 400,
+      clientY: 50 + 225,
+      viewportClientLeft: 100,
+      viewportClientTop: 50,
+      viewportClientWidth: 1600,
+      viewportClientHeight: 900,
+      metrics,
+      cssRotated90: 180,
+    });
+    assert.ok(Math.abs(quarter.nx - 0.75) < 1e-9);
+    assert.ok(Math.abs(quarter.ny - 0.75) < 1e-9);
   });
 });

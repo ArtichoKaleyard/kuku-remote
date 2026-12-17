@@ -29,7 +29,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
 }) {
   const { t, activeSection, onChangeSection, account, privateCloud, localAvatar,
     onOpenSettings, onOpenAvatarPicker, onSignOut, onOpenAuthModal, onOpenFeedback } = model;
-  const cloudEnabled = CLOUD_COMPILED_IN;
+  const cloudEnabled = CLOUD_COMPILED_IN && (model.cloudEnabled ?? true);
   const signedIn = Boolean((cloudEnabled && account?.signed_in) || privateCloud?.enabled);
   const temporary = cloudEnabled && account?.signed_in && account.trust_mode === "temporary";
   const current = activeSection === "devices" ? pane :
@@ -48,10 +48,10 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
     {signedIn ? <UserAvatar avatar={resolveEffectiveAvatar(account, localAvatar)}
       seed={account?.email || account?.device_id || userTitle} size={28}
       signedIn online={Boolean(account?.cloud_online || privateCloud?.enabled)} /> :
-      <CircleUserRound className="size-5 text-muted-foreground" />}
+      <CircleUserRound className="size-5 shrink-0 text-muted-foreground" />}
     <span className="min-w-0 flex-1 truncate text-left">{userTitle}</span>
-    {temporary && <Badge variant="secondary">{t("proHome.tempLoginBadge")}</Badge>}
-    {signedIn ? <ChevronsUpDown className="text-muted-foreground" /> : <ChevronRight className="text-muted-foreground" />}
+    {temporary && <Badge variant="secondary" className="shrink-0">{t("proHome.tempLoginBadge")}</Badge>}
+    {signedIn ? <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
   </>;
   return <aside className="ku-rail">
     <div className="ku-brand" data-tauri-drag-region>
@@ -59,7 +59,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
       <span data-tauri-drag-region>{t("app.brand")}</span>
     </div>
     <div className="ku-rail-scroll kr-scroll">
-      <nav aria-label={t("desk.navigation")} className="grid gap-0.5 px-3 py-3">
+      <nav aria-label={t("desk.navigation")} className="flex min-w-0 flex-col gap-0.5 px-3 py-3">
         {links.map(([id, Icon, label]) =>
           <Button type="button" key={id} variant="ghost" data-page={id}
             className="ku-nav-action" aria-current={current === id ? "page" : undefined}
@@ -67,23 +67,23 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
               if (id === "wall" || id === "transfer") onChangeSection(activeSection === id ? "devices" : id);
               else { onChangeSection("devices"); setPane(id); }
             }}>
-            <Icon className="size-[17px]" />{label}
-            {id === "wall" && model.wallCount > 0 && <Badge variant="secondary" className="ml-auto">{model.wallCount}</Badge>}
+            <Icon className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{label}</span>
+            {id === "wall" && model.wallCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{model.wallCount}</Badge>}
           </Button>
         )}
       </nav>
       {children}
     </div>
-    <div className="grid gap-1 px-3 pb-3 pt-2">
+    <div className="ku-rail-footer flex min-w-0 flex-none flex-col gap-1 px-3 pb-3 pt-2">
       <Button type="button" variant="ghost" data-page="settings" className="ku-nav-action"
         aria-current={activeSection === "settings" ? "page" : undefined}
         onClick={() => onOpenSettings(undefined, {toggleIfActive:true})}>
-        <Settings2 className="size-[17px]" />{t("desk.settings")}
+        <Settings2 className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{t("desk.settings")}</span>
       </Button>
       <Separator className="my-1" />
       {signedIn ? <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="ghost" className="h-11 w-full justify-start gap-2.5 px-2.5">{identity}</Button>
+          <Button type="button" variant="ghost" className="ku-rail-account h-11 w-full min-w-0 justify-start gap-2.5 overflow-hidden px-2.5">{identity}</Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" className="w-60">
           <DropdownMenuLabel className="truncate">{userTitle}</DropdownMenuLabel>
@@ -100,9 +100,9 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
           </>}
         </DropdownMenuContent>
       </DropdownMenu> : cloudEnabled ? (
-        <Button type="button" variant="ghost" className="h-10 gap-3" onClick={() => onOpenAuthModal("qr")}>{identity}</Button>
+        <Button type="button" variant="ghost" className="ku-rail-account h-10 w-full min-w-0 justify-start gap-2.5 overflow-hidden px-2.5" onClick={() => onOpenAuthModal("qr")}>{identity}</Button>
       ) : (
-        <Button type="button" variant="ghost" className="h-10 gap-3" onClick={() => onOpenSettings("private_net")}>{identity}</Button>
+        <Button type="button" variant="ghost" className="ku-rail-account h-10 w-full min-w-0 justify-start gap-2.5 overflow-hidden px-2.5" onClick={() => onOpenSettings("private_net")}>{identity}</Button>
       )}
     </div>
   </aside>;
@@ -113,6 +113,7 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
 }) {
   const { t, activeSection, onOpenFeedback, theme,
     onToggleTheme, onOpenAddModal, onRefreshSync, scanning } = model;
+  const cloudEnabled = CLOUD_COMPILED_IN && (model.cloudEnabled ?? true);
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
     assist:t("bento.navRemoteConnect"), wall:t("proHome.toolbarWall"), stage:t("bento.navRemoteConnect"),
@@ -130,7 +131,7 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
     >
       {theme === "dark" ? <Sun /> : <Moon />}
     </IconAction>
-    {CLOUD_COMPILED_IN ? model.announcementsButton : null}
+    {cloudEnabled ? model.announcementsButton : null}
     <IconAction title={t("proHome.toolbarHelp")} onClick={onOpenFeedback}><CircleHelp /></IconAction>
   </header>;
 }

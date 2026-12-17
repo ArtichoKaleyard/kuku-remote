@@ -547,7 +547,9 @@ async function cloudFetchJson<T>(
     const method = (init.method ?? "GET").toUpperCase();
     const pathname = new URL(url, DEFAULT_CONTROL_REMOTE_URL).pathname || "/";
     const includeBind =
-      pathname.startsWith("/v1/auth/") || pathname.startsWith("/v1/mesh/devices/");
+      pathname.startsWith("/v1/auth/") ||
+      pathname.startsWith("/v1/mesh/devices/") ||
+      pathname.startsWith("/v1/feedback/");
     const pop = await buildWebSessionPopHeaders(
       method,
       pathname,
@@ -556,6 +558,7 @@ async function cloudFetchJson<T>(
     );
     if (pop) {
       headers.set("x-kuku-dpop", pop.dpop);
+      headers.set("x-kuku-device-fp", pop.hwFp);
       if (pop.bind) {
         headers.set("x-kuku-session-bind", pop.bind);
       }

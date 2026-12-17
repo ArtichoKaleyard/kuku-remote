@@ -1228,11 +1228,34 @@ pub(crate) fn macos_clear_borderless_fullscreen(win: &tauri::Window) {
 }
 
 #[cfg(not(mobile))]
+static CLOSING_WINDOW_LABELS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(not(mobile))]
+fn clear_closing_window_label(label: &str) {
+    if let Some(set) = CLOSING_WINDOW_LABELS.get()
+        && let Ok(mut guard) = set.lock()
+    {
+        guard.remove(label);
+    }
+}
+
+#[cfg(not(mobile))]
 pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
+    let label = win.label().to_owned();
+    let set = CLOSING_WINDOW_LABELS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashSet::new())
+    });
+    if let Ok(mut guard) = set.lock()
+        && !guard.insert(label)
+    {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         if macos_is_borderless_fullscreen(&win) {
-            let _ = macos_set_borderless_fullscreen(&win, false);
+            macos_clear_borderless_fullscreen(&win.as_ref().window());
         }
         if win.is_fullscreen().unwrap_or(false) {
             let _ = win.set_fullscreen(false);
@@ -1676,6 +1699,7 @@ pub(crate) fn build_and_register_vm_remote_window(
     let slot_key = format!("vm::{host_id}::{target_id}");
     let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
+    clear_closing_window_label(&label);
     {
         let mut map = st
             .standalone_windows
@@ -2825,7 +2849,9 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                     #[cfg(target_os = "windows")]
-                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                    if matches!(event, tauri::WindowEvent::Resized(_))
+                        && window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
+                    {
                         notify_windows_webview_position_changed(window);
                     }
                     if is_stage_remote_window_label(window.label())
@@ -2842,7 +2868,9 @@ pub fn run() {
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
                         crate::system_key_hook::clear_window_capture(window.label());
                         #[cfg(target_os = "macos")]
                         macos_clear_borderless_fullscreen(window);
@@ -2939,6 +2967,7 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    clear_closing_window_label(window.label());
                     #[cfg(target_os = "windows")]
                     if let Ok(hwnd) = window.hwnd()
                         && let Ok(mut set) = WIRED_UIPI_HWNDS.lock()
@@ -2946,10 +2975,10 @@ pub fn run() {
                         set.remove(&(hwnd.0 as isize));
                     }
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
-                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                        if crate::pointer_lock::is_pointer_locked() {
+                            crate::pointer_lock::restore_pointer_lock_unconditional();
+                        }
                         crate::system_key_hook::clear_window_capture(window.label());
-                        #[cfg(target_os = "macos")]
-                        macos_clear_borderless_fullscreen(window);
                     }
                     if window.label() == "crash-dialog" {
                         window.app_handle().exit(0);
@@ -3705,6 +3734,8 @@ pub fn run() {
             commands::stop_all_agent_sessions,
             commands::disconnect_active_agent_sessions,
             commands::begin_mobile_host_antifraud_challenge,
+            commands::advance_mobile_host_antifraud_step,
+            commands::submit_mobile_host_antifraud_quiz,
             commands::cancel_mobile_host_antifraud_challenge,
             commands::resume_agent_hosting,
             commands::set_agent_host_preferences,

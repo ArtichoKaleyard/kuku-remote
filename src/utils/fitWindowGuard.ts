@@ -157,6 +157,30 @@ export class FitOscillationGuard {
     return Boolean(this.sessions.get(sessionKey)?.tripped);
   }
 
+  /**
+   * Aligns the guard's expected target resolution with a synchronous physical-monitor EDID
+   * snap (`!is_virtual`) so consecutive window resizes never count legitimate EDID snaps
+   * as an external virtual display conflict.
+   */
+  acknowledgeSnappedResolution(
+    sessionKey: string,
+    snappedW: number,
+    snappedH: number,
+    allowHiDpi2x?: boolean
+  ): void {
+    if (!sessionKey || snappedW <= 0 || snappedH <= 0) return;
+    const st = this.sessions.get(sessionKey);
+    if (!st || st.tripped) return;
+    st.lastRequestedW = snappedW;
+    st.lastRequestedH = snappedH;
+    st.lastObservedW = snappedW;
+    st.lastObservedH = snappedH;
+    st.sawRequestedAfterApply = true;
+    if (typeof allowHiDpi2x === "boolean") {
+      st.allowHiDpi2x = allowHiDpi2x;
+    }
+  }
+
   reset(sessionKey: string): void {
     if (sessionKey) {
       this.sessions.delete(sessionKey);

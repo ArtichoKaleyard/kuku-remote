@@ -2793,7 +2793,7 @@ dependencies = [
 [[package]]
 name = "kuku-core"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#e339396054690690e68e4c3e34ddb44daf6ebe33"
+source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#427c839a95d896b71f3023bc08863c9af1324925"
 dependencies = [
  "serde",
  "serde_json",
@@ -2805,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#31e2cb867be00bd91bbe86a0730bd30691193e8f"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#9ce03022c7aa88e6618a4f776f8d806bfe3c34c0"
 dependencies = [
  "chrono",
  "ed25519-dalek",

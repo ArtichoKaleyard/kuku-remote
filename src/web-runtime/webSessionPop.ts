@@ -18,11 +18,14 @@ interface WebSessionPopKeyRecord {
   rawPub65: Uint8Array;
   pubkeyB64Url: string;
   jkt: string;
+  hwFp: string;
+  hwSummary: string;
 }
 
 export interface WebSessionPopHeaders {
   dpop: string;
   jkt: string;
+  hwFp: string;
   bind?: string;
 }
 
@@ -235,6 +238,35 @@ async function saveKeyToIdb(
   });
 }
 
+export async function computeWebHwFingerprint(
+  jkt: string
+): Promise<{ hwFp: string; hwSummary: string }> {
+  const nav =
+    typeof navigator !== "undefined"
+      ? navigator
+      : ({} as Partial<Navigator>);
+  const platform = String(nav.platform || "web").trim();
+  const cores =
+    typeof nav.hardwareConcurrency === "number" && nav.hardwareConcurrency > 0
+      ? nav.hardwareConcurrency
+      : 0;
+  const scr =
+    typeof screen !== "undefined"
+      ? `${screen.width || 0}x${screen.height || 0}x${screen.colorDepth || 0}`
+      : "0x0x0";
+  const tz =
+    typeof Intl !== "undefined"
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone || ""
+      : "";
+  const rawAnchor = `kuku-web-fp-v1:${jkt}:${platform}:${cores}:${scr}:${tz}`;
+  const digest = new Uint8Array(
+    await globalThis.crypto.subtle.digest("SHA-256", utf8Bytes(rawAnchor))
+  );
+  const hwFp = `hfp1w_${hexEncode(digest).slice(0, 48)}`;
+  const hwSummary = `web/wasm32 · ${platform}${cores > 0 ? ` · ${cores}C` : ""} · ${scr}`.slice(0, 120);
+  return { hwFp, hwSummary };
+}
+
 async function ensureWebSessionPopKey(): Promise<WebSessionPopKeyRecord | null> {
   if (typeof globalThis === "undefined" || !globalThis.crypto?.subtle) {
     return null;
@@ -268,12 +300,15 @@ async function ensureWebSessionPopKey(): Promise<WebSessionPopKeyRecord | null> 
         db?.close();
         const pubkeyB64Url = base64urlEncodeNoPad(loaded.rawPub65);
         const jkt = await computeWebSessionJkt(loaded.rawPub65);
+        const { hwFp, hwSummary } = await computeWebHwFingerprint(jkt);
         return {
           privateKey: loaded.privateKey,
           publicKey: loaded.publicKey,
           rawPub65: loaded.rawPub65,
           pubkeyB64Url,
           jkt,
+          hwFp,
+          hwSummary,
         };
       } catch {
         return null;
@@ -312,7 +347,7 @@ export async function buildWebSessionPopHeaders(
 
   const dpop = `v1.es256.${iatMs}.${jti}.${rec.pubkeyB64Url}.${base64urlEncodeNoPad(sigBytes)}`;
   if (!includeBind) {
-    return { dpop, jkt: rec.jkt };
+    return { dpop, jkt: rec.jkt, hwFp: rec.hwFp };
   }
 
   const bindEnvelope = {
@@ -322,9 +357,11 @@ export async function buildWebSessionPopHeaders(
     native_ver: nativeVer,
     os: "web",
     arch: "wasm32",
+    hw_fp: rec.hwFp,
+    hw_summary: rec.hwSummary,
   };
   const bind = base64urlEncodeNoPad(utf8Bytes(JSON.stringify(bindEnvelope)));
-  return { dpop, jkt: rec.jkt, bind };
+  return { dpop, jkt: rec.jkt, hwFp: rec.hwFp, bind };
 }
 
 export function resetWebSessionPopStateForTests(): void {

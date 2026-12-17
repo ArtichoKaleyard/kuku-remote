@@ -238,6 +238,7 @@ import {
   stepLockedEdgeAutoPan,
   zoomStageAtAnchor,
   type EdgePushGlowState,
+  type StageRotationDeg,
   type StageViewportMetrics,
   type StageViewportState,
 } from "./utils/stageViewportEngine";
@@ -1248,8 +1249,8 @@ export default function App() {
     return false;
   });
   const viewOnlyModeRef = useRef<boolean>(false);
-  const [cssRotated90, setCssRotated90] = useState<CssStageRotationDeg>(0);
-  const cssRotated90Ref = useRef<CssStageRotationDeg>(0);
+  const [cssRotated90, setCssRotated90] = useState<StageRotationDeg>(0);
+  const cssRotated90Ref = useRef<StageRotationDeg>(0);
   const [rightClickModeHeld, setRightClickModeHeld] = useState<boolean>(false);
   const rightClickModeHeldRef = useRef<boolean>(false);
   const heldEdgeModifiersRef = useRef<number>(0);
@@ -11040,18 +11041,23 @@ export default function App() {
         return;
       }
 
-      const isRot90: CssStageRotationDeg = cssRotated90Ref.current;
+      const isRot90: StageRotationDeg = cssRotated90Ref.current;
+      const isRot90AxisSwap = isRot90 === 90 || isRot90 === -90;
       const rawNx =
         isRot90 === 90
           ? (e.clientY - rect.top) / rect.height
           : isRot90 === -90
           ? (rect.bottom - e.clientY) / rect.height
+          : isRot90 === 180
+          ? (rect.right - e.clientX) / rect.width
           : (e.clientX - rect.left) / rect.width;
       const rawNy =
         isRot90 === 90
           ? (rect.right - e.clientX) / rect.width
           : isRot90 === -90
           ? (e.clientX - rect.left) / rect.width
+          : isRot90 === 180
+          ? (rect.bottom - e.clientY) / rect.height
           : (e.clientY - rect.top) / rect.height;
       const nx = Math.min(1, Math.max(0, rawNx));
       const ny = Math.min(1, Math.max(0, rawNy));
@@ -11077,8 +11083,8 @@ export default function App() {
         const innerWrapScreenH = Math.max(120, wrapRect.height - wrapPadBottom);
         const obs = mobileObstacleRef.current;
         const hasOverlayImeObs = obs.bottomObstaclePx > 0 || obs.rightObstaclePx > 0;
-        const rawEffWrapW = isRot90 !== 0 ? innerWrapScreenH : innerWrapScreenW;
-        const rawEffWrapH = isRot90 !== 0 ? innerWrapScreenW : innerWrapScreenH;
+        const rawEffWrapW = isRot90AxisSwap ? innerWrapScreenH : innerWrapScreenW;
+        const rawEffWrapH = isRot90AxisSwap ? innerWrapScreenW : innerWrapScreenH;
         const effWrapW = hasOverlayImeObs ? Math.max(rawEffWrapW, obs.effWrapW) : rawEffWrapW;
         const effWrapH = hasOverlayImeObs ? Math.max(rawEffWrapH, obs.effWrapH) : rawEffWrapH;
         // Each gesture computes its own bounds, including temporary edge over-pan.
@@ -11162,16 +11168,32 @@ export default function App() {
             }
           }
           // Project into the unscaled video box once; all recognizers use the same axes.
-          const local = (x: number, y: number) => isRot90 === 90
-            ? { x: y - stageRect.top, y: stageRect.right - x }
-            : isRot90 === -90 ? { x: stageRect.bottom - y, y: x - stageRect.left }
-            : { x: x - stageRect.left, y: y - stageRect.top };
-          const width = isRot90 ? stageRect.height : stageRect.width;
-          const height = isRot90 ? stageRect.width : stageRect.height;
-          const stageLeft = isRot90 === 90 ? stageRect.top - wrapRect.top :
-            isRot90 === -90 ? wrapRect.bottom - stageRect.bottom : stageRect.left - wrapRect.left;
-          const stageTop = isRot90 === 90 ? wrapRect.right - stageRect.right :
-            isRot90 === -90 ? stageRect.left - wrapRect.left : stageRect.top - wrapRect.top;
+          const local = (x: number, y: number) =>
+            isRot90 === 90
+              ? { x: y - stageRect.top, y: stageRect.right - x }
+              : isRot90 === -90
+              ? { x: stageRect.bottom - y, y: x - stageRect.left }
+              : isRot90 === 180
+              ? { x: stageRect.right - x, y: stageRect.bottom - y }
+              : { x: x - stageRect.left, y: y - stageRect.top };
+          const width = isRot90AxisSwap ? stageRect.height : stageRect.width;
+          const height = isRot90AxisSwap ? stageRect.width : stageRect.height;
+          const stageLeft =
+            isRot90 === 90
+              ? stageRect.top - wrapRect.top
+              : isRot90 === -90
+              ? wrapRect.bottom - stageRect.bottom
+              : isRot90 === 180
+              ? wrapRect.right - stageRect.right
+              : stageRect.left - wrapRect.left;
+          const stageTop =
+            isRot90 === 90
+              ? wrapRect.right - stageRect.right
+              : isRot90 === -90
+              ? stageRect.left - wrapRect.left
+              : isRot90 === 180
+              ? wrapRect.bottom - stageRect.bottom
+              : stageRect.top - wrapRect.top;
           const unit = (v: number) => Math.min(1, Math.max(0, v));
           const project = (p: Point, clamp: boolean) => {
             const vp = viewportRef.current;
@@ -11448,12 +11470,16 @@ export default function App() {
               ? e.clientY - wrapRect.top
               : isRot90 === -90
               ? wrapRect.top + wrapRect.height - e.clientY
+              : isRot90 === 180
+              ? wrapRect.left + wrapRect.width - e.clientX
               : e.clientX - wrapRect.left;
           const lvY =
             isRot90 === 90
               ? wrapRect.left + wrapRect.width - e.clientX
               : isRot90 === -90
               ? e.clientX - wrapRect.left
+              : isRot90 === 180
+              ? wrapRect.top + wrapRect.height - e.clientY
               : e.clientY - wrapRect.top;
           const insideViewport =
             lvX >= 0 &&
@@ -13007,8 +13033,23 @@ export default function App() {
           const wrapEl = stageWrapRef.current;
           if (metrics && wrapEl) {
             const wrapRect = wrapEl.getBoundingClientRect();
-            const anchorViewX = e.clientX - wrapRect.left;
-            const anchorViewY = e.clientY - wrapRect.top;
+            const rotDeg = cssRotated90Ref.current;
+            const anchorViewX =
+              rotDeg === 90
+                ? e.clientY - wrapRect.top
+                : rotDeg === -90
+                ? wrapRect.bottom - e.clientY
+                : rotDeg === 180
+                ? wrapRect.right - e.clientX
+                : e.clientX - wrapRect.left;
+            const anchorViewY =
+              rotDeg === 90
+                ? wrapRect.right - e.clientX
+                : rotDeg === -90
+                ? e.clientX - wrapRect.left
+                : rotDeg === 180
+                ? wrapRect.bottom - e.clientY
+                : e.clientY - wrapRect.top;
             const factor = Math.exp(-e.deltaY * 0.0045);
             const prevScale = metrics.effectivePhysicalScale;
             const nextScale = prevScale * factor;
@@ -13048,6 +13089,7 @@ export default function App() {
         phaseFlags = latestNativeWheelPhaseRef.current.phaseFlags;
         latestNativeWheelPhaseRef.current.phaseFlags = 0;
       }
+      if (dx === 0 && dy === 0 && phaseFlags === 0) return;
       void remoteApi.sendRemoteWheel(activeHost.host_id, lineUnits, dx, dy, phaseFlags);
     },
     [activeHost, activeIsDesktop]
@@ -13284,7 +13326,8 @@ export default function App() {
   const handleToggleRotateScreen = useCallback(() => {
     if (!isMobileClient()) {
       const curDeg = cssRotated90Ref.current;
-      const nextDeg: CssStageRotationDeg = curDeg === 0 ? 90 : curDeg === 90 ? -90 : 0;
+      const nextDeg: StageRotationDeg =
+        curDeg === 0 ? 90 : curDeg === 90 ? 180 : curDeg === 180 ? -90 : 0;
       cssRotated90Ref.current = nextDeg;
       setCssRotated90(nextDeg);
       return;
@@ -15350,7 +15393,7 @@ export default function App() {
           viewportClientWidth: wrapRect.width,
           viewportClientHeight: wrapRect.height,
           metrics,
-          cssRotated90: false,
+          cssRotated90: cssRotated90Ref.current,
         });
         return {
           normX: Math.round(Math.min(1, Math.max(0, nx)) * 65535),
@@ -17333,6 +17376,7 @@ export default function App() {
         shLinkModeInput={shLinkModeInput}
         setShLinkModeInput={setShLinkModeInput}
         onOpenQrScanner={() => setQrScannerOpen(true)}
+        cloudEnabled={cloudEnabled}
         onOpenAuthModal={(mode) => {
           setAuthMode(mode);
           setAccountModalOpen(true);
@@ -18468,6 +18512,8 @@ export default function App() {
               setAuthMode("login");
               setAccountModalOpen(true);
             }
+          } else if (abortedReason === "wrong") {
+            showToast(t("agentShield.mobileAntiFraudQuizWrongToast"));
           } else if (abortedReason === "outside" || abortedReason === "switch") {
             showToast(t("agentShield.mobileAntiFraudAbortedToast"));
           }
@@ -19160,6 +19206,7 @@ export default function App() {
               ? renderTerminalView()
               : undefined
           }
+          cloudEnabled={cloudEnabled}
           account={account}
           privateCloud={privateCloud}
           effectiveSelfHostedRelayId={effectiveSelfHostedRelayId}
@@ -19468,7 +19515,7 @@ export default function App() {
               }
               onClick={() => {
                 triggerHapticSafe("light");
-                if (account?.signed_in || privateCloud?.enabled) {
+                if (!cloudEnabled || account?.signed_in || privateCloud?.enabled) {
                   setAvatarPickerOpen(true);
                 } else {
                   setAuthMode("login");
@@ -19533,6 +19580,7 @@ export default function App() {
           <DeviceDashboard
             t={t}
             isMobile={isMobileUi}
+            cloudEnabled={cloudEnabled}
             account={account}
             privateCloud={privateCloud}
             hosts={hosts}

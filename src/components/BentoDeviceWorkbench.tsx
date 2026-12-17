@@ -1,6 +1,6 @@
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ArrowUpRight, FolderCog, List, Plus, Search } from "lucide-react";
+import { ArrowUpRight, Folder, FolderCog, List, Plus, Search } from "lucide-react";
 import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
@@ -16,7 +16,7 @@ import {
 import { DevicePicture } from "./DevicePicture";
 import { DeviceBadge, DeviceGlyph } from "./DeviceGlyph";
 import { PowerWebhookModal } from "./PowerWebhookModal";
-import { markerForDevice, markerCaption, isBrowserMarker, isHandheldMarker } from "../utils/deviceMarker";
+import { markerForDevice, markerCaption, isBrowserMarker, isHandheldMarker, type DeviceMarker } from "../utils/deviceMarker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,7 +26,8 @@ import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem,
+  DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger,
   DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader,
   DialogTitle } from "@/components/ui/dialog";
@@ -35,12 +36,14 @@ import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescript
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   ConnectedHostView,
+  DiscoveredPeer,
   MeshNodeSummary,
   PublicChangelogEntry,
   RemoteAppEntry,
   RemoteNodeKind,
   RemoteSystemTelemetry,
   RemoteTargetSummary,
+  SavedHostBookmark,
   WakeRemoteDeviceResult,
 } from "../types/remote";
 import {
@@ -88,6 +91,7 @@ import {
   sortDevicesByPriority,
   type DeviceSortMeta,
 } from "../utils/deviceGrouping";
+import type { CustomDeviceGroup } from "../utils/deviceGroups";
 
 export type WorkbenchPlatformKind =
   | "windows"
@@ -131,7 +135,42 @@ export type WorkbenchDeviceItem =
       online: boolean;
       hostDisabled: boolean;
       lastSeenMs?: number;
+    }
+  | {
+      key: string;
+      deviceId: string;
+      group: "my";
+      kind: "bookmark";
+      bookmark: SavedHostBookmark;
+      lanPeer?: DiscoveredPeer;
+      addressLabel: string;
+      selfHostedRelay: boolean;
+      overlayMesh: boolean;
+      platformKind: WorkbenchPlatformKind;
+      rawTitle: string;
+      displayTitle: string;
+      remark?: string;
+      favorite: boolean;
+      online: boolean;
+      lastSeenMs?: number;
     };
+
+export type ActiveWorkbenchDeviceItem = Exclude<WorkbenchDeviceItem, { kind: "bookmark" }>;
+
+function markerForWorkbenchItem(item: WorkbenchDeviceItem): DeviceMarker {
+  if (item.kind === "bookmark") {
+    return item.lanPeer
+      ? markerForDevice({ kind: "discovered", peer: item.lanPeer })
+      : markerForDevice({ kind: "bookmark" });
+  }
+  return markerForDevice(item);
+}
+
+function resolveGroupDeviceId(item: WorkbenchDeviceItem): string {
+  if (item.kind === "connected") return item.host.host_id;
+  if (item.kind === "cloud") return item.node.device_id;
+  return item.deviceId;
+}
 
 /**
  * Safely saves a `data:image/png;base64,...` screenshot to local disk without 0-byte WebKit/Firefox
@@ -463,8 +502,8 @@ export interface BentoDeviceHomeViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   language: string;
   displayVersion: string;
-  selectedItem: WorkbenchDeviceItem;
-  allItems: WorkbenchDeviceItem[];
+  selectedItem: ActiveWorkbenchDeviceItem;
+  allItems: ActiveWorkbenchDeviceItem[];
   deviceMetaMap: DeviceUserMetaMap;
   thumbnails: Record<string, string>;
   hostSessionScopes?: HostSessionScopeMap;
@@ -477,19 +516,19 @@ export interface BentoDeviceHomeViewProps {
   onSelectDevice: (itemKey: string) => void;
   onJumpToDeviceManager: () => void;
   onPrimaryEnter: (
-    item: WorkbenchDeviceItem,
+    item: ActiveWorkbenchDeviceItem,
     viewOnly?: boolean,
     preferredTarget?: RemoteTargetSummary
   ) => void;
   onEnterDisplayTarget: (
-    item: WorkbenchDeviceItem,
+    item: ActiveWorkbenchDeviceItem,
     target: RemoteTargetSummary,
     viewOnly?: boolean
   ) => void;
   onToggleWallPin: () => void;
-  onOpenTransfer: (item: WorkbenchDeviceItem) => void;
-  onOpenTerminal: (item: WorkbenchDeviceItem) => void;
-  onRefreshDevice: (item: WorkbenchDeviceItem) => void;
+  onOpenTransfer: (item: ActiveWorkbenchDeviceItem) => void;
+  onOpenTerminal: (item: ActiveWorkbenchDeviceItem) => void;
+  onRefreshDevice: (item: ActiveWorkbenchDeviceItem) => void;
   onDisconnectHost: (hostId: string) => void;
   onControlTarget: (
     hostId: string,
@@ -510,11 +549,11 @@ export interface BentoDeviceHomeViewProps {
   onOpenFaqFeedbackModal: () => void;
   onShowToast: (msg: string) => void;
   onStartControlWithRecording?: (
-    item: WorkbenchDeviceItem,
+    item: ActiveWorkbenchDeviceItem,
     preferredTarget?: RemoteTargetSummary
   ) => void;
-  canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
-  onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
+  canDeleteDevice?: (item: ActiveWorkbenchDeviceItem) => boolean;
+  onRequestDeleteDevice?: (item: ActiveWorkbenchDeviceItem) => void;
   matchedCloudNode?: MeshNodeSummary | null;
   onWakeSuccess?: (deviceId: string) => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
@@ -1634,6 +1673,9 @@ export function WorkbenchDeviceManagerView({
   onWakeDevice,
   wakingDeviceId = null,
   onShowToast,
+  customGroups = [],
+  isDeviceInGroup,
+  onToggleDeviceInGroup,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
@@ -1659,6 +1701,9 @@ export function WorkbenchDeviceManagerView({
   onShowToast?: (msg: string) => void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
+  customGroups?: CustomDeviceGroup[];
+  isDeviceInGroup?: (deviceId: string, groupId: string) => boolean;
+  onToggleDeviceInGroup?: (deviceId: string, groupId: string) => void;
 }) {
   const [filter, setFilter] = useState("all");
   const [, setWebhookTick] = useState(0);
@@ -1671,26 +1716,35 @@ export function WorkbenchDeviceManagerView({
     window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
     return () => window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
   }, []);
+  const effectiveFilter =
+    filter.startsWith("grp_") && !customGroups.some((g) => g.id === filter)
+      ? "all"
+      : filter;
+  const isCustomGroupFilter =
+    effectiveFilter.startsWith("grp_") &&
+    customGroups.some((g) => g.id === effectiveFilter);
   const itemSortMeta = (item: WorkbenchDeviceItem): DeviceSortMeta => ({
     online: item.online,
     hostDisabled: item.kind === "cloud" ? item.hostDisabled : false,
     connected: item.kind === "connected",
     favorite: item.favorite,
-    lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
+    lastSeenMs: item.kind === "connected" ? undefined : item.lastSeenMs,
     title: item.displayTitle,
   });
   const filteredVisible = items.filter((item) =>
-    filter === "online"
+    effectiveFilter === "online"
       ? item.online
-      : filter === "offline"
+      : effectiveFilter === "offline"
         ? !item.online
-        : filter === "fav"
+        : effectiveFilter === "fav"
           ? item.favorite
-          : true
+          : isCustomGroupFilter
+            ? Boolean(isDeviceInGroup?.(resolveGroupDeviceId(item), effectiveFilter))
+            : true
   );
   const visible = sortDevicesByPriority(filteredVisible, itemSortMeta);
   const partitionedVisible =
-    filter === "all" || filter === "fav"
+    effectiveFilter === "all" || effectiveFilter === "fav" || isCustomGroupFilter
       ? partitionOnlineOffline(filteredVisible, itemSortMeta)
       : null;
   const filters = [
@@ -1705,21 +1759,47 @@ export function WorkbenchDeviceManagerView({
   function renderDevice(item: WorkbenchDeviceItem) {
     const ago = !item.online ? formatRelativeOfflineAgo(item.lastSeenMs,nowMs,t):"";
     const paused = item.kind==="cloud" && item.hostDisabled;
-    const marker = markerForDevice(item);
-    const platform = item.kind==="connected" ? item.host.host_platform : item.node.os_platform;
-    const os = markerCaption(marker, platform);
-    const canEnter = (item.online || item.platformKind==="vm") && !paused;
+    const marker = markerForWorkbenchItem(item);
+    const platform =
+      item.kind === "connected"
+        ? item.host.host_platform
+        : item.kind === "cloud"
+          ? item.node.os_platform
+          : item.lanPeer?.beacon.platform ?? "";
+    const os =
+      item.kind === "bookmark"
+        ? item.lanPeer
+          ? markerCaption(marker, item.lanPeer.beacon.platform)
+          : item.addressLabel || t("hosts.bookmarksLabel")
+        : markerCaption(marker, platform);
+    const canEnter = item.kind === "bookmark" ? true : (item.online || item.platformKind==="vm") && !paused;
     const itemCanWake =
       item.kind === "cloud" &&
       canShowWakeButtonForCloudNode(item.node, marker, {
         hasActiveWebhook: hasActiveDevicePowerWebhook(item.deviceId),
       });
     const isItemWaking = wakingDeviceId === item.deviceId;
-    const primary = item.platformKind==="vm" && !item.online ? t("proHome.bootVmBtn") : t("desk.connectNow");
-    const status = paused ? t("desk.hostPaused") : item.kind==="connected" && item.online ?
-      t("bento.deviceConnectedTag") : item.online ? t("proHome.statusOnline") : t("desk.offline");
+    const primary =
+      item.kind !== "bookmark" && item.platformKind==="vm" && !item.online
+        ? t("proHome.bootVmBtn")
+        : t("desk.connectNow");
+    const status = paused
+      ? t("desk.hostPaused")
+      : item.kind==="connected" && item.online
+        ? t("bento.deviceConnectedTag")
+        : item.kind === "bookmark"
+          ? item.lanPeer
+            ? t("proHome.statusOnline")
+            : item.online
+              ? t("desk.deviceReady")
+              : t("desk.offline")
+          : item.online
+            ? t("proHome.statusOnline")
+            : t("desk.offline");
     const help = paused ? t("desk.pausedHint") : !item.online ? t("desk.offlineHint") :
       item.kind==="connected" ? resolveHostTransportSummary(t,item.host,{compact:true,includeRtt:true}).label : undefined;
+    const groupDevId = resolveGroupDeviceId(item);
+    const assignedGroups = customGroups.filter((g) => isDeviceInGroup?.(groupDevId, g.id));
     const favorite = (
       <Button variant="ghost" size="icon-sm" aria-pressed={item.favorite}
         aria-label={(item.favorite?t("desk.unstar"):t("bento.setFavoriteBtn"))+" · "+item.displayTitle}
@@ -1729,7 +1809,7 @@ export function WorkbenchDeviceManagerView({
     );
     const name = (
       <Button variant="ghost" className="h-auto min-w-0 shrink justify-start gap-2.5 px-1.5 py-0.5"
-        title={item.displayTitle} onClick={()=>onSelectAndGoHome(item.key)}>
+        title={item.displayTitle} onClick={()=>item.kind === "bookmark" ? onPrimaryEnter(item) : onSelectAndGoHome(item.key)}>
         <DeviceBadge marker={marker} size={32}/>
         <span className="truncate">{item.displayTitle}</span>
       </Button>
@@ -1740,7 +1820,27 @@ export function WorkbenchDeviceManagerView({
       item.node.lan_addrs.length > 0 &&
       item.node.lan_addrs.every((a) => isOverlayMeshAddr(a))
         ? t("hosts.badgeOverlayShort")
+        : item.kind === "bookmark" && item.overlayMesh
+          ? t("hosts.badgeOverlayShort")
+          : null;
+    const selfRelayTag =
+      item.kind === "bookmark" && !item.lanPeer && item.selfHostedRelay
+        ? t("hosts.badgeSelfRelayShort")
         : null;
+    const groupChips = assignedGroups.length > 0 && (
+      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+        {assignedGroups.slice(0, 2).map((g) => (
+          <Badge key={g.id} variant="outline" className="px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
+            {g.name}
+          </Badge>
+        ))}
+        {assignedGroups.length > 2 && (
+          <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
+            +{assignedGroups.length - 2}
+          </Badge>
+        )}
+      </div>
+    );
     const state = (
       <div className="flex min-w-0 flex-col gap-0.5" title={help}>
         <span className="ku-status">
@@ -1748,7 +1848,20 @@ export function WorkbenchDeviceManagerView({
         </span>
         {ago && <span className="pl-3.5 text-xs text-muted-foreground">{ago}</span>}
         {item.kind === "connected" && help && <span className="truncate pl-3.5 text-xs text-muted-foreground">{help}</span>}
-        {overlayTag && <span className="truncate pl-3.5 text-xs text-muted-foreground">{overlayTag}</span>}
+        {(selfRelayTag || overlayTag) && (
+          <div className="flex flex-wrap items-center gap-1 pl-3.5">
+            {selfRelayTag && (
+              <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">
+                {selfRelayTag}
+              </Badge>
+            )}
+            {overlayTag && (
+              <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">
+                {overlayTag}
+              </Badge>
+            )}
+          </div>
+        )}
       </div>
     );
     const action = (
@@ -1773,7 +1886,9 @@ export function WorkbenchDeviceManagerView({
           <Button size="icon-sm" variant="ghost" aria-label={t("desk.hiddenMenu",{device:item.displayTitle})}><Ellipsis /></Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
-          <DropdownMenuItem onSelect={()=>onSelectAndGoHome(item.key)}><Monitor />{t("desk.deviceHelp")}</DropdownMenuItem>
+          {item.kind !== "bookmark" && (
+            <DropdownMenuItem onSelect={()=>onSelectAndGoHome(item.key)}><Monitor />{t("desk.deviceHelp")}</DropdownMenuItem>
+          )}
           {itemCanWake && onWakeDevice && (
             <DropdownMenuItem disabled={isItemWaking} onSelect={() => onWakeDevice(item)}>
               <Power />{t("bento.wolWakeBtn")}
@@ -1799,7 +1914,36 @@ export function WorkbenchDeviceManagerView({
           )}
           <DropdownMenuItem onSelect={()=>onSetRemark(item.deviceId,item.remark??"",item.rawTitle)}>
             <Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
-          <DropdownMenuItem disabled={!item.online} onSelect={()=>onOpenTransfer(item)}>
+          {customGroups.length > 0 && onToggleDeviceInGroup ? (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <FolderCog />{t("mobile.groupAssignLabel")}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="w-48">
+                {customGroups.map((grp) => (
+                  <DropdownMenuCheckboxItem
+                    key={grp.id}
+                    checked={Boolean(isDeviceInGroup?.(groupDevId, grp.id))}
+                    onSelect={(e) => {
+                      e.preventDefault();
+                      onToggleDeviceInGroup(groupDevId, grp.id);
+                    }}
+                  >
+                    <span className="truncate">{grp.name}</span>
+                  </DropdownMenuCheckboxItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={onOpenGroupModal}>
+                  <FolderCog />{t("desk.groups")}
+                </DropdownMenuItem>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          ) : (
+            <DropdownMenuItem onSelect={onOpenGroupModal}>
+              <FolderCog />{t("desk.groups")}
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem disabled={!item.online || item.kind === "bookmark"} onSelect={()=>onOpenTransfer(item)}>
             <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
           {onOpenPortMapping && Boolean(item.deviceId) && (
             <DropdownMenuItem
@@ -1828,7 +1972,10 @@ export function WorkbenchDeviceManagerView({
     if (layout === "cards") return (
       <Card key={item.key} size="sm" className="ku-manager-card min-w-0 gap-4 p-4" role="listitem">
         <div className="-mx-1.5 flex min-w-0 items-center justify-between gap-1">{name}{favorite}</div>
-        <div className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground" title={os}>{os || "—"}</div>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="truncate text-[13px] text-muted-foreground" title={os}>{os || "—"}</div>
+          {groupChips}
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
           {state}
           <div className="-mr-1 flex items-center gap-1">{action}{menu}</div>
@@ -1838,7 +1985,12 @@ export function WorkbenchDeviceManagerView({
     return (
       <TableRow key={item.key}>
         <TableCell><div className="flex min-w-0 items-center gap-1">{favorite}{name}</div></TableCell>
-        <TableCell><span className="block truncate text-muted-foreground" title={os}>{os || "—"}</span></TableCell>
+        <TableCell>
+          <div className="min-w-0">
+            <span className="block truncate text-muted-foreground" title={os}>{os || "—"}</span>
+            {groupChips}
+          </div>
+        </TableCell>
         <TableCell>{state}</TableCell>
         <TableCell><div className="flex items-center justify-end gap-2">{action}{menu}</div></TableCell>
       </TableRow>
@@ -1863,23 +2015,35 @@ export function WorkbenchDeviceManagerView({
           <ToggleGroupItem value="cards" aria-label={t("desk.cardsMode")} title={t("desk.cardsMode")}><LayoutGrid /></ToggleGroupItem>
         </ToggleGroup>
       </div>
-      <Tabs value={filter} onValueChange={setFilter}>
+      <Tabs value={effectiveFilter} onValueChange={setFilter}>
         <TabsList className="ku-tabbar" variant="line" aria-label={t("bento.navDeviceMgr")}>
           {filters.map(([key,label,n]) => <TabsTrigger key={key} value={key}>{label}
             <span className="ml-0.5 text-xs font-normal tabular-nums text-muted-foreground">{n}</span>
           </TabsTrigger>)}
+          {customGroups.map((grp) => {
+            const count = items.filter((i) =>
+              Boolean(isDeviceInGroup?.(resolveGroupDeviceId(i), grp.id))
+            ).length;
+            return (
+              <TabsTrigger key={grp.id} value={grp.id}>
+                <Folder className="size-3.5 text-muted-foreground" />
+                {grp.name}
+                <span className="ml-0.5 text-xs font-normal tabular-nums text-muted-foreground">{count}</span>
+              </TabsTrigger>
+            );
+          })}
         </TabsList>
-        <TabsContent value={filter} key={filter} className="pt-3">
+        <TabsContent value={effectiveFilter} key={effectiveFilter} className="pt-3">
           {loading && !items.length ? <div role="status">
             <span className="sr-only">{t("desk.loading")}</span>
             {[0,1,2].map(i=><Skeleton key={i} className="my-3 h-12" />)}
           </div> : !visible.length ?
             <Empty className="my-8 min-h-60">
               <EmptyHeader>
-                <EmptyMedia variant="icon">{filter==="fav" ? <Star/> : <Monitor/>}</EmptyMedia>
+                <EmptyMedia variant="icon">{effectiveFilter==="fav" ? <Star/> : isCustomGroupFilter ? <Folder/> : <Monitor/>}</EmptyMedia>
                 <EmptyTitle>{noDevices ? t("desk.empty") : t("desk.noFilter")}</EmptyTitle>
                 {noDevices ? <EmptyDescription>{t("desk.emptyHint")}</EmptyDescription>
-                  : filter==="fav" && !searchQuery.trim() && <EmptyDescription>{t("desk.noFav")}</EmptyDescription>}
+                  : effectiveFilter==="fav" && !searchQuery.trim() && <EmptyDescription>{t("desk.noFav")}</EmptyDescription>}
               </EmptyHeader>
               {!noDevices && <Button variant="outline" onClick={()=>{setSearchQuery("");setFilter("all")}}>
                 {t("desk.clearFilter")}
@@ -1989,7 +2153,7 @@ export function WorkbenchToolboxView({
   portMappingTotalActiveCount = 0,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
-  selectedItem: WorkbenchDeviceItem | null;
+  selectedItem: ActiveWorkbenchDeviceItem | null;
   hasSecondDisplay: boolean;
   onOpenTerminal: () => void;
   onOpenTransfer: () => void;

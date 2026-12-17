@@ -325,7 +325,7 @@ export function panViewportByPixels(
   boxHeight: number,
   wrapWidth = 0,
   wrapHeight = 0,
-  rotated90: boolean | 0 | 90 | -90 = false,
+  rotated90: boolean | 0 | 90 | 180 | -90 = false,
   bottomObstaclePx = 0,
   rightObstaclePx = 0
 ): ViewportTransform {
@@ -341,9 +341,12 @@ export function panViewportByPixels(
   const zoom = bounds.normZoom;
   const safeDx = Number.isFinite(dxPx) ? dxPx : 0;
   const safeDy = Number.isFinite(dyPx) ? dyPx : 0;
-  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
-  const localDx = rotDeg === 90 ? safeDy : rotDeg === -90 ? -safeDy : safeDx;
-  const localDy = rotDeg === 90 ? -safeDx : rotDeg === -90 ? safeDx : safeDy;
+  const rotDeg =
+    rotated90 === -90 ? -90 : rotated90 === 180 ? 180 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const localDx =
+    rotDeg === 90 ? safeDy : rotDeg === -90 ? -safeDy : rotDeg === 180 ? -safeDx : safeDx;
+  const localDy =
+    rotDeg === 90 ? -safeDx : rotDeg === -90 ? safeDx : rotDeg === 180 ? -safeDy : safeDy;
 
   const prevPanX = Number.isFinite(prev.panX) ? prev.panX : 0;
   const prevPanY = Number.isFinite(prev.panY) ? prev.panY : 0;
@@ -508,9 +511,10 @@ export function clientToRemoteNorm(
   clientY: number,
   stageRect: DOMRect,
   vp: ViewportTransform,
-  rotated90: boolean | 0 | 90 | -90 = false
+  rotated90: boolean | 0 | 90 | 180 | -90 = false
 ): { nx: number; ny: number } {
-  const rotDeg = rotated90 === -90 ? -90 : rotated90 === 90 || rotated90 === true ? 90 : 0;
+  const rotDeg =
+    rotated90 === -90 ? -90 : rotated90 === 180 ? 180 : rotated90 === 90 || rotated90 === true ? 90 : 0;
   let sx: number;
   let sy: number;
   if (rotDeg === 90) {
@@ -521,6 +525,10 @@ export function clientToRemoteNorm(
     // Under CSS `rotate(-90deg)`, visual +X maps along screen -Y (bottom-to-top) and visual +Y maps along screen +X
     sx = (stageRect.bottom - clientY) / Math.max(1, stageRect.height);
     sy = (clientX - stageRect.left) / Math.max(1, stageRect.width);
+  } else if (rotDeg === 180) {
+    // Under CSS `rotate(180deg)`, visual +X maps along screen -X and visual +Y maps along screen -Y
+    sx = (stageRect.right - clientX) / Math.max(1, stageRect.width);
+    sy = (stageRect.bottom - clientY) / Math.max(1, stageRect.height);
   } else {
     sx = (clientX - stageRect.left) / Math.max(1, stageRect.width);
     sy = (clientY - stageRect.top) / Math.max(1, stageRect.height);
@@ -612,24 +620,27 @@ export function normalizeDesktopWheel(e: {
   deltaX: number;
   deltaY: number;
 }): { lineUnits: boolean; dx: number; dy: number } {
+  const rawDx = Number.isFinite(e.deltaX) ? e.deltaX : 0;
+  const rawDy = Number.isFinite(e.deltaY) ? e.deltaY : 0;
   if (e.deltaMode === 1) {
     return {
       lineUnits: true,
-      dx: -e.deltaX * 2.5,
-      dy: -e.deltaY * 2.5,
+      dx: normalizeZero(-rawDx * 2.5),
+      dy: normalizeZero(-rawDy * 2.5),
     };
   }
   if (e.deltaMode === 2) {
     return {
       lineUnits: true,
-      dx: -e.deltaX * 10,
-      dy: -e.deltaY * 10,
+      dx: normalizeZero(-rawDx * 10),
+      dy: normalizeZero(-rawDy * 10),
     };
   }
   const scale = 1.15;
+  const roundAxis = (v: number) => normalizeZero(Math.round(Math.max(-420, Math.min(420, v)) * 1000) / 1000);
   return {
     lineUnits: false,
-    dx: Math.max(-420, Math.min(420, -e.deltaX * scale)),
-    dy: Math.max(-420, Math.min(420, -e.deltaY * scale)),
+    dx: roundAxis(-rawDx * scale),
+    dy: roundAxis(-rawDy * scale),
   };
 }

@@ -2740,6 +2740,34 @@ export const remoteApi = {
     );
   },
 
+  advanceMobileHostAntiFraudStep(
+    challengeId: string,
+    step: number
+  ): Promise<import("../types/remote").MobileAntiFraudStepAdvanceView> {
+    return invoke<import("../types/remote").MobileAntiFraudStepAdvanceView>(
+      "advance_mobile_host_antifraud_step",
+      {
+        challengeId,
+        step,
+      }
+    );
+  },
+
+  submitMobileHostAntiFraudQuiz(
+    challengeId: string,
+    step: number,
+    optionId: string
+  ): Promise<import("../types/remote").MobileAntiFraudQuizSubmitView> {
+    return invoke<import("../types/remote").MobileAntiFraudQuizSubmitView>(
+      "submit_mobile_host_antifraud_quiz",
+      {
+        challengeId,
+        step,
+        optionId,
+      }
+    );
+  },
+
   cancelMobileHostAntiFraudChallenge(): Promise<void> {
     return invoke("cancel_mobile_host_antifraud_challenge");
   },

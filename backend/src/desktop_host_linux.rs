@@ -589,7 +589,28 @@ pub fn swizzle_bgra_to_rgba_into(
 /// redundant downstream compression while even a 1-pixel terminal cursor blink is detected.
 #[cfg(any(target_os = "linux", test))]
 pub fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
-    let base = super::fast_hash_frame_u64(rgba);
+    // Fast sampled grid hash for large (>2 MiB, e.g. 1080p/4K) polled frames (X11 / DRM):
+    // scans every 4th row plus the bottom row to cut full-frame hash CPU by ~4x while still
+    // catching edge/taskbar/cursor updates; smaller frames hash 100% of bytes.
+    let row_bytes = (width as usize).saturating_mul(4);
+    let base = if rgba.len() > 2 * 1024 * 1024
+        && height >= 16
+        && row_bytes > 0
+        && rgba.len() == row_bytes.saturating_mul(height as usize)
+    {
+        let h_usize = height as usize;
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ (rgba.len() as u64);
+        for y in (0..h_usize).step_by(4) {
+            let start = y * row_bytes;
+            let row_h = super::fast_hash_frame_u64(&rgba[start..start + row_bytes]);
+            h = h.rotate_left(13) ^ row_h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        let last_start = (h_usize - 1) * row_bytes;
+        h.rotate_left(7)
+            ^ super::fast_hash_frame_u64(&rgba[last_start..last_start + row_bytes])
+    } else {
+        super::fast_hash_frame_u64(rgba)
+    };
     base ^ ((u64::from(width) << 32) | u64::from(height))
 }
 
@@ -2616,7 +2637,104 @@ struct CapturedRgbaSlot {
     width: u32,
     height: u32,
     seq: u32,
-    rgba: Vec<u8>,
+    rgba: std::sync::Arc<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_FRAME_NOTIFY: OnceLock<std::sync::RwLock<Option<std::sync::Weak<tokio::sync::Notify>>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn register_frame_notify(notify: &std::sync::Arc<tokio::sync::Notify>) {
+    let cell = LINUX_FRAME_NOTIFY.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(guard) = cell.read()
+        && guard
+            .as_ref()
+            .is_some_and(|w| w.ptr_eq(&std::sync::Arc::downgrade(notify)))
+    {
+        return;
+    }
+    if let Ok(mut guard) = cell.write() {
+        *guard = Some(std::sync::Arc::downgrade(notify));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_frame_waiters() {
+    if let Some(cell) = LINUX_FRAME_NOTIFY.get()
+        && let Ok(guard) = cell.read()
+        && let Some(weak) = guard.as_ref()
+        && let Some(notify) = weak.upgrade()
+    {
+        notify.notify_waiters();
+    }
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_RGBA_POOL_CAP: usize = 4;
+
+#[cfg(target_os = "linux")]
+static LINUX_RGBA_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+/// Pops a pre-allocated resident RGBA scratch buffer from the Linux capture pool, avoiding
+/// per-frame `mmap` / soft page-fault churn on 4K desktop capture.
+#[cfg(target_os = "linux")]
+pub(crate) fn take_pooled_rgba_vec(required_len: usize) -> Vec<u8> {
+    let pool =
+        LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
+    let mut picked: Option<Vec<u8>> = None;
+    if let Ok(mut guard) = pool.lock() {
+        if required_len == 0 {
+            if let Some(idx) = guard
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, b)| b.capacity())
+                .map(|(i, _)| i)
+            {
+                picked = Some(guard.swap_remove(idx));
+            }
+        } else if let Some(idx) = guard.iter().position(|b| b.capacity() >= required_len) {
+            picked = Some(guard.swap_remove(idx));
+        } else if let Some(idx) = guard
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+        {
+            picked = Some(guard.swap_remove(idx));
+        }
+    }
+    let mut buf = picked.unwrap_or_default();
+    if required_len == 0 {
+        buf.clear();
+    } else {
+        buf.resize(required_len, 0);
+    }
+    buf
+}
+
+#[cfg(target_os = "linux")]
+pub fn recycle_rgba_arc(arc: std::sync::Arc<Vec<u8>>) {
+    if let Ok(mut buf) = std::sync::Arc::try_unwrap(arc)
+        && buf.capacity() >= 640 * 360 * 4
+        && buf.capacity() <= 7680 * 4320 * 4
+    {
+        buf.clear();
+        let pool =
+            LINUX_RGBA_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(LINUX_RGBA_POOL_CAP)));
+        if let Ok(mut guard) = pool.lock()
+            && guard.len() < LINUX_RGBA_POOL_CAP
+        {
+            guard.push(buf);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn notify_capture_worker() {
+    if let Some((_, cvar)) = LINUX_CAPTURE_CTRL.get() {
+        cvar.notify_all();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3218,6 +3336,8 @@ fn linux_capture_worker_loop() {
 
         let tick_start = Instant::now();
         let mut captured_dims: Option<(u32, u32)> = None;
+        let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
+        let mut portal_unchanged = false;
         let mut already_scaled = false;
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
@@ -3276,29 +3396,43 @@ fn linux_capture_worker_loop() {
         } else if wayland_sess {
             x11_sess = None;
             x11_multi_sessions.clear();
-            if let Some(d) = crate::linux::pipewire_capture::capture_portal_monitor_into(
+            match crate::linux::pipewire_capture::capture_portal_monitor_arc(
                 &mon,
                 max_short,
                 include_cursor,
-                &mut scratch_rgba,
+                force_seed || !has_emitted_seed,
             ) {
-                captured_dims = Some(d);
-                already_scaled = true;
-                if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
-                    invalidate_monitor_cache();
+                Some(crate::linux::pipewire_capture::PortalCaptureOutcome::NewFrame {
+                    width,
+                    height,
+                    rgba,
+                }) => {
+                    portal_arc_frame = Some((width, height, rgba));
+                    if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
+                        invalidate_monitor_cache();
+                    }
                 }
-            } else if crate::linux::helper_ipc::is_helper_connected_or_available()
-                && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
-                    &mon,
-                    max_short,
-                    include_cursor,
-                    &mut scratch_rgba,
-                )
-            {
-                captured_dims = Some(d);
-                already_scaled = true;
-                if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
-                    invalidate_monitor_cache();
+                Some(crate::linux::pipewire_capture::PortalCaptureOutcome::Unchanged) => {
+                    portal_unchanged = true;
+                    if ACTIVE_CAPTURE_USING_DRM.swap(false, Ordering::AcqRel) {
+                        invalidate_monitor_cache();
+                    }
+                }
+                None => {
+                    if crate::linux::helper_ipc::is_helper_connected_or_available()
+                        && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
+                            &mon,
+                            max_short,
+                            include_cursor,
+                            &mut scratch_rgba,
+                        )
+                    {
+                        captured_dims = Some(d);
+                        already_scaled = true;
+                        if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
+                            invalidate_monitor_cache();
+                        }
+                    }
                 }
             }
         }
@@ -3461,7 +3595,12 @@ fn linux_capture_worker_loop() {
         // succeeds with zero X11 errors — returning a 100% solid black framebuffer (`RGB = 0,0,0`)!
         // Therefore, Wayland sessions MUST capture via native Wayland (`Portal+PipeWire` / `DRM` / `grim`)
         // and never touch `X11CaptureSession`.
-        } else if captured_dims.is_none() && !prelogin_mode && wayland_sess {
+        } else if captured_dims.is_none()
+            && !portal_unchanged
+            && portal_arc_frame.is_none()
+            && !prelogin_mode
+            && wayland_sess
+        {
             x11_sess = None;
             if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon) {
                 scratch_rgba = grgba;
@@ -3469,7 +3608,11 @@ fn linux_capture_worker_loop() {
                 using_wayland_grim = true;
                 ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
             }
-        } else if captured_dims.is_none() && !prelogin_mode {
+        } else if captured_dims.is_none()
+            && !portal_unchanged
+            && portal_arc_frame.is_none()
+            && !prelogin_mode
+        {
             if has_x11_env() {
                 if x11_sess.is_none() {
                     x11_sess = X11CaptureSession::open();
@@ -3509,34 +3652,70 @@ fn linux_capture_worker_loop() {
             }
         }
 
-        if let Some((raw_w, raw_h)) = captured_dims {
-            let (out_w, out_h, candidate_rgba) = if !already_scaled
-                && let Some(scaled) =
-                    super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
-            {
-                scaled
+        if let Some((out_w, out_h, candidate_arc)) = portal_arc_frame {
+            // Event-driven PipeWire frames are already dirty-gated by the compositor and delivered
+            // zero-copy via `Arc<Vec<u8>>`; skip full-frame memcpy and dirty grid hashing.
+            has_emitted_seed = true;
+            let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
+            if next_seq == 0 {
+                next_seq = 1;
+            }
+            let evicted = if let Ok(mut g) = lock.lock() {
+                g.latest_slot.replace(CapturedRgbaSlot {
+                    width: out_w,
+                    height: out_h,
+                    seq: next_seq,
+                    rgba: candidate_arc,
+                })
             } else {
-                (raw_w, raw_h, scratch_rgba.clone())
+                None
+            };
+            if let Some(old) = evicted {
+                recycle_rgba_arc(old.rgba);
+            }
+            LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+            notify_frame_waiters();
+        } else if let Some((raw_w, raw_h)) = captured_dims {
+            let scaled_opt = if !already_scaled {
+                super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
+            } else {
+                None
+            };
+            let (out_w, out_h, cur_hash) = if let Some((sw, sh, ref scaled)) = scaled_opt {
+                (sw, sh, hash_rgba_dirty_grid(scaled, sw, sh))
+            } else {
+                (raw_w, raw_h, hash_rgba_dirty_grid(&scratch_rgba, raw_w, raw_h))
             };
 
-            let cur_hash = hash_rgba_dirty_grid(&candidate_rgba, out_w, out_h);
             let must_emit = !has_emitted_seed || force_seed || cur_hash != last_dirty_hash;
             if must_emit {
                 last_dirty_hash = cur_hash;
                 has_emitted_seed = true;
+                let candidate_arc = if let Some((_, _, scaled)) = scaled_opt {
+                    std::sync::Arc::new(scaled)
+                } else {
+                    let next_scratch = take_pooled_rgba_vec(0);
+                    std::sync::Arc::new(std::mem::replace(&mut scratch_rgba, next_scratch))
+                };
                 let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
                 if next_seq == 0 {
                     next_seq = 1;
                 }
-                if let Ok(mut g) = lock.lock() {
-                    g.latest_slot = Some(CapturedRgbaSlot {
+                let evicted = if let Ok(mut g) = lock.lock() {
+                    g.latest_slot.replace(CapturedRgbaSlot {
                         width: out_w,
                         height: out_h,
                         seq: next_seq,
-                        rgba: candidate_rgba,
-                    });
+                        rgba: candidate_arc,
+                    })
+                } else {
+                    None
+                };
+                if let Some(old) = evicted {
+                    recycle_rgba_arc(old.rgba);
                 }
                 LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+                notify_frame_waiters();
             }
         }
 
@@ -3607,9 +3786,19 @@ pub fn stop_capture() {
     {
         crate::linux::pipewire_capture::pause_portal_streams_idle();
         let (lock, cvar) = capture_ctrl();
-        if let Ok(mut g) = lock.lock() {
+        let evicted = if let Ok(mut g) = lock.lock() {
             g.active = false;
-            g.latest_slot = None;
+            g.latest_slot.take()
+        } else {
+            None
+        };
+        if let Some(old) = evicted {
+            recycle_rgba_arc(old.rgba);
+        }
+        if let Some(pool) = LINUX_RGBA_POOL.get()
+            && let Ok(mut p) = pool.lock()
+        {
+            p.clear();
         }
         LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
         cvar.notify_all();
@@ -3726,6 +3915,20 @@ pub fn latest_h264_seq() -> u32 {
     0
 }
 
+#[cfg(target_os = "linux")]
+pub fn latest_captured_rgba_arc() -> Option<(u32, u32, u32, std::sync::Arc<Vec<u8>>)> {
+    LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+    let (lock, _) = capture_ctrl();
+    let g = lock.lock().ok()?;
+    let slot = g.latest_slot.as_ref()?;
+    Some((
+        slot.width,
+        slot.height,
+        slot.seq,
+        std::sync::Arc::clone(&slot.rgba),
+    ))
+}
+
 pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     #[cfg(target_os = "linux")]
     {
@@ -3736,7 +3939,7 @@ pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
         let is_newer =
             since_seq == 0 || (slot.seq != since_seq && slot.seq.wrapping_sub(since_seq) < 0x8000_0000);
         if is_newer {
-            Some((slot.width, slot.height, slot.seq, slot.rgba.clone()))
+            Some((slot.width, slot.height, slot.seq, (*slot.rgba).clone()))
         } else {
             None
         }

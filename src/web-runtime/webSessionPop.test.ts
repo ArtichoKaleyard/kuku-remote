@@ -52,11 +52,15 @@ test("WebCrypto non-extractable ES256 DPoP builds wire-compatible token & bind e
     jkt: string;
     os: string;
     arch: string;
+    hw_fp?: string;
+    hw_summary?: string;
   };
   assert.equal(bindObj.alg, "ES256");
   assert.equal(bindObj.jkt, hdrs1.jkt);
   assert.equal(bindObj.os, "web");
   assert.equal(bindObj.arch, "wasm32");
+  assert.ok(hdrs1.hwFp.startsWith("hfp1w_") && hdrs1.hwFp.length === 54);
+  assert.equal(bindObj.hw_fp, hdrs1.hwFp);
 
   // Reuses same cached non-extractable keypair across requests while rotating jti
   const hdrs2 = await buildWebSessionPopHeaders("GET", "/v1/mesh/relay/nodes", "tok-123", false);

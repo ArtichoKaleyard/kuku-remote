@@ -57,7 +57,9 @@ const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 const K_CG_MOUSE_BUTTON_X1: u32 = 3;
 const K_CG_MOUSE_BUTTON_X2: u32 = 4;
 
+const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
@@ -65,6 +67,8 @@ const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_SCROLL_UNIT_LINE: u32 = 1;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1: u32 = 93;
+const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2: u32 = 94;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
@@ -129,6 +133,8 @@ struct MacAudioDiagSnapshot {
     route_rebinds: u32,
     stall_rebinds: u32,
     bound_display_id: u32,
+    last_drop_status: i32,
+    last_drop_reason: u32,
     domain: [u8; 64],
 }
 
@@ -147,6 +153,8 @@ impl Default for MacAudioDiagSnapshot {
             route_rebinds: 0,
             stall_rebinds: 0,
             bound_display_id: 0,
+            last_drop_status: 0,
+            last_drop_reason: 0,
             domain: [0; 64],
         }
     }
@@ -296,6 +304,12 @@ unsafe extern "C" {
     fn kuku_macos_clear_local_event_suppression();
     fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64)) -> i32;
     fn kuku_macos_stop_relative_mouse_monitor();
+    #[cfg(test)]
+    fn kuku_macos_selftest_audio_planar_f32_decode(
+        out_frames_pushed: *mut u32,
+        out_early_drops: *mut u32,
+        out_last_status: *mut i32,
+    ) -> i32;
 
     // From CoreGraphics & CoreFoundation
     fn CGGetActiveDisplayList(
@@ -348,8 +362,10 @@ unsafe extern "C" {
         wheel3: i32,
     ) -> *mut c_void;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    fn CGEventSetLocation(event: *mut c_void, location: CGPoint);
     fn CGEventSetType(event: *mut c_void, event_type: u32);
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -3033,6 +3049,24 @@ fn mac_audio_stage_label(stage: u32) -> &'static str {
     }
 }
 
+fn mac_audio_drop_reason_label(reason: u32) -> &'static str {
+    match reason {
+        0 => "none",
+        1 => "no_format",
+        2 => "bad_asbd",
+        3 => "zero_frames",
+        4 => "bad_bits",
+        5 => "size_query",
+        6 => "alloc",
+        7 => "get_abl",
+        8 => "zero_stride",
+        9 => "zero_total_frames",
+        10 => "invalid_sample_buffer",
+        11 => "inactive_stream",
+        _ => "unknown",
+    }
+}
+
 fn mac_audio_diag_domain_str(domain: &[u8; 64]) -> String {
     let len = domain.iter().position(|&b| b == 0).unwrap_or(domain.len());
     String::from_utf8_lossy(&domain[..len]).into_owned()
@@ -3142,18 +3176,20 @@ fn poll_and_record_mac_audio_diag(tracker: &mut MacAudioDiagTracker, now_ms: u64
         let delta = diag.early_drops.saturating_sub(tracker.last_early_drops);
         tracker.last_early_drops = diag.early_drops;
         tracker.last_drop_log_ms = now_ms;
+        let drop_reason = mac_audio_drop_reason_label(diag.last_drop_reason);
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "audio.macos",
             &format!(
-                "early audio drops detected (+{delta}, total={}, callbacks_rx={}, frames_pushed={}, rate={}Hz, ch={}, bits={}, flags=0x{:x})",
+                "early audio drops detected (+{delta}, total={}, callbacks_rx={}, frames_pushed={}, rate={}Hz, ch={}, bits={}, flags=0x{:x}, last_drop_reason={drop_reason}, last_drop_status={})",
                 diag.early_drops,
                 diag.callbacks_rx,
                 diag.frames_pushed,
                 diag.sample_rate,
                 diag.channels,
                 diag.bits,
-                diag.flags
+                diag.flags,
+                diag.last_drop_status
             ),
         );
     }
@@ -3316,13 +3352,29 @@ fn decode_macos_cg_wheel_phases(phase_flags: u8) -> (i64, i64) {
     (cg_scroll_phase, cg_momentum_phase)
 }
 
-/// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters
-/// `(units, wheel1_y, wheel2_x, is_continuous, precise_dy, precise_dx)`:
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacosWheelParams {
+    unit: u32,
+    wy: i32,
+    wx: i32,
+    is_continuous: bool,
+    point_dy: i32,
+    point_dx: i32,
+    fixed_dy: f64,
+    fixed_dx: f64,
+}
+
+/// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters:
 /// - `line_units = true`: discrete notched mouse wheel (`kCGScrollEventUnitLine`, `is_continuous = false`),
 ///   preserving small fractional notches (`|d| >= 0.05` -> `±1` line) without rounding to `0`.
-/// - `line_units = false`: smooth pixel-accurate trackpad / 2-finger gesture (`kCGScrollEventUnitPixel`,
-///   `is_continuous = true`), preserving exact sub-pixel `f64` `PointDeltaAxis1/2` values so gentle
-///   `< 0.5px` trackpad glides never stall in a rounding deadzone and never invert direction.
+/// - `line_units = false && has_phase = true`: phased macOS trackpad / 2-finger gesture
+///   (`kCGScrollEventUnitPixel`, `is_continuous = true`), preserving integer `PointDeltaAxis1/2`
+///   (`>= ±1` when `|d| >= 0.05`) and fractional `FixedPtDeltaAxis1/2 = d / 10.0` so gentle `< 0.5px`
+///   trackpad glides never stall at `0` (CoreGraphics `PointDeltaAxis1/2` are integer fields).
+/// - `line_units = false && has_phase = false`: unphased PC/WebView2 mouse wheel or Windows Precision
+///   Touchpad (`phase_flags == 0`), mapped onto discrete `kCGScrollEventUnitPixel` with
+///   `is_continuous = false` (`hasPreciseScrollingDeltas = NO`) and scaled (`0.32x` tenth-lines) so
+///   AppKit/WebKit/Chromium/games never drop continuous events that lack `Began`/`Ended` phases.
 /// - When `has_phase_boundary` is `true` (`Began` / `Ended` / `Cancelled` / `MayBegin` / `MomentumEnd`),
 ///   zero-delta `(0.0, 0.0)` phase packets are preserved so Safari/Finder/NSScrollView finish swipe-back,
 ///   rubber-band, and page-snap animations cleanly.
@@ -3330,78 +3382,142 @@ fn quantize_macos_scroll_wheel_with_phase(
     line_units: bool,
     dx: f32,
     dy: f32,
-    has_phase_boundary: bool,
-) -> Option<(u32, i32, i32, bool, f64, f64)> {
+    has_phase: bool,
+) -> Option<MacosWheelParams> {
     if !dx.is_finite() || !dy.is_finite() {
         return None;
     }
     if dx.abs() < 0.005 && dy.abs() < 0.005 {
-        if has_phase_boundary && !line_units {
-            return Some((K_CG_SCROLL_UNIT_PIXEL, 0, 0, true, 0.0, 0.0));
+        if has_phase && !line_units {
+            return Some(MacosWheelParams {
+                unit: K_CG_SCROLL_UNIT_PIXEL,
+                wy: 0,
+                wx: 0,
+                is_continuous: true,
+                point_dy: 0,
+                point_dx: 0,
+                fixed_dy: 0.0,
+                fixed_dx: 0.0,
+            });
         }
         return None;
     }
-    if line_units {
-        let quantize_line = |v: f32| -> i32 {
-            if v.abs() < 0.05 {
-                0
+    let quantize_nonzero = |v: f64, min_abs: f64, clamp_abs: f64| -> i32 {
+        if v.abs() < min_abs {
+            0
+        } else {
+            let r = v.round().clamp(-clamp_abs, clamp_abs) as i32;
+            if r != 0 {
+                r
+            } else if v > 0.0 {
+                1
             } else {
-                let r = v.round().clamp(-120.0, 120.0) as i32;
-                if r != 0 {
-                    r
-                } else if v > 0.0 {
-                    1
-                } else {
-                    -1
-                }
+                -1
             }
-        };
-        let wy = quantize_line(dy);
-        let wx = quantize_line(dx);
+        }
+    };
+    if line_units {
+        let wy = quantize_nonzero(f64::from(dy), 0.05, 120.0);
+        let wx = quantize_nonzero(f64::from(dx), 0.05, 120.0);
         if wy == 0 && wx == 0 {
             return None;
         }
-        Some((
-            K_CG_SCROLL_UNIT_LINE,
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_LINE,
             wy,
             wx,
-            false,
-            f64::from(wy),
-            f64::from(wx),
-        ))
-    } else {
+            is_continuous: false,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: f64::from(wy),
+            fixed_dx: f64::from(wx),
+        })
+    } else if has_phase {
         let py = f64::from(dy).clamp(-2400.0, 2400.0);
         let px = f64::from(dx).clamp(-2400.0, 2400.0);
-        let quantize_px = |v: f64| -> i32 {
-            if v.abs() < 0.05 {
-                0
-            } else {
-                let r = v.round() as i32;
-                if r != 0 {
-                    r
-                } else if v > 0.0 {
-                    1
-                } else {
-                    -1
-                }
-            }
+        let wy = quantize_nonzero(py, 0.05, 2400.0);
+        let wx = quantize_nonzero(px, 0.05, 2400.0);
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_PIXEL,
+            wy,
+            wx,
+            is_continuous: true,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: py / 10.0,
+            fixed_dx: px / 10.0,
+        })
+    } else {
+        // Unphased desktop mouse wheel / Precision Touchpad (`phase_flags == 0`):
+        // scale pixel deltas into discrete `is_continuous = false` macOS tenth-line units (`~3.7`
+        // lines per standard `115px` Windows wheel tick) while keeping `FixedPtDeltaAxis1/2` smooth.
+        const UNPHASED_PIXEL_TO_TENTH_LINES: f64 = 0.32;
+        let py = f64::from(dy).clamp(-2400.0, 2400.0);
+        let px = f64::from(dx).clamp(-2400.0, 2400.0);
+        let scaled_py = py * UNPHASED_PIXEL_TO_TENTH_LINES;
+        let scaled_px = px * UNPHASED_PIXEL_TO_TENTH_LINES;
+        let wy = if py.abs() < 0.05 {
+            0
+        } else {
+            quantize_nonzero(scaled_py, 0.0, 768.0)
         };
-        let wy = quantize_px(py);
-        let wx = quantize_px(px);
-        if wy == 0 && wx == 0 && py.abs() < 0.05 && px.abs() < 0.05 && !has_phase_boundary {
+        let wx = if px.abs() < 0.05 {
+            0
+        } else {
+            quantize_nonzero(scaled_px, 0.0, 768.0)
+        };
+        if wy == 0 && wx == 0 {
             return None;
         }
-        Some((K_CG_SCROLL_UNIT_PIXEL, wy, wx, true, py, px))
+        Some(MacosWheelParams {
+            unit: K_CG_SCROLL_UNIT_PIXEL,
+            wy,
+            wx,
+            is_continuous: false,
+            point_dy: wy,
+            point_dx: wx,
+            fixed_dy: scaled_py / 10.0,
+            fixed_dx: scaled_px / 10.0,
+        })
     }
 }
 
-#[cfg(test)]
-fn quantize_macos_scroll_wheel(
-    line_units: bool,
-    dx: f32,
-    dy: f32,
-) -> Option<(u32, i32, i32, bool, f64, f64)> {
-    quantize_macos_scroll_wheel_with_phase(line_units, dx, dy, false)
+/// Runs `build_event` with a persistent `kCGEventSourceStatePrivate` source (and 0s local suppression
+/// interval) so WindowServer sees consistent mouse button and scroll state across `DOWN -> DRAGGED -> UP`.
+unsafe fn with_private_cg_event_source<R>(build_event: impl FnOnce(*mut c_void) -> R) -> R {
+    static SOURCE: std::sync::OnceLock<std::sync::Mutex<usize>> = std::sync::OnceLock::new();
+    let lock = SOURCE.get_or_init(|| {
+        let ptr = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE) };
+        if !ptr.is_null() {
+            unsafe {
+                CGEventSourceSetLocalEventsSuppressionInterval(ptr, 0.0);
+            }
+        }
+        std::sync::Mutex::new(ptr as usize)
+    });
+    match lock.lock() {
+        Ok(guard) => build_event(*guard as *mut c_void),
+        Err(_) => build_event(ptr::null_mut()),
+    }
+}
+
+fn next_other_mouse_event_number(ev_type: u32, button: u32) -> i64 {
+    static NEXT_NUM: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    static ACTIVE_NUMS: std::sync::OnceLock<std::sync::Mutex<[i64; 32]>> =
+        std::sync::OnceLock::new();
+    let idx = (button as usize).min(31);
+    let table = ACTIVE_NUMS.get_or_init(|| std::sync::Mutex::new([0; 32]));
+    let Ok(mut guard) = table.lock() else {
+        return 1;
+    };
+    if ev_type == K_CG_EVENT_OTHER_MOUSE_DOWN {
+        let n = NEXT_NUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard[idx] = n;
+        n
+    } else {
+        let existing = guard[idx];
+        if existing > 0 { existing } else { 1 }
+    }
 }
 
 #[inline]
@@ -3430,10 +3546,22 @@ fn post_mouse_event_with_flags(
         return;
     }
     unsafe {
-        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
-        let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
+        let ev = with_private_cg_event_source(|src| CGEventCreateMouseEvent(src, ev_type, pt, button));
         if !ev.is_null() {
             CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, KUKU_SYNTHETIC_EVENT_MAGIC);
+            if matches!(
+                ev_type,
+                K_CG_EVENT_OTHER_MOUSE_DOWN
+                    | K_CG_EVENT_OTHER_MOUSE_UP
+                    | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+            ) {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(button));
+                CGEventSetIntegerValueField(
+                    ev,
+                    K_CG_MOUSE_EVENT_NUMBER,
+                    next_other_mouse_event_number(ev_type, button),
+                );
+            }
             if let Some(cs) = click_state {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
             }
@@ -3444,9 +3572,6 @@ fn post_mouse_event_with_flags(
             CGEventSetFlags(ev, cg_flags);
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev.cast());
-        }
-        if !src.is_null() {
-            CFRelease(src);
         }
     }
 }
@@ -3659,6 +3784,22 @@ fn compute_macos_mouse_event_delta(
     }
 }
 
+fn resolve_macos_cursor_point(
+    monitor: &DesktopMonitorInfo,
+    state: &DesktopInputState,
+) -> (f64, f64) {
+    if state.seeded_abs {
+        (state.last_abs_x, state.last_abs_y)
+    } else if !cfg!(test)
+        && let Some(cur) = current_quartz_cursor_pos()
+    {
+        cur
+    } else {
+        let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
+        (ox + mw * 0.5, oy + mh * 0.5)
+    }
+}
+
 /// Posts a zero-displacement `kCGEventMouseMoved` with non-zero `K_CG_MOUSE_EVENT_DELTA_X = 1`
 /// at the exact current Quartz cursor position so macOS WindowServer immediately clears
 /// `[NSCursor setHiddenUntilMouseMoves:YES]` after synthetic keystrokes in Locked Mouse mode
@@ -3670,14 +3811,7 @@ fn unobscure_cursor_after_keystroke_if_captured(
     if cfg!(test) || !super::is_cursor_capture_enabled() || state.last_buttons != 0 {
         return;
     }
-    let (px, py) = if state.seeded_abs {
-        (state.last_abs_x, state.last_abs_y)
-    } else if let Some(cur) = current_quartz_cursor_pos() {
-        cur
-    } else {
-        let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
-        (ox + mw * 0.5, oy + mh * 0.5)
-    };
+    let (px, py) = resolve_macos_cursor_point(monitor, state);
     post_mouse_event_with_flags(
         K_CG_EVENT_MOUSE_MOVED,
         CGPoint { x: px, y: py },
@@ -3894,15 +4028,25 @@ pub fn dispatch_input(
         } => {
             let (cg_scroll_phase, cg_momentum_phase) = decode_macos_cg_wheel_phases(*phase_flags);
             let has_phase = cg_scroll_phase != 0 || cg_momentum_phase != 0;
-            if let Some((unit, wy, wx, is_continuous, py, px)) =
+            if let Some(params) =
                 quantize_macos_scroll_wheel_with_phase(*line_units, *dx, *dy, has_phase)
                 && !cfg!(test)
             {
+                let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                 let flags = modifiers_to_cg_flags(state.held_modifier_mask);
                 unsafe {
-                    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_PRIVATE);
-                    let ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wy, wx, 0);
+                    let ev = with_private_cg_event_source(|src| {
+                        CGEventCreateScrollWheelEvent2(
+                            src,
+                            params.unit,
+                            2,
+                            params.wy,
+                            params.wx,
+                            0,
+                        )
+                    });
                     if !ev.is_null() {
+                        CGEventSetLocation(ev, CGPoint { x: gx, y: gy });
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_EVENT_SOURCE_USER_DATA,
@@ -3911,18 +4055,39 @@ pub fn dispatch_input(
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
-                            i64::from(is_continuous),
+                            i64::from(params.is_continuous),
                         );
-                        if is_continuous {
-                            CGEventSetDoubleValueField(
+                        if params.is_continuous {
+                            CGEventSetIntegerValueField(
                                 ev,
                                 K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
-                                py,
+                                i64::from(params.point_dy),
+                            );
+                            CGEventSetIntegerValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                                i64::from(params.point_dx),
                             );
                             CGEventSetDoubleValueField(
                                 ev,
-                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-                                px,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                params.fixed_dy,
+                            );
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                params.fixed_dx,
+                            );
+                        } else if params.unit == K_CG_SCROLL_UNIT_PIXEL {
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                params.fixed_dy,
+                            );
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                params.fixed_dx,
                             );
                         }
                         if cg_scroll_phase != 0 {
@@ -3943,9 +4108,6 @@ pub fn dispatch_input(
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev.cast());
                     }
-                    if !src.is_null() {
-                        CFRelease(src);
-                    }
                 }
             }
         }
@@ -3962,14 +4124,7 @@ pub fn dispatch_input(
                 | TrackpadGestureKind::SmartMagnify
                 | TrackpadGestureKind::SwipeNav => {
                     if !cfg!(test) {
-                        let (gx, gy) = if state.seeded_abs {
-                            (state.last_abs_x, state.last_abs_y)
-                        } else if let Some(cur) = current_quartz_cursor_pos() {
-                            cur
-                        } else {
-                            let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
-                            (ox + mw * 0.5, oy + mh * 0.5)
-                        };
+                        let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                         let cg_flags = modifiers_to_cg_flags(state.held_modifier_mask);
                         unsafe {
                             kuku_macos_post_trackpad_gesture(
@@ -4254,14 +4409,7 @@ pub fn dispatch_input(
             let held_btns = state.last_buttons;
             state.last_buttons = 0;
             if held_btns != 0 && !cfg!(test) {
-                let (rx, ry) = if state.seeded_abs {
-                    (state.last_abs_x, state.last_abs_y)
-                } else {
-                    current_quartz_cursor_pos().unwrap_or((
-                        (monitor.origin_x as f64) + (monitor.width as f64) * 0.5,
-                        (monitor.origin_y as f64) + (monitor.height as f64) * 0.5,
-                    ))
-                };
+                let (rx, ry) = resolve_macos_cursor_point(monitor, state);
                 let pt = CGPoint { x: rx, y: ry };
                 if (held_btns & 0x01) != 0 {
                     post_mouse_event_ex(
@@ -5224,25 +5372,44 @@ mod macos_host_tests {
 
     #[test]
     fn macos_scroll_quantizer_distinguishes_line_wheel_and_subpixel_trackpad_deltas() {
-        assert!(quantize_macos_scroll_wheel(false, 0.0, 0.0).is_none());
-        assert!(quantize_macos_scroll_wheel(true, 0.01, -0.01).is_none());
+        assert!(quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, false).is_none());
+        assert!(quantize_macos_scroll_wheel_with_phase(true, 0.01, -0.01, false).is_none());
 
-        // Gentle trackpad glide (`dy = -0.35` px) must NOT round to 0; must set `is_continuous = true`
-        // and preserve exact floating-point `precise_dy = -0.35`.
-        let (unit, wy, wx, cont, py, px) =
-            quantize_macos_scroll_wheel(false, 0.0, -0.35).expect("sub-pixel trackpad glide");
-        assert_eq!(unit, K_CG_SCROLL_UNIT_PIXEL);
-        assert_eq!((wy, wx), (-1, 0));
-        assert!(cont);
-        assert!((py + 0.35).abs() < 1e-5);
-        assert!(px.abs() < 1e-6);
+        // Phased gentle trackpad glide (`dy = -0.35` px) must keep `is_continuous = true`,
+        // preserve non-zero integer `point_dy = -1` (so CoreGraphics doesn't truncate to 0),
+        // and carry exact `fixed_dy = -0.035`.
+        let tp = quantize_macos_scroll_wheel_with_phase(false, 0.0, -0.35, true)
+            .expect("sub-pixel phased trackpad glide");
+        assert_eq!(tp.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((tp.wy, tp.wx), (-1, 0));
+        assert_eq!((tp.point_dy, tp.point_dx), (-1, 0));
+        assert!(tp.is_continuous);
+        assert!((tp.fixed_dy + 0.035).abs() < 1e-6);
+        assert!(tp.fixed_dx.abs() < 1e-6);
+
+        // Unphased PC/Windows mouse wheel (`phase_flags = 0`, `dy = -115.0` px) must emit
+        // discrete `is_continuous = false` so macOS AppKit/WebKit/games do not drop it.
+        let pc_wheel = quantize_macos_scroll_wheel_with_phase(false, 0.0, -115.0, false)
+            .expect("unphased PC mouse wheel");
+        assert_eq!(pc_wheel.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert!(!pc_wheel.is_continuous);
+        assert_eq!((pc_wheel.wy, pc_wheel.wx), (-37, 0));
+        assert!((pc_wheel.fixed_dy + 3.68).abs() < 1e-5);
+
+        // Unphased small Windows Precision Touchpad delta (`dy = -4.6` px) must remain non-zero.
+        let pc_ptp = quantize_macos_scroll_wheel_with_phase(false, 0.0, -4.6, false)
+            .expect("unphased small precision touchpad delta");
+        assert_eq!(pc_ptp.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert!(!pc_ptp.is_continuous);
+        assert_eq!((pc_ptp.wy, pc_ptp.wx), (-1, 0));
+        assert!((pc_ptp.fixed_dy + 0.1472).abs() < 1e-5);
 
         // Discrete mouse wheel notch (`line_units = true`, `dy = -2.5` lines) must set `is_continuous = false`
-        let (l_unit, l_wy, l_wx, l_cont, _, _) =
-            quantize_macos_scroll_wheel(true, 0.4, -2.5).expect("discrete wheel notch");
-        assert_eq!(l_unit, K_CG_SCROLL_UNIT_LINE);
-        assert_eq!((l_wy, l_wx), (-3, 1));
-        assert!(!l_cont);
+        let line = quantize_macos_scroll_wheel_with_phase(true, 0.4, -2.5, false)
+            .expect("discrete wheel notch");
+        assert_eq!(line.unit, K_CG_SCROLL_UNIT_LINE);
+        assert_eq!((line.wy, line.wx), (-3, 1));
+        assert!(!line.is_continuous);
     }
 
     #[test]
@@ -5267,6 +5434,8 @@ mod macos_host_tests {
             native_id: 1,
         };
         let mut st = DesktopInputState::default();
+        // Unseeded cursor falls back to monitor center `(960.0, 600.0)`
+        assert_eq!(resolve_macos_cursor_point(&mon, &st), (960.0, 600.0));
         assert!(
             dispatch_input(
                 &mon,
@@ -5284,13 +5453,12 @@ mod macos_host_tests {
             .is_ok()
         );
         // Zero-delta phase-end packet MUST preserve continuous pixel scroll parameters (`(0, 0)`)
-        let (end_unit, end_wy, end_wx, end_cont, end_py, end_px) =
-            quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, true)
-                .expect("zero-delta phase-end boundary");
-        assert_eq!(end_unit, K_CG_SCROLL_UNIT_PIXEL);
-        assert_eq!((end_wy, end_wx), (0, 0));
-        assert!(end_cont);
-        assert_eq!((end_py, end_px), (0.0, 0.0));
+        let end = quantize_macos_scroll_wheel_with_phase(false, 0.0, 0.0, true)
+            .expect("zero-delta phase-end boundary");
+        assert_eq!(end.unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((end.wy, end.wx), (0, 0));
+        assert!(end.is_continuous);
+        assert_eq!((end.fixed_dy, end.fixed_dx), (0.0, 0.0));
         assert_eq!(
             decode_macos_cg_wheel_phases(kuku_proto::pack_wheel_phase_flags(
                 kuku_proto::WHEEL_PHASE_ENDED,
@@ -5311,6 +5479,46 @@ mod macos_host_tests {
             )
             .is_ok()
         );
+        // Middle mouse button (`0x04`) down -> drag -> up + ReleaseAll state transitions
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x04,
+                x_or_dx: 32_768,
+                y_or_dy: 32_768,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x04);
+        assert!(st.seeded_abs);
+        let (cx, cy) = resolve_macos_cursor_point(&mon, &st);
+        assert!((cx - st.last_abs_x).abs() < 1e-6 && (cy - st.last_abs_y).abs() < 1e-6);
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x04,
+                x_or_dx: 33_000,
+                y_or_dy: 33_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x04);
+        dispatch_input(
+            &mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x00,
+                x_or_dx: 33_000,
+                y_or_dy: 33_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(st.last_buttons, 0x00);
         assert!(
             dispatch_input(
                 &mon,
@@ -5835,5 +6043,47 @@ mod macos_host_tests {
             virt_cat.options.iter().map(|o| o.percent).collect::<Vec<_>>(),
             vec![100, 125, 150, 175, 200, 225]
         );
+    }
+
+    #[test]
+    fn macos_audio_planar_f32_sbuf_pushes_frame_without_early_drop() {
+        let mut pushed = 0u32;
+        let mut drops = 0u32;
+        let mut status = -1i32;
+        let rc = unsafe {
+            kuku_macos_selftest_audio_planar_f32_decode(&mut pushed, &mut drops, &mut status)
+        };
+        assert_eq!(rc, 0, "selftest audio CMSampleBuffer construction failed");
+        assert_eq!(pushed, 1, "expected 1 encoded 24kHz audio frame pushed");
+        assert_eq!(drops, 0, "expected 0 early audio drops (last_status={status})");
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn macos_clipboard_concurrent_reads_are_thread_safe() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..40 {
+                        let _cc = unsafe { kuku_macos_clipboard_change_count() };
+                        let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(0) };
+                        if !ptr.is_null() {
+                            let cstr = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
+                            let s = cstr
+                                .to_str()
+                                .expect("clipboard bundle JSON must be valid UTF-8");
+                            assert!(
+                                s.starts_with('{') && s.ends_with('}'),
+                                "unexpected clipboard JSON payload: {s}"
+                            );
+                            unsafe { kuku_macos_free_buffer(ptr) };
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("clipboard worker thread panicked");
+        }
     }
 }

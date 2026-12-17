@@ -354,6 +354,16 @@ mod egl_sys {
             unsafe extern "C" fn(EglDisplay, EglContext, c_uint, *mut c_void, *const c_int) -> EglImageKhr,
         >,
         pub egl_destroy_image_khr: Option<unsafe extern "C" fn(EglDisplay, EglImageKhr) -> c_uint>,
+        pub egl_query_dmabuf_modifiers_ext: Option<
+            unsafe extern "C" fn(
+                EglDisplay,
+                c_int,
+                c_int,
+                *mut u64,
+                *mut c_uint,
+                *mut c_int,
+            ) -> c_uint,
+        >,
         pub gbm_create_device: Option<unsafe extern "C" fn(c_int) -> *mut c_void>,
         pub gbm_device_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
 
@@ -477,6 +487,10 @@ mod egl_sys {
                         egl_query_device_string_ext: proc_sym(gpa, c"eglQueryDeviceStringEXT"),
                         egl_create_image_khr: proc_sym(gpa, c"eglCreateImageKHR"),
                         egl_destroy_image_khr: proc_sym(gpa, c"eglDestroyImageKHR"),
+                        egl_query_dmabuf_modifiers_ext: proc_sym(
+                            gpa,
+                            c"eglQueryDmaBufModifiersEXT",
+                        ),
                         gbm_create_device: super::super::sys_dl::load_sym(
                             gbm_h,
                             c"gbm_create_device",
@@ -1400,6 +1414,74 @@ pub fn mmap_linear_dmabuf_to_rgba(
         let _ = libc::munmap(ptr, map_len);
     }
     ok
+}
+
+/// Queries GPU-supported DRM format modifiers for `fourcc` via `eglQueryDmaBufModifiersEXT`,
+/// preserving driver order and always ensuring `LINEAR (0)` and `INVALID` fallback candidates.
+#[cfg(target_os = "linux")]
+pub fn query_supported_dmabuf_modifiers(card_hint: Option<&str>, fourcc: u32) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let pool = EGL_CONTEXT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = card_hint.unwrap_or("default").to_owned();
+    if let Ok(mut g) = pool.lock() {
+        if !g.contains_key(&key)
+            && let Some(ctx) = EglContextState::open_for_card(card_hint)
+        {
+            g.insert(key.clone(), ctx);
+        }
+        if let Some(ctx) = g.get(&key)
+            && ctx.supports_modifiers
+            && let Some(q_mods) = ctx.lib.egl_query_dmabuf_modifiers_ext
+        {
+            let mut total: std::os::raw::c_int = 0;
+            // SAFETY: Valid initialized `EglDisplay`; querying count with `max_modifiers = 0`.
+            let ok_cnt = unsafe {
+                q_mods(
+                    ctx.dpy,
+                    fourcc as std::os::raw::c_int,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut total,
+                )
+            };
+            if ok_cnt == egl_sys::EGL_TRUE && total > 0 {
+                let cap = (total as usize).min(64);
+                let mut raw_mods = vec![0u64; cap];
+                let mut ext_only = vec![0 as std::os::raw::c_uint; cap];
+                let mut actual: std::os::raw::c_int = 0;
+                // SAFETY: Buffers sized to `cap`; both `external_only=0` and `external_only=1`
+                // modifiers are sampled via `GL_TEXTURE_EXTERNAL_OES`.
+                let ok_list = unsafe {
+                    q_mods(
+                        ctx.dpy,
+                        fourcc as std::os::raw::c_int,
+                        cap as std::os::raw::c_int,
+                        raw_mods.as_mut_ptr(),
+                        ext_only.as_mut_ptr(),
+                        &mut actual,
+                    )
+                };
+                if ok_list == egl_sys::EGL_TRUE && actual > 0 {
+                    for &m in &raw_mods[..(actual as usize).min(cap)] {
+                        let mi = m as i64;
+                        if !out.contains(&mi) {
+                            out.push(mi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let linear = DRM_FORMAT_MOD_LINEAR as i64;
+    if !out.contains(&linear) {
+        out.push(linear);
+    }
+    let invalid = DRM_FORMAT_MOD_INVALID as i64;
+    if !out.contains(&invalid) {
+        out.push(invalid);
+    }
+    out
 }
 
 /// Converts a DMA-BUF (tiled/compressed or linear) to tightly packed linear `RGBA8888`

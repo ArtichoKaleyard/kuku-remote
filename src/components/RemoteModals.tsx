@@ -137,6 +137,7 @@ interface AddDeviceModalProps {
   setShLinkModeInput?: (v: RelayLinkMode) => void;
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
+  cloudEnabled?: boolean;
   onScanLan?: () => void;
   discoveredPeers?: DiscoveredPeer[];
   onConnectAddr?: (addr: string, pin?: string | null, label?: string) => void;
@@ -201,8 +202,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     onConnectSelfHostedRoom,
   } = props;
 
+  const effectiveCloudEnabled = CLOUD_COMPILED_IN && (props.cloudEnabled ?? true);
   const [tab, setTab] = useState<AddDeviceTab>(
-    !CLOUD_COMPILED_IN && initialTab === "account" ? "peer_id" : initialTab
+    !effectiveCloudEnabled && initialTab === "account" ? "peer_id" : initialTab
   );
   const [localDiscovered, setLocalDiscovered] = useState<DiscoveredPeer[]>([]);
   const [localScanning, setLocalScanning] = useState(false);
@@ -258,9 +260,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       setNewlyOnlineNode(null);
       return;
     }
-    setTab(!CLOUD_COMPILED_IN && initialTab === "account" ? "peer_id" : initialTab);
+    setTab(!effectiveCloudEnabled && initialTab === "account" ? "peer_id" : initialTab);
     setLinuxMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl");
-  }, [open, initialTab, language]);
+  }, [open, initialTab, language, effectiveCloudEnabled]);
 
   useEffect(() => {
     if (!open || tab !== "linux" || !account?.signed_in) return;
@@ -353,7 +355,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       args.push("--allow-mcp");
     }
     if (
-      CLOUD_COMPILED_IN &&
+      effectiveCloudEnabled &&
       account?.cloud_url &&
       !account.cloud_url.includes("api.kukuvm.com") &&
       !account.cloud_url.includes("cloud.kukuvm.com") &&
@@ -425,18 +427,18 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
         </header>
         {/* Manual activation: keyboard navigation alone must not start Linux enrollment. */}
         <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="min-w-0 gap-5">
-          <TabsList className={`grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 ${CLOUD_COMPILED_IN ? "sm:grid-cols-4" : "sm:grid-cols-3"}`} aria-label={t("desk.addTitle")}>
+          <TabsList className={`grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 ${effectiveCloudEnabled ? "sm:grid-cols-4" : "sm:grid-cols-3"}`} aria-label={t("desk.addTitle")}>
             <TabsTrigger className="h-8 min-w-0 truncate" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
-            {CLOUD_COMPILED_IN && (
+            {effectiveCloudEnabled && (
               <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
             )}
           </TabsList>
         {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
           <TabsContent value="linux" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-            {!CLOUD_COMPILED_IN ? null : !account?.signed_in ? (
+            {!effectiveCloudEnabled ? null : !account?.signed_in ? (
               <div
                 style={{
                   padding: 12,
@@ -1035,7 +1037,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <span>▾</span>
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-                {CLOUD_COMPILED_IN && officialNodes.length > 0 && (
+                {effectiveCloudEnabled && officialNodes.length > 0 && (
                   <KrSelect
                     className="kr-input"
                     ariaLabel={t("hosts.officialNodeSelectLabel")}
@@ -1269,7 +1271,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("hosts.cloudRefreshBtn")}
                 </Button>
               </div>
-            ) : CLOUD_COMPILED_IN ? (
+            ) : effectiveCloudEnabled ? (
               <div
                 style={{
                   padding: 12,

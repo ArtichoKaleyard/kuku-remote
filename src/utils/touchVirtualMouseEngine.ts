@@ -82,7 +82,7 @@ export interface VirtualMouseEdgePanParams {
   bounds: VirtualMouseContainerBounds;
   wrapRect?: VirtualMouseRect;
   stageRect?: VirtualMouseRect;
-  cssRotated90?: boolean | 0 | 90 | -90;
+  cssRotated90?: boolean | 0 | 90 | 180 | -90;
 }
 
 function clamp01(v: number, fallback: number): number {
@@ -374,8 +374,9 @@ export function expandedMousePosToRatio(
   };
 }
 
-function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
+function toRotDeg(rot: boolean | 0 | 90 | 180 | -90 | undefined): 0 | 90 | 180 | -90 {
   if (rot === -90) return -90;
+  if (rot === 180) return 180;
   if (rot === 90 || rot === true) return 90;
   return 0;
 }
@@ -386,11 +387,13 @@ function toRotDeg(rot: boolean | 0 | 90 | -90 | undefined): 0 | 90 | -90 {
 export function computeToggleMoveDelta(
   rawDxPx: number,
   rawDyPx: number,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { dx: number; dy: number } {
   const rotDeg = toRotDeg(cssRotated90);
-  const dx = rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rawDxPx;
-  const dy = rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rawDyPx;
+  const dx =
+    rotDeg === 90 ? rawDyPx : rotDeg === -90 ? -rawDyPx : rotDeg === 180 ? -rawDxPx : rawDxPx;
+  const dy =
+    rotDeg === 90 ? -rawDxPx : rotDeg === -90 ? rawDxPx : rotDeg === 180 ? -rawDyPx : rawDyPx;
   return {
     dx: normalizeZero(dx),
     dy: normalizeZero(dy),
@@ -400,7 +403,7 @@ export function computeToggleMoveDelta(
 /** All parts of the floating mouse share one linear movement scale. */
 export function computePalmQuickDragDelta(
   rawDxPx: number, rawDyPx: number, pointerSpeed: number,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { dx: number; dy: number } {
   const { dx, dy } = computeToggleMoveDelta(rawDxPx, rawDyPx, cssRotated90);
   const gain = Number.isFinite(pointerSpeed) ? Math.min(3, Math.max(0.4, pointerSpeed)) : 1;
@@ -415,7 +418,7 @@ export function resolveCursorTipClientPoint(
   bodyLeftPx: number,
   bodyTopPx: number,
   wrapRect: VirtualMouseRect,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { clientX: number; clientY: number } {
   const rotDeg = toRotDeg(cssRotated90);
   const tipLocalX = bodyLeftPx + CURSOR_TIP_OFFSET_X_PX;
@@ -432,6 +435,12 @@ export function resolveCursorTipClientPoint(
       clientY: normalizeZero(wrapRect.bottom - tipLocalX),
     };
   }
+  if (rotDeg === 180) {
+    return {
+      clientX: normalizeZero(wrapRect.right - tipLocalX),
+      clientY: normalizeZero(wrapRect.bottom - tipLocalY),
+    };
+  }
   return {
     clientX: normalizeZero(wrapRect.left + tipLocalX),
     clientY: normalizeZero(wrapRect.top + tipLocalY),
@@ -440,7 +449,7 @@ export function resolveCursorTipClientPoint(
 
 /**
  * Resolves the remote desktop normalized coordinate `(nx, ny)` in `[0..1]^2` directly under
- * the virtual mouse's top-left cursor tip, inverting zoom, pan, and CSS ±90° rotation.
+ * the virtual mouse's top-left cursor tip, inverting zoom, pan, and CSS ±90° / 180° rotation.
  */
 export function resolveCursorTipRemoteNorm(
   bodyLeftPx: number,
@@ -448,7 +457,7 @@ export function resolveCursorTipRemoteNorm(
   wrapRect: VirtualMouseRect,
   stageRect: VirtualMouseRect,
   viewport: ViewportTransform,
-  cssRotated90: boolean | 0 | 90 | -90
+  cssRotated90: boolean | 0 | 90 | 180 | -90
 ): { nx: number; ny: number } {
   const { clientX, clientY } = resolveCursorTipClientPoint(
     bodyLeftPx,
@@ -469,7 +478,7 @@ function resolveLocalStageBox(
   bounds: VirtualMouseContainerBounds,
   wrapRect?: VirtualMouseRect,
   stageRect?: VirtualMouseRect,
-  cssRotated90: boolean | 0 | 90 | -90 = false
+  cssRotated90: boolean | 0 | 90 | 180 | -90 = false
 ): {
   stageLeft: number;
   stageTop: number;
@@ -492,6 +501,14 @@ function resolveLocalStageBox(
         stageTop: stageRect.left - wrapRect.left,
         stageWidth: Math.max(1, stageRect.height),
         stageHeight: Math.max(1, stageRect.width),
+      };
+    }
+    if (rotDeg === 180) {
+      return {
+        stageLeft: wrapRect.right - stageRect.right,
+        stageTop: wrapRect.bottom - stageRect.bottom,
+        stageWidth: Math.max(1, stageRect.width),
+        stageHeight: Math.max(1, stageRect.height),
       };
     }
     return {
@@ -651,7 +668,7 @@ export function resetZoom1EdgePan(
 
 /** The thumb controls speed, not distance. Return near center before changing axes. */
 export function computeWheelCrossVector(
-  rawOffsetXPx: number, rawOffsetYPx: number, cssRotated90: boolean | 0 | 90 | -90,
+  rawOffsetXPx: number, rawOffsetYPx: number, cssRotated90: boolean | 0 | 90 | 180 | -90,
   previous?: WheelCrossVector
 ): WheelCrossVector {
   const { dx, dy } = computeToggleMoveDelta(rawOffsetXPx, rawOffsetYPx, cssRotated90);

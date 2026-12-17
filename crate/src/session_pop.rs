@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey};
 use kuku_proto::{
-    HEADER_SESSION_BIND, HEADER_SESSION_DPOP, SessionKeyAlg, SessionKeyBindEnvelope,
+    HEADER_DEVICE_FP, HEADER_SESSION_BIND, HEADER_SESSION_DPOP, SessionKeyAlg,
+    SessionKeyBindEnvelope,
     base64url_encode_nopad, canonical_session_bind_challenge_input, compute_release_build_tag_hex,
     compute_session_jkt, estimated_server_now_ms, hex_decode_vec, hex_encode, native_build_version,
     sign_ed25519_dpop,
@@ -180,23 +181,37 @@ fn load_hw_key_certs_for_jkt(source_dir: Option<&PathBuf>, expected_jkt: &str) -
     let Some(dir) = source_dir else {
         return Vec::new();
     };
-    let path = dir.join(SESSION_HW_ATTEST_FILENAME);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<StoredHwKeyAttest>(&raw) else {
-        return Vec::new();
-    };
-    if parsed.jkt.trim() != expected_jkt.trim() {
-        return Vec::new();
+    let mut candidates = vec![
+        dir.join(SESSION_HW_ATTEST_FILENAME),
+        dir.join("files").join(SESSION_HW_ATTEST_FILENAME),
+    ];
+    if dir.file_name().is_some_and(|n| n == "files")
+        && let Some(parent) = dir.parent()
+    {
+        candidates.push(parent.join(SESSION_HW_ATTEST_FILENAME));
     }
-    parsed
-        .certs_b64
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .take(8)
-        .collect()
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<StoredHwKeyAttest>(&raw) else {
+            continue;
+        };
+        if parsed.jkt.trim() != expected_jkt.trim() {
+            continue;
+        }
+        let certs: Vec<String> = parsed
+            .certs_b64
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        if !certs.is_empty() {
+            return certs;
+        }
+    }
+    Vec::new()
 }
 
 /// Returns the active device session key's 32-char `jkt` thumbprint.
@@ -304,11 +319,14 @@ pub fn build_session_bind_envelope(
         challenge_sig_b64url: c_sig,
         hw_key_certs_b64,
         build_tag_hex,
+        hw_fp: Some(crate::hw_fingerprint::current_machine_hw_fp()),
+        hw_summary: Some(crate::hw_fingerprint::current_machine_hw_summary()),
     }
 }
 
-/// Returns `(X-KuKu-DPoP, optional X-KuKu-Session-Bind)` headers for WebSocket upgrades targeting
-/// Official Cloud (`/v1/signal`) or Cloud-minted Relay tickets (`/v1/relay/{sid}?...token=<b64>.<64hex>`).
+/// Returns `(X-KuKu-DPoP, optional X-KuKu-Session-Bind, optional X-KuKu-Device-Fp)` headers for
+/// WebSocket upgrades targeting Official Cloud (`/v1/signal`) or Cloud-minted Relay tickets
+/// (`/v1/relay/{sid}?...token=<b64>.<64hex>`).
 ///
 /// Returns an empty list for LAN direct (`/krp`), P2P, and customer self-hosted `kuku-relay`
 /// (`/v1/self-hosted/*` or `key=` access-key relays) so offline/self-hosted flows stay 100% untouched.
@@ -325,6 +343,10 @@ pub fn ws_upgrade_session_headers(path_with_query: &str) -> Vec<(&'static str, S
         if let Ok(bind) = build_session_bind_envelope("", None).encode_compact() {
             out.push((HEADER_SESSION_BIND, bind));
         }
+        out.push((
+            HEADER_DEVICE_FP,
+            crate::hw_fingerprint::current_machine_hw_fp(),
+        ));
         return out;
     }
 
@@ -402,6 +424,26 @@ mod tests {
             Vec::<String>::new()
         );
         let _ = fs::remove_dir_all(&tmp);
+
+        // Verify Android `files/` subdirectory fallback (context.dataDir vs context.filesDir)
+        let tmp_sub = std::env::temp_dir().join(format!("kuku-spop-sub-{}", uuid::Uuid::new_v4()));
+        let files_sub = tmp_sub.join("files");
+        fs::create_dir_all(&files_sub).unwrap();
+        let sub_attest = serde_json::json!({
+            "jkt": k1.jkt,
+            "package_name": "com.kukuvm.remote.full",
+            "certs_b64": ["SUB_CERT_1", "SUB_CERT_2"]
+        });
+        fs::write(
+            files_sub.join(SESSION_HW_ATTEST_FILENAME),
+            serde_json::to_vec(&sub_attest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_hw_key_certs_for_jkt(Some(&tmp_sub), &k1.jkt),
+            vec!["SUB_CERT_1".to_owned(), "SUB_CERT_2".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&tmp_sub);
     }
 
     #[test]
@@ -411,7 +453,7 @@ mod tests {
         assert!(ws_upgrade_session_headers("/v1/relay/room1?role=host&key=mysecretkey").is_empty());
 
         let sig_hdrs = ws_upgrade_session_headers("/v1/signal");
-        assert_eq!(sig_hdrs.len(), 2);
+        assert_eq!(sig_hdrs.len(), 3);
 
         let fake_hmac = "a".repeat(64);
         let relay_path = format!("/v1/relay/sid123?role=controller&token=eyJzaWQiOiIxIn0.{fake_hmac}");

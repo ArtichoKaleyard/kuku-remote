@@ -634,8 +634,25 @@ typedef struct {
     uint32_t route_rebinds;
     uint32_t stall_rebinds;
     uint32_t bound_display_id;
+    int32_t last_drop_status;
+    uint32_t last_drop_reason;
     char domain[64];
 } KukuMacAudioDiag;
+
+enum {
+    KUKU_AUDIO_DROP_NONE = 0,
+    KUKU_AUDIO_DROP_NO_FORMAT = 1,
+    KUKU_AUDIO_DROP_BAD_ASBD = 2,
+    KUKU_AUDIO_DROP_ZERO_FRAMES = 3,
+    KUKU_AUDIO_DROP_BAD_BITS = 4,
+    KUKU_AUDIO_DROP_SIZE_QUERY = 5,
+    KUKU_AUDIO_DROP_ALLOC = 6,
+    KUKU_AUDIO_DROP_GET_ABL = 7,
+    KUKU_AUDIO_DROP_ZERO_STRIDE = 8,
+    KUKU_AUDIO_DROP_ZERO_TOTAL_FRAMES = 9,
+    KUKU_AUDIO_DROP_INVALID_SAMPLE_BUFFER = 10,
+    KUKU_AUDIO_DROP_INACTIVE_STREAM = 11,
+};
 
 enum {
     KUKU_AUDIO_DIAG_STAGE_IDLE = 0,
@@ -663,8 +680,18 @@ static _Atomic uint32_t g_audio_diag_flags = 0;
 static _Atomic uint32_t g_audio_diag_route_rebinds = 0;
 static _Atomic uint32_t g_audio_diag_stall_rebinds = 0;
 static _Atomic uint32_t g_audio_diag_bound_display_id = 0;
+static _Atomic int32_t g_audio_diag_last_drop_status = 0;
+static _Atomic uint32_t g_audio_diag_last_drop_reason = KUKU_AUDIO_DROP_NONE;
 static os_unfair_lock gAudioDiagDomainLock = OS_UNFAIR_LOCK_INIT;
 static char gAudioDiagDomain[64] = {0};
+
+static inline void kuku_audio_diag_record_drop(uint32_t reason, int32_t os_status) {
+    atomic_store_explicit(&g_audio_diag_last_drop_reason, reason, memory_order_relaxed);
+    if (os_status != 0) {
+        atomic_store_explicit(&g_audio_diag_last_drop_status, os_status, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+}
 
 static void kuku_audio_diag_set_error(uint32_t stage, NSString * _Nullable domain, int32_t code) {
     os_unfair_lock_lock(&gAudioDiagDomainLock);
@@ -701,6 +728,8 @@ void kuku_macos_capture_get_audio_diag(KukuMacAudioDiag *out_diag) {
     out_diag->route_rebinds = atomic_load_explicit(&g_audio_diag_route_rebinds, memory_order_acquire);
     out_diag->stall_rebinds = atomic_load_explicit(&g_audio_diag_stall_rebinds, memory_order_acquire);
     out_diag->bound_display_id = atomic_load_explicit(&g_audio_diag_bound_display_id, memory_order_acquire);
+    out_diag->last_drop_status = atomic_load_explicit(&g_audio_diag_last_drop_status, memory_order_acquire);
+    out_diag->last_drop_reason = atomic_load_explicit(&g_audio_diag_last_drop_reason, memory_order_acquire);
     os_unfair_lock_lock(&gAudioDiagDomainLock);
     strlcpy(out_diag->domain, gAudioDiagDomain, sizeof(out_diag->domain));
     os_unfair_lock_unlock(&gAudioDiagDomainLock);
@@ -966,6 +995,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     }
     os_unfair_lock_unlock(&_vtLock);
     if (old) {
+        VTCompressionSessionCompleteFrames(old, kCMTimeInvalid);
         VTCompressionSessionInvalidate(old);
         CFRelease(old);
     }
@@ -1044,6 +1074,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     os_unfair_lock_unlock(&_vtLock);
 
     if (old) {
+        VTCompressionSessionCompleteFrames(old, kCMTimeInvalid);
         VTCompressionSessionInvalidate(old);
         CFRelease(old);
     }
@@ -1804,12 +1835,12 @@ static inline void kuku_extract_stereo_float_frame(
 - (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
     if (!fmt) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_NO_FORMAT, 0);
         return;
     }
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
     if (!asbd || asbd->mChannelsPerFrame == 0) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_BAD_ASBD, 0);
         return;
     }
 
@@ -1820,13 +1851,13 @@ static inline void kuku_extract_stereo_float_frame(
 
     CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
     if (numFrames <= 0) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_ZERO_FRAMES, 0);
         return;
     }
 
     uint32_t bits = asbd->mBitsPerChannel;
     if (bits != 16 && bits != 24 && bits != 32 && bits != 64) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_BAD_BITS, 0);
         return;
     }
     uint32_t bytesPerSample = bits / 8;
@@ -1843,7 +1874,7 @@ static inline void kuku_extract_stereo_float_frame(
         NULL
     );
     if (sizeSt != noErr || neededSize < sizeof(AudioBufferList) || neededSize > 65536) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_SIZE_QUERY, (int32_t)sizeSt);
         return;
     }
 
@@ -1852,19 +1883,22 @@ static inline void kuku_extract_stereo_float_frame(
     AudioBufferList *abl = NULL;
     size_t ablCap = 0;
     if (neededSize <= sizeof(stackAbl)) {
-        memset(stackAbl, 0, sizeof(stackAbl));
+        memset(stackAbl, 0, neededSize);
         abl = (AudioBufferList *)stackAbl;
-        ablCap = sizeof(stackAbl);
+        ablCap = neededSize;
     } else {
         heapAbl = (uint8_t *)calloc(1, neededSize);
         if (!heapAbl) {
-            atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+            kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_ALLOC, 0);
             return;
         }
         abl = (AudioBufferList *)heapAbl;
         ablCap = neededSize;
     }
 
+    // Pass `flags = 0` matching the sizing query: `kuku_decode_pcm_channel_sample` uses unaligned-safe
+    // `memcpy`, whereas `kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment` with NULL allocators
+    // fails with `kCMSampleBufferError_ArrayTooSmall` (-12737) on ScreenCaptureKit planar Float32 audio.
     CMBlockBufferRef blockBuf = NULL;
     OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
         sampleBuffer,
@@ -1873,11 +1907,11 @@ static inline void kuku_extract_stereo_float_frame(
         ablCap,
         NULL,
         NULL,
-        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        0,
         &blockBuf
     );
     if (st != noErr || abl->mNumberBuffers == 0 || !abl->mBuffers[0].mData) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_GET_ABL, (int32_t)st);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -1890,7 +1924,7 @@ static inline void kuku_extract_stereo_float_frame(
     BOOL isPlanar = nonInterleavedFlag || (ch > 1 && abl->mNumberBuffers >= 2);
     size_t frameStride = isPlanar ? (size_t)bytesPerSample : ((size_t)bytesPerSample * (size_t)ch);
     if (frameStride == 0) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_ZERO_STRIDE, 0);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -1903,7 +1937,7 @@ static inline void kuku_extract_stereo_float_frame(
     }
     size_t totalFrames = (size_t)numFrames < availFrames ? (size_t)numFrames : availFrames;
     if (totalFrames == 0) {
-        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_ZERO_TOTAL_FRAMES, 0);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -2060,7 +2094,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             if (type == SCStreamOutputTypeAudio) {
                 atomic_fetch_add_explicit(&g_audio_diag_callbacks_rx, 1, memory_order_relaxed);
                 if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
-                    atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+                    kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_INVALID_SAMPLE_BUFFER, 0);
                     return;
                 }
                 os_unfair_lock_lock(&_lock);
@@ -2073,7 +2107,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 if (validStream) {
                     [self handleAudioSampleBuffer:sampleBuffer];
                 } else {
-                    atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+                    kuku_audio_diag_record_drop(KUKU_AUDIO_DROP_INACTIVE_STREAM, 0);
                 }
             }
         }
@@ -2125,6 +2159,157 @@ static KukuMacDedicatedAudioCapture *kuku_get_dedicated_audio_capture(void) {
     KukuMacDedicatedAudioCapture *inst = gDedicatedAudioCap;
     os_unfair_lock_unlock(&gAudioCapSingletonLock);
     return inst;
+}
+
+int kuku_macos_selftest_audio_planar_f32_decode(
+    uint32_t *out_frames_pushed,
+    uint32_t *out_early_drops,
+    int32_t *out_last_status
+) {
+    if (out_frames_pushed) *out_frames_pushed = 0;
+    if (out_early_drops) *out_early_drops = 0;
+    if (out_last_status) *out_last_status = 0;
+
+    @autoreleasepool {
+        AudioStreamBasicDescription asbd;
+        memset(&asbd, 0, sizeof(asbd));
+        asbd.mSampleRate = 48000.0;
+        asbd.mFormatID = kAudioFormatLinearPCM;
+        asbd.mFormatFlags = kAudioFormatFlagIsFloat
+            | kAudioFormatFlagIsPacked
+            | kAudioFormatFlagIsNonInterleaved;
+        asbd.mBytesPerPacket = 4;
+        asbd.mFramesPerPacket = 1;
+        asbd.mBytesPerFrame = 4;
+        asbd.mChannelsPerFrame = 2;
+        asbd.mBitsPerChannel = 32;
+
+        CMAudioFormatDescriptionRef fmt = NULL;
+        OSStatus stFmt = CMAudioFormatDescriptionCreate(
+            kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &fmt
+        );
+        if (stFmt != noErr || !fmt) {
+            if (fmt) CFRelease(fmt);
+            return -1;
+        }
+
+        const size_t nFrames = 960;
+        float *bufL = (float *)calloc(nFrames, sizeof(float));
+        float *bufR = (float *)calloc(nFrames, sizeof(float));
+        if (!bufL || !bufR) {
+            free(bufL);
+            free(bufR);
+            CFRelease(fmt);
+            return -2;
+        }
+        for (size_t i = 0; i < nFrames; i++) {
+            bufL[i] = 0.25f;
+            bufR[i] = -0.25f;
+        }
+
+        struct {
+            UInt32 mNumberBuffers;
+            AudioBuffer mBuffers[2];
+        } ablIn;
+        ablIn.mNumberBuffers = 2;
+        ablIn.mBuffers[0].mNumberChannels = 1;
+        ablIn.mBuffers[0].mDataByteSize = (UInt32)(nFrames * sizeof(float));
+        ablIn.mBuffers[0].mData = bufL;
+        ablIn.mBuffers[1].mNumberChannels = 1;
+        ablIn.mBuffers[1].mDataByteSize = (UInt32)(nFrames * sizeof(float));
+        ablIn.mBuffers[1].mData = bufR;
+
+        CMSampleBufferRef sbuf = NULL;
+        OSStatus stCreate = CMAudioSampleBufferCreateWithPacketDescriptions(
+            kCFAllocatorDefault,
+            NULL,
+            false,
+            NULL,
+            NULL,
+            fmt,
+            (CMItemCount)nFrames,
+            CMTimeMake(0, 48000),
+            NULL,
+            &sbuf
+        );
+        if (stCreate != noErr || !sbuf) {
+            if (sbuf) CFRelease(sbuf);
+            free(bufL);
+            free(bufR);
+            CFRelease(fmt);
+            return -3;
+        }
+
+        OSStatus stData = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sbuf,
+            kCFAllocatorDefault,
+            kCFAllocatorDefault,
+            0,
+            (AudioBufferList *)&ablIn
+        );
+        if (stData != noErr) {
+            CFRelease(sbuf);
+            free(bufL);
+            free(bufR);
+            CFRelease(fmt);
+            return -4;
+        }
+
+        uint32_t savedStage = atomic_load_explicit(&g_audio_diag_stage, memory_order_acquire);
+        uint64_t savedPushed = atomic_load_explicit(&g_audio_diag_frames_pushed, memory_order_acquire);
+        uint64_t savedDrops = atomic_load_explicit(&g_audio_diag_early_drops, memory_order_acquire);
+        uint32_t savedRate = atomic_load_explicit(&g_audio_diag_sample_rate, memory_order_acquire);
+        uint32_t savedCh = atomic_load_explicit(&g_audio_diag_channels, memory_order_acquire);
+        uint32_t savedBits = atomic_load_explicit(&g_audio_diag_bits, memory_order_acquire);
+        uint32_t savedFlags = atomic_load_explicit(&g_audio_diag_flags, memory_order_acquire);
+        int32_t savedDropStatus = atomic_load_explicit(&g_audio_diag_last_drop_status, memory_order_acquire);
+        uint32_t savedDropReason = atomic_load_explicit(&g_audio_diag_last_drop_reason, memory_order_acquire);
+
+        os_unfair_lock_lock(&gAudioRingLock);
+        size_t savedHead = gAudioHead;
+        size_t savedCount = gAudioCount;
+        uint32_t savedSeq = gAudioSeq;
+        os_unfair_lock_unlock(&gAudioRingLock);
+
+        KukuMacDedicatedAudioCapture *localCap = [[KukuMacDedicatedAudioCapture alloc] init];
+        [localCap handleAudioSampleBuffer:sbuf];
+
+        uint64_t afterPushed = atomic_load_explicit(&g_audio_diag_frames_pushed, memory_order_acquire);
+        uint64_t afterDrops = atomic_load_explicit(&g_audio_diag_early_drops, memory_order_acquire);
+        int32_t afterDropStatus = atomic_load_explicit(&g_audio_diag_last_drop_status, memory_order_acquire);
+
+        if (out_frames_pushed) {
+            *out_frames_pushed = (uint32_t)(afterPushed >= savedPushed ? (afterPushed - savedPushed) : 0);
+        }
+        if (out_early_drops) {
+            *out_early_drops = (uint32_t)(afterDrops >= savedDrops ? (afterDrops - savedDrops) : 0);
+        }
+        if (out_last_status) {
+            *out_last_status = afterDropStatus;
+        }
+
+        os_unfair_lock_lock(&gAudioRingLock);
+        gAudioHead = savedHead;
+        gAudioCount = savedCount;
+        gAudioSeq = savedSeq;
+        os_unfair_lock_unlock(&gAudioRingLock);
+
+        atomic_store_explicit(&g_audio_diag_stage, savedStage, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_frames_pushed, savedPushed, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_early_drops, savedDrops, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_sample_rate, savedRate, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_channels, savedCh, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_bits, savedBits, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_flags, savedFlags, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_last_drop_status, savedDropStatus, memory_order_release);
+        atomic_store_explicit(&g_audio_diag_last_drop_reason, savedDropReason, memory_order_release);
+
+        CFRelease(sbuf);
+        free(bufL);
+        free(bufR);
+        CFRelease(fmt);
+        return 0;
+    }
 }
 
 #define KUKU_MAX_CONCURRENT_DISPLAYS 4
@@ -5314,6 +5499,19 @@ static uint8_t gCursorCachedKind = 0;
 /// - Returns `2` when an unrecognized custom app cursor bitmap was rasterized into `out_mask32`
 ///   (`32x32` visibility booleans + scaled `out_mask_hx` / `out_mask_hy`) for Rust geometric
 ///   classification (`classify_custom_cursor_mask`), after which caller caches via `kuku_macos_cache_custom_cursor_kind`.
+typedef struct {
+    uint8_t localMask[KUKU_CURSOR_MASK_DIM * KUKU_CURSOR_MASK_DIM];
+    uint64_t h64;
+    uint16_t hotX;
+    uint16_t hotY;
+    int32_t mhx;
+    int32_t mhy;
+    size_t visCount;
+    BOOL ok;
+    BOOL matchedKnown;
+    uint8_t matchedKind;
+} KukuCursorSampleResult;
+
 int kuku_macos_query_cursor_state(
     uint8_t *out_kind,
     uint16_t *out_hot_x,
@@ -5330,6 +5528,7 @@ int kuku_macos_query_cursor_state(
 
     static KukuCursorRefEntry sRefs[KUKU_MAX_CURSOR_REFS];
     static size_t sRefCount = 0;
+    static BOOL sRefsInitialized = NO;
     static BOOL sHasSeedCache = NO;
     static int sLastSeed = -1;
     static uint64_t sLastHash64 = 0;
@@ -5337,80 +5536,6 @@ int kuku_macos_query_cursor_state(
     static uint16_t sCachedHotX = 0;
     static uint16_t sCachedHotY = 0;
     static CGPoint sLastFallbackPt = { -99999.0, -99999.0 };
-    static dispatch_once_t sOnce;
-
-    dispatch_once(&sOnce, ^{
-        @autoreleasepool {
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor arrowCursor], 0);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor pointingHandCursor], 1);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor contextualMenuCursor], 1);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor IBeamCursor], 2);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor IBeamCursorForVerticalLayout], 2);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor crosshairCursor], 3);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor openHandCursor], 4);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor closedHandCursor], 5);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor dragCopyCursor], 5);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor dragLinkCursor], 5);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor operationNotAllowedCursor], 10);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor disappearingItemCursor], 10);
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeLeftRightCursor], 6);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeLeftCursor], 6);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeRightCursor], 6);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeUpDownCursor], 7);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeUpCursor], 7);
-            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeDownCursor], 7);
-#pragma clang diagnostic pop
-
-            if (kuku_macos_at_least(15) && [NSCursor respondsToSelector:@selector(frameResizeCursorFromPosition:inDirections:)]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursor], 6);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsLeft], 6);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsRight], 6);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsAll], 6);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursor], 7);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsUp], 7);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsDown], 7);
-                kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsAll], 7);
-
-                const NSCursorFrameResizeDirections dirs[3] = {
-                    NSCursorFrameResizeDirectionsAll,
-                    NSCursorFrameResizeDirectionsInward,
-                    NSCursorFrameResizeDirectionsOutward,
-                };
-                for (size_t d = 0; d < 3; d++) {
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionLeft inDirections:dirs[d]], 6);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionRight inDirections:dirs[d]], 6);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTop inDirections:dirs[d]], 7);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottom inDirections:dirs[d]], 7);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft inDirections:dirs[d]], 8);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight inDirections:dirs[d]], 8);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight inDirections:dirs[d]], 9);
-                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft inDirections:dirs[d]], 9);
-                }
-#pragma clang diagnostic pop
-            }
-
-            // Pre-macOS 15 AppKit / HIServices window frame resize & wait cursor selectors
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeEastWestCursor", 6);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeEastCursor", 6);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeWestCursor", 6);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthSouthCursor", 7);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthCursor", 7);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthCursor", 7);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthWestSouthEastCursor", 8);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthWestCursor", 8);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthEastCursor", 8);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthEastSouthWestCursor", 9);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthEastCursor", 9);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthWestCursor", 9);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_waitCursor", 11);
-            kuku_register_private_cursor_sel(sRefs, &sRefCount, @"busyButClickableCursor", 11);
-        }
-    });
 
     BOOL leftDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ? YES : NO;
     BOOL haveSeedFn = (CGSCurrentCursorSeed != NULL);
@@ -5443,70 +5568,177 @@ int kuku_macos_query_cursor_state(
     CGPoint prevPt = sLastFallbackPt;
     os_unfair_lock_unlock(&gCursorCacheLock);
 
-    @autoreleasepool {
+    __block KukuCursorSampleResult sample;
+    memset(&sample, 0, sizeof(sample));
+
+    void (^mainWork)(void) = ^{
+        @autoreleasepool {
+            @try {
+                if (!sRefsInitialized) {
+                    sRefsInitialized = YES;
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor arrowCursor], 0);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor pointingHandCursor], 1);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor contextualMenuCursor], 1);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor IBeamCursor], 2);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor IBeamCursorForVerticalLayout], 2);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor crosshairCursor], 3);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor openHandCursor], 4);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor closedHandCursor], 5);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor dragCopyCursor], 5);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor dragLinkCursor], 5);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor operationNotAllowedCursor], 10);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor disappearingItemCursor], 10);
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        NSCursor *cur = [NSCursor currentSystemCursor];
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeLeftRightCursor], 6);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeLeftCursor], 6);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeRightCursor], 6);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeUpDownCursor], 7);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeUpCursor], 7);
+                    kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor resizeDownCursor], 7);
 #pragma clang diagnostic pop
-        if (cur != nil) {
-            uint8_t localMask[KUKU_CURSOR_MASK_DIM * KUKU_CURSOR_MASK_DIM];
-            uint64_t h64 = 0;
-            uint16_t hotX = 0;
-            uint16_t hotY = 0;
-            int32_t mhx = 0;
-            int32_t mhy = 0;
-            size_t visCount = 0;
-            if (kuku_rasterize_cursor_32x32(cur, localMask, &h64, &hotX, &hotY, &mhx, &mhy, &visCount)
-                && visCount > 0) {
-                if (prevHash64 != 0 && h64 == prevHash64 && prevKind != 12) {
-                    os_unfair_lock_lock(&gCursorCacheLock);
-                    sHasSeedCache = haveSeedFn;
-                    sLastSeed = curSeed;
-                    os_unfair_lock_unlock(&gCursorCacheLock);
-                    uint8_t k = (prevKind == 4 && leftDown) ? 5 : prevKind;
-                    if (out_kind) *out_kind = k;
-                    if (out_hot_x) *out_hot_x = prevHotX;
-                    if (out_hot_y) *out_hot_y = prevHotY;
-                    return 1;
+
+                    if (kuku_macos_at_least(15) && [NSCursor respondsToSelector:@selector(frameResizeCursorFromPosition:inDirections:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursor], 6);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsLeft], 6);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsRight], 6);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsAll], 6);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursor], 7);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsUp], 7);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsDown], 7);
+                        kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsAll], 7);
+
+                        const NSCursorFrameResizeDirections dirs[3] = {
+                            NSCursorFrameResizeDirectionsAll,
+                            NSCursorFrameResizeDirectionsInward,
+                            NSCursorFrameResizeDirectionsOutward,
+                        };
+                        for (size_t d = 0; d < 3; d++) {
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionLeft inDirections:dirs[d]], 6);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionRight inDirections:dirs[d]], 6);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTop inDirections:dirs[d]], 7);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottom inDirections:dirs[d]], 7);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft inDirections:dirs[d]], 8);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight inDirections:dirs[d]], 8);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight inDirections:dirs[d]], 9);
+                            kuku_register_cursor_ref(sRefs, &sRefCount, [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft inDirections:dirs[d]], 9);
+                        }
+#pragma clang diagnostic pop
+                    }
+
+                    // Pre-macOS 15 AppKit / HIServices window frame resize & wait cursor selectors
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeEastWestCursor", 6);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeEastCursor", 6);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeWestCursor", 6);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthSouthCursor", 7);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthCursor", 7);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthCursor", 7);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthWestSouthEastCursor", 8);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthWestCursor", 8);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthEastCursor", 8);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthEastSouthWestCursor", 9);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeNorthEastCursor", 9);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_windowResizeSouthWestCursor", 9);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"_waitCursor", 11);
+                    kuku_register_private_cursor_sel(sRefs, &sRefCount, @"busyButClickableCursor", 11);
                 }
-                for (size_t i = 0; i < sRefCount; i++) {
-                    if (sRefs[i].hash64 == h64) {
-                        uint8_t matched = sRefs[i].kind;
-                        os_unfair_lock_lock(&gCursorCacheLock);
-                        sHasSeedCache = haveSeedFn;
-                        sLastSeed = curSeed;
-                        sLastHash64 = h64;
-                        gCursorCachedKind = matched;
-                        sCachedHotX = hotX;
-                        sCachedHotY = hotY;
-                        os_unfair_lock_unlock(&gCursorCacheLock);
-                        if (out_kind) *out_kind = (matched == 4 && leftDown) ? 5 : matched;
-                        if (out_hot_x) *out_hot_x = hotX;
-                        if (out_hot_y) *out_hot_y = hotY;
-                        return 1;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                NSCursor *cur = [NSCursor currentSystemCursor];
+#pragma clang diagnostic pop
+                if (cur != nil
+                    && kuku_rasterize_cursor_32x32(
+                        cur,
+                        sample.localMask,
+                        &sample.h64,
+                        &sample.hotX,
+                        &sample.hotY,
+                        &sample.mhx,
+                        &sample.mhy,
+                        &sample.visCount
+                    )
+                    && sample.visCount > 0) {
+                    sample.ok = YES;
+                    for (size_t i = 0; i < sRefCount; i++) {
+                        if (sRefs[i].hash64 == sample.h64) {
+                            sample.matchedKnown = YES;
+                            sample.matchedKind = sRefs[i].kind;
+                            break;
+                        }
                     }
                 }
-                if (out_mask32) {
-                    memcpy(out_mask32, localMask, sizeof(localMask));
-                    if (out_hot_x) *out_hot_x = hotX;
-                    if (out_hot_y) *out_hot_y = hotY;
-                    if (out_mask_hx) *out_mask_hx = mhx;
-                    if (out_mask_hy) *out_mask_hy = mhy;
-                    os_unfair_lock_lock(&gCursorCacheLock);
-                    sHasSeedCache = haveSeedFn;
-                    sLastSeed = curSeed;
-                    sLastHash64 = h64;
-                    sCachedHotX = hotX;
-                    sCachedHotY = hotY;
-                    os_unfair_lock_unlock(&gCursorCacheLock);
-                    return 2;
-                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                sample.ok = NO;
+            }
+        }
+    };
+
+    BOOL sampleCompleted = NO;
+    if ([NSThread isMainThread]) {
+        mainWork();
+        sampleCompleted = YES;
+    } else if (NSApp != nil && [NSApp isRunning]) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            mainWork();
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC));
+        sampleCompleted = (dispatch_semaphore_wait(sem, deadline) == 0);
+    }
+
+    @autoreleasepool {
+        if (sampleCompleted && sample.ok) {
+            if (prevHash64 != 0 && sample.h64 == prevHash64 && prevKind != 12) {
+                os_unfair_lock_lock(&gCursorCacheLock);
+                sHasSeedCache = haveSeedFn;
+                sLastSeed = curSeed;
+                os_unfair_lock_unlock(&gCursorCacheLock);
+                uint8_t k = (prevKind == 4 && leftDown) ? 5 : prevKind;
+                if (out_kind) *out_kind = k;
+                if (out_hot_x) *out_hot_x = prevHotX;
+                if (out_hot_y) *out_hot_y = prevHotY;
+                return 1;
+            }
+            if (sample.matchedKnown) {
+                uint8_t matched = sample.matchedKind;
+                os_unfair_lock_lock(&gCursorCacheLock);
+                sHasSeedCache = haveSeedFn;
+                sLastSeed = curSeed;
+                sLastHash64 = sample.h64;
+                gCursorCachedKind = matched;
+                sCachedHotX = sample.hotX;
+                sCachedHotY = sample.hotY;
+                os_unfair_lock_unlock(&gCursorCacheLock);
+                if (out_kind) *out_kind = (matched == 4 && leftDown) ? 5 : matched;
+                if (out_hot_x) *out_hot_x = sample.hotX;
+                if (out_hot_y) *out_hot_y = sample.hotY;
+                return 1;
+            }
+            if (out_mask32) {
+                memcpy(out_mask32, sample.localMask, sizeof(sample.localMask));
+                if (out_hot_x) *out_hot_x = sample.hotX;
+                if (out_hot_y) *out_hot_y = sample.hotY;
+                if (out_mask_hx) *out_mask_hx = sample.mhx;
+                if (out_mask_hy) *out_mask_hy = sample.mhy;
+                os_unfair_lock_lock(&gCursorCacheLock);
+                sHasSeedCache = haveSeedFn;
+                sLastSeed = curSeed;
+                sLastHash64 = sample.h64;
+                sCachedHotX = sample.hotX;
+                sCachedHotY = sample.hotY;
+                os_unfair_lock_unlock(&gCursorCacheLock);
+                return 2;
             }
         }
 
-        // Fallback when `currentSystemCursor` returns `nil` or rasterizes `visCount == 0`
-        // (e.g. off-main-thread AppKit image fallback): inspect topmost window resize perimeter +
-        // semantic AX element under the Quartz cursor without poisoning `sLastSeed` with `Hidden (12)`.
+        // Fallback when `currentSystemCursor` returns `nil`, main queue timed out, or rasterizes
+        // `visCount == 0`: inspect topmost window resize perimeter + semantic AX element under Quartz cursor.
         CGEventRef posEv = CGEventCreate(NULL);
         CGPoint pt = posEv ? CGEventGetLocation(posEv) : CGPointZero;
         if (posEv) CFRelease(posEv);
@@ -7057,97 +7289,207 @@ static os_unfair_lock gPasteboardBundleCacheLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t gCachedPasteboardSeq = UINT64_MAX;
 static BOOL gCachedPasteboardIncludeFiles = NO;
 static char *gCachedPasteboardJson = NULL;
+static pthread_mutex_t gPasteboardOpMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void kuku_invalidate_pasteboard_cache(void) {
+    os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+    gCachedPasteboardSeq = UINT64_MAX;
+    gCachedPasteboardIncludeFiles = NO;
+    if (gCachedPasteboardJson) {
+        free(gCachedPasteboardJson);
+        gCachedPasteboardJson = NULL;
+    }
+    os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+}
+
+static BOOL kuku_run_pasteboard_op_timeout_ms(uint64_t timeoutMs, void (^work)(void)) {
+    if (!work) {
+        return NO;
+    }
+    if ([NSThread isMainThread]) {
+        @autoreleasepool {
+            @try {
+                work();
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        return YES;
+    }
+    if (NSApp != nil && [NSApp isRunning]) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                @try {
+                    work();
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_time_t deadline = dispatch_time(
+            DISPATCH_TIME_NOW,
+            (int64_t)(timeoutMs * NSEC_PER_MSEC)
+        );
+        return dispatch_semaphore_wait(sem, deadline) == 0;
+    }
+    pthread_mutex_lock(&gPasteboardOpMutex);
+    @autoreleasepool {
+        @try {
+            work();
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+    pthread_mutex_unlock(&gPasteboardOpMutex);
+    return YES;
+}
 
 uint64_t kuku_macos_clipboard_change_count(void) {
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (!pb) return 0;
-        NSInteger cc = [pb changeCount];
-        return (cc > 0) ? (uint64_t)cc : 0;
+        __block uint64_t seq = 0;
+        kuku_run_pasteboard_op_timeout_ms(500, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (pb) {
+                NSInteger cc = [pb changeCount];
+                seq = (cc > 0) ? (uint64_t)cc : 0;
+            }
+        });
+        return seq;
     }
 }
 
 char *kuku_macos_read_clipboard_bundle_json(int include_files) {
     @autoreleasepool {
         BOOL wantFiles = (include_files != 0);
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        NSInteger cc = [pb changeCount];
-        uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
+        __block NSData *cachedJsonData = nil;
+        __block NSInteger cc = 0;
+        __block NSInteger ccAfter = -1;
+        __block uint64_t seq = 0;
+        __block BOOL isRemoteContinuity = NO;
+        __block NSArray *rawUrls = nil;
+        __block NSString *rawText = nil;
+        __block NSData *rawPngData = nil;
+        __block NSData *rawTiffData = nil;
 
-        os_unfair_lock_lock(&gPasteboardBundleCacheLock);
-        if (seq != 0
-            && seq == gCachedPasteboardSeq
-            && gCachedPasteboardIncludeFiles == wantFiles
-            && gCachedPasteboardJson != NULL) {
-            size_t cachedLen = strlen(gCachedPasteboardJson);
-            char *dup = (char *)malloc(cachedLen + 1);
-            if (dup) {
-                memcpy(dup, gCachedPasteboardJson, cachedLen + 1);
+        BOOL ran = kuku_run_pasteboard_op_timeout_ms(1500, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) {
+                return;
+            }
+            cc = [pb changeCount];
+            seq = (cc >= 0) ? (uint64_t)cc : 0;
+
+            os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+            if (seq != 0
+                && seq == gCachedPasteboardSeq
+                && gCachedPasteboardIncludeFiles == wantFiles
+                && gCachedPasteboardJson != NULL) {
+                size_t cachedLen = strlen(gCachedPasteboardJson);
+                cachedJsonData = [NSData dataWithBytes:gCachedPasteboardJson length:cachedLen];
+                os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+                return;
             }
             os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
-            return dup;
-        }
-        os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
 
-        // Skip synchronous Universal Clipboard (Continuity Handoff) pulls during background reads
-        // so periodic auto-clipboard checks never stall or pop "Pasting from iPhone..." banners.
-        NSArray<NSPasteboardType> *types = [pb types];
-        BOOL isRemoteContinuity = types && [types containsObject:@"com.apple.is-remote-clipboard"];
+            // Skip synchronous Universal Clipboard (Continuity Handoff) pulls during background reads
+            // so periodic auto-clipboard checks never stall or pop "Pasting from iPhone..." banners.
+            NSArray<NSPasteboardType> *types = [pb types];
+            isRemoteContinuity = types && [types containsObject:@"com.apple.is-remote-clipboard"];
 
-        NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        // When `wantFiles == NO` (passive polling / opt-out), completely skip `NSFilenamesPboardType`
-        // / `NSURL` file enumeration / `fileExistsAtPath:` so macOS never triggers Desktop/Documents/
-        // Downloads TCC prompts.
-        if (!isRemoteContinuity && wantFiles) {
-            NSMutableSet<NSString *> *seen = [NSMutableSet set];
-            NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
-            NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
-            NSFileManager *fm = [NSFileManager defaultManager];
-            for (id obj in urls) {
-                if (![obj isKindOfClass:[NSURL class]]) continue;
-                NSURL *u = (NSURL *)obj;
-                if (![u isFileURL]) continue;
-                NSString *p = u.path;
-                if (p.length == 0 || [seen containsObject:p]) continue;
-                if (![fm fileExistsAtPath:p]) continue;
-                [seen addObject:p];
-                [paths addObject:p];
-                if (paths.count >= 64) break;
+            // When `wantFiles == NO` (passive polling / opt-out), completely skip `NSFilenamesPboardType`
+            // / `NSURL` file enumeration / `fileExistsAtPath:` so macOS never triggers Desktop/Documents/
+            // Downloads TCC prompts.
+            if (!isRemoteContinuity && wantFiles) {
+                NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+                NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+                if (urls && urls.count > 0) {
+                    rawUrls = [urls copy];
+                }
             }
-        }
 
-        NSString *text = @"";
-        NSString *imagePngBase64 = @"";
-        if (paths.count == 0 && !isRemoteContinuity) {
-            NSString *s = [pb stringForType:NSPasteboardTypeString];
-            if (!s) {
+            if (!isRemoteContinuity && (!rawUrls || rawUrls.count == 0)) {
+                NSString *s = [pb stringForType:NSPasteboardTypeString];
+                if (!s) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                s = [pb stringForType:NSStringPboardType];
+                    s = [pb stringForType:NSStringPboardType];
 #pragma clang diagnostic pop
-            }
-            if (s.length > 0) {
-                if (s.length > 2 * 1024 * 1024) {
-                    text = [s substringToIndex:(2 * 1024 * 1024)];
+                }
+                if (s && s.length > 0) {
+                    rawText = [s copy];
                 } else {
-                    text = s;
+                    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+                    if (png && png.length >= 8 && png.length <= 4 * 1024 * 1024) {
+                        rawPngData = [png copy];
+                    } else {
+                        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                        if (tiff && tiff.length > 0 && tiff.length <= 32 * 1024 * 1024) {
+                            rawTiffData = [tiff copy];
+                        }
+                    }
                 }
             }
-            if (text.length == 0) {
-                static const uint8_t kPngMagic[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
-                NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
-                if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
-                    const uint8_t *bytes = (const uint8_t *)pngData.bytes;
-                    if (memcmp(bytes, kPngMagic, 8) != 0) {
+            ccAfter = [pb changeCount];
+        });
+
+        if (!ran) {
+            return NULL;
+        }
+        if (cachedJsonData != nil) {
+            char *dup = (char *)malloc(cachedJsonData.length + 1);
+            if (!dup) {
+                return NULL;
+            }
+            if (cachedJsonData.length > 0) {
+                memcpy(dup, cachedJsonData.bytes, cachedJsonData.length);
+            }
+            dup[cachedJsonData.length] = '\0';
+            return dup;
+        }
+
+        @try {
+            NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            if (!isRemoteContinuity && wantFiles && rawUrls.count > 0) {
+                NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                for (id obj in rawUrls) {
+                    if (![obj isKindOfClass:[NSURL class]]) continue;
+                    NSURL *u = (NSURL *)obj;
+                    if (![u isFileURL]) continue;
+                    NSString *p = u.path;
+                    if (p.length == 0 || [seen containsObject:p]) continue;
+                    if (![fm fileExistsAtPath:p]) continue;
+                    [seen addObject:p];
+                    [paths addObject:p];
+                    if (paths.count >= 64) break;
+                }
+            }
+
+            NSString *text = @"";
+            NSString *imagePngBase64 = @"";
+            if (paths.count == 0 && !isRemoteContinuity) {
+                if (rawText.length > 0) {
+                    if (rawText.length > 2 * 1024 * 1024) {
+                        text = [rawText substringToIndex:(2 * 1024 * 1024)];
+                    } else {
+                        text = rawText;
+                    }
+                }
+                if (text.length == 0) {
+                    static const uint8_t kPngMagic[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+                    NSData *pngData = rawPngData;
+                    if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                        const uint8_t *bytes = (const uint8_t *)pngData.bytes;
+                        if (memcmp(bytes, kPngMagic, 8) != 0) {
+                            pngData = nil;
+                        }
+                    } else {
                         pngData = nil;
                     }
-                } else {
-                    pngData = nil;
-                }
-                if (!pngData) {
-                    NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
-                    if (tiffData && tiffData.length > 0 && tiffData.length <= 32 * 1024 * 1024) {
-                        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                    if (!pngData && rawTiffData && rawTiffData.length > 0 && rawTiffData.length <= 32 * 1024 * 1024) {
+                        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:rawTiffData];
                         if (rep &&
                             rep.pixelsWide > 0 && rep.pixelsWide <= 8192 &&
                             rep.pixelsHigh > 0 && rep.pixelsHigh <= 8192 &&
@@ -7155,49 +7497,52 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
                             pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
                         }
                     }
-                }
-                if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
-                    const uint8_t *bytes = (const uint8_t *)pngData.bytes;
-                    if (memcmp(bytes, kPngMagic, 8) == 0) {
-                        imagePngBase64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                    if (pngData && pngData.length >= 8 && pngData.length <= 4 * 1024 * 1024) {
+                        const uint8_t *bytes = (const uint8_t *)pngData.bytes;
+                        if (memcmp(bytes, kPngMagic, 8) == 0) {
+                            imagePngBase64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                        }
                     }
                 }
             }
-        }
 
-        NSDictionary *payload = @{
-            @"seq": @(seq),
-            @"paths": paths,
-            @"text": text ?: @"",
-            @"image_png_base64": imagePngBase64 ?: @""
-        };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        if (!jsonData || jsonData.length == 0) {
+            NSDictionary *payload = @{
+                @"seq": @(seq),
+                @"paths": paths,
+                @"text": text ?: @"",
+                @"image_png_base64": imagePngBase64 ?: @""
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!jsonData || jsonData.length == 0) {
+                return NULL;
+            }
+            char *buf = (char *)malloc(jsonData.length + 1);
+            if (!buf) {
+                return NULL;
+            }
+            memcpy(buf, jsonData.bytes, jsonData.length);
+            buf[jsonData.length] = '\0';
+
+            if (!isRemoteContinuity && seq != 0 && ccAfter == cc) {
+                os_unfair_lock_lock(&gPasteboardBundleCacheLock);
+                if (gCachedPasteboardJson) {
+                    free(gCachedPasteboardJson);
+                    gCachedPasteboardJson = NULL;
+                }
+                char *cacheCopy = (char *)malloc(jsonData.length + 1);
+                if (cacheCopy) {
+                    memcpy(cacheCopy, buf, jsonData.length + 1);
+                    gCachedPasteboardJson = cacheCopy;
+                    gCachedPasteboardSeq = seq;
+                    gCachedPasteboardIncludeFiles = wantFiles;
+                }
+                os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+            }
+            return buf;
+        } @catch (NSException *ex) {
+            (void)ex;
             return NULL;
         }
-        char *buf = (char *)malloc(jsonData.length + 1);
-        if (!buf) {
-            return NULL;
-        }
-        memcpy(buf, jsonData.bytes, jsonData.length);
-        buf[jsonData.length] = '\0';
-
-        if (!isRemoteContinuity && seq != 0 && [pb changeCount] == cc) {
-            os_unfair_lock_lock(&gPasteboardBundleCacheLock);
-            if (gCachedPasteboardJson) {
-                free(gCachedPasteboardJson);
-                gCachedPasteboardJson = NULL;
-            }
-            char *cacheCopy = (char *)malloc(jsonData.length + 1);
-            if (cacheCopy) {
-                memcpy(cacheCopy, buf, jsonData.length + 1);
-                gCachedPasteboardJson = cacheCopy;
-                gCachedPasteboardSeq = seq;
-                gCachedPasteboardIncludeFiles = wantFiles;
-            }
-            os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
-        }
-        return buf;
     }
 }
 
@@ -7228,10 +7573,20 @@ int kuku_macos_write_clipboard_files(
         if (urls.count == 0) {
             return -2;
         }
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        BOOL ok = [pb writeObjects:urls];
-        NSInteger cc = [pb changeCount];
+        NSArray<NSURL *> *urlsCopy = [urls copy];
+        __block BOOL ok = NO;
+        __block NSInteger cc = 0;
+        BOOL ran = kuku_run_pasteboard_op_timeout_ms(1500, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return;
+            [pb clearContents];
+            ok = [pb writeObjects:urlsCopy];
+            cc = [pb changeCount];
+            kuku_invalidate_pasteboard_cache();
+        });
+        if (!ran) {
+            return -4;
+        }
         if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
         return ok ? 0 : -3;
     }
@@ -7251,32 +7606,38 @@ int32_t kuku_macos_write_clipboard_image(
         if (!data) {
             return -2;
         }
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        BOOL ok = [pb setData:data forType:NSPasteboardTypePNG];
-        NSInteger cc = [pb changeCount];
-        if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
-        os_unfair_lock_lock(&gPasteboardBundleCacheLock);
-        gCachedPasteboardSeq = UINT64_MAX;
-        gCachedPasteboardIncludeFiles = NO;
-        if (gCachedPasteboardJson) {
-            free(gCachedPasteboardJson);
-            gCachedPasteboardJson = NULL;
+        __block BOOL ok = NO;
+        __block NSInteger cc = 0;
+        BOOL ran = kuku_run_pasteboard_op_timeout_ms(1500, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return;
+            [pb clearContents];
+            ok = [pb setData:data forType:NSPasteboardTypePNG];
+            cc = [pb changeCount];
+            kuku_invalidate_pasteboard_cache();
+        });
+        if (!ran) {
+            return -4;
         }
-        os_unfair_lock_unlock(&gPasteboardBundleCacheLock);
+        if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
         return ok ? 0 : -3;
     }
 }
 
 int kuku_macos_open_files_and_folders_privacy_settings(void) {
     @autoreleasepool {
-        NSURL *url = [NSURL URLWithString:
-            @"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"];
-        if (!url) {
+        @try {
+            NSURL *url = [NSURL URLWithString:
+                @"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"];
+            if (!url) {
+                return 0;
+            }
+            BOOL ok = [[NSWorkspace sharedWorkspace] openURL:url];
+            return ok ? 1 : 0;
+        } @catch (NSException *ex) {
+            (void)ex;
             return 0;
         }
-        BOOL ok = [[NSWorkspace sharedWorkspace] openURL:url];
-        return ok ? 1 : 0;
     }
 }
 
@@ -7286,8 +7647,11 @@ static atomic_bool s_remote_left_btn_down = false;
 void kuku_macos_notify_left_button_state(int pressed) {
     @autoreleasepool {
         if (pressed != 0) {
-            NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
-            NSInteger cc = dragPb ? [dragPb changeCount] : 0;
+            __block NSInteger cc = 0;
+            kuku_run_pasteboard_op_timeout_ms(100, ^{
+                NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+                cc = dragPb ? [dragPb changeCount] : 0;
+            });
             atomic_store(&s_drag_pb_baseline_seq, (cc >= 0) ? (uint64_t)cc : 0);
             atomic_store(&s_remote_left_btn_down, true);
         } else {
@@ -7306,52 +7670,68 @@ char *kuku_macos_read_active_drag_bundle_json(void) {
         if (!remote_down && !hw_down) {
             return NULL;
         }
-        NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
-        if (!dragPb) {
-            return NULL;
-        }
-        NSInteger cc = [dragPb changeCount];
-        uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
         uint64_t baseline = atomic_load(&s_drag_pb_baseline_seq);
-        if (seq == 0 || seq == baseline) {
+        __block uint64_t seq = 0;
+        __block NSArray *rawUrls = nil;
+        BOOL ran = kuku_run_pasteboard_op_timeout_ms(500, ^{
+            NSPasteboard *dragPb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+            if (!dragPb) {
+                return;
+            }
+            NSInteger cc = [dragPb changeCount];
+            uint64_t curSeq = (cc >= 0) ? (uint64_t)cc : 0;
+            if (curSeq == 0 || curSeq == baseline) {
+                return;
+            }
+            seq = curSeq;
+            NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+            NSArray *urls = [dragPb readObjectsForClasses:@[[NSURL class]] options:opts];
+            if (urls && urls.count > 0) {
+                rawUrls = [urls copy];
+            }
+        });
+        if (!ran || seq == 0 || !rawUrls || rawUrls.count == 0) {
             return NULL;
         }
 
-        NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
-        NSArray *urls = [dragPb readObjectsForClasses:@[[NSURL class]] options:opts];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        for (id obj in urls) {
-            if (![obj isKindOfClass:[NSURL class]]) continue;
-            NSURL *u = (NSURL *)obj;
-            if (![u isFileURL]) continue;
-            NSString *p = u.path;
-            if (p.length == 0 || [seen containsObject:p]) continue;
-            if (![fm fileExistsAtPath:p]) continue;
-            [seen addObject:p];
-            [paths addObject:p];
-            if (paths.count >= 64) break;
-        }
-        if (paths.count == 0) {
-            return NULL;
-        }
+        @try {
+            NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (id obj in rawUrls) {
+                if (![obj isKindOfClass:[NSURL class]]) continue;
+                NSURL *u = (NSURL *)obj;
+                if (![u isFileURL]) continue;
+                NSString *p = u.path;
+                if (p.length == 0 || [seen containsObject:p]) continue;
+                if (![fm fileExistsAtPath:p]) continue;
+                [seen addObject:p];
+                [paths addObject:p];
+                if (paths.count >= 64) break;
+            }
+            if (paths.count == 0) {
+                return NULL;
+            }
 
-        NSDictionary *payload = @{
-            @"seq": @(seq),
-            @"paths": paths
-        };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        if (!jsonData || jsonData.length == 0) {
+            NSDictionary *payload = @{
+                @"seq": @(seq),
+                @"paths": paths
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!jsonData || jsonData.length == 0) {
+                return NULL;
+            }
+            char *buf = (char *)malloc(jsonData.length + 1);
+            if (!buf) {
+                return NULL;
+            }
+            memcpy(buf, jsonData.bytes, jsonData.length);
+            buf[jsonData.length] = '\0';
+            return buf;
+        } @catch (NSException *ex) {
+            (void)ex;
             return NULL;
         }
-        char *buf = (char *)malloc(jsonData.length + 1);
-        if (!buf) {
-            return NULL;
-        }
-        memcpy(buf, jsonData.bytes, jsonData.length);
-        buf[jsonData.length] = '\0';
-        return buf;
     }
 }
 
@@ -8415,27 +8795,31 @@ void kuku_macos_set_window_input_capture(
 
     dispatch_block_t uiBlock = ^{
         @autoreleasepool {
-            if (sysCount > 0 || tpCount > 0) {
-                kuku_mac_ensure_appkit_monitors_on_main();
-            }
-            atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
-            NSWindow *curKw = [NSApp keyWindow];
-            atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)curKw, memory_order_release);
-            // Verify window pointer still exists in `[NSApp windows]` before dereferencing!
-            for (NSWindow *candidate in [NSApp windows]) {
-                if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr) {
-                    kuku_mac_apply_indirect_touches_recursive(
-                        [candidate contentView],
-                        trackpad_enabled != 0 ? YES : NO
-                    );
-                    if ([candidate isKeyWindow]) {
-                        atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
-                    }
-                    break;
+            @try {
+                if (sysCount > 0 || tpCount > 0) {
+                    kuku_mac_ensure_appkit_monitors_on_main();
                 }
+                atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
+                NSWindow *curKw = [NSApp keyWindow];
+                atomic_store_explicit(&gMacKeyWindowPtr, (uintptr_t)(__bridge void *)curKw, memory_order_release);
+                // Verify window pointer still exists in `[NSApp windows]` before dereferencing!
+                for (NSWindow *candidate in [NSApp windows]) {
+                    if ((uintptr_t)(__bridge void *)candidate == ns_window_ptr) {
+                        kuku_mac_apply_indirect_touches_recursive(
+                            [candidate contentView],
+                            trackpad_enabled != 0 ? YES : NO
+                        );
+                        if ([candidate isKeyWindow]) {
+                            atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                        }
+                        break;
+                    }
+                }
+                int liveSys = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
+                kuku_mac_sync_cgevent_tap_state(liveSys);
+            } @catch (NSException *ex) {
+                (void)ex;
             }
-            int liveSys = atomic_load_explicit(&gMacSysKeyArmedCount, memory_order_acquire);
-            kuku_mac_sync_cgevent_tap_state(liveSys);
         }
     };
 
@@ -8769,84 +9153,89 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
     __block int result = 0;
     dispatch_block_t work = ^{
         @autoreleasepool {
-            if (!gMacBorderlessFsStates) {
-                gMacBorderlessFsStates = [[NSMutableDictionary alloc] init];
-            }
-            NSNumber *key = @((unsigned long long)ns_window_ptr);
-            NSWindow *win = kuku_mac_find_live_window_on_main(ns_window_ptr);
+            @try {
+                if (!gMacBorderlessFsStates) {
+                    gMacBorderlessFsStates = [[NSMutableDictionary alloc] init];
+                }
+                NSNumber *key = @((unsigned long long)ns_window_ptr);
+                NSWindow *win = kuku_mac_find_live_window_on_main(ns_window_ptr);
 
-            if (enabled) {
-                if (!win) {
-                    kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
-                    [gMacBorderlessFsStates removeObjectForKey:key];
-                    result = 0;
-                    return;
-                }
-                if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
-                    result = 1;
-                    return;
-                }
-                NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
-                if (gMacBorderlessFsStates[key] != nil) {
+                if (enabled) {
+                    if (!win) {
+                        kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
+                        [gMacBorderlessFsStates removeObjectForKey:key];
+                        result = 0;
+                        return;
+                    }
+                    if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+                        result = 1;
+                        return;
+                    }
+                    NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
+                    if (gMacBorderlessFsStates[key] != nil) {
+                        if (scr) {
+                            [win setFrame:[scr frame] display:YES];
+                        }
+                        kuku_mac_sync_borderless_fs_presentation_on_main();
+                        result = 1;
+                        return;
+                    }
+
+                    KukuMacBorderlessFsState *st = [[KukuMacBorderlessFsState alloc] init];
+                    st.frame = [win frame];
+                    st.styleMask = [win styleMask];
+                    st.movable = [win isMovable];
+                    st.hasShadow = [win hasShadow];
+                    st.level = [win level];
+                    st.collectionBehavior = [win collectionBehavior];
+                    st.titlebarAppearsTransparent = [win titlebarAppearsTransparent];
+                    st.titleVisibility = [win titleVisibility];
+
+                    kuku_mac_ensure_borderless_fs_observers_on_main();
+                    gMacBorderlessFsStates[key] = st;
+                    kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 1);
+
+                    NSResponder *fr = [win firstResponder];
+                    [win setStyleMask:NSWindowStyleMaskBorderless];
+                    [win setHasShadow:NO];
+                    [win setMovable:NO];
                     if (scr) {
                         [win setFrame:[scr frame] display:YES];
                     }
-                    kuku_mac_sync_borderless_fs_presentation_on_main();
-                    result = 1;
-                    return;
-                }
-
-                KukuMacBorderlessFsState *st = [[KukuMacBorderlessFsState alloc] init];
-                st.frame = [win frame];
-                st.styleMask = [win styleMask];
-                st.movable = [win isMovable];
-                st.hasShadow = [win hasShadow];
-                st.level = [win level];
-                st.collectionBehavior = [win collectionBehavior];
-                st.titlebarAppearsTransparent = [win titlebarAppearsTransparent];
-                st.titleVisibility = [win titleVisibility];
-
-                kuku_mac_ensure_borderless_fs_observers_on_main();
-                gMacBorderlessFsStates[key] = st;
-                kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 1);
-
-                NSResponder *fr = [win firstResponder];
-                [win setStyleMask:NSWindowStyleMaskBorderless];
-                [win setHasShadow:NO];
-                [win setMovable:NO];
-                if (scr) {
-                    [win setFrame:[scr frame] display:YES];
-                }
-                [win makeKeyAndOrderFront:nil];
-                if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
-                    [win makeFirstResponder:fr];
-                }
-                atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
-                atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
-                kuku_mac_sync_borderless_fs_presentation_on_main();
-                result = 1;
-            } else {
-                KukuMacBorderlessFsState *st = gMacBorderlessFsStates[key];
-                [gMacBorderlessFsStates removeObjectForKey:key];
-                kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
-                kuku_mac_sync_borderless_fs_presentation_on_main();
-
-                if (st && win && (([win styleMask] & NSWindowStyleMaskFullScreen) == 0)) {
-                    NSResponder *fr = [win firstResponder];
-                    [win setStyleMask:st.styleMask];
-                    [win setTitlebarAppearsTransparent:st.titlebarAppearsTransparent];
-                    [win setTitleVisibility:st.titleVisibility];
-                    [win setHasShadow:st.hasShadow];
-                    [win setMovable:st.movable];
-                    [win setLevel:st.level];
-                    [win setCollectionBehavior:st.collectionBehavior];
-                    [win setFrame:st.frame display:YES];
                     [win makeKeyAndOrderFront:nil];
                     if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
                         [win makeFirstResponder:fr];
                     }
+                    atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
                     atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                    kuku_mac_sync_borderless_fs_presentation_on_main();
+                    result = 1;
+                } else {
+                    KukuMacBorderlessFsState *st = gMacBorderlessFsStates[key];
+                    [gMacBorderlessFsStates removeObjectForKey:key];
+                    kuku_mac_borderless_fs_ptr_set(ns_window_ptr, 0);
+                    kuku_mac_sync_borderless_fs_presentation_on_main();
+
+                    if (st && win && (([win styleMask] & NSWindowStyleMaskFullScreen) == 0)) {
+                        NSResponder *fr = [win firstResponder];
+                        [win setStyleMask:st.styleMask];
+                        [win setTitlebarAppearsTransparent:st.titlebarAppearsTransparent];
+                        [win setTitleVisibility:st.titleVisibility];
+                        [win setHasShadow:st.hasShadow];
+                        [win setMovable:st.movable];
+                        [win setLevel:st.level];
+                        [win setCollectionBehavior:st.collectionBehavior];
+                        [win setFrame:st.frame display:YES];
+                        [win makeKeyAndOrderFront:nil];
+                        if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
+                            [win makeFirstResponder:fr];
+                        }
+                        atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                    }
+                    result = 0;
                 }
+            } @catch (NSException *ex) {
+                (void)ex;
                 result = 0;
             }
         }
@@ -8933,6 +9322,7 @@ typedef void (*kuku_rel_mouse_cb)(double dx, double dy);
 
 static id s_kuku_rel_mouse_monitor = nil;
 static _Atomic(kuku_rel_mouse_cb) s_kuku_rel_mouse_cb = NULL;
+static _Atomic(int) s_kuku_rel_mouse_installed = 0;
 
 int kuku_macos_start_relative_mouse_monitor(kuku_rel_mouse_cb cb) {
     if (cb == NULL) {
@@ -8941,32 +9331,41 @@ int kuku_macos_start_relative_mouse_monitor(kuku_rel_mouse_cb cb) {
     __block int installed = 0;
     dispatch_block_t work = ^{
         @autoreleasepool {
-            if (s_kuku_rel_mouse_monitor != nil) {
-                [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
-                s_kuku_rel_mouse_monitor = nil;
-            }
-            atomic_store_explicit(&s_kuku_rel_mouse_cb, cb, memory_order_release);
-            NSEventMask mask = NSEventMaskMouseMoved
-                             | NSEventMaskLeftMouseDragged
-                             | NSEventMaskRightMouseDragged
-                             | NSEventMaskOtherMouseDragged;
-            id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
-                                                               handler:^NSEvent * _Nullable(NSEvent *ev) {
-                if (ev != nil) {
-                    double dx = [ev deltaX];
-                    double dy = [ev deltaY];
-                    kuku_rel_mouse_cb activeCb = atomic_load_explicit(&s_kuku_rel_mouse_cb, memory_order_acquire);
-                    if ((dx != 0.0 || dy != 0.0) && activeCb != NULL) {
-                        activeCb(dx, dy);
-                    }
+            @try {
+                if (s_kuku_rel_mouse_monitor != nil) {
+                    [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
+                    s_kuku_rel_mouse_monitor = nil;
                 }
-                return ev;
-            }];
-            if (monitor != nil) {
-                s_kuku_rel_mouse_monitor = monitor;
-                installed = 1;
-            } else {
+                atomic_store_explicit(&s_kuku_rel_mouse_installed, 0, memory_order_release);
+                atomic_store_explicit(&s_kuku_rel_mouse_cb, cb, memory_order_release);
+                NSEventMask mask = NSEventMaskMouseMoved
+                                 | NSEventMaskLeftMouseDragged
+                                 | NSEventMaskRightMouseDragged
+                                 | NSEventMaskOtherMouseDragged;
+                id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                                   handler:^NSEvent * _Nullable(NSEvent *ev) {
+                    if (ev != nil) {
+                        double dx = [ev deltaX];
+                        double dy = [ev deltaY];
+                        kuku_rel_mouse_cb activeCb = atomic_load_explicit(&s_kuku_rel_mouse_cb, memory_order_acquire);
+                        if ((dx != 0.0 || dy != 0.0) && activeCb != NULL) {
+                            activeCb(dx, dy);
+                        }
+                    }
+                    return ev;
+                }];
+                if (monitor != nil) {
+                    s_kuku_rel_mouse_monitor = monitor;
+                    atomic_store_explicit(&s_kuku_rel_mouse_installed, 1, memory_order_release);
+                    installed = 1;
+                } else {
+                    atomic_store_explicit(&s_kuku_rel_mouse_cb, NULL, memory_order_release);
+                    installed = 0;
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
                 atomic_store_explicit(&s_kuku_rel_mouse_cb, NULL, memory_order_release);
+                atomic_store_explicit(&s_kuku_rel_mouse_installed, 0, memory_order_release);
                 installed = 0;
             }
         }
@@ -8981,12 +9380,20 @@ int kuku_macos_start_relative_mouse_monitor(kuku_rel_mouse_cb cb) {
 
 void kuku_macos_stop_relative_mouse_monitor(void) {
     atomic_store_explicit(&s_kuku_rel_mouse_cb, NULL, memory_order_release);
+    if (atomic_load_explicit(&s_kuku_rel_mouse_installed, memory_order_acquire) == 0) {
+        return;
+    }
     dispatch_block_t work = ^{
         @autoreleasepool {
-            if (s_kuku_rel_mouse_monitor != nil) {
-                [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
-                s_kuku_rel_mouse_monitor = nil;
+            @try {
+                if (s_kuku_rel_mouse_monitor != nil) {
+                    [NSEvent removeMonitor:s_kuku_rel_mouse_monitor];
+                    s_kuku_rel_mouse_monitor = nil;
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
             }
+            atomic_store_explicit(&s_kuku_rel_mouse_installed, 0, memory_order_release);
         }
     };
     if ([NSThread isMainThread]) {

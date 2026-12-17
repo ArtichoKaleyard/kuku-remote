@@ -43,6 +43,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static GLOBAL_BACKEND_RT_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static FALLBACK_BACKEND_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -632,21 +636,11 @@ pub struct SilentUpgradeBackoffState {
     pub udp_rebind_failures: u32,
 }
 
-#[derive(Debug, Clone)]
-pub struct MobileHostAntiFraudChallengeState {
-    pub challenge_id: String,
-    pub required_phrase: String,
-    pub issued_at: std::time::Instant,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MobileHostAntiFraudChallengeView {
-    pub challenge_id: String,
-    pub stage_seconds: u32,
-    pub total_stages: u32,
-    pub required_phrase: String,
-    pub mobile_self_account_only: bool,
-}
+pub use kuku_remote::mobile_antifraud::{
+    MobileAntiFraudQuizOptionView, MobileAntiFraudQuizSubmitView, MobileAntiFraudQuizView,
+    MobileAntiFraudStepAdvanceView, MobileAntiFraudWarningView,
+    MobileHostAntiFraudChallengeState, MobileHostAntiFraudChallengeView,
+};
 
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
@@ -2956,7 +2950,6 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
             return Some(code);
         }
         if raw_args.iter().any(|a| a == "--loginwindow-agent") {
-            desktop_host::init_process_dpi_awareness();
             win_service::run_headless_loginwindow_agent();
             return Some(0);
         }

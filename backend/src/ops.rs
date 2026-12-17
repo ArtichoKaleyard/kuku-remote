@@ -3231,44 +3231,11 @@ pub fn signed_in_official_account_uid(state: &RemoteAppState) -> Option<String> 
 }
 
 pub fn canonical_mobile_antifraud_declaration(os_label: &str, locale: Option<&str>) -> String {
-    let clean_loc = locale.map(str::trim).unwrap_or("").to_ascii_lowercase();
-    let is_zh = clean_loc.is_empty() || clean_loc.starts_with("zh");
-    let norm_os = os_label.trim().to_ascii_lowercase();
-    if is_zh {
-        return match norm_os.as_str() {
-            "ios" => "我仅自用苹果被控绝不登录他人账号谨防诈骗".to_owned(),
-            "ohos" | "harmonyos" => "我仅自用鸿蒙被控绝不登录他人账号谨防诈骗".to_owned(),
-            _ => "我仅自用安卓被控绝不登录他人账号谨防诈骗".to_owned(),
-        };
-    }
-    match norm_os.as_str() {
-        "ios" => "I only control my own iPhone device".to_owned(),
-        "ohos" | "harmonyos" => "I only control my own Harmony phone".to_owned(),
-        _ => "I only control my own Android phone".to_owned(),
-    }
-}
-
-fn normalize_antifraud_declaration(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    out
+    kuku_remote::mobile_antifraud::canonical_mobile_antifraud_declaration(os_label, locale)
 }
 
 pub fn mobile_antifraud_declaration_matches(typed: &str, expected: &str) -> bool {
-    let exp = normalize_antifraud_declaration(expected);
-    let act = normalize_antifraud_declaration(typed);
-    !exp.is_empty() && act.eq_ignore_ascii_case(&exp)
+    kuku_remote::mobile_antifraud::mobile_antifraud_declaration_matches(typed, expected)
 }
 
 pub fn begin_mobile_host_antifraud_challenge(
@@ -3283,22 +3250,40 @@ pub fn begin_mobile_host_antifraud_challenge(
                 .into(),
         );
     }
-    let phrase = canonical_mobile_antifraud_declaration(current_os_label(), locale.as_deref());
-    let challenge_id = format!("mafc_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    let (challenge_state, view) = kuku_remote::mobile_antifraud::create_challenge(
+        current_os_label(),
+        locale.as_deref(),
+        mobile_self_only,
+    );
     if let Ok(mut guard) = state.mobile_host_antifraud_challenge.lock() {
-        *guard = Some(crate::MobileHostAntiFraudChallengeState {
-            challenge_id: challenge_id.clone(),
-            required_phrase: phrase.clone(),
-            issued_at: std::time::Instant::now(),
-        });
+        *guard = Some(challenge_state);
     }
-    Ok(crate::MobileHostAntiFraudChallengeView {
-        challenge_id,
-        stage_seconds: 15,
-        total_stages: 3,
-        required_phrase: phrase,
-        mobile_self_account_only: mobile_self_only,
-    })
+    Ok(view)
+}
+
+pub fn advance_mobile_host_antifraud_step(
+    challenge_id: String,
+    step: u8,
+    state: &RemoteAppState,
+) -> Result<crate::MobileAntiFraudStepAdvanceView, String> {
+    let mut guard = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::advance_step(&mut guard, &challenge_id, step)
+}
+
+pub fn submit_mobile_host_antifraud_quiz(
+    challenge_id: String,
+    step: u8,
+    option_id: String,
+    state: &RemoteAppState,
+) -> Result<crate::MobileAntiFraudQuizSubmitView, String> {
+    let mut guard = state
+        .mobile_host_antifraud_challenge
+        .lock()
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::submit_quiz(&mut guard, &challenge_id, step, &option_id)
 }
 
 pub fn cancel_mobile_host_antifraud_challenge(state: &RemoteAppState) {
@@ -3313,35 +3298,11 @@ fn verify_and_consume_mobile_antifraud_challenge(
     challenge_id: Option<&str>,
     declaration: Option<&str>,
 ) -> Result<(), String> {
-    let stored = state
+    let mut guard = state
         .mobile_host_antifraud_challenge
         .lock()
-        .ok()
-        .and_then(|mut g| g.take())
-        .ok_or_else(|| {
-            "MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED: 请完整阅读三段 15 秒反诈警示并输入声明后再开启手机端被控"
-                .to_owned()
-        })?;
-    let given_id = challenge_id.map(str::trim).unwrap_or("");
-    if given_id.is_empty() || given_id != stored.challenge_id {
-        return Err(
-            "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈授权状态已失效，请从第一段重新确认".into(),
-        );
-    }
-    if stored.issued_at.elapsed() < std::time::Duration::from_secs(44) {
-        return Err(
-            "MOBILE_ANTIFRAUD_TIMER_INCOMPLETE: 反诈三段 15 秒阅读倒计时尚未全部完成，请重新开始"
-                .into(),
-        );
-    }
-    let given_decl = declaration.map(str::trim).unwrap_or("");
-    if !mobile_antifraud_declaration_matches(given_decl, &stored.required_phrase) {
-        return Err(
-            "MOBILE_ANTIFRAUD_DECLARATION_MISMATCH: 反诈自用承诺声明填写不完整或不一致，请重新开始"
-                .into(),
-        );
-    }
-    Ok(())
+        .map_err(|_| "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned())?;
+    kuku_remote::mobile_antifraud::verify_and_consume(&mut guard, challenge_id, declaration)
 }
 
 /// Disconnects all currently active remote controllers immediately via `SessionKicked`
@@ -6694,34 +6655,41 @@ mod tests {
     }
 
     #[test]
-    fn mobile_host_antifraud_declaration_is_bilingual_and_over_15_chars() {
+    fn mobile_host_antifraud_declaration_is_bilingual_and_over_30_chars_with_punctuation() {
         for os in ["android", "ios", "ohos"] {
             let zh = super::canonical_mobile_antifraud_declaration(os, Some("zh-CN"));
             let zh_default = super::canonical_mobile_antifraud_declaration(os, None);
             let en = super::canonical_mobile_antifraud_declaration(os, Some("en-US"));
             assert_eq!(zh, zh_default);
-            assert!(zh.chars().count() > 15, "zh phrase too short for {os}: {zh}");
-            assert!(en.chars().count() > 15, "en phrase too short for {os}: {en}");
+            assert!(zh.chars().count() > 30, "zh phrase too short for {os}: {zh}");
+            assert!(zh.contains('，') && zh.contains('！'));
+            assert!(en.chars().count() > 30, "en phrase too short for {os}: {en}");
             assert!(en.is_ascii(), "en phrase must be ASCII for {os}: {en}");
+            assert!(en.contains(',') && en.contains('!'));
             assert!(!super::mobile_antifraud_declaration_matches(&zh, &en));
             assert!(!super::mobile_antifraud_declaration_matches(&en, &zh));
+            assert!(!super::mobile_antifraud_declaration_matches(
+                &zh.replace('，', ",").replace('！', "!"),
+                &zh
+            ));
         }
+        let en_android = super::canonical_mobile_antifraud_declaration("android", Some("en-US"));
         assert!(super::mobile_antifraud_declaration_matches(
-            "  i ONLY  control my own android PHONE ",
-            "I only control my own Android phone"
+            "  i CONFIRM i am enabling android remote control myself, with no caller coaching, and i will never sign into another account! ",
+            &en_android
         ));
         assert!(!super::mobile_antifraud_declaration_matches(
-            "I only control my own iPhone device",
-            "I only control my own Android phone"
+            "I confirm I am enabling iPhone remote control myself, with no caller coaching, and I will never sign into another account!",
+            &en_android
         ));
         assert!(!super::mobile_antifraud_declaration_matches(
             "",
-            "我仅自用安卓被控绝不登录他人账号谨防诈骗"
+            "我确认本次开启安卓被控完全由本人独立操作，绝非他人诱导，绝不登录陌生账号，谨防诈骗！"
         ));
     }
 
     #[test]
-    fn mobile_host_antifraud_challenge_enforces_45s_bilingual_match_and_cancel() {
+    fn mobile_host_antifraud_challenge_enforces_9_steps_132s_quiz_and_one_shot() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-ops-mafc-test-{}-{}",
             std::process::id(),
@@ -6733,21 +6701,19 @@ mod tests {
         // Without challenge -> rejected
         assert!(super::verify_and_consume_mobile_antifraud_challenge(&state, None, None).is_err());
 
-        // English challenge issued
+        // English challenge issued with 9 steps (4 warnings + 4 quizzes + 1 final)
         let ch = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
             .expect("begin challenge");
         assert_eq!(ch.stage_seconds, 15);
-        assert_eq!(ch.total_stages, 3);
+        assert_eq!(ch.total_stages, 9);
+        assert_eq!(ch.warnings.len(), 4);
+        assert_eq!(ch.quizzes.len(), 4);
         assert!(ch.required_phrase.is_ascii());
-        assert!(ch.required_phrase.chars().count() > 15);
+        assert!(ch.required_phrase.chars().count() > 30);
 
-        // Immediately submitting fails 3x15s countdown gate AND clears stored challenge
-        let err = super::verify_and_consume_mobile_antifraud_challenge(
-            &state,
-            Some(&ch.challenge_id),
-            Some(&ch.required_phrase),
-        )
-        .unwrap_err();
+        // Immediately advancing step 1 fails timer gate
+        let err = super::advance_mobile_host_antifraud_step(ch.challenge_id.clone(), 1, &state)
+            .unwrap_err();
         assert!(err.contains("MOBILE_ANTIFRAUD_TIMER_INCOMPLETE"));
 
         // Cancel clears active challenge
@@ -6761,42 +6727,76 @@ mod tests {
         )
         .is_err());
 
-        // Backdated >= 45s challenge with mismatch fails, and with exact localized text succeeds once
+        // Wrong quiz answer at step 2 immediately destroys challenge
+        let ch3 = super::begin_mobile_host_antifraud_challenge(Some("zh-CN".into()), &state)
+            .expect("begin zh challenge 3");
         {
             let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
-            *g = Some(crate::MobileHostAntiFraudChallengeState {
-                challenge_id: "mafc_backdated".into(),
-                required_phrase: "I only control my own Android phone".into(),
-                issued_at: std::time::Instant::now() - std::time::Duration::from_secs(46),
-            });
+            g.as_mut().unwrap().step_started_at =
+                std::time::Instant::now() - std::time::Duration::from_secs(16);
+        }
+        assert_eq!(
+            super::advance_mobile_host_antifraud_step(ch3.challenge_id.clone(), 1, &state)
+                .unwrap()
+                .current_step,
+            2
+        );
+        let wrong_opt = {
+            let g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            let secret = g.as_ref().unwrap().quizzes[0].correct_option_id.clone();
+            ch3.quizzes[0]
+                .options
+                .iter()
+                .find(|o| o.option_id != secret)
+                .unwrap()
+                .option_id
+                .clone()
+        };
+        let quiz_err =
+            super::submit_mobile_host_antifraud_quiz(ch3.challenge_id.clone(), 2, wrong_opt, &state)
+                .unwrap_err();
+        assert!(quiz_err.contains("MOBILE_ANTIFRAUD_QUIZ_WRONG"));
+        assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
+
+        // Backdated step 9 (>= 132s) with mismatch fails AND destroys (one-shot)
+        let ch4 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin en challenge 4");
+        {
+            let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
+            let st = g.as_mut().unwrap();
+            st.current_step = 9;
+            st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(136);
         }
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
-            Some("mafc_backdated"),
-            Some("我仅自用安卓被控绝不登录他人账号谨防诈骗"),
+            Some(&ch4.challenge_id),
+            Some("我确认本次开启安卓被控完全由本人独立操作，绝非他人诱导，绝不登录陌生账号，谨防诈骗！"),
         )
         .unwrap_err()
         .contains("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH"));
+        assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
 
+        // Backdated step 9 exact match succeeds once, replay rejected
+        let ch5 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
+            .expect("begin en challenge 5");
         {
             let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
-            *g = Some(crate::MobileHostAntiFraudChallengeState {
-                challenge_id: "mafc_backdated_ok".into(),
-                required_phrase: "I only control my own Android phone".into(),
-                issued_at: std::time::Instant::now() - std::time::Duration::from_secs(46),
-            });
+            let st = g.as_mut().unwrap();
+            st.current_step = 9;
+            st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(136);
         }
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
-            Some("mafc_backdated_ok"),
-            Some("i ONLY control my own android phone"),
+            Some(&ch5.challenge_id),
+            Some(&ch5.required_phrase.to_lowercase()),
         )
         .is_ok());
-        // Single-use replay is rejected
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
-            Some("mafc_backdated_ok"),
-            Some("I only control my own Android phone"),
+            Some(&ch5.challenge_id),
+            Some(&ch5.required_phrase),
         )
         .is_err());
 

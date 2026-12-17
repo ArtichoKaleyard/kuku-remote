@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ShieldAlert } from "lucide-react";
+import { CheckCircle2, ShieldAlert, XCircle } from "lucide-react";
 import { DecisionDialog } from "./DecisionDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { remoteApi } from "@/api/remote";
 import type { MobileHostAntiFraudChallengeView } from "@/types/remote";
 
@@ -18,18 +18,22 @@ interface HostAntiFraudConfirmModalProps {
   windowsLimitedPrivilege?: boolean;
   locale?: string;
   t: (key: string, vars?: Record<string, string | number>) => string;
-  onCancel: (abortedReason?: "outside" | "switch" | "manual", errorMessage?: string) => void;
+  onCancel: (abortedReason?: "outside" | "switch" | "manual" | "wrong", errorMessage?: string) => void;
   onConfirm: (proof?: MobileAntiFraudConfirmProof) => void;
   onConfirmAndElevate?: () => void;
 }
 
-const STAGE_SECONDS = 15;
+const DEFAULT_STAGE_SECONDS = 15;
+const TOTAL_STEPS = 9;
+type QuizStatus = "idle" | "submitting" | "passed_waiting" | "wrong_locked";
 
 /**
  * Mandatory red anti-fraud confirmation dialog displayed before enabling local remote-controlled
- * hosting (`resume_agent_hosting`). On mobile platforms, enforces 3 sequential 15-second reading
- * stages plus manual verbatim declaration input (>15 chars), immediately aborting and resetting to
- * stage 1 upon any tap outside the confirmation card, focus loss, or screen/app switch.
+ * hosting (`resume_agent_hosting`). On mobile platforms, enforces a 9-step sequential flow
+ * (4 warnings + 4 paired single-click randomized quizzes + 1 one-shot >30-char punctuated manual
+ * declaration, 15s per step / >=2min total). Selecting a wrong quiz answer immediately voids the
+ * challenge and locks the modal until the 15s timer expires; any outside tap, Back/Escape, focus
+ * loss, or app switch during active steps immediately aborts and resets to Step 1.
  */
 export function HostAntiFraudConfirmModal({
   open,
@@ -41,26 +45,51 @@ export function HostAntiFraudConfirmModal({
   onConfirm,
   onConfirmAndElevate,
 }: HostAntiFraudConfirmModalProps) {
-  const [stage, setStage] = useState<1 | 2 | 3>(1);
-  const [secondsLeft, setSecondsLeft] = useState<number>(STAGE_SECONDS);
+  const [step, setStep] = useState<number>(1);
+  const [stepDeadlineMs, setStepDeadlineMs] = useState<number>(0);
+  const [secondsLeft, setSecondsLeft] = useState<number>(DEFAULT_STAGE_SECONDS);
+  const [quizStatus, setQuizStatus] = useState<QuizStatus>("idle");
+  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
+  const [advancingStep, setAdvancingStep] = useState<boolean>(false);
   const [typedDeclaration, setTypedDeclaration] = useState<string>("");
   const [challenge, setChallenge] = useState<MobileHostAntiFraudChallengeView | null>(null);
   const [loadingChallenge, setLoadingChallenge] = useState<boolean>(false);
+
   const cardRef = useRef<HTMLDivElement | null>(null);
   const abortedRef = useRef<boolean>(false);
+  const isComposingRef = useRef<boolean>(false);
+  const wrongLockedRef = useRef<boolean>(false);
+  const stepDeadlineRef = useRef<number>(0);
+  const autoAdvancingRef = useRef<boolean>(false);
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
   const resetLocalState = useCallback(() => {
-    setStage(1);
-    setSecondsLeft(STAGE_SECONDS);
+    setStep(1);
+    setStepDeadlineMs(0);
+    stepDeadlineRef.current = 0;
+    setSecondsLeft(DEFAULT_STAGE_SECONDS);
+    setQuizStatus("idle");
+    wrongLockedRef.current = false;
+    setSelectedOptionId(null);
+    setAdvancingStep(false);
+    autoAdvancingRef.current = false;
     setTypedDeclaration("");
     setChallenge(null);
     setLoadingChallenge(false);
+    isComposingRef.current = false;
+  }, []);
+
+  const startStepTimer = useCallback((durationSecs: number) => {
+    const secs = Math.max(1, durationSecs || DEFAULT_STAGE_SECONDS);
+    const deadline = Date.now() + secs * 1000;
+    stepDeadlineRef.current = deadline;
+    setStepDeadlineMs(deadline);
+    setSecondsLeft(secs);
   }, []);
 
   const abortFlow = useCallback(
-    (reason: "outside" | "switch" | "manual", errorMessage?: string) => {
+    (reason: "outside" | "switch" | "manual" | "wrong", errorMessage?: string) => {
       if (abortedRef.current) return;
       abortedRef.current = true;
       void remoteApi.cancelMobileHostAntiFraudChallenge().catch(() => {});
@@ -70,7 +99,7 @@ export function HostAntiFraudConfirmModal({
     [resetLocalState]
   );
 
-  // Initialize mobile challenge when opened.
+  // Initialize mobile 9-step challenge when opened.
   useEffect(() => {
     if (!open || !mobileMode) {
       abortedRef.current = false;
@@ -78,10 +107,7 @@ export function HostAntiFraudConfirmModal({
       return;
     }
     abortedRef.current = false;
-    setStage(1);
-    setSecondsLeft(STAGE_SECONDS);
-    setTypedDeclaration("");
-    setChallenge(null);
+    resetLocalState();
     setLoadingChallenge(true);
     let cancelled = false;
     void remoteApi
@@ -90,6 +116,8 @@ export function HostAntiFraudConfirmModal({
         if (cancelled) return;
         setChallenge(res);
         setLoadingChallenge(false);
+        setStep(1);
+        startStepTimer(res.stage_seconds || DEFAULT_STAGE_SECONDS);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -99,61 +127,120 @@ export function HostAntiFraudConfirmModal({
     return () => {
       cancelled = true;
     };
-  }, [open, mobileMode, locale, resetLocalState, abortFlow]);
+  }, [open, mobileMode, locale, resetLocalState, startStepTimer, abortFlow]);
 
-  // Per-stage 15-second countdown (mobile only).
+  // Wall-clock countdown tick so backgrounding or wrong-answer lock cannot drift or freeze.
   useEffect(() => {
-    if (!open || !mobileMode || !challenge) {
+    if (!open || !mobileMode || !challenge || stepDeadlineMs <= 0) {
       return;
     }
-    if (secondsLeft <= 0) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
+    const updateRemaining = () => {
+      const remMs = stepDeadlineMs - Date.now();
+      const remSecs = remMs <= 0 ? 0 : Math.ceil(remMs / 1000);
+      setSecondsLeft(remSecs);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 250);
     return () => window.clearInterval(timer);
-  }, [open, mobileMode, challenge, stage, secondsLeft]);
+  }, [open, mobileMode, challenge, step, stepDeadlineMs]);
 
-  // Zero-tolerance abort on outside tap, window blur, screen/app switch, or Escape key.
+  // Auto-advance after passing a quiz early once its 15s countdown reaches 0.
+  useEffect(() => {
+    if (
+      !open ||
+      !mobileMode ||
+      !challenge ||
+      quizStatus !== "passed_waiting" ||
+      secondsLeft > 0 ||
+      autoAdvancingRef.current
+    ) {
+      return;
+    }
+    autoAdvancingRef.current = true;
+    setAdvancingStep(true);
+    void remoteApi
+      .advanceMobileHostAntiFraudStep(challenge.challenge_id, step)
+      .then((adv) => {
+        autoAdvancingRef.current = false;
+        setAdvancingStep(false);
+        setQuizStatus("idle");
+        setSelectedOptionId(null);
+        setStep(adv.current_step);
+        startStepTimer(adv.stage_seconds || challenge.stage_seconds || DEFAULT_STAGE_SECONDS);
+      })
+      .catch((err) => {
+        autoAdvancingRef.current = false;
+        setAdvancingStep(false);
+        abortFlow("manual", err instanceof Error ? err.message : String(err));
+      });
+  }, [open, mobileMode, challenge, quizStatus, secondsLeft, step, startStepTimer, abortFlow]);
+
+  // Auto-close after wrong quiz answer once the 15s penalty countdown completes.
+  useEffect(() => {
+    if (!open || !mobileMode || quizStatus !== "wrong_locked" || secondsLeft > 0) {
+      return;
+    }
+    if (abortedRef.current) return;
+    abortedRef.current = true;
+    wrongLockedRef.current = false;
+    resetLocalState();
+    onCancelRef.current("wrong");
+  }, [open, mobileMode, quizStatus, secondsLeft, resetLocalState]);
+
+  // Zero-tolerance abort on outside tap, window blur, screen/app switch, or Escape/Back key
+  // (while wrong_locked && timer > 0, outside taps & Escape/Back are blocked until timer ends).
   useEffect(() => {
     if (!open || !mobileMode) {
       return;
     }
+    const isLockedByWrongPenalty = () =>
+      wrongLockedRef.current && Date.now() < stepDeadlineRef.current;
+
     const handleOutsidePointer = (ev: Event) => {
       const target = ev.target as Node | null;
       const card = cardRef.current;
       if (!card || !target || !card.contains(target)) {
         ev.preventDefault();
         ev.stopPropagation();
-        abortFlow("outside");
+        if (!isLockedByWrongPenalty()) {
+          abortFlow("outside");
+        }
       }
     };
     const handleVisibility = () => {
-      if (document.visibilityState !== "visible") {
+      if (document.visibilityState !== "visible" && !wrongLockedRef.current) {
         abortFlow("switch");
       }
     };
     let blurTimer: number | null = null;
     const handleBlur = () => {
+      if (wrongLockedRef.current) return;
       // Debounce briefly so virtual soft-keyboard focus transitions don't false-trigger,
       // while genuine app switching, notification shade pull-down, or screen lock aborts immediately.
       if (blurTimer !== null) {
         window.clearTimeout(blurTimer);
       }
       blurTimer = window.setTimeout(() => {
-        if (document.visibilityState !== "visible" || !document.hasFocus()) {
+        if (
+          !wrongLockedRef.current &&
+          (document.visibilityState !== "visible" || !document.hasFocus())
+        ) {
           abortFlow("switch");
         }
       }, 60);
     };
     const handlePageHide = () => {
-      abortFlow("switch");
+      if (!wrongLockedRef.current) {
+        abortFlow("switch");
+      }
     };
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" || ev.key === "GoBack") {
         ev.preventDefault();
-        abortFlow("outside");
+        ev.stopPropagation();
+        if (!isLockedByWrongPenalty()) {
+          abortFlow("outside");
+        }
       }
     };
     document.addEventListener("pointerdown", handleOutsidePointer, true);
@@ -237,15 +324,98 @@ export function HostAntiFraudConfirmModal({
     );
   }
 
-  const normalizeDecl = (v: string) => v.trim().replace(/\s+/g, " ").toLowerCase();
+  const totalSteps = challenge?.total_stages || TOTAL_STEPS;
+  const stageSeconds = challenge?.stage_seconds || DEFAULT_STAGE_SECONDS;
+  const isWarningStep = step === 1 || step === 3 || step === 5 || step === 7;
+  const isQuizStep = step === 2 || step === 4 || step === 6 || step === 8;
+  const isFinalStep = step === 9;
+
+  const currentWarning = isWarningStep
+    ? challenge?.warnings?.find((w) => w.step === step) ?? null
+    : null;
+  const currentQuiz = isQuizStep
+    ? challenge?.quizzes?.find((q) => q.step === step) ?? null
+    : null;
+
   const requiredPhrase = challenge?.required_phrase ?? "";
-  const declarationMatches =
-    requiredPhrase.length > 0 && normalizeDecl(typedDeclaration) === normalizeDecl(requiredPhrase);
-  const stageReady = !loadingChallenge && Boolean(challenge) && secondsLeft === 0;
-  const canSubmitFinal = stage === 3 && stageReady && declarationMatches;
+  const warningReady = !loadingChallenge && Boolean(challenge) && secondsLeft === 0 && !advancingStep;
+  const canSubmitFinal =
+    isFinalStep &&
+    !loadingChallenge &&
+    Boolean(challenge) &&
+    secondsLeft === 0 &&
+    typedDeclaration.trim().length > 0;
+  const isWrongLockedActive = quizStatus === "wrong_locked" && secondsLeft > 0;
+
+  const handleAdvanceWarning = () => {
+    if (!challenge || !warningReady || !isWarningStep) return;
+    setAdvancingStep(true);
+    void remoteApi
+      .advanceMobileHostAntiFraudStep(challenge.challenge_id, step)
+      .then((adv) => {
+        setAdvancingStep(false);
+        setQuizStatus("idle");
+        setSelectedOptionId(null);
+        setStep(adv.current_step);
+        startStepTimer(adv.stage_seconds || stageSeconds);
+      })
+      .catch((err) => {
+        setAdvancingStep(false);
+        abortFlow("manual", err instanceof Error ? err.message : String(err));
+      });
+  };
+
+  const handleSelectQuizOption = (optionId: string) => {
+    if (!challenge || !isQuizStep || quizStatus !== "idle") return;
+    setSelectedOptionId(optionId);
+    setQuizStatus("submitting");
+    void remoteApi
+      .submitMobileHostAntiFraudQuiz(challenge.challenge_id, step, optionId)
+      .then((res) => {
+        if (res.passed && res.advanced) {
+          setQuizStatus("idle");
+          setSelectedOptionId(null);
+          setStep(res.next_step);
+          startStepTimer(stageSeconds);
+          return;
+        }
+        setQuizStatus("passed_waiting");
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/MOBILE_ANTIFRAUD_QUIZ_WRONG/i.test(msg)) {
+          if (Date.now() < stepDeadlineRef.current) {
+            wrongLockedRef.current = true;
+            setQuizStatus("wrong_locked");
+          } else {
+            abortedRef.current = true;
+            resetLocalState();
+            onCancelRef.current("wrong");
+          }
+          return;
+        }
+        abortFlow("manual", msg);
+      });
+  };
+
+  const stepKindLabel = isWarningStep
+    ? t("agentShield.mobileAntiFraudKindWarning")
+    : isQuizStep
+    ? t("agentShield.mobileAntiFraudKindQuiz")
+    : t("agentShield.mobileAntiFraudKindDeclaration");
 
   return (
-    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) abortFlow("outside"); }}>
+    <Dialog
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) {
+          if (wrongLockedRef.current && Date.now() < stepDeadlineRef.current) {
+            return;
+          }
+          abortFlow("outside");
+        }
+      }}
+    >
       <DialogContent
         ref={cardRef}
         role="alertdialog"
@@ -253,15 +423,21 @@ export function HostAntiFraudConfirmModal({
         className="ku-decision max-w-[calc(100vw-24px)] sm:max-w-md"
         onInteractOutside={(event) => {
           event.preventDefault();
-          abortFlow("outside");
+          if (!(wrongLockedRef.current && Date.now() < stepDeadlineRef.current)) {
+            abortFlow("outside");
+          }
         }}
         onPointerDownOutside={(event) => {
           event.preventDefault();
-          abortFlow("outside");
+          if (!(wrongLockedRef.current && Date.now() < stepDeadlineRef.current)) {
+            abortFlow("outside");
+          }
         }}
         onEscapeKeyDown={(event) => {
           event.preventDefault();
-          abortFlow("outside");
+          if (!(wrongLockedRef.current && Date.now() < stepDeadlineRef.current)) {
+            abortFlow("outside");
+          }
         }}
       >
         <div className="ku-decision-body space-y-3">
@@ -272,25 +448,38 @@ export function HostAntiFraudConfirmModal({
                 <DialogTitle className="text-base leading-6">
                   {t("agentShield.mobileAntiFraudTitle")}
                 </DialogTitle>
-                <p className="mt-0.5 text-xs font-semibold text-destructive">
-                  {t("agentShield.mobileAntiFraudStageLabel", { stage, total: 3 })}
-                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                  <p className="text-xs font-semibold text-destructive">
+                    {t("agentShield.mobileAntiFraudStageLabel", { stage: step, total: totalSteps })}
+                  </p>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                    {stepKindLabel}
+                  </span>
+                </div>
               </div>
             </div>
             <span className="shrink-0 rounded-full border border-[var(--destructive-border)] bg-[var(--destructive-soft-strong)] px-2.5 py-0.5 text-xs font-bold tabular-nums text-destructive">
-              {secondsLeft > 0 ? `${secondsLeft}s` : t("agentShield.mobileAntiFraudReadyTag")}
+              {secondsLeft > 0
+                ? `${secondsLeft}s`
+                : isQuizStep && quizStatus === "idle"
+                ? t("agentShield.mobileAntiFraudQuizPromptTag")
+                : t("agentShield.mobileAntiFraudReadyTag")}
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
-            {([1, 2, 3] as const).map((step) => (
+          <div className="grid grid-cols-9 gap-1">
+            {Array.from({ length: totalSteps }, (_, idx) => idx + 1).map((s) => (
               <div
-                key={step}
+                key={s}
                 className={
                   "h-1.5 rounded-full transition-colors " +
-                  (step < stage
+                  (s < step
                     ? "bg-emerald-500"
-                    : step === stage
+                    : s === step && quizStatus === "passed_waiting"
+                    ? "bg-emerald-500"
+                    : s === step && isQuizStep && quizStatus !== "wrong_locked"
+                    ? "bg-amber-500"
+                    : s === step
                     ? "bg-destructive"
                     : "bg-muted")
                 }
@@ -302,34 +491,128 @@ export function HostAntiFraudConfirmModal({
             {t("agentShield.mobileAntiFraudTitle")}
           </DialogDescription>
 
-          {stage === 1 && (
-            <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-sm leading-relaxed font-semibold text-destructive">
-              {t("agentShield.mobileAntiFraudStage1Body")}
+          {loadingChallenge && (
+            <div className="rounded-lg border bg-muted/40 p-4 text-center text-xs text-muted-foreground">
+              {t("agentShield.mobileAntiFraudLoading")}
             </div>
           )}
 
-          {stage === 2 && (
-            <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-sm leading-relaxed font-semibold text-destructive">
-              {t("agentShield.mobileAntiFraudStage2Body")}
+          {!loadingChallenge && isWarningStep && currentWarning && (
+            <div className="space-y-2 rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-destructive">
+              <p className="text-xs font-bold tracking-tight">{currentWarning.title}</p>
+              <p className="text-sm leading-relaxed font-semibold">{currentWarning.body}</p>
             </div>
           )}
 
-          {stage === 3 && (
+          {!loadingChallenge && isQuizStep && currentQuiz && (
+            <div className="space-y-2.5">
+              <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3">
+                <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                  {t("agentShield.mobileAntiFraudQuizPairedHint", {
+                    warnStep: currentQuiz.paired_warning_step,
+                  })}
+                </p>
+                <p className="mt-1 text-sm leading-snug font-semibold text-foreground">
+                  {currentQuiz.question}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                {currentQuiz.options.map((opt) => {
+                  const isPicked = selectedOptionId === opt.option_id;
+                  const isWrongPicked = isPicked && quizStatus === "wrong_locked";
+                  const isRightPicked = isPicked && quizStatus === "passed_waiting";
+                  return (
+                    <button
+                      key={opt.option_id}
+                      type="button"
+                      disabled={quizStatus !== "idle"}
+                      onClick={() => handleSelectQuizOption(opt.option_id)}
+                      className={
+                        "flex w-full items-start gap-2 rounded-lg border px-3 py-2.5 text-left text-xs leading-relaxed font-medium transition-colors " +
+                        (isWrongPicked
+                          ? "border-destructive bg-destructive/15 text-destructive font-semibold"
+                          : isRightPicked
+                          ? "border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold"
+                          : quizStatus !== "idle"
+                          ? "border-border/60 bg-muted/40 text-muted-foreground opacity-65 cursor-not-allowed"
+                          : "border-border bg-background hover:border-destructive/60 hover:bg-destructive/5 active:bg-destructive/10 cursor-pointer")
+                      }
+                    >
+                      <span className="mt-0.5 shrink-0">
+                        {isWrongPicked ? (
+                          <XCircle className="size-4 text-destructive" />
+                        ) : isRightPicked ? (
+                          <CheckCircle2 className="size-4 text-emerald-500" />
+                        ) : (
+                          <span className="inline-block size-3.5 rounded-full border border-muted-foreground/50" />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {quizStatus === "passed_waiting" && (
+                <div className="rounded-lg border border-emerald-500/50 bg-emerald-500/12 p-2.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                  {t("agentShield.mobileAntiFraudQuizPassedWait", { secs: secondsLeft })}
+                </div>
+              )}
+
+              {quizStatus === "wrong_locked" && (
+                <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft-strong)] p-2.5 text-xs font-bold leading-relaxed text-destructive">
+                  {t("agentShield.mobileAntiFraudQuizWrongLockBody", { secs: secondsLeft })}
+                </div>
+              )}
+
+              {quizStatus === "idle" && (
+                <p className="text-[11px] leading-4 font-medium text-amber-700 dark:text-amber-300">
+                  {t("agentShield.mobileAntiFraudQuizClickRule")}
+                </p>
+              )}
+            </div>
+          )}
+
+          {!loadingChallenge && isFinalStep && (
             <div className="space-y-2.5">
               <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-xs leading-relaxed font-semibold text-destructive">
-                {t("agentShield.mobileAntiFraudStage3Body")}
+                {t("agentShield.mobileAntiFraudStage9Body")}
               </div>
               <div className="rounded-lg border bg-muted/60 p-2.5">
                 <p className="text-[11px] text-muted-foreground">
                   {t("agentShield.mobileAntiFraudTypeInstruction")}
                 </p>
-                <p className="mt-1 select-none font-mono text-sm font-bold tracking-wide text-foreground">
+                <p className="mt-1 select-none font-mono text-xs leading-relaxed font-bold tracking-wide text-foreground">
                   {requiredPhrase}
                 </p>
               </div>
-              <Input
+              <Textarea
+                rows={3}
                 value={typedDeclaration}
-                onChange={(e) => setTypedDeclaration(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value.replace(/[\r\n]+/g, "");
+                  // Block non-IME bulk paste/phrase injection while allowing normal mobile IME composition.
+                  if (
+                    !isComposingRef.current &&
+                    next.length - typedDeclaration.length > 12
+                  ) {
+                    return;
+                  }
+                  setTypedDeclaration(next);
+                }}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  setTypedDeclaration(e.currentTarget.value.replace(/[\r\n]+/g, ""));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                  }
+                }}
                 onPaste={(e) => e.preventDefault()}
                 onDrop={(e) => e.preventDefault()}
                 autoComplete="off"
@@ -337,19 +620,13 @@ export function HostAntiFraudConfirmModal({
                 autoCapitalize="none"
                 spellCheck={false}
                 placeholder={t("agentShield.mobileAntiFraudInputPlaceholder")}
-                className="h-11 font-medium"
+                className="min-h-20 resize-none font-medium"
               />
-              {typedDeclaration.length > 0 && !declarationMatches && (
-                <p className="text-xs text-destructive">
-                  {t("agentShield.mobileAntiFraudMismatchHint")}
-                </p>
-              )}
+              <p className="text-[11.5px] leading-4 font-semibold text-destructive">
+                {t("agentShield.mobileAntiFraudOneShotRule")}
+              </p>
             </div>
           )}
-
-          <p className="text-[11.5px] leading-4 text-muted-foreground">
-            {t("agentShield.mobileAntiFraudInterruptRule")}
-          </p>
         </div>
 
         <div className="ku-decision-actions">
@@ -357,31 +634,36 @@ export function HostAntiFraudConfirmModal({
             type="button"
             variant="outline"
             data-initial-focus=""
-            onClick={() => abortFlow("manual")}
+            disabled={isWrongLockedActive}
+            onClick={() => {
+              if (!isWrongLockedActive) {
+                abortFlow("manual");
+              }
+            }}
           >
-            {t("app.cancel")}
+            {isWrongLockedActive
+              ? t("agentShield.mobileAntiFraudWrongLockWaitBtn", { secs: secondsLeft })
+              : t("app.cancel")}
           </Button>
-          {stage < 3 ? (
+          {isWarningStep && (
             <Button
               type="button"
               variant="destructive"
               className="bg-[#dc2626] text-white hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-white dark:hover:bg-[#dc2626]"
-              disabled={!stageReady}
-              onClick={() => {
-                setStage((prev) => (prev === 1 ? 2 : 3));
-                setSecondsLeft(STAGE_SECONDS);
-              }}
+              disabled={!warningReady}
+              onClick={handleAdvanceWarning}
             >
               {secondsLeft > 0
                 ? t("agentShield.mobileAntiFraudNextWaitBtn", { secs: secondsLeft })
-                : t("agentShield.mobileAntiFraudNextBtn")}
+                : t("agentShield.mobileAntiFraudNextToQuizBtn")}
             </Button>
-          ) : (
+          )}
+          {isFinalStep && (
             <Button
               type="button"
               variant="destructive"
               className="bg-[#dc2626] text-white hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-white dark:hover:bg-[#dc2626]"
-              disabled={!canSubmitFinal || !challenge}
+              disabled={!canSubmitFinal}
               onClick={() => {
                 if (!challenge || !canSubmitFinal) return;
                 const proof: MobileAntiFraudConfirmProof = {
@@ -394,7 +676,7 @@ export function HostAntiFraudConfirmModal({
             >
               {secondsLeft > 0
                 ? t("agentShield.mobileAntiFraudFinalWaitBtn", { secs: secondsLeft })
-                : t("agentShield.antiFraudConfirmBtn")}
+                : t("agentShield.mobileAntiFraudFinalSubmitBtn")}
             </Button>
           )}
         </div>

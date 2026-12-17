@@ -5871,26 +5871,31 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             {
-                #[cfg(target_os = "macos")]
                 if desktop_host::take_user_stopped_capture() {
                     self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
                     return None;
                 }
-                #[cfg(target_os = "macos")]
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_frame_seq");
-                    return None;
-                }
-                #[cfg(target_os = "linux")]
-                if !desktop_host::permission_status().screen_capture_granted {
                     return None;
                 }
                 if self.prefer_h264.load(Ordering::Relaxed) && desktop_host::latest_h264_seq() > 0 {
                     // Zero-copy SCStream -> VideoToolbox H.264 is active; avoid falling back to RGBA path.
                     return None;
                 }
+                self.ensure_desktop_display_capture_started(&mon, true);
+                let seq = desktop_host::latest_capture_seq();
+                return if seq > 0 { Some(seq) } else { None };
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = now;
+                if !desktop_host::permission_status().screen_capture_granted {
+                    return None;
+                }
+                desktop_host::register_frame_notify(&self.frame_notify);
                 self.ensure_desktop_display_capture_started(&mon, true);
                 let seq = desktop_host::latest_capture_seq();
                 return if seq > 0 { Some(seq) } else { None };
@@ -5925,20 +5930,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             {
-                #[cfg(target_os = "macos")]
                 if desktop_host::take_user_stopped_capture() {
                     self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
                     return None;
                 }
-                #[cfg(target_os = "macos")]
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_rgba_frame");
-                    return None;
-                }
-                #[cfg(target_os = "linux")]
-                if !desktop_host::permission_status().screen_capture_granted {
                     return None;
                 }
                 self.ensure_desktop_display_capture_started(&mon, true);
@@ -5955,6 +5954,23 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     return None;
                 }
                 return self.latest_frame.read().ok().map(|g| g.clone());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = now;
+                if !desktop_host::permission_status().screen_capture_granted {
+                    return None;
+                }
+                self.ensure_desktop_display_capture_started(&mon, true);
+                desktop_host::register_frame_notify(&self.frame_notify);
+                let (w, h, seq, rgba_arc) = desktop_host::latest_captured_rgba_arc()?;
+                let prev_seq = self.last_frame_seq.swap(seq, Ordering::SeqCst);
+                if seq != prev_seq
+                    && let Ok(mut vd) = self.video_dimensions.write()
+                {
+                    *vd = (w, h);
+                }
+                return Some((w, h, seq, 0u16, rgba_arc));
             }
             #[cfg(target_os = "windows")]
             {
@@ -6011,11 +6027,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn frame_notify(&self) -> Option<&tokio::sync::Notify> {
-        #[cfg(any(target_os = "windows", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
         {
             Some(&self.frame_notify)
         }
-        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         {
             None
         }
@@ -9687,7 +9703,7 @@ mod tests {
     #[cfg(feature = "cloud")]
     use kuku_remote::LIVE_H264_PACKET_MAGIC;
 
-    static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::TEST_CLOUD_LEASE_LOCK;
 
     fn temp_staging_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
